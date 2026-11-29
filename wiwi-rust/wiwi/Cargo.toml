@@ -1,0 +1,19 @@
+[package]
+name = "wiwi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wiwi"
+path = "src/main.rs"
+
+[dependencies]
+wiwi-config = { workspace = true }
+wiwi-server = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dotenvy = { workspace = true }
+anyhow = { workspace = true }

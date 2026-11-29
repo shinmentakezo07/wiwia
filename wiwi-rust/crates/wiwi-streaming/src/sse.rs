@@ -1,0 +1,466 @@
+//! Port of `wiwi/streaming/sse.py` — incremental SSE parsing (upstream) and
+//! frame writing helpers.
+
+use async_stream::stream;
+use futures::{Stream, StreamExt};
+
+
+/// Port of `SSEEvent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SSEEvent {
+    /// Event name ("" when absent, e.g. OpenAI data-only frames).
+    pub event: String,
+    /// Joined data payload.
+    pub data: String,
+}
+
+/// Port of `SSELineSplitter` — split a decoded SSE body into lines on the
+/// wire's own terminators (CRLF, lone CR, LF — WHATWG HTML §9.2.6; nothing
+/// else ends a line).
+///
+/// **Not** `str.splitlines`. The Unicode newline family (`\x0b \x0c \x1c
+/// \x1d \x1e \x85 \u{2028} \u{2029}`) is legal *unescaped* inside a JSON
+/// string; splitting on it tears any frame whose JSON payload carries
+/// U+2028/U+2029/U+0085 into half-lines and the client silently loses that
+/// delta (AUDIT #566).
+#[derive(Debug, Default)]
+pub struct SSELineSplitter {
+    buf: String,
+}
+
+impl SSELineSplitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return every line completed by the text so far, holding back a
+    /// trailing CR that may be the first half of a CRLF whose LF is still
+    /// in flight.
+    pub fn feed(&mut self, text: &str) -> Vec<String> {
+        self.buf.push_str(text);
+        let mut out = Vec::new();
+        let bytes = self.buf.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let (is_end, len) = match bytes[i] {
+                b'\r' => (true, 1),
+                b'\n' => (true, 1),
+                _ => (false, 1),
+            };
+            if is_end {
+                // A CR at the very end may be half of a CRLF split across
+                // chunks; wait for the next feed rather than inventing a
+                // line boundary.
+                if bytes[i] == b'\r' && i + 1 == bytes.len() {
+                    break;
+                }
+                // CRLF is one terminator.
+                let end = if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i + 2
+                } else {
+                    i + len
+                };
+                out.push(self.buf[start..i].to_string());
+                start = end;
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        let rest = self.buf.split_off(start);
+        self.buf = rest;
+        out
+    }
+
+    /// Emit the final line, terminated or not (a body may end on its last
+    /// `data:` line — DeepSeek/B.A.I close with `"data: [DONE]\n"`). A
+    /// trailing CR is a terminator once the body is over.
+    pub fn flush(&mut self) -> Vec<String> {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.is_empty() {
+            return Vec::new();
+        }
+        let buf = buf.strip_suffix('\r').unwrap_or(&buf).to_string();
+        // By construction the flush remainder carries no interior terminator
+        // (feed consumed every complete line), so this yields [buf]; kept as
+        // a split to mirror the Python's defensive `_LINE_END.split`.
+        buf.split(['\r', '\n']).map(String::from).collect()
+    }
+}
+
+/// Port of `split_sse_lines` — the whole-body counterpart of
+/// `iter_sse_lines`.
+pub fn split_sse_lines(text: &str) -> Vec<String> {
+    let mut splitter = SSELineSplitter::new();
+    let mut out = splitter.feed(text);
+    out.extend(splitter.flush());
+    out
+}
+
+/// Incremental UTF-8 decoder with `errors="replace"` semantics — reassembles
+/// a multi-byte character split across two chunks instead of mangling it
+/// (the Rust std `from_utf8_lossy` has no cross-chunk state; Python's
+/// `codecs.getincrementaldecoder` is what this mirrors).
+#[derive(Debug, Default)]
+pub struct IncrementalUtf8 {
+    pending: Vec<u8>,
+}
+
+impl IncrementalUtf8 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `final_` marks end-of-input: no more bytes can complete a partial
+    /// sequence, so anything still pending is replaced.
+    pub fn decode(&mut self, chunk: &[u8], final_: bool) -> String {
+        let mut bytes = std::mem::take(&mut self.pending);
+        bytes.extend_from_slice(chunk);
+        let mut out = String::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let need = if b < 0x80 {
+                1
+            } else if b >= 0xC2 && b <= 0xDF {
+                2
+            } else if b >= 0xE0 && b <= 0xEF {
+                3
+            } else if b >= 0xF0 && b <= 0xF4 {
+                4
+            } else {
+                // Continuation byte or invalid lead byte: U+FFFD.
+                out.push('\u{FFFD}');
+                i += 1;
+                continue;
+            };
+            if i + need > bytes.len() {
+                // Plausible partial sequence at the end of this chunk.
+                if final_ {
+                    out.push('\u{FFFD}');
+                    i += 1;
+                } else {
+                    self.pending = bytes[i..].to_vec();
+                    return out;
+                }
+                continue;
+            }
+            let seq = &bytes[i..i + need];
+            match std::str::from_utf8(seq) {
+                Ok(s) => {
+                    out.push_str(s);
+                    i += need;
+                }
+                Err(_) => {
+                    // Overlong/surrogate/invalid continuation: one replacement
+                    // char for the lead byte, resync on the next byte.
+                    out.push('\u{FFFD}');
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Port of `iter_sse_lines` — turn raw upstream body chunks into SSE lines.
+/// Use this instead of a generic line-splitting helper, which splits on the
+/// Unicode newline family and tears any frame whose JSON payload carries
+/// U+2028/U+2029/U+0085 (AUDIT #566).
+pub fn iter_sse_lines<S, E>(chunks: S) -> impl Stream<Item = Result<String, E>> + Send
+where
+    S: Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    stream! {
+        let mut decoder = IncrementalUtf8::new();
+        let mut splitter = SSELineSplitter::new();
+        let mut chunks = Box::pin(chunks);
+        while let Some(item) = chunks.next().await {
+            match item {
+                Ok(chunk) => {
+                    for line in splitter.feed(&decoder.decode(&chunk, false)) {
+                        yield Ok(line);
+                    }
+                }
+                Err(e) => yield Err(e),
+            }
+        }
+        for line in splitter.feed(&decoder.decode(&[], true)) {
+            yield Ok(line);
+        }
+        for line in splitter.flush() {
+            yield Ok(line);
+        }
+    }
+}
+
+/// Port of `_looks_like_payload` — True when a line is a self-contained
+/// payload rather than an SSE field (the unframed mode for envelope
+/// providers; AUDIT #502).
+fn looks_like_payload(line: &str) -> bool {
+    let stripped = line.trim_start_matches([' ', '\t']);
+    stripped.starts_with('{') || stripped.starts_with('[')
+}
+
+/// Port of `LineSSEParser` — feed lines from `iter_sse_lines`; yields
+/// `SSEEvent` at blank-line boundaries.
+///
+/// `allow_unframed` handles providers that answer a "streaming" request with
+/// one whole JSON object per line instead of framed SSE (Cline does this).
+/// Off by default: a strict caller keeps the old behaviour.
+#[derive(Debug)]
+pub struct LineSSEParser {
+    event: String,
+    data: Vec<String>,
+    allow_unframed: bool,
+    pending: Option<SSEEvent>,
+}
+
+impl LineSSEParser {
+    pub fn new(allow_unframed: bool) -> Self {
+        LineSSEParser {
+            event: String::new(),
+            data: Vec::new(),
+            allow_unframed,
+            pending: None,
+        }
+    }
+
+    /// Advance by one line; return the completed event, if any.
+    pub fn feed_line(&mut self, line: &str) -> Option<SSEEvent> {
+        if let Some(pending) = self.pending.take() {
+            // The queued event is the result of THIS call, but the line that
+            // triggered it still needs parsing; its own result is queued.
+            if let Some(nxt) = self.feed_line(line) {
+                self.pending = Some(nxt);
+            }
+            return Some(pending);
+        }
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                let evt = SSEEvent {
+                    event: std::mem::take(&mut self.event),
+                    data: self.data.join("\n"),
+                };
+                self.data.clear();
+                return Some(evt);
+            }
+            self.event.clear();
+            return None;
+        }
+        if line.starts_with(':') {
+            return None; // comment/heartbeat
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            self.event = rest.strip_prefix(' ').unwrap_or(rest).to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            self.data.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        } else if line.starts_with("id:") || line.starts_with("retry:") {
+            // A FIELD of the frame, not a payload (AUDIT #502). The upstream
+            // id is its own frame cursor, not wiwi's: wiwi re-numbers every
+            // frame it emits, so the upstream id is dropped. `retry:` is a
+            // reconnection hint the gateway does not act on.
+            return None;
+        } else if self.allow_unframed && looks_like_payload(line) {
+            // One self-contained JSON object on its own line; it terminates
+            // itself, so emit immediately rather than buffering for a blank
+            // line that an envelope body never sends.
+            if !self.data.is_empty() {
+                self.pending = Some(SSEEvent { event: String::new(), data: line.to_string() });
+                return self.flush();
+            }
+            return Some(SSEEvent { event: String::new(), data: line.to_string() });
+        }
+        None
+    }
+
+    /// Emit a pending frame at end of stream. `feed_line` only emits at a
+    /// blank-line boundary, so a stream that ends on the last `data:` line
+    /// with no trailing blank line would drop the final frame (AUDIT #565).
+    /// Idempotent.
+    pub fn flush(&mut self) -> Option<SSEEvent> {
+        if !self.data.is_empty() {
+            let evt = SSEEvent {
+                event: std::mem::take(&mut self.event),
+                data: self.data.join("\n"),
+            };
+            self.data.clear();
+            return Some(evt);
+        }
+        self.event.clear();
+        self.pending.take()
+    }
+}
+
+/// Port of `split_frames` — split one chunk of SSE bytes into its individual
+/// frames (blank-line boundaries; empty segments dropped). Exact for the
+/// frames this codebase produces (wiwi writes single-line `data:` payloads).
+pub fn split_frames(chunk: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = chunk;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            if i > start {
+                out.push(&bytes[start..i]);
+            }
+            i += 2;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(&bytes[start..]);
+    }
+    out.retain(|f| !f.is_empty());
+    out
+}
+
+/// Strip CR/LF so a caller-controlled value cannot inject extra SSE lines
+/// (or a full forged frame) into the output stream.
+fn sse_sanitize(value: &str) -> String {
+    value.replace('\r', "").replace('\n', "")
+}
+
+/// Port of `sse_frame` — build a single SSE frame. When `event_id` is
+/// provided, an `id:` line is included so clients can reconnect with
+/// `Last-Event-ID` to resume from where they left off.
+pub fn sse_frame(event: &str, payload: &[u8], event_id: Option<&str>) -> Vec<u8> {
+    let mut parts: Vec<u8> = Vec::new();
+    if let Some(id) = event_id {
+        parts.extend_from_slice(format!("id: {}\n", sse_sanitize(id)).as_bytes());
+    }
+    if !event.is_empty() {
+        parts.extend_from_slice(format!("event: {}\n", sse_sanitize(event)).as_bytes());
+    }
+    parts.extend_from_slice(b"data: ");
+    parts.extend_from_slice(payload);
+    parts.extend_from_slice(b"\n\n");
+    parts
+}
+
+/// `sse_frame` with a string payload (the common case).
+pub fn sse_frame_str(event: &str, payload: &str, event_id: Option<&str>) -> Vec<u8> {
+    sse_frame(event, payload.as_bytes(), event_id)
+}
+
+/// Port of `iter_sse_events` — convenience: wrap a line stream into
+/// (event, data) tuples. Yields the ("done", "[DONE]") sentinels too. The
+/// parser is flushed once the line feed ends (AUDIT #565).
+pub fn iter_sse_events<S, E>(
+    lines: S,
+) -> impl Stream<Item = Result<(String, String), E>> + Send
+where
+    S: Stream<Item = Result<String, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    stream! {
+        let mut parser = LineSSEParser::new(false);
+        let mut lines = Box::pin(lines);
+        while let Some(item) = lines.next().await {
+            match item {
+                Ok(line) => {
+                    if let Some(evt) = parser.feed_line(&line) {
+                        yield Ok((evt.event, evt.data));
+                    }
+                }
+                Err(e) => yield Err(e),
+            }
+        }
+        if let Some(evt) = parser.flush() {
+            yield Ok((evt.event, evt.data));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitter_handles_all_three_terminators() {
+        let mut s = SSELineSplitter::new();
+        assert_eq!(s.feed("a\r\nb\rc\nd"), vec!["a", "b", "c"]);
+        assert_eq!(s.flush(), vec!["d"]);
+    }
+
+    #[test]
+    fn splitter_holds_back_trailing_cr() {
+        let mut s = SSELineSplitter::new();
+        assert_eq!(s.feed("abc\r"), Vec::<String>::new()); // CR held back
+        assert_eq!(s.feed("\ndef"), vec!["abc"]);
+        assert_eq!(s.flush(), vec!["def"]);
+    }
+
+    #[test]
+    fn splitter_does_not_split_on_unicode_newlines() {
+        // U+2028 is legal unescaped inside a JSON string and must NOT end a
+        // line (AUDIT #566).
+        let mut s = SSELineSplitter::new();
+        let text = format!("data: {{\"a\": \"x{}y\"}}\n\n", '\u{2028}');
+        let fed = s.feed(&text);
+        assert_eq!(fed.len(), 2);
+        assert_eq!(fed[0], format!("data: {{\"a\": \"x{}y\"}}", '\u{2028}'));
+        assert_eq!(fed[1], "");
+        assert_eq!(s.flush(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn incremental_utf8_reassembles_split_chars() {
+        let mut d = IncrementalUtf8::new();
+        let full = "héllo→🎉";
+        let bytes = full.as_bytes();
+        let (a, b) = bytes.split_at(5); // mid "é"
+        let s1 = d.decode(a, false);
+        let s2 = d.decode(b, false);
+        assert_eq!(format!("{}{}", s1, s2), full);
+        // Invalid bytes become U+FFFD, not a panic.
+        let mut d2 = IncrementalUtf8::new();
+        assert_eq!(d2.decode(&[0xFF, 0xFE], true), "\u{FFFD}\u{FFFD}");
+    }
+
+    #[test]
+    fn parser_frames_and_flushes() {
+        let mut p = LineSSEParser::new(false);
+        assert_eq!(p.feed_line("event: message"), None);
+        assert_eq!(p.feed_line("data: hello"), None);
+        assert_eq!(p.feed_line(""), Some(SSEEvent { event: "message".into(), data: "hello".into() }));
+        // DeepSeek-style body ending on the last data line: flush recovers it.
+        let mut p2 = LineSSEParser::new(false);
+        p2.feed_line("data: [DONE]");
+        assert_eq!(p2.flush().map(|e| e.data), Some("[DONE]".to_string()));
+        assert_eq!(p2.flush(), None); // idempotent
+    }
+
+    #[test]
+    fn parser_unframed_mode() {
+        let mut p = LineSSEParser::new(true);
+        let evt = p.feed_line(r#"{"delta":"x"}"#);
+        assert_eq!(evt, Some(SSEEvent { event: String::new(), data: r#"{"delta":"x"}"#.into() }));
+        // Field lines are NOT payloads even in unframed mode (AUDIT #502).
+        let mut p2 = LineSSEParser::new(true);
+        assert_eq!(p2.feed_line("id: 42"), None);
+        assert_eq!(p2.feed_line("retry: 1000"), None);
+    }
+
+    #[test]
+    fn frames_split_on_blank_lines() {
+        let chunk = b"data: a\n\ndata: b\n\ndata: [DONE]\n\n";
+        let frames = split_frames(chunk);
+        assert_eq!(frames, vec![&b"data: a"[..], &b"data: b"[..], &b"data: [DONE]"[..]]);
+    }
+
+    #[test]
+    fn sse_frame_building() {
+        let f = sse_frame_str("done", "[DONE]", Some("17"));
+        assert_eq!(f, b"id: 17\nevent: done\ndata: [DONE]\n\n".to_vec());
+        // CRLF injection is sanitized.
+        let evil = sse_frame_str("done\r\nevil: x", "[DONE]", None);
+        assert_eq!(evil, b"event: doneevil: x\ndata: [DONE]\n\n".to_vec());
+    }
+}

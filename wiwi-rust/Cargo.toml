@@ -1,0 +1,91 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wiwi-ir",
+    "crates/wiwi-recovery",
+    "crates/wiwi-streaming",
+    "crates/wiwi-context",
+    "crates/wiwi-config",
+    "crates/wiwi-cost",
+    "crates/wiwi-logging",
+    "crates/wiwi-ratelimit",
+    "crates/wiwi-cache",
+    "crates/wiwi-auth",
+    "crates/wiwi-providers",
+    "crates/wiwi-router",
+    "crates/wiwi-core",
+    "crates/wiwi-wire",
+    "crates/wiwi-server",
+    "wiwi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["json", "query", "ws"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "trace", "compression-gzip"] }
+hyper = "1"
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+# preserve_order: Python dicts are insertion-ordered and several code paths
+# (request-body construction for shape-matching providers, backup JSON) depend
+# on key order; serde_json's default BTreeMap would silently sort keys.
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+regex = "1"
+futures = "0.3"
+async-trait = "0.1"
+thiserror = "2"
+anyhow = "1"
+bytes = "1"
+tokio-stream = "0.1"
+pin-project-lite = "0.2"
+base64 = "0.22"
+urlencoding = "2"
+percent-encoding = "2"
+dotenvy = "0.15"
+http-body-util = "0.1"
+indexmap = { version = "2", features = ["serde"] }
+parking_lot = "0.12"
+hex = "0.4"
+async-stream = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
+itertools = "0.14"
+url = "2"
+http = "1"
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+wiwi-ir = { path = "crates/wiwi-ir" }
+wiwi-recovery = { path = "crates/wiwi-recovery" }
+wiwi-streaming = { path = "crates/wiwi-streaming" }
+wiwi-context = { path = "crates/wiwi-context" }
+wiwi-config = { path = "crates/wiwi-config" }
+wiwi-cost = { path = "crates/wiwi-cost" }
+wiwi-logging = { path = "crates/wiwi-logging" }
+wiwi-ratelimit = { path = "crates/wiwi-ratelimit" }
+wiwi-cache = { path = "crates/wiwi-cache" }
+wiwi-auth = { path = "crates/wiwi-auth" }
+wiwi-providers = { path = "crates/wiwi-providers" }
+wiwi-router = { path = "crates/wiwi-router" }
+wiwi-core = { path = "crates/wiwi-core" }
+wiwi-wire = { path = "crates/wiwi-wire" }
+wiwi-server = { path = "crates/wiwi-server" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 16

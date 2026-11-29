@@ -1,0 +1,13 @@
+[package]
+name = "wiwi-ratelimit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+  async-trait = { workspace = true }
+  parking_lot = { workspace = true }
+  redis = { workspace = true }
+  tokio = { workspace = true }
+  uuid = { workspace = true }
+  tracing = { workspace = true }

@@ -1,0 +1,15 @@
+[package]
+name = "wiwi-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+  wiwi-ir = { workspace = true }
+  wiwi-streaming = { workspace = true }
+  serde = { workspace = true }
+  serde_json = { workspace = true }
+  tracing = { workspace = true }
+  uuid = { workspace = true }
+  bytes = { workspace = true }

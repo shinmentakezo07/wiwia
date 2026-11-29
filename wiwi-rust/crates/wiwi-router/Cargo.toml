@@ -1,0 +1,21 @@
+[package]
+name = "wiwi-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+  wiwi-ir = { workspace = true }
+  wiwi-providers = { workspace = true }
+  wiwi-config = { workspace = true }
+  wiwi-context = { workspace = true }
+  wiwi-auth = { workspace = true }
+  indexmap = { workspace = true }
+  sha2 = { workspace = true }
+  wiwi-streaming = { workspace = true }
+  serde = { workspace = true }
+  serde_json = { workspace = true }
+  tracing = { workspace = true }
+  tokio = { workspace = true }
+  rand = { workspace = true }
+  chrono = { workspace = true }

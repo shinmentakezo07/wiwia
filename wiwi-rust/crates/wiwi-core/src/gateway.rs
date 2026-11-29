@@ -1,0 +1,2805 @@
+//! Port of `wiwi/core/gateway.py` — the execution engine: one IR request
+//! through router → adapter → HTTP, pumping IR deltas to the caller's wire
+//! encoder. Surface-agnostic.
+//!
+//! Streaming shape: Python's `Gateway.stream` is an async generator that runs
+//! the retry driver in one task while consuming a queue in another, both
+//! sharing one `RequestContext`. Rust cannot hand a `&mut` to two tasks, so
+//! each attempt runs on a forked context and the consumer folds those
+//! contexts back at the end — the same fold the Python already performs for
+//! mid-stream resume attempts (`merge_resume_context`, AUDIT #106).
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use parking_lot::RwLock;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::{json, Map, Value};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use wiwi_context::{RequestContext, Surface};
+use wiwi_cost::{estimate_media_tokens, estimate_tokens_async, CostEngine};
+use wiwi_ir as ir;
+use wiwi_logging::events::LogEvent;
+use wiwi_providers::base::{
+    build_request_url, error_from_provider_status, scrub_credentials, status_for_key_pool,
+    ProviderAdapter, ProviderKeyRef, WiwiError,
+};
+use wiwi_providers::registry::fresh_adapter;
+use wiwi_recovery::parse_retry_after;
+use wiwi_router::deployment::Deployment;
+use wiwi_router::key::{FailoverMode, ProviderKey};
+use wiwi_router::retries::{deployment_scoped_failure, execute_with_retries, BoxCallFut, CallOne};
+use wiwi_router::router::Router;
+use wiwi_streaming::coalesce::DeltaCoalescer;
+use wiwi_streaming::deltas as dl;
+use wiwi_streaming::loopdetect::LoopDetector;
+use wiwi_streaming::resume::{build_continuation_messages, fold_thinking_parts, StreamTape};
+use wiwi_streaming::sse::LineSSEParser;
+use wiwi_streaming::validation::validate_tool_args;
+
+/// Shared, admin-mutable price table.
+pub type SharedCostEngine = Arc<RwLock<CostEngine>>;
+
+/// Port of `_flag` — record an advisory tool-args violation on the context.
+pub fn flag(ctx: &mut RequestContext, msg: impl Into<String>) {
+    let bucket = ctx
+        .metadata
+        .entry("tool_args_violations".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = bucket.as_array_mut() {
+        list.push(Value::String(msg.into()));
+    }
+}
+
+/// Port of `_record_translation_warnings`.
+fn record_translation_warnings(ctx: &mut RequestContext, adapter: &mut dyn ProviderAdapter) {
+    for msg in adapter.take_warnings() {
+        let bucket = ctx
+            .metadata
+            .entry("translation_warnings".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = bucket.as_array_mut() {
+            list.push(Value::String(msg));
+        }
+    }
+}
+
+/// Port of `_error_message_for_log`.
+pub fn error_message_for_log(err: Option<&WiwiError>) -> String {
+    match err {
+        Some(e) if !e.message.is_empty() => scrub_credentials(&e.message).chars().take(2000).collect(),
+        _ => String::new(),
+    }
+}
+
+/// Providers whose upstream answers a "streaming" request with one whole JSON
+/// object per line rather than framed SSE (`data:` / `event:` framing).
+pub const UNFRAMED_STREAM_PROVIDERS: &[&str] = &["cline", "opencode"];
+
+/// Port of `_allow_unframed_for`.
+pub fn allow_unframed_for(provider_type: &str) -> bool {
+    UNFRAMED_STREAM_PROVIDERS.contains(&provider_type)
+}
+
+/// Port of `_speaks_messages`.
+pub fn speaks_messages(dep: &Deployment) -> bool {
+    match dep.provider.provider_type.as_str() {
+        "anthropic" => true,
+        "opencode" => {
+            wiwi_providers::opencode_adapter::route_for_model(&dep.model_id)
+                == wiwi_providers::opencode_adapter::Route::Messages
+        }
+        _ => false,
+    }
+}
+
+/// Port of `prompt_includes_cached`.
+pub fn prompt_includes_cached(dep: &Deployment) -> bool {
+    !speaks_messages(dep)
+}
+
+/// Port of `_fmt_secs`.
+pub fn fmt_secs(seconds: f64) -> String {
+    if seconds >= 10.0 {
+        format!("{seconds:.0}")
+    } else {
+        format!("{seconds:.1}")
+    }
+}
+
+/// Port of `_transport_message`.
+pub fn transport_message(e: &reqwest::Error) -> String {
+    let detail = e.to_string();
+    let detail = detail.trim();
+    let kind = if e.is_timeout() {
+        "TimeoutError"
+    } else if e.is_connect() {
+        "ConnectError"
+    } else if e.is_body() {
+        "ReadError"
+    } else {
+        "TransportError"
+    };
+    if detail.is_empty() {
+        format!("upstream {kind}")
+    } else {
+        format!("upstream {kind}: {detail}")
+    }
+}
+
+/// Port of `_is_terminal_delta`.
+fn is_terminal_delta(d: &dl::IRStreamDelta) -> bool {
+    matches!(
+        d,
+        dl::IRStreamDelta::Finish(_)
+            | dl::IRStreamDelta::StreamEnd
+            | dl::IRStreamDelta::StreamError(_)
+    )
+}
+
+/// Port of `pump_cancel_grace`.
+pub fn pump_cancel_grace(grace_drain_s: f64) -> f64 {
+    grace_drain_s.max(1.0)
+}
+
+/// Merge a (pump / resumed) context back into the originating request.
+/// Port of `merge_resume_context`.
+pub fn merge_resume_context(origin: &mut RequestContext, resumed: Option<&RequestContext>) {
+    let Some(resumed) = resumed else { return };
+    origin.attempts.extend(resumed.attempts.iter().cloned());
+    if let Some(ru) = resumed.usage.as_ref() {
+        match origin.usage.as_mut() {
+            None => origin.usage = Some(ru.clone()),
+            Some(ou) => {
+                ou.prompt_tokens += ru.prompt_tokens;
+                ou.completion_tokens += ru.completion_tokens;
+                ou.cached_tokens += ru.cached_tokens;
+                ou.reasoning_tokens += ru.reasoning_tokens;
+                ou.cache_creation_tokens += ru.cache_creation_tokens;
+                // A merged total that includes ANY estimated tokens is itself
+                // an estimate (AUDIT #131).
+                ou.estimated = ou.estimated || ru.estimated;
+            }
+        }
+    }
+    origin.cost += resumed.cost;
+    origin.cache_hit = origin.cache_hit || resumed.cache_hit;
+    if let Some(su) = resumed.stream_usage.as_ref() {
+        origin.stream_usage = Some(match origin.stream_usage.take() {
+            None => su.clone(),
+            Some(ou_su) => dl::UsageFinal {
+                prompt: ou_su.prompt + su.prompt,
+                cached: ou_su.cached + su.cached,
+                reasoning: ou_su.reasoning + su.reasoning,
+                output: ou_su.output + su.output,
+                cache_creation: ou_su.cache_creation + su.cache_creation,
+                estimated: ou_su.estimated || su.estimated,
+                cost: ou_su.cost + su.cost,
+                cached_in_prompt: ou_su.cached_in_prompt.or(su.cached_in_prompt),
+            },
+        });
+    }
+    // Advisory channels are per-REQUEST, not per-attempt; deduped because both
+    // attempts usually translate the same request (AUDIT #535).
+    for key in ["translation_warnings", "tool_args_violations"] {
+        let Some(Value::Array(extra)) = resumed.metadata.get(key) else {
+            continue;
+        };
+        if extra.is_empty() {
+            continue;
+        }
+        let bucket = origin
+            .metadata
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = bucket.as_array_mut() {
+            for msg in extra {
+                if !list.contains(msg) {
+                    list.push(msg.clone());
+                }
+            }
+        }
+    }
+    // Dollars saved by prompt caching are a per-attempt figure; the log reports
+    // one total, so they add (AUDIT #536).
+    if let Some(savings) = resumed
+        .metadata
+        .get("cache_savings")
+        .and_then(Value::as_f64)
+        .filter(|s| *s != 0.0)
+    {
+        let prior = origin
+            .metadata
+            .get("cache_savings")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        origin
+            .metadata
+            .insert("cache_savings".to_string(), json!(prior + savings));
+    }
+    // Keep the originating log's provider/key attribution.
+    if origin.deployment.is_none() {
+        origin.deployment = resumed.deployment.clone();
+    }
+    if origin.provider_key.is_none() {
+        origin.provider_key = resumed.provider_key.clone();
+    }
+    if origin.stream_start_usage.is_none() {
+        origin.stream_start_usage = resumed.stream_start_usage.clone();
+    }
+}
+
+/// Port of `accumulated_stream_usage` — the usage block the client should be
+/// sent for *ctx*, resumed attempts included.
+pub fn accumulated_stream_usage(
+    ctx: &RequestContext,
+    pending: &[RequestContext],
+) -> Option<dl::UsageFinal> {
+    let mut total: Option<dl::UsageFinal> = None;
+    for source in std::iter::once(ctx).chain(pending.iter()) {
+        let Some(u) = source.usage.as_ref() else {
+            continue;
+        };
+        total = Some(match total {
+            None => dl::UsageFinal {
+                prompt: u.prompt_tokens,
+                cached: u.cached_tokens,
+                reasoning: u.reasoning_tokens,
+                output: u.completion_tokens,
+                cache_creation: u.cache_creation_tokens,
+                estimated: u.estimated,
+                cost: source.cost,
+                cached_in_prompt: u.cached_in_prompt,
+            },
+            Some(t) => dl::UsageFinal {
+                prompt: t.prompt + u.prompt_tokens,
+                cached: t.cached + u.cached_tokens,
+                reasoning: t.reasoning + u.reasoning_tokens,
+                output: t.output + u.completion_tokens,
+                cache_creation: t.cache_creation + u.cache_creation_tokens,
+                estimated: t.estimated || u.estimated,
+                cost: t.cost + source.cost,
+                cached_in_prompt: t.cached_in_prompt.or(u.cached_in_prompt),
+            },
+        });
+    }
+    total
+}
+
+/// Port of `flatten_request_text`.
+pub fn flatten_request_text(ctx: &RequestContext) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for m in &ctx.ir_req.messages {
+        for p in &m.parts {
+            match p {
+                ir::Part::Text(t) => out.push(t.text.clone()),
+                ir::Part::ToolResult(r) => {
+                    out.push(r.content.clone());
+                    for img in &r.images {
+                        out.push(
+                            img.url
+                                .clone()
+                                .or_else(|| img.file_id.clone())
+                                .unwrap_or_default(),
+                        );
+                    }
+                }
+                ir::Part::Thinking(t) => out.push(t.text.clone()),
+                ir::Part::ToolUse(t) => {
+                    out.push(t.name.clone());
+                    out.push(
+                        t.raw_args
+                            .clone()
+                            .unwrap_or_else(|| Value::Object(t.args.clone()).to_string()),
+                    );
+                }
+                ir::Part::Image(img) => out.push(
+                    img.url
+                        .clone()
+                        .or_else(|| img.file_id.clone())
+                        .unwrap_or_default(),
+                ),
+                ir::Part::Document(d) => {
+                    out.push(d.url.clone().or_else(|| d.name.clone()).unwrap_or_default());
+                    out.push(d.context.clone().unwrap_or_default());
+                }
+                ir::Part::Audio(_) => {}
+            }
+        }
+    }
+    for t in &ctx.ir_req.tools {
+        out.push(t.name.clone());
+        out.push(t.description.clone());
+        if !t.parameters_json_schema.is_empty() {
+            out.push(Value::Object(t.parameters_json_schema.clone()).to_string());
+        }
+    }
+    out.join(" ")
+}
+
+/// Port of `media_tokens`.
+pub fn media_tokens(ctx: &RequestContext) -> i64 {
+    let mut total = 0;
+    for m in &ctx.ir_req.messages {
+        for p in &m.parts {
+            match p {
+                ir::Part::Image(img) => {
+                    if let Some(b64) = img.b64.as_ref().filter(|b| !b.is_empty()) {
+                        total += estimate_media_tokens(b64.len() as i64, &img.mime);
+                    }
+                }
+                ir::Part::Document(d) => {
+                    if let Some(b64) = d.b64.as_ref().filter(|b| !b.is_empty()) {
+                        total += estimate_media_tokens(b64.len() as i64, &d.mime);
+                    }
+                }
+                ir::Part::ToolResult(r) => {
+                    for img in &r.images {
+                        if let Some(b64) = img.b64.as_ref().filter(|b| !b.is_empty()) {
+                            total += estimate_media_tokens(b64.len() as i64, &img.mime);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+/// Port of `estimate_request_tokens`.
+pub async fn estimate_request_tokens(ctx: &RequestContext, model: Option<&str>) -> i64 {
+    let text = flatten_request_text(ctx);
+    estimate_tokens_async(text, model.map(str::to_string)).await + media_tokens(ctx)
+}
+
+/// Port of `usage_fallback`.
+pub async fn usage_fallback(
+    ctx: &RequestContext,
+    dep: &Deployment,
+    real: &dl::UsageFinal,
+    text_len: usize,
+) -> dl::UsageFinal {
+    let reported = ctx
+        .stream_start_usage
+        .as_ref()
+        .filter(|r| r.prompt > 0)
+        .cloned();
+    let est_prompt = match &reported {
+        None => estimate_request_tokens(ctx, Some(&dep.model_id)).await,
+        Some(_) => 0,
+    };
+    dl::UsageFinal {
+        prompt: reported.as_ref().map(|r| r.prompt).unwrap_or(est_prompt),
+        cached: if real.cached != 0 {
+            real.cached
+        } else {
+            reported.as_ref().map(|r| r.cached).unwrap_or(0)
+        },
+        reasoning: real.reasoning,
+        output: if real.output != 0 {
+            real.output
+        } else {
+            (text_len as i64 / 4).max(1)
+        },
+        cache_creation: if real.cache_creation != 0 {
+            real.cache_creation
+        } else {
+            reported.as_ref().map(|r| r.cache_creation).unwrap_or(0)
+        },
+        estimated: true,
+        cost: 0.0,
+        cached_in_prompt: real.cached_in_prompt,
+    }
+}
+
+/// Port of `build_log_event`.
+pub fn build_log_event(ctx: &RequestContext) -> LogEvent {
+    let latency_ms = ctx.started.elapsed().as_secs_f64() * 1000.0;
+    let ttft = ctx
+        .first_token_at
+        .map(|t| (t.duration_since(ctx.started)).as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let stream_secs = match (ctx.first_token_at, ctx.last_token_at) {
+        (Some(f), Some(l)) if l > f => l.duration_since(f).as_secs_f64(),
+        _ => 0.0,
+    };
+    let u = ctx.usage.as_ref();
+    let mut tps = 0.0;
+    if let Some(u) = u {
+        if u.completion_tokens > 0 && stream_secs > 0.05 {
+            tps = u.completion_tokens as f64 / stream_secs;
+        }
+    }
+    let (key_alias, key_id) = match ctx.auth.as_ref().and_then(|a| {
+        a.downcast_ref::<wiwi_auth::AuthInfo>()
+    }) {
+        Some(auth) => (auth.alias.clone(), auth.key_id.clone()),
+        None => (String::new(), String::new()),
+    };
+    let deployment = wiwi_context::downcast::<Deployment>(&ctx.deployment);
+    // `_call_once` stores the picked pool member as its key reference (the
+    // Python keeps the `ProviderKey` object); read the label off whichever
+    // shape the call site put there.
+    let provider_key = wiwi_context::downcast::<wiwi_providers::base::ProviderKeyRef>(&ctx.provider_key)
+        .map(|k| k.label.clone())
+        .or_else(|| {
+            wiwi_context::downcast::<ProviderKey>(&ctx.provider_key).map(|k| k.label.clone())
+        });
+    let error = wiwi_context::downcast::<WiwiError>(&ctx.error);
+    let attempts: Vec<Map<String, Value>> = ctx
+        .attempts
+        .iter()
+        .map(|a| {
+            let mut m = Map::new();
+            m.insert("deployment".into(), json!(a.deployment));
+            m.insert("provider".into(), json!(a.provider));
+            m.insert("key".into(), json!(a.provider_key_label));
+            m.insert("status".into(), json!(a.status));
+            m.insert("latency_ms".into(), json!(a.latency_ms));
+            m.insert("model_id".into(), json!(a.model_id));
+            m
+        })
+        .collect();
+    LogEvent {
+        ts: wiwi_recovery::wall_clock(),
+        request_id: ctx.request_id.clone(),
+        surface: ctx.surface.as_str().to_string(),
+        key_alias,
+        key_id,
+        model_group: ctx.group.clone().unwrap_or_default(),
+        provider: deployment.as_ref().map(|d| d.provider.name.clone()).unwrap_or_default(),
+        provider_key_label: provider_key.unwrap_or_default(),
+        status: ctx.status as i64,
+        error_code: error.as_ref().map(|e| e.etype.clone()).unwrap_or_default(),
+        error_message: error_message_for_log(error.as_deref()),
+        tok_in: u.map(|u| u.prompt_tokens).unwrap_or(0),
+        tok_cached: u.map(|u| u.cached_tokens).unwrap_or(0),
+        tok_cache_creation: u.map(|u| u.cache_creation_tokens).unwrap_or(0),
+        tok_reasoning: u.map(|u| u.reasoning_tokens).unwrap_or(0),
+        tok_out: u.map(|u| u.completion_tokens).unwrap_or(0),
+        usage_estimated: u.map(|u| u.estimated).unwrap_or(false),
+        tps: py_round(tps, 2),
+        ttft_ms: py_round(ttft, 1),
+        latency_ms: py_round(latency_ms, 1),
+        cost: ctx.cost,
+        was_stream: ctx.ir_req.stream,
+        cache_hit: ctx.cache_hit,
+        cache_savings: ctx
+            .metadata
+            .get("cache_savings")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        response_cache_hit: ctx
+            .metadata
+            .get("response_cache_hit")
+            .map(truthy)
+            .unwrap_or(false),
+        translation_warnings: ctx
+            .metadata
+            .get("translation_warnings")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        attempts,
+        request_body: ctx.metadata.get("request_body").cloned(),
+        response_body: ctx.metadata.get("response_body").cloned(),
+        ..Default::default()
+    }
+}
+
+/// Python's `round(value, places)` (ties to even, exact string rounding).
+pub fn py_round(value: f64, places: usize) -> f64 {
+    format!("{value:.places$}").parse::<f64>().unwrap_or(value)
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// A streaming item: a decoded IR delta, or a pre-encoded frame (SSE
+/// keep-alive `ping`).
+#[derive(Debug, Clone)]
+pub enum StreamItem {
+    Delta(dl::IRStreamDelta),
+    Frame(Vec<u8>),
+}
+
+/// The consumer side of [`Gateway::stream`].
+pub struct StreamOutput {
+    pub rx: mpsc::Receiver<StreamItem>,
+    /// Joins to the finished context (usage, cost, attempts, metadata).
+    pub handle: JoinHandle<RequestContext>,
+}
+
+/// On-demand 401 token refresh hook: `(provider, key label) -> rotated?`.
+pub type RefreshHook =
+    Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// A running stream pump.
+struct PumpHandle {
+    task: JoinHandle<()>,
+}
+
+/// Port of `Gateway`.
+pub struct Gateway {
+    pub router: Arc<Router>,
+    pub cost: SharedCostEngine,
+    pub drop_params: bool,
+    client: reqwest::Client,
+    cline_refresh: StdMutex<Option<RefreshHook>>,
+    refresh_hooks: StdMutex<HashMap<String, RefreshHook>>,
+}
+
+impl Gateway {
+    pub fn new(router: Arc<Router>, cost: SharedCostEngine, drop_params: bool) -> Arc<Gateway> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(128)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Arc::new(Gateway {
+            router,
+            cost,
+            drop_params,
+            client,
+            cline_refresh: StdMutex::new(None),
+            refresh_hooks: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    /// Install the legacy Cline on-demand refresh hook.
+    pub fn set_cline_refresh(&self, hook: RefreshHook) {
+        *self.cline_refresh.lock().unwrap() = Some(hook);
+    }
+
+    /// Install a provider-type-keyed on-demand refresh hook (e.g. "hermes").
+    pub fn set_refresh_hook(&self, provider_type: &str, hook: RefreshHook) {
+        self.refresh_hooks
+            .lock()
+            .unwrap()
+            .insert(provider_type.to_string(), hook);
+    }
+
+    fn resolve_refresh_hook(&self, dep: &Deployment) -> Option<RefreshHook> {
+        if dep.provider.provider_type == "cline" {
+            if let Some(hook) = self.cline_refresh.lock().unwrap().as_ref() {
+                return Some(hook.clone());
+            }
+        }
+        self.refresh_hooks
+            .lock()
+            .unwrap()
+            .get(&dep.provider.provider_type)
+            .cloned()
+    }
+
+    fn deployment_params(&self, dep: &Deployment, ctx: &RequestContext) -> Map<String, Value> {
+        let mut params = Map::new();
+        params.insert("max_tokens".to_string(), json!(dep.max_tokens));
+        params.insert(
+            "extra_body".to_string(),
+            Value::Object(dep.extra_body.clone()),
+        );
+        params.insert("drop_params".to_string(), json!(self.drop_params));
+        params.insert("prompt_cache".to_string(), json!(dep.prompt_cache));
+        params.insert(
+            "prompt_cache_min_tokens".to_string(),
+            json!(dep.prompt_cache_min_tokens),
+        );
+        params.insert(
+            "opencode_free_tier_cloak".to_string(),
+            json!(dep.opencode_free_tier_cloak),
+        );
+        params.insert(
+            "provider_type".to_string(),
+            json!(dep.provider.provider_type),
+        );
+        params.insert("session_id".to_string(), json!(ctx.session_id));
+        params
+    }
+
+    /// Port of `Gateway._headers`.
+    fn headers(
+        &self,
+        adapter: &dyn ProviderAdapter,
+        key: &ProviderKeyRef,
+        dep: &Deployment,
+        ctx: Option<&RequestContext>,
+    ) -> HashMap<String, String> {
+        let mut headers = adapter.headers(key);
+        headers.extend(dep.provider.extra_headers.clone());
+        headers.extend(dep.extra_headers.clone());
+        if let Some(ctx) = ctx {
+            if !ctx.forward_headers.is_empty() && speaks_messages(dep) {
+                headers.extend(ctx.forward_headers.clone());
+            }
+        }
+        headers
+    }
+
+    fn note_attempt(
+        ctx: &mut RequestContext,
+        dep: &Deployment,
+        key: &ProviderKeyRef,
+        status: &str,
+        latency_ms: i64,
+    ) {
+        ctx.note_attempt(
+            format!("{}/{}", dep.group, dep.model_id),
+            dep.provider.name.clone(),
+            key.label.clone(),
+            status,
+            latency_ms,
+            "",
+            dep.model_id.clone(),
+        );
+    }
+
+    /// Port of `_log_attempt`.
+    fn log_attempt(
+        &self,
+        ctx: &RequestContext,
+        dep: &Deployment,
+        key: &ProviderKeyRef,
+        status: &str,
+        latency_ms: i64,
+    ) {
+        self.router.log_proxy_event(
+            "info",
+            &format!(
+                "{} on {}/{} [{}/{}] in {}ms",
+                if status == "ok" { "ok" } else { status },
+                dep.group,
+                dep.model_id,
+                dep.provider.name,
+                key.label,
+                latency_ms
+            ),
+            &ctx.request_id,
+        );
+    }
+
+    /// Port of `_log_upstream_refusal`.
+    fn log_upstream_refusal(err: &WiwiError, dep: &Deployment) {
+        tracing::debug!(
+            provider = %dep.provider.name,
+            model = %dep.model_id,
+            status = err.status,
+            wiwi_etype = %err.etype,
+            upstream_type = err.upstream_type.as_deref().unwrap_or("-"),
+            retryable = err.retryable,
+            "upstream_refused"
+        );
+    }
+
+    /// Port of `Gateway.complete`.
+    pub async fn complete(
+        self: &Arc<Self>,
+        ctx: &mut RequestContext,
+    ) -> Result<ir::AssistantTurn, WiwiError> {
+        execute_with_retries(&self.router, ctx, &CompleteCallOne { gw: self.clone() }).await
+    }
+
+    /// Port of `Gateway._call`.
+    async fn call(
+        self: &Arc<Self>,
+        dep: Arc<Deployment>,
+        key: ProviderKeyRef,
+        ctx: &mut RequestContext,
+    ) -> Result<ir::AssistantTurn, WiwiError> {
+        // Inflight covers the full upstream round-trip here; for streams the
+        // pump owns it until the last delta.
+        dep.increment_inflight();
+        let result = self.call_once(dep.clone(), key, ctx).await;
+        dep.decrement_inflight();
+        result
+    }
+
+    /// Port of `Gateway._call_once`.
+    async fn call_once(
+        self: &Arc<Self>,
+        dep: Arc<Deployment>,
+        key: ProviderKeyRef,
+        ctx: &mut RequestContext,
+    ) -> Result<ir::AssistantTurn, WiwiError> {
+        // Private adapter: adapters stash per-request decode state that is read
+        // back after the request await.
+        let mut adapter = fresh_adapter(&dep.provider.provider_type).ok_or_else(|| {
+            WiwiError::new(
+                400,
+                "invalid_request_error",
+                format!("no adapter for provider type '{}'", dep.provider.provider_type),
+            )
+        })?;
+        // Streaming-only upstream: use the streaming pump and reassemble the
+        // SSE deltas into an AssistantTurn for the non-streaming caller.
+        if adapter.force_stream() {
+            return self
+                .complete_via_stream(dep, key, ctx)
+                .await;
+        }
+        ctx.deployment = Some(dep.clone());
+        ctx.provider_key = Some(Arc::new(key.clone()));
+        let params = self.deployment_params(&dep, ctx);
+        let url = build_request_url(
+            adapter.as_ref(),
+            &dep.provider.base_url,
+            &dep.model_id,
+            &dep.provider.provider_type,
+            false,
+            &key,
+        );
+        let body = adapter.encode_request(&ctx.ir_req, &dep.model_id, &params);
+        adapter.set_tool_context(&body);
+        record_translation_warnings(ctx, adapter.as_mut());
+        let headers = self.headers(adapter.as_ref(), &key, &dep, Some(ctx));
+        let timeout = dep.timeout.unwrap_or(dep.provider.timeout_s).max(0.001);
+        let t0 = std::time::Instant::now();
+        let resp = match self
+            .client
+            .post(&url)
+            .headers(to_header_map(&headers))
+            .json(&Value::Object(body))
+            .timeout(Duration::from_secs_f64(timeout))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let latency = t0.elapsed().as_millis() as i64;
+                let name = if e.is_timeout() { "TimeoutException" } else { "ConnectError" };
+                Self::note_attempt(ctx, &dep, &key, name, latency);
+                self.log_attempt(ctx, &dep, &key, name, latency);
+                return Err(transport_error(&e));
+            }
+        };
+        let latency = t0.elapsed().as_millis() as i64;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            let header_retry_after = resp_retry_after(&resp);
+            let body_text = resp.text().await.unwrap_or_default();
+            Self::note_attempt(ctx, &dep, &key, &format!("http_{status}"), latency);
+            self.log_attempt(ctx, &dep, &key, &format!("http_{status}"), latency);
+            let mut err = error_from_provider_status(status, &body_text, &dep.provider.name);
+            Self::log_upstream_refusal(&err, &dep);
+            // On-demand token refresh: a 401 from an OAuth-backed provider
+            // usually means the access token was rotated upstream.
+            if let Some(hook) = self.resolve_refresh_hook(&dep) {
+                if status == 401 && hook(dep.provider.name.clone(), key.label.clone()).await {
+                    let live = dep.provider.get_key(&key.label);
+                    let retry_key = live
+                        .as_ref()
+                        .map(|k| ProviderKeyRef::new(key.label.clone(), k.secret.clone()))
+                        .unwrap_or_else(|| key.clone());
+                    let retry_headers =
+                        self.headers(adapter.as_ref(), &retry_key, &dep, Some(ctx));
+                    let t0 = std::time::Instant::now();
+                    match self
+                        .client
+                        .post(&url)
+                        .headers(to_header_map(&retry_headers))
+                        .json(&Value::Object(adapter.encode_request(
+                            &ctx.ir_req,
+                            &dep.model_id,
+                            &params,
+                        )))
+                        .timeout(Duration::from_secs_f64(timeout))
+                        .send()
+                        .await
+                    {
+                        Ok(retry) => {
+                            let retry_latency = t0.elapsed().as_millis() as i64;
+                            let retry_status = retry.status().as_u16();
+                            if retry_status == 200 {
+                                let body = retry.bytes().await.unwrap_or_default();
+                                Self::note_attempt(
+                                    ctx,
+                                    &dep,
+                                    &key,
+                                    "ok_after_refresh",
+                                    retry_latency,
+                                );
+                                self.log_attempt(
+                                    ctx,
+                                    &dep,
+                                    &key,
+                                    "ok_after_refresh",
+                                    retry_latency,
+                                );
+                                dep.record_latency(retry_latency as f64);
+                                let turn = decode_guarded(
+                                    adapter.as_mut(),
+                                    retry_status,
+                                    &body,
+                                    &dep.provider.name,
+                                )?;
+                                self.price(ctx, &dep, &turn.usage);
+                                return Ok(turn);
+                            }
+                            let retry_retry_after = resp_retry_after(&retry);
+                            let body_text = retry.text().await.unwrap_or_default();
+                            Self::note_attempt(
+                                ctx,
+                                &dep,
+                                &key,
+                                &format!("http_{retry_status}"),
+                                retry_latency,
+                            );
+                            self.log_attempt(
+                                ctx,
+                                &dep,
+                                &key,
+                                &format!("http_{retry_status}"),
+                                retry_latency,
+                            );
+                            let mut err = error_from_provider_status(
+                                retry_status,
+                                &body_text,
+                                &dep.provider.name,
+                            );
+                            Self::log_upstream_refusal(&err, &dep);
+                            if retry_retry_after.is_some() {
+                                err.retry_after = retry_retry_after;
+                            }
+                            return Err(err);
+                        }
+                        Err(e) => {
+                            let retry_latency = t0.elapsed().as_millis() as i64;
+                            let name =
+                                if e.is_timeout() { "TimeoutException" } else { "ConnectError" };
+                            Self::note_attempt(ctx, &dep, &key, name, retry_latency);
+                            self.log_attempt(ctx, &dep, &key, name, retry_latency);
+                            return Err(transport_error(&e));
+                        }
+                    }
+                }
+            }
+            if header_retry_after.is_some() {
+                err.retry_after = header_retry_after;
+            }
+            return Err(err);
+        }
+        Self::note_attempt(ctx, &dep, &key, "ok", latency);
+        self.log_attempt(ctx, &dep, &key, "ok", latency);
+        dep.record_latency(latency as f64);
+        let body = resp.bytes().await.unwrap_or_default();
+        let turn = decode_guarded(adapter.as_mut(), status, &body, &dep.provider.name)?;
+        self.price(ctx, &dep, &turn.usage);
+        Ok(turn)
+    }
+
+    /// Port of `Gateway._complete_via_stream`.
+    async fn complete_via_stream(
+        self: &Arc<Self>,
+        dep: Arc<Deployment>,
+        key: ProviderKeyRef,
+        ctx: &mut RequestContext,
+    ) -> Result<ir::AssistantTurn, WiwiError> {
+        let (q_tx, mut q_rx) = mpsc::channel::<dl::IRStreamDelta>(4096);
+        let pending: Arc<StdMutex<Vec<RequestContext>>> = Arc::new(StdMutex::new(Vec::new()));
+        let pump_ctx = ctx.fork();
+        let handle = Arc::clone(self)
+            .spawn_pump(
+                dep.clone(),
+                key.clone(),
+                pump_ctx,
+                q_tx,
+                pending.clone(),
+            )
+            .await?;
+        // The pump owns the frames; wait for it to finish, then reassemble.
+        let _ = handle.task.await;
+        let mut text_parts: Vec<String> = Vec::new();
+        let mut think_stream: Vec<dl::IRStreamDelta> = Vec::new();
+        let mut tool_calls: Vec<ir::ToolUsePart> = Vec::new();
+        let mut open_calls: HashMap<i64, ir::ToolUsePart> = HashMap::new();
+        let mut arg_bufs: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut usage = ir::Usage::default();
+        let mut stop_reason = ir::StopReason::Stop;
+        let mut stop_sequence = None;
+        let mut server_blocks: Vec<Value> = Vec::new();
+        let mut logprobs: Option<Map<String, Value>> = None;
+        let tool_schemas = tool_schemas(ctx);
+        while let Some(d) = q_rx.recv().await {
+            match d {
+                dl::IRStreamDelta::StreamStart(s) => {
+                    ctx.stream_start_usage = Some(usage_final_from_start(&s));
+                }
+                dl::IRStreamDelta::TextDelta(t) => {
+                    text_parts.push(t.text);
+                    think_stream.push(dl::IRStreamDelta::StreamEnd);
+                }
+                dl::IRStreamDelta::ThinkingDelta(t) => {
+                    think_stream.push(dl::IRStreamDelta::ThinkingDelta(t));
+                }
+                dl::IRStreamDelta::ToolCallOpen(o) => {
+                    open_calls.insert(
+                        o.index,
+                        ir::ToolUsePart {
+                            id: o.id,
+                            name: o.name,
+                            args: Map::new(),
+                            raw_args: Some(String::new()),
+                            builtin: o.builtin,
+                            block_type: o.block_type,
+                            ..Default::default()
+                        },
+                    );
+                    arg_bufs.insert(o.index, Vec::new());
+                    think_stream.push(dl::IRStreamDelta::StreamEnd);
+                }
+                dl::IRStreamDelta::ToolCallArgsDelta(a) => {
+                    if let Some(buf) = arg_bufs.get_mut(&a.index) {
+                        buf.push(a.args_fragment);
+                    }
+                }
+                dl::IRStreamDelta::ToolCallClose(c) => {
+                    let raw = arg_bufs.remove(&c.index).map(|b| b.concat()).unwrap_or_default();
+                    if let Some(mut tc) = open_calls.remove(&c.index) {
+                        if !raw.is_empty() {
+                            match serde_json::from_str::<Value>(&wiwi_streaming::partial_json::repair_truncated_json(&raw, None)) {
+                                Ok(Value::Object(o)) => tc.args = o,
+                                _ => tc.raw_args = Some(raw.clone()),
+                            }
+                        } else {
+                            tc.raw_args = Some(raw.clone());
+                        }
+                        self.check_tool_args(ctx, &tc.name, &raw, tool_schemas.get(&tc.name));
+                        tool_calls.push(tc);
+                    }
+                }
+                dl::IRStreamDelta::ServerToolResultDelta(s) => {
+                    server_blocks.push(Value::Object(s.block));
+                    think_stream.push(dl::IRStreamDelta::StreamEnd);
+                }
+                dl::IRStreamDelta::LogprobsDelta(l) => {
+                    logprobs = dl::merge_logprobs(logprobs, l.logprobs.as_ref());
+                }
+                dl::IRStreamDelta::UsageFinal(u) => {
+                    usage = ir::Usage {
+                        prompt_tokens: u.prompt,
+                        completion_tokens: u.output,
+                        cached_tokens: u.cached,
+                        reasoning_tokens: u.reasoning,
+                        cache_creation_tokens: u.cache_creation,
+                        cached_in_prompt: u.cached_in_prompt,
+                        estimated: u.estimated,
+                    };
+                }
+                dl::IRStreamDelta::Finish(f) => {
+                    stop_reason = f.stop_reason.unwrap_or(ir::StopReason::Stop);
+                    stop_sequence = f.stop_sequence;
+                }
+                dl::IRStreamDelta::StreamEnd => break,
+                dl::IRStreamDelta::StreamError(e) => {
+                    return Err(WiwiError {
+                        status: e.status.map(|s| s as u16).unwrap_or(502),
+                        etype: e.etype.unwrap_or_else(|| "api_error".to_string()),
+                        message: e.message,
+                        retryable: e.kind != "status",
+                        retry_after: None,
+                        upstream_type: None,
+                        egress_scoped: false,
+                    });
+                }
+            }
+        }
+        // Fold every attempt context (usage, cost, attempts) back in.
+        let attempts: Vec<RequestContext> = std::mem::take(&mut *pending.lock().unwrap());
+        for actx in &attempts {
+            merge_resume_context(ctx, Some(actx));
+        }
+        let mut turn = ir::AssistantTurn {
+            text: text_parts.concat(),
+            tool_calls,
+            stop_reason,
+            stop_sequence,
+            usage,
+            server_blocks,
+            logprobs,
+            ..Default::default()
+        };
+        turn.thinking = fold_thinking_parts(think_stream.iter());
+        if turn.usage.prompt_tokens == 0 {
+            let u = usage_fallback(ctx, &dep, &usage_final_of(&turn.usage), turn.text.len()).await;
+            turn.usage = ir::Usage {
+                prompt_tokens: u.prompt,
+                completion_tokens: u.output,
+                cached_tokens: u.cached,
+                reasoning_tokens: u.reasoning,
+                cache_creation_tokens: u.cache_creation,
+                estimated: u.estimated,
+                cached_in_prompt: u.cached_in_prompt,
+            };
+            self.price(ctx, &dep, &turn.usage);
+        }
+        Ok(turn)
+    }
+
+    /// Port of `Gateway.stream`: returns the consumer channel plus a task that
+    /// finishes with the updated context.
+    pub fn stream(self: &Arc<Self>, ctx: RequestContext) -> StreamOutput {
+        let (tx, rx) = mpsc::channel::<StreamItem>(64);
+        let gateway = self.clone();
+        let handle = tokio::spawn(async move {
+            let mut ctx = ctx;
+            gateway.drive_stream(&mut ctx, tx).await;
+            ctx
+        });
+        StreamOutput { rx, handle }
+    }
+
+    /// Port of the body of `Gateway.stream` — the retry driver runs in its own
+    /// task (on a fork), this loop is the consumer.
+    async fn drive_stream(
+        self: Arc<Self>,
+        ctx: &mut RequestContext,
+        out: mpsc::Sender<StreamItem>,
+    ) {
+        let (q_tx, mut q_rx) = mpsc::channel::<dl::IRStreamDelta>(4096);
+        let pending: Arc<StdMutex<Vec<RequestContext>>> = Arc::new(StdMutex::new(Vec::new()));
+        let mut tape = StreamTape::default();
+        let resume_mode = self.router.settings.stream_resume;
+        let mut max_resumes = self.router.settings.stream_resume_max_retries;
+        let mut coalescer = if self.router.settings.stream_coalesce {
+            Some(DeltaCoalescer::new(
+                self.router.settings.stream_coalesce_max_bytes.max(1) as usize,
+                self.router.settings.stream_coalesce_max_ms,
+                100,
+            ))
+        } else {
+            None
+        };
+        let ping_s = self.router.settings.stream_ping_interval_s;
+        // The gateway is dialect-agnostic; only the Anthropic wire defines a
+        // named `ping` event.
+        let ping_frame: Option<Vec<u8>> = if ctx.surface == Surface::Messages && ping_s > 0.0 {
+            Some(b"event: ping\ndata: {\"type\": \"ping\"}\n\n".to_vec())
+        } else {
+            None
+        };
+
+        let mut retry_ctx = ctx.fork();
+        // Streaming: hold back the key credit until the pump reports a clean
+        // completion (AUDIT #6).
+        retry_ctx.defer_key_credit = true;
+        let gw = self.clone();
+        let q_for_retry = q_tx.clone();
+        let pending_for_retry = pending.clone();
+        let mut retry_task: JoinHandle<Result<PumpHandle, WiwiError>> = tokio::spawn(async move {
+            let router = gw.router.clone();
+            let call_one = StreamCallOne {
+                gw,
+                q: q_for_retry,
+                pending: pending_for_retry,
+            };
+            execute_with_retries(&router, &mut retry_ctx, &call_one).await
+        });
+
+        let mut retry_done = false;
+        let mut pump: Option<PumpHandle> = None;
+        let mut started = false;
+        let mut first = true;
+        let mut content_flowed = false;
+
+        loop {
+            let wait_s = self.wait_timeout(ping_frame.as_ref(), ping_s, coalescer.as_ref());
+            enum Ev {
+                Retry(Result<Result<PumpHandle, WiwiError>, tokio::task::JoinError>),
+                Frame(Option<dl::IRStreamDelta>),
+                Tick,
+            }
+            let ev = tokio::select! {
+                res = &mut retry_task, if !retry_done => Ev::Retry(res),
+                v = q_rx.recv() => Ev::Frame(v),
+                _ = sleep_opt(wait_s) => Ev::Tick,
+            };
+            let d = match ev {
+                Ev::Retry(res) => {
+                    retry_done = true;
+                    match res {
+                        Ok(Ok(h)) => {
+                            pump = Some(h);
+                            continue;
+                        }
+                        Ok(Err(e)) => {
+                            // No frame could be delivered before the upstream
+                            // produced anything; surface the classified error.
+                            let _ = out
+                                .send(StreamItem::Delta(dl::IRStreamDelta::StreamError(
+                                    dl::StreamError {
+                                        message: e.message,
+                                        kind: if e.status == 504 || e.etype == "timeout" {
+                                            "timeout".to_string()
+                                        } else {
+                                            "status".to_string()
+                                        },
+                                        status: Some(e.status as i64),
+                                        etype: Some(e.etype),
+                                    },
+                                )))
+                                .await;
+                            break;
+                        }
+                        Err(join_err) => {
+                            let _ = out
+                                .send(StreamItem::Delta(dl::IRStreamDelta::StreamError(
+                                    dl::StreamError {
+                                        message: format!("stream driver failed: {join_err}"),
+                                        kind: "connection".to_string(),
+                                        status: None,
+                                        etype: None,
+                                    },
+                                )))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+                Ev::Tick => {
+                    // A quiet upstream: release deadline-expired text, else
+                    // keep the client's connection alive (neither is content).
+                    if let Some(c) = coalescer.as_mut() {
+                        for pending_delta in c.flush_due(None) {
+                            if out.send(StreamItem::Delta(pending_delta)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(frame) = ping_frame.as_ref() {
+                        if out.send(StreamItem::Frame(frame.clone())).await.is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Ev::Frame(None) => {
+                    if !retry_done {
+                        // All senders dropped: the driver has finished. Await it
+                        // so its own terminal/error is handled above.
+                        let res = (&mut retry_task).await;
+                        retry_done = true;
+                        match res {
+                            Ok(Ok(h)) => {
+                                pump = Some(h);
+                                continue;
+                            }
+                            Ok(Err(e)) => {
+                                let _ = out
+                                    .send(StreamItem::Delta(dl::IRStreamDelta::StreamError(
+                                        dl::StreamError {
+                                            message: e.message,
+                                            kind: "status".to_string(),
+                                            status: Some(e.status as i64),
+                                            etype: Some(e.etype),
+                                        },
+                                    )))
+                                    .await;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    break;
+                }
+                Ev::Frame(Some(d)) => d,
+            };
+
+            if let dl::IRStreamDelta::StreamStart(s) = &d {
+                if !started {
+                    let start = dl::StreamStart {
+                        model: ctx.ir_req.model.clone(),
+                        group: ctx.group.clone().unwrap_or_default(),
+                        prompt: s.prompt,
+                        cached: s.cached,
+                        cache_creation: s.cache_creation,
+                    };
+                    if out
+                        .send(StreamItem::Delta(dl::IRStreamDelta::StreamStart(start)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    started = true;
+                }
+                // A resumed attempt's StreamStart is not re-emitted (AUDIT #159).
+                continue;
+            }
+            if !started {
+                let start = dl::StreamStart {
+                    model: ctx.ir_req.model.clone(),
+                    group: ctx.group.clone().unwrap_or_default(),
+                    ..Default::default()
+                };
+                if out
+                    .send(StreamItem::Delta(dl::IRStreamDelta::StreamStart(start)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                started = true;
+            }
+            if first
+                && matches!(
+                    d,
+                    dl::IRStreamDelta::TextDelta(_)
+                        | dl::IRStreamDelta::ThinkingDelta(_)
+                        | dl::IRStreamDelta::ToolCallOpen(_)
+                )
+            {
+                ctx.first_token_at = Some(std::time::Instant::now());
+                first = false;
+            }
+            match &d {
+                dl::IRStreamDelta::TextDelta(_) | dl::IRStreamDelta::ThinkingDelta(_) => {
+                    ctx.last_token_at = Some(std::time::Instant::now());
+                    content_flowed = true;
+                }
+                dl::IRStreamDelta::ToolCallOpen(_) => {
+                    content_flowed = true;
+                    ctx.last_token_at = Some(std::time::Instant::now());
+                }
+                dl::IRStreamDelta::ToolCallArgsDelta(_) => {
+                    ctx.last_token_at = Some(std::time::Instant::now());
+                }
+                _ => {}
+            }
+            if resume_mode != wiwi_config::models::StreamResume::Off {
+                tape.append(d.clone());
+            }
+            // Mid-stream failover.
+            if matches!(d, dl::IRStreamDelta::StreamError(_))
+                && resume_mode != wiwi_config::models::StreamResume::Off
+                && (content_flowed
+                    || resume_mode == wiwi_config::models::StreamResume::Enabled)
+                && max_resumes > 0
+            {
+                if let Some(failed) = pump.take() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs_f64(1.0),
+                        failed.task,
+                    )
+                    .await;
+                }
+                if let Some(new_pump) = self
+                    .attempt_resume(ctx, &tape, q_tx.clone(), pending.clone())
+                    .await
+                {
+                    pump = Some(new_pump);
+                    max_resumes -= 1;
+                    continue;
+                }
+            }
+            // A mid-stream failover means this UsageFinal covers one attempt:
+            // tell the client the running total instead (AUDIT_REPORT M5).
+            let d = if matches!(d, dl::IRStreamDelta::UsageFinal(_)) {
+                let snapshot: Vec<RequestContext> = pending
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(snapshot_ctx)
+                    .collect();
+                if snapshot.is_empty() {
+                    d
+                } else {
+                    match accumulated_stream_usage(ctx, &snapshot) {
+                        Some(u) => dl::IRStreamDelta::UsageFinal(u),
+                        None => d,
+                    }
+                }
+            } else {
+                d
+            };
+            let terminal = matches!(
+                d,
+                dl::IRStreamDelta::StreamEnd | dl::IRStreamDelta::StreamError(_)
+            );
+            if let Some(c) = coalescer.as_mut() {
+                if matches!(d, dl::IRStreamDelta::TextDelta(_)) {
+                    for pd in c.flush_due(None) {
+                        if out.send(StreamItem::Delta(pd)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let depth = q_rx.len();
+                for cd in c.feed(d, depth) {
+                    if out.send(StreamItem::Delta(cd)).await.is_err() {
+                        break;
+                    }
+                }
+            } else if out.send(StreamItem::Delta(d)).await.is_err() {
+                break;
+            }
+            if terminal {
+                break;
+            }
+        }
+        if let Some(c) = coalescer.as_mut() {
+            for cd in c.drain() {
+                let _ = out.send(StreamItem::Delta(cd)).await;
+            }
+        }
+
+        // Signal the pump that the consumer is gone, then give it a bounded
+        // chance to run its own teardown before cancelling outright.
+        ctx.cancel();
+        if let Some(mut p) = pump {
+            let grace = Duration::from_secs_f64(pump_cancel_grace(
+                self.router.settings.stream_grace_drain_s,
+            ));
+            if tokio::time::timeout(grace, &mut p.task).await.is_err() {
+                p.task.abort();
+                let _ = p.task.await;
+            }
+        }
+        if !retry_done {
+            // The consumer stopped early (client gone, or a terminal frame):
+            // cancel the driver so it cannot outlive this request.
+            retry_task.abort();
+            let _ = retry_task.await;
+        }
+        // Fold every attempt context into this request so spend/logging sees
+        // the resumed tokens too (AUDIT #106).
+        let attempts: Vec<RequestContext> = std::mem::take(&mut *pending.lock().unwrap());
+        for actx in &attempts {
+            merge_resume_context(ctx, Some(actx));
+        }
+    }
+
+    fn wait_timeout(
+        &self,
+        ping_frame: Option<&Vec<u8>>,
+        ping_s: f64,
+        coalescer: Option<&DeltaCoalescer>,
+    ) -> Option<f64> {
+        let mut deadlines: Vec<f64> = Vec::new();
+        if ping_frame.is_some() {
+            deadlines.push(ping_s);
+        }
+        if let Some(c) = coalescer {
+            let max_ms = self.router.settings.stream_coalesce_max_ms;
+            if max_ms > 0.0 {
+                let held = c.buffered_s();
+                if held > 0.0 {
+                    deadlines.push((max_ms / 1000.0 - held).max(1e-3));
+                }
+            }
+        }
+        deadlines.into_iter().reduce(f64::min)
+    }
+
+    /// Spawn one pump and wait for its "ready" signal. `Ok` means the upstream
+    /// began responding; `Err` is a pre-connect failure the retry loop owns.
+    async fn spawn_pump(
+        self: Arc<Self>,
+        dep: Arc<Deployment>,
+        key: ProviderKeyRef,
+        ctx: RequestContext,
+        q: mpsc::Sender<dl::IRStreamDelta>,
+        pending: Arc<StdMutex<Vec<RequestContext>>>,
+    ) -> Result<PumpHandle, WiwiError> {
+        let (ready_tx, ready_rx) = oneshot::channel::<Option<WiwiError>>();
+        let gateway = self.clone();
+        let task = tokio::spawn(async move {
+            gateway.pump(dep, key, ctx, q, ready_tx, pending).await;
+        });
+        match ready_rx.await {
+            Ok(Some(err)) => {
+                let _ = task.await;
+                Err(err)
+            }
+            _ => Ok(PumpHandle { task }),
+        }
+    }
+
+    /// Port of `_attempt_resume`.
+    ///
+    /// Appends the partial assistant output as a continuation message and
+    /// starts a new pump on a fallback deployment. Returns the new pump on
+    /// success; the caller must replace its pump reference with it.
+    async fn attempt_resume(
+        self: &Arc<Self>,
+        ctx: &RequestContext,
+        tape: &StreamTape,
+        q: mpsc::Sender<dl::IRStreamDelta>,
+        pending: Arc<StdMutex<Vec<RequestContext>>>,
+    ) -> Option<PumpHandle> {
+        // A tape whose head was evicted would replay a silently partial prefix
+        // (AUDIT #68): refuse the resume.
+        if tape.head_evicted(0) {
+            return None;
+        }
+        let text = tape.replay_text();
+        if text.is_empty()
+            && self.router.settings.stream_resume
+                == wiwi_config::models::StreamResume::ContentOnly
+        {
+            return None;
+        }
+        let cont_msgs = build_continuation_messages(tape, &ctx.ir_req.messages);
+        let resume_req = ir::Request {
+            model: ctx.ir_req.model.clone(),
+            messages: cont_msgs,
+            tools: ctx.ir_req.tools.clone(),
+            tool_choice: ctx.ir_req.tool_choice.clone(),
+            gen_params: ctx.ir_req.gen_params.clone(),
+            stream: true,
+            stream_options_include_usage: ctx.ir_req.stream_options_include_usage,
+            extras: ctx.ir_req.extras.clone(),
+        };
+        // Find candidate deployments: the fallback groups first, then the
+        // siblings in this group (excluding the deployment that just failed).
+        let group = ctx
+            .group
+            .clone()
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| ctx.ir_req.model.clone());
+        let (_, deps) = self.router.resolve_group(&group);
+        let mut candidates: Vec<Arc<Deployment>> = Vec::new();
+        for fb in self.router.fallback_targets(&group, "fallbacks") {
+            let (_, fb_deps) = self.router.resolve_group(&fb);
+            candidates.extend(fb_deps);
+        }
+        let failed = wiwi_context::downcast::<Deployment>(&ctx.deployment);
+        for d in &deps {
+            match &failed {
+                Some(f) if f.id == d.id => {}
+                _ => candidates.push(d.clone()),
+            }
+        }
+        for dep in candidates {
+            if !dep.available() {
+                continue;
+            }
+            // Respect the per-deployment rpm/tpm cap on resume too (AUDIT #101).
+            if dep.rate_limited(None, ctx.est_tokens) {
+                continue;
+            }
+            let (key, _) = dep.provider.pick_key(&HashSet::new(), self.router.probation_weight);
+            let Some(key) = key else { continue };
+            // A fresh context: the client's forwardable headers and session
+            // ride along so beta-gated body fields keep their authorizing
+            // header and affinity is preserved (AUDIT #158).
+            let mut resume_ctx = RequestContext::new(ctx.surface, resume_req.clone());
+            resume_ctx.auth = ctx.auth.clone();
+            resume_ctx.group = ctx.group.clone();
+            resume_ctx.forward_headers = ctx.forward_headers.clone();
+            resume_ctx.span = ctx.span.clone();
+            resume_ctx.session_id = ctx.session_id.clone();
+            resume_ctx.est_tokens = ctx.est_tokens;
+            resume_ctx.set_cancel_handle(ctx.cancel_handle());
+            // Reserve under the *resume* context's id: the pump prices into
+            // `resume_ctx`, so its `settle_tokens` matches this reservation.
+            dep.reserve_slot(&resume_ctx.request_id, ctx.est_tokens);
+            let ready_result = Arc::clone(self)
+                .spawn_pump(
+                    dep.clone(),
+                    ProviderKeyRef::new(key.label.clone(), key.secret.clone()),
+                    resume_ctx,
+                    q.clone(),
+                    pending.clone(),
+                )
+                .await;
+            match ready_result {
+                Ok(handle) => return Some(handle),
+                Err(err) => {
+                    // Feed the key pool and deployment cooldown so a provider
+                    // that keeps failing on resume cools off.
+                    let status = status_for_key_pool(&err);
+                    dep.provider.on_result_locked(
+                        Some(&key.label),
+                        status,
+                        err.retry_after,
+                        failover_mode_of(&self.router),
+                        self.router.settings.key_max_consecutive_fails,
+                    );
+                    if deployment_scoped_failure(status, err.retry_after) {
+                        dep.record_fail(
+                            self.router.settings.allowed_fails,
+                            self.router.settings.cooldown_time,
+                        );
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // -- the pump ------------------------------------------------------------
+
+    /// Port of `_pump`.
+    async fn pump(
+        self: Arc<Self>,
+        dep: Arc<Deployment>,
+        key: ProviderKeyRef,
+        mut ctx: RequestContext,
+        q: mpsc::Sender<dl::IRStreamDelta>,
+        ready: oneshot::Sender<Option<WiwiError>>,
+        pending: Arc<StdMutex<Vec<RequestContext>>>,
+    ) {
+        dep.increment_inflight();
+        self.pump_once(dep.clone(), key, &mut ctx, &q, ready, &pending)
+            .await;
+        dep.decrement_inflight();
+        // A pump torn down before pricing ran would hold the deployment's
+        // rpm/tpm slot until it aged out (AUDIT #101).
+        dep.release_slot(&ctx.request_id);
+    }
+
+    /// Port of `_pump_once`.
+    async fn pump_once(
+        &self,
+        dep: Arc<Deployment>,
+        key: ProviderKeyRef,
+        ctx: &mut RequestContext,
+        q: &mpsc::Sender<dl::IRStreamDelta>,
+        ready: oneshot::Sender<Option<WiwiError>>,
+        pending: &StdMutex<Vec<RequestContext>>,
+    ) {
+        let mut ready = Some(ready);
+        let mut notify = |ready: &mut Option<oneshot::Sender<Option<WiwiError>>>,
+                          err: Option<WiwiError>| {
+            if let Some(tx) = ready.take() {
+                let _ = tx.send(err);
+            }
+        };
+
+        let mut adapter = match fresh_adapter(&dep.provider.provider_type) {
+            Some(a) => a,
+            None => {
+                notify(
+                    &mut ready,
+                    Some(WiwiError::new(
+                        400,
+                        "invalid_request_error",
+                        format!("no adapter for provider type '{}'", dep.provider.provider_type),
+                    )),
+                );
+                return;
+            }
+        };
+        ctx.deployment = Some(dep.clone());
+        ctx.provider_key = Some(Arc::new(key.clone()));
+        let params = self.deployment_params(&dep, ctx);
+        let url = build_request_url(
+            adapter.as_ref(),
+            &dep.provider.base_url,
+            &dep.model_id,
+            &dep.provider.provider_type,
+            true,
+            &key,
+        );
+        let body = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            adapter.encode_request(&ctx.ir_req, &dep.model_id, &params)
+        })) {
+            Ok(b) => b,
+            Err(_) => {
+                notify(
+                    &mut ready,
+                    Some(WiwiError::new(
+                        400,
+                        "invalid_request_error",
+                        "failed to encode request",
+                    )),
+                );
+                return;
+            }
+        };
+        adapter.set_tool_context(&body);
+        record_translation_warnings(ctx, adapter.as_mut());
+        let headers = self.headers(adapter.as_ref(), &key, &dep, Some(ctx));
+        let t0 = std::time::Instant::now();
+        let resp = match self
+            .client
+            .post(&url)
+            .headers(to_header_map(&headers))
+            .json(&Value::Object(body))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let latency = t0.elapsed().as_millis() as i64;
+                let name = if e.is_timeout() { "ConnectTimeout" } else { "ConnectError" };
+                Self::note_attempt(ctx, &dep, &key, name, latency);
+                self.log_attempt(ctx, &dep, &key, name, latency);
+                notify(&mut ready, Some(transport_error(&e)));
+                return;
+            }
+        };
+        if resp.status().as_u16() != 200 {
+            let status = resp.status().as_u16();
+            let header_retry_after = resp_retry_after(&resp);
+            let raw = resp.text().await.unwrap_or_default();
+            let mut err = error_from_provider_status(status, &raw, &dep.provider.name);
+            Self::log_upstream_refusal(&err, &dep);
+            if header_retry_after.is_some() {
+                err.retry_after = header_retry_after;
+            }
+            Self::note_attempt(
+                ctx,
+                &dep,
+                &key,
+                &format!("http_{status}"),
+                t0.elapsed().as_millis() as i64,
+            );
+            notify(&mut ready, Some(err));
+            return;
+        }
+
+        let mut usage_final: Option<dl::UsageFinal> = None;
+        let mut finish: Option<dl::Finish> = None;
+        let mut text_len: usize = 0;
+        let mut started = false;
+        let mut saw_content = false;
+        let mut saw_terminal = false;
+        let mut terminal_sent = false;
+        let mut pushed = false;
+        let tool_schemas = tool_schemas(ctx);
+        let mut open_tools: HashMap<i64, String> = HashMap::new();
+        let mut arg_bufs: HashMap<i64, Vec<String>> = HashMap::new();
+
+        let idle_s = self.router.settings.stream_idle_timeout_s;
+        let mut first_chunk_s = self.router.settings.stream_first_chunk_timeout_s;
+        if first_chunk_s <= 0.0 {
+            first_chunk_s = idle_s;
+        }
+        let grace_drain_s = self.router.settings.stream_grace_drain_s;
+        let mut client_gone = false;
+        let mut grace_deadline: Option<std::time::Instant> = None;
+        let loop_limit = if self.router.settings.stream_loop_detection {
+            self.router.settings.stream_loop_limit
+        } else {
+            0
+        };
+        let mut parser = LineSSEParser::new(allow_unframed_for(&dep.provider.provider_type));
+        let mut loop_detector = LoopDetector::new(loop_limit);
+        let mut lines = Box::pin(wiwi_streaming::sse::iter_sse_lines(resp.bytes_stream()));
+
+        // Drive the frame loop. A single loop with explicit failure handling,
+        // mirroring `_pump_once`.
+        let mut failure: Option<(String, String, Option<i64>, Option<String>, bool, bool)> = None;
+        loop {
+            let budget = if saw_content { idle_s } else { first_chunk_s };
+            let next = tokio::time::timeout(
+                Duration::from_secs_f64(budget.max(0.001)),
+                lines.next(),
+            )
+            .await;
+            let line = match next {
+                Err(_) => {
+                    if !started {
+                        let err = WiwiError::retryable(
+                            504,
+                            "timeout",
+                            format!("upstream produced no output within {}s", fmt_secs(budget)),
+                        );
+                        Self::note_attempt(ctx, &dep, &key, "idle_timeout", t0.elapsed().as_millis() as i64);
+                        notify(&mut ready, Some(err));
+                        return;
+                    }
+                    failure = Some((
+                        format!("upstream idle >{}s between chunks", fmt_secs(budget)),
+                        "timeout".to_string(),
+                        None,
+                        None,
+                        true,
+                        true,
+                    ));
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(Err(_))) => {
+                    if !started {
+                        notify(
+                            &mut ready,
+                            Some(WiwiError::retryable(
+                                502,
+                                "api_connection_error",
+                                "upstream connection failed before output",
+                            )),
+                        );
+                        return;
+                    }
+                    failure = Some((
+                        "upstream connection failed mid-stream".to_string(),
+                        "connection".to_string(),
+                        None,
+                        None,
+                        true,
+                        true,
+                    ));
+                    break;
+                }
+                Ok(Some(Ok(line))) => line,
+            };
+            if !started {
+                // First body line: the upstream is alive and responding. Only
+                // now is the attempt committed (AUDIT #356).
+                started = true;
+                notify(&mut ready, None);
+            }
+            if ctx.is_cancelled() {
+                if !client_gone {
+                    client_gone = true;
+                    if grace_drain_s > 0.0 {
+                        grace_deadline = Some(
+                            std::time::Instant::now()
+                                + Duration::from_secs_f64(grace_drain_s),
+                        );
+                        continue;
+                    }
+                    let _ = q
+                        .send(dl::IRStreamDelta::StreamError(dl::StreamError {
+                            message: "client disconnected".to_string(),
+                            kind: "cancelled".to_string(),
+                            ..Default::default()
+                        }))
+                        .await;
+                    break;
+                }
+                if grace_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
+                continue;
+            }
+            let Some(evt) = parser.feed_line(&line) else {
+                continue;
+            };
+            let deltas = adapter.decode_stream_event(&evt.event, &evt.data);
+            let mut aborted = false;
+            for d in deltas {
+                match d {
+                    dl::IRStreamDelta::StreamStart(s) => {
+                        ctx.stream_start_usage = Some(usage_final_from_start(&s));
+                    }
+                    dl::IRStreamDelta::UsageFinal(u) => usage_final = Some(u),
+                    dl::IRStreamDelta::Finish(f) => finish = Some(f),
+                    dl::IRStreamDelta::StreamEnd => {
+                        saw_terminal = true;
+                    }
+                    dl::IRStreamDelta::StreamError(e) => {
+                        failure = Some((
+                            e.message,
+                            e.kind,
+                            e.status,
+                            e.etype,
+                            false, // the adapter already classified this failure
+                            true,
+                        ));
+                        aborted = true;
+                        break;
+                    }
+                    other => {
+                        let content = matches!(
+                            &other,
+                            dl::IRStreamDelta::TextDelta(_)
+                                | dl::IRStreamDelta::ThinkingDelta(_)
+                                | dl::IRStreamDelta::ToolCallOpen(_)
+                        );
+                        match &other {
+                            dl::IRStreamDelta::TextDelta(t) => {
+                                text_len += t.text.len();
+                                if loop_detector.feed(&t.text) {
+                                    failure = Some((
+                                        format!(
+                                            "model loop detected ({loop_limit} repeating chunks)"
+                                        ),
+                                        "unknown".to_string(),
+                                        None,
+                                        None,
+                                        false,
+                                        true,
+                                    ));
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            dl::IRStreamDelta::ThinkingDelta(t) => {
+                                if loop_detector.feed(&t.text) {
+                                    failure = Some((
+                                        format!(
+                                            "model loop detected ({loop_limit} repeating chunks)"
+                                        ),
+                                        "unknown".to_string(),
+                                        None,
+                                        None,
+                                        false,
+                                        true,
+                                    ));
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            dl::IRStreamDelta::ToolCallOpen(o) => {
+                                open_tools.insert(o.index, o.name.clone());
+                                arg_bufs.insert(o.index, Vec::new());
+                            }
+                            dl::IRStreamDelta::ToolCallArgsDelta(a) => {
+                                if let Some(buf) = arg_bufs.get_mut(&a.index) {
+                                    buf.push(a.args_fragment.clone());
+                                }
+                            }
+                            dl::IRStreamDelta::ToolCallClose(c) => {
+                                self.validate_closed_tool_args(
+                                    ctx,
+                                    &tool_schemas,
+                                    &mut open_tools,
+                                    &mut arg_bufs,
+                                    c.index,
+                                );
+                            }
+                            _ => {}
+                        }
+                        if !client_gone {
+                            let _ = q.try_send(other);
+                        }
+                        if content {
+                            saw_content = true;
+                        }
+                    }
+                }
+            }
+            if aborted {
+                break;
+            }
+        }
+
+        if let Some((message, kind, status, etype, note, price)) = failure.take() {
+            if !terminal_sent {
+                if note {
+                    self.note_stream_failure(&dep, Some(&key), ctx, status, etype.as_deref());
+                }
+                if price {
+                    let base = usage_final.clone().unwrap_or_default();
+                    let u = if base.prompt == 0 {
+                        usage_fallback(ctx, &dep, &base, text_len).await
+                    } else {
+                        base
+                    };
+                    self.price_stream(ctx, &dep, &u);
+                }
+                let _ = q
+                    .send(dl::IRStreamDelta::StreamError(dl::StreamError {
+                        message,
+                        kind,
+                        status,
+                        etype,
+                    }))
+                    .await;
+                terminal_sent = true;
+            }
+            self.push_pending(ctx, pending, &mut pushed);
+            return;
+        }
+
+        // Flush a frame buffered without a trailing blank line (DeepSeek/B.A.I
+        // close with "data: [DONE]\n").
+        if let Some(evt) = parser.flush() {
+            for d in adapter.decode_stream_event(&evt.event, &evt.data) {
+                match d {
+                    dl::IRStreamDelta::UsageFinal(u) => usage_final = Some(u),
+                    dl::IRStreamDelta::Finish(f) => finish = Some(f),
+                    dl::IRStreamDelta::StreamEnd => saw_terminal = true,
+                    dl::IRStreamDelta::StreamError(e) => {
+                        failure = Some((e.message, e.kind, e.status, e.etype, false, true));
+                    }
+                    dl::IRStreamDelta::StreamStart(s) => {
+                        ctx.stream_start_usage = Some(usage_final_from_start(&s));
+                    }
+                    other => {
+                        if !client_gone {
+                            let _ = q.try_send(other);
+                        }
+                    }
+                }
+            }
+            if let Some((message, kind, status, etype, note, price)) = failure.take() {
+                if !terminal_sent {
+                    if note {
+                        self.note_stream_failure(&dep, Some(&key), ctx, status, etype.as_deref());
+                    }
+                    if price {
+                        let base = usage_final.clone().unwrap_or_default();
+                        let u = if base.prompt == 0 {
+                            usage_fallback(ctx, &dep, &base, text_len).await
+                        } else {
+                            base
+                        };
+                        self.price_stream(ctx, &dep, &u);
+                    }
+                    let _ = q
+                        .send(dl::IRStreamDelta::StreamError(dl::StreamError {
+                            message,
+                            kind,
+                            status,
+                            etype,
+                        }))
+                        .await;
+                }
+                self.push_pending(ctx, pending, &mut pushed);
+                return;
+            }
+        }
+        self.validate_leftover_tool_args(ctx, &tool_schemas, &mut open_tools, &mut arg_bufs);
+
+        if !started {
+            // A 200 whose body carried nothing at all: this belongs to the
+            // retry loop, not the queue (AUDIT #356).
+            notify(
+                &mut ready,
+                Some(WiwiError::retryable(
+                    502,
+                    "api_connection_error",
+                    "upstream closed before sending any output",
+                )),
+            );
+            return;
+        }
+
+        // upstream closed cleanly
+        if !client_gone {
+            let latency = t0.elapsed().as_millis() as i64;
+            Self::note_attempt(ctx, &dep, &key, "ok", latency);
+            self.log_attempt(ctx, &dep, &key, "ok", latency);
+            dep.record_latency(latency as f64);
+        }
+        let real_usage = usage_final.clone().unwrap_or_default();
+        let est_usage = if real_usage.prompt == 0 {
+            usage_fallback(ctx, &dep, &real_usage, text_len).await
+        } else {
+            real_usage
+        };
+        self.price_stream(ctx, &dep, &est_usage);
+        self.push_pending(ctx, pending, &mut pushed);
+        if !client_gone {
+            // Decide truncation BEFORE the usage frame goes out.
+            if finish.is_none() && !saw_terminal {
+                let _ = q
+                    .send(dl::IRStreamDelta::StreamError(dl::StreamError {
+                        message: "upstream stream ended without completion".to_string(),
+                        kind: "connection".to_string(),
+                        ..Default::default()
+                    }))
+                    .await;
+                terminal_sent = true;
+                return;
+            }
+            let _ = q
+                .send(dl::IRStreamDelta::UsageFinal(est_usage))
+                .await;
+            let finish = finish.unwrap_or(dl::Finish {
+                stop_reason: Some(ir::StopReason::Stop),
+                stop_sequence: None,
+            });
+            let _ = q.send(dl::IRStreamDelta::Finish(finish)).await;
+            let _ = q.send(dl::IRStreamDelta::StreamEnd).await;
+            terminal_sent = true;
+            // AUDIT #6: credit the key only now that the stream completed.
+            dep.provider.on_result_locked(
+                Some(&key.label),
+                Some(200),
+                None,
+                failover_mode_of(&self.router),
+                self.router.settings.key_max_consecutive_fails,
+            );
+            // AUDIT #79: graduate a healer-restored deployment here, since the
+            // retry loop skips that write for streams.
+            if dep.probation() {
+                dep.set_probation(false);
+            }
+            dep.record_success();
+        }
+    }
+
+    fn push_pending(
+        &self,
+        ctx: &RequestContext,
+        pending: &StdMutex<Vec<RequestContext>>,
+        pushed: &mut bool,
+    ) {
+        if *pushed || ctx.usage.is_none() {
+            return;
+        }
+        pending.lock().unwrap().push(snapshot_ctx(ctx));
+        *pushed = true;
+    }
+
+    /// Port of `_note_stream_failure`.
+    fn note_stream_failure(
+        &self,
+        dep: &Deployment,
+        real_key: Option<&ProviderKeyRef>,
+        ctx: &mut RequestContext,
+        status: Option<i64>,
+        etype: Option<&str>,
+    ) {
+        let health_status: u16 = match status {
+            Some(s) if (400..=599).contains(&s) => s as u16,
+            _ => match etype.unwrap_or("") {
+                "invalid_request_error" | "context_window_exceeded"
+                | "content_policy_violation" => 400,
+                "authentication_error" => 401,
+                "permission_error" => 403,
+                "not_found_error" => 404,
+                "timeout" => 504,
+                "rate_limit_error" => 429,
+                "service_unavailable" => 503,
+                "overloaded_error" => 529,
+                _ => 502,
+            },
+        };
+        let probe = WiwiError::new(health_status, etype.unwrap_or("api_error"), "stream failure");
+        let pool_status = status_for_key_pool(&probe);
+        if deployment_scoped_failure(Some(health_status), None) {
+            dep.record_fail(
+                self.router.settings.allowed_fails,
+                self.router.settings.cooldown_time,
+            );
+        }
+        self.router.log_proxy_event(
+            "warn",
+            &format!(
+                "stream to {}/{} [{}/{}] failed mid-stream",
+                dep.group,
+                dep.model_id,
+                dep.provider.name,
+                real_key.map(|k| k.label.as_str()).unwrap_or("?"),
+            ),
+            &ctx.request_id,
+        );
+        let Some(key) = real_key else { return };
+        // In `standard` mode `on_result` discards a 5xx, so count it here — but
+        // only there, or any_error mode double-counts.
+        if self.router.settings.failover_mode == wiwi_config::models::FailoverMode::Standard
+            && pool_status.is_some()
+            && !matches!(pool_status, Some(401) | Some(403) | Some(429))
+        {
+            dep.provider.update_key(&key.label, |k| k.err_count += 1);
+        }
+        if let Some(pool_status) = pool_status {
+            dep.provider.on_result_locked(
+                Some(&key.label),
+                Some(pool_status),
+                None,
+                failover_mode_of(&self.router),
+                self.router.settings.key_max_consecutive_fails,
+            );
+        }
+    }
+
+    fn validate_closed_tool_args(
+        &self,
+        ctx: &mut RequestContext,
+        tool_schemas: &HashMap<String, Map<String, Value>>,
+        open_tools: &mut HashMap<i64, String>,
+        arg_bufs: &mut HashMap<i64, Vec<String>>,
+        index: i64,
+    ) {
+        let name = open_tools.remove(&index);
+        let raw = arg_bufs.remove(&index).map(|b| b.concat()).unwrap_or_default();
+        let Some(name) = name else { return };
+        self.check_tool_args(ctx, &name, &raw, tool_schemas.get(&name));
+    }
+
+    fn check_tool_args(
+        &self,
+        ctx: &mut RequestContext,
+        name: &str,
+        raw: &str,
+        schema: Option<&Map<String, Value>>,
+    ) {
+        if schema.map_or(true, |s| s.is_empty()) {
+            return;
+        }
+        let (valid, msg) = validate_tool_args(name, raw, schema);
+        if !valid {
+            flag(ctx, msg);
+        }
+    }
+
+    fn validate_leftover_tool_args(
+        &self,
+        ctx: &mut RequestContext,
+        tool_schemas: &HashMap<String, Map<String, Value>>,
+        open_tools: &mut HashMap<i64, String>,
+        arg_bufs: &mut HashMap<i64, Vec<String>>,
+    ) {
+        let mut indices: Vec<i64> = open_tools.keys().copied().collect();
+        indices.sort_unstable();
+        for index in indices {
+            self.validate_closed_tool_args(ctx, tool_schemas, open_tools, arg_bufs, index);
+        }
+    }
+
+    /// Port of `_price`.
+    fn price(&self, ctx: &mut RequestContext, dep: &Deployment, u: &ir::Usage) {
+        let model_key = format!("{}/{}", dep.provider.provider_type, dep.model_id);
+        ctx.usage = Some(u.clone());
+        ctx.stream_usage = None;
+        // Reconcile the admission-time tpm estimate (AUDIT #101).
+        dep.settle_tokens(&ctx.request_id, u.prompt_tokens + u.completion_tokens);
+        let includes_cached = u
+            .cached_in_prompt
+            .unwrap_or_else(|| prompt_includes_cached(dep));
+        let state = self.cost.read().cost_with_status(
+            &model_key,
+            u.prompt_tokens,
+            u.completion_tokens,
+            u.cached_tokens,
+            u.cache_creation_tokens,
+            includes_cached,
+            Some(&dep.provider.provider_type),
+            Some(&dep.provider.name),
+        );
+        ctx.cost = state.cost;
+        ctx.cache_hit = u.cached_tokens > 0;
+        let savings = self.cache_savings(dep, &model_key, u);
+        ctx.metadata
+            .insert("cache_savings".to_string(), json!(savings));
+        if state.unpriced {
+            tracing::warn!(
+                model = %model_key,
+                provider = %dep.provider.name,
+                group = %dep.group,
+                prompt_tokens = u.prompt_tokens,
+                completion_tokens = u.completion_tokens,
+                "unpriced_model"
+            );
+        }
+    }
+
+    fn cache_savings(&self, dep: &Deployment, model_key: &str, u: &ir::Usage) -> f64 {
+        self.cost.read().cache_savings(
+            model_key,
+            Some(&dep.provider.provider_type),
+            Some(&dep.provider.name),
+            u.cached_tokens,
+        )
+    }
+
+    /// Port of `_price_stream`.
+    fn price_stream(&self, ctx: &mut RequestContext, dep: &Deployment, u: &dl::UsageFinal) {
+        let model_key = format!("{}/{}", dep.provider.provider_type, dep.model_id);
+        ctx.stream_usage = Some(u.clone());
+        ctx.usage = Some(ir::Usage {
+            prompt_tokens: u.prompt,
+            completion_tokens: u.output,
+            cached_tokens: u.cached,
+            reasoning_tokens: u.reasoning,
+            estimated: u.estimated,
+            cache_creation_tokens: u.cache_creation,
+            cached_in_prompt: u.cached_in_prompt,
+        });
+        dep.settle_tokens(&ctx.request_id, u.prompt + u.output);
+        let includes_cached = u
+            .cached_in_prompt
+            .unwrap_or_else(|| prompt_includes_cached(dep));
+        let state = self.cost.read().cost_with_status(
+            &model_key,
+            u.prompt,
+            u.output,
+            u.cached,
+            u.cache_creation,
+            includes_cached,
+            Some(&dep.provider.provider_type),
+            Some(&dep.provider.name),
+        );
+        ctx.cost = state.cost;
+        ctx.cache_hit = u.cached > 0;
+        let usage = ctx.usage.clone().unwrap_or_default();
+        let savings = self.cache_savings(dep, &model_key, &usage);
+        ctx.metadata
+            .insert("cache_savings".to_string(), json!(savings));
+        if state.unpriced {
+            tracing::warn!(
+                model = %model_key,
+                provider = %dep.provider.name,
+                group = %dep.group,
+                prompt_tokens = u.prompt,
+                completion_tokens = u.output,
+                "unpriced_model"
+            );
+        }
+    }
+}
+
+/// A snapshot of a context for the pending-attempts list (the pump's final
+/// fold): identity plus the data the merge reads.
+fn snapshot_ctx(ctx: &RequestContext) -> RequestContext {
+    let mut out = ctx.fork();
+    out.usage = ctx.usage.clone();
+    out.cost = ctx.cost;
+    out.cache_hit = ctx.cache_hit;
+    out.attempts = ctx.attempts.clone();
+    out.metadata = ctx.metadata.clone();
+    out.deployment = ctx.deployment.clone();
+    out.provider_key = ctx.provider_key.clone();
+    out.stream_usage = ctx.stream_usage.clone();
+    out.stream_start_usage = ctx.stream_start_usage.clone();
+    out
+}
+
+/// `call_one` for the non-streaming path.
+struct CompleteCallOne {
+    gw: Arc<Gateway>,
+}
+
+impl CallOne<ir::AssistantTurn> for CompleteCallOne {
+    fn call<'a>(
+        &'a self,
+        dep: Arc<Deployment>,
+        key: ProviderKeyRef,
+        ctx: &'a mut RequestContext,
+    ) -> BoxCallFut<'a, ir::AssistantTurn> {
+        Box::pin(async move { self.gw.call(dep, key, ctx).await })
+    }
+}
+
+/// `call_one` for the streaming path: one pump per attempt.
+struct StreamCallOne {
+    gw: Arc<Gateway>,
+    q: mpsc::Sender<dl::IRStreamDelta>,
+    pending: Arc<StdMutex<Vec<RequestContext>>>,
+}
+
+impl CallOne<PumpHandle> for StreamCallOne {
+    fn call<'a>(
+        &'a self,
+        dep: Arc<Deployment>,
+        key: ProviderKeyRef,
+        ctx: &'a mut RequestContext,
+    ) -> BoxCallFut<'a, PumpHandle> {
+        Box::pin(async move {
+            let pump_ctx = ctx.fork();
+            Arc::clone(&self.gw)
+                .spawn_pump(dep, key, pump_ctx, self.q.clone(), self.pending.clone())
+                .await
+        })
+    }
+}
+
+fn usage_final_from_start(s: &dl::StreamStart) -> dl::UsageFinal {
+    dl::UsageFinal {
+        prompt: s.prompt,
+        cached: s.cached,
+        cache_creation: s.cache_creation,
+        ..Default::default()
+    }
+}
+
+fn usage_final_of(u: &ir::Usage) -> dl::UsageFinal {
+    dl::UsageFinal {
+        prompt: u.prompt_tokens,
+        cached: u.cached_tokens,
+        reasoning: u.reasoning_tokens,
+        output: u.completion_tokens,
+        cache_creation: u.cache_creation_tokens,
+        estimated: u.estimated,
+        cost: 0.0,
+        cached_in_prompt: u.cached_in_prompt,
+    }
+}
+
+fn tool_schemas(ctx: &RequestContext) -> HashMap<String, Map<String, Value>> {
+    ctx.ir_req
+        .tools
+        .iter()
+        .filter(|t| t.builtin.is_none())
+        .map(|t| (t.name.clone(), t.parameters_json_schema.clone()))
+        .collect()
+}
+
+fn failover_mode_of(router: &Router) -> FailoverMode {
+    match router.settings.failover_mode {
+        wiwi_config::models::FailoverMode::AnyError => FailoverMode::AnyError,
+        wiwi_config::models::FailoverMode::Standard => FailoverMode::Standard,
+    }
+}
+
+fn transport_error(e: &reqwest::Error) -> WiwiError {
+    if e.is_timeout() {
+        WiwiError::retryable(504, "timeout", transport_message(e))
+    } else {
+        WiwiError::retryable(502, "api_connection_error", transport_message(e))
+    }
+}
+
+fn resp_retry_after(resp: &reqwest::Response) -> Option<f64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_retry_after(Some(v)))
+}
+
+fn to_header_map(headers: &HashMap<String, String>) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (k, v) in headers {
+        let name = match HeaderName::from_bytes(k.as_bytes()) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let value = match HeaderValue::from_str(v) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        map.insert(name, value);
+    }
+    map
+}
+
+/// Port of `_decode_response_guarded`.
+fn decode_guarded(
+    adapter: &mut dyn ProviderAdapter,
+    status: u16,
+    body: &[u8],
+    provider_name: &str,
+) -> Result<ir::AssistantTurn, WiwiError> {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(WiwiError::retryable(
+                502,
+                "api_error",
+                format!("upstream {provider_name} returned an undecodable 200 response"),
+            ))
+        }
+    };
+    if !parsed.is_object() {
+        return Err(WiwiError::retryable(
+            502,
+            "api_error",
+            format!("upstream {provider_name} returned an undecodable 200 response"),
+        ));
+    }
+    Ok(adapter.decode_response(status, body))
+}
+
+async fn sleep_opt(seconds: Option<f64>) {
+    match seconds {
+        Some(s) if s > 0.0 => tokio::time::sleep(Duration::from_secs_f64(s)).await,
+        Some(_) => tokio::task::yield_now().await,
+        None => futures::future::pending::<()>().await,
+    }
+}
+
+/// Port of `_retry_failure_error` (shared by the non-streaming arms).
+#[allow(dead_code)]
+fn retry_failure_error(status: u16, body: &str, retry_after: Option<f64>, dep: &Deployment) -> WiwiError {
+    let mut err = error_from_provider_status(status, body, &dep.provider.name);
+    if retry_after.is_some() {
+        err.retry_after = retry_after;
+    }
+    err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiwi_config::models::{
+        CacheSettings, GeneralSettings, HealerSettings, RealtimeSettings, TelemetrySettings,
+        WiwiSettings,
+    };
+    use wiwi_ir::{Message, Part, Role, TextPart};
+    use wiwi_router::{provider_account_from_def, deployment_from_params};
+
+    fn key_def(label: &str) -> wiwi_config::models::KeyDef {
+        wiwi_config::models::KeyDef {
+            label: label.to_string(),
+            key: format!("sk-{label}"),
+            weight: 1,
+            enabled: true,
+        }
+    }
+
+    fn router_for(base_url: &str, deployments: usize) -> Arc<Router> {
+        let mut providers: Vec<wiwi_config::models::ProviderDef> = Vec::new();
+        let mut model_list = Vec::new();
+        for i in 0..deployments {
+            let name = format!("p{i}");
+            providers.push(wiwi_config::models::ProviderDef {
+                name: name.clone(),
+                provider: wiwi_config::models::ProviderType::Openai,
+                base_url: Some(base_url.to_string()),
+                timeout_s: Some(5.0),
+                extra_headers: Default::default(),
+                round_robin: true,
+                enabled: true,
+                keys: vec![key_def(&format!("k{i}"))],
+                alias_id: None,
+            });
+            let params: wiwi_config::models::DeploymentParams = serde_json::from_value(json!({
+                "provider": name,
+                "model": "gpt-test",
+            }))
+            .unwrap();
+            model_list.push(wiwi_config::models::ModelEntry {
+                model_name: "g".to_string(),
+                wiwi_params: params,
+            });
+        }
+        let cfg = wiwi_config::models::WiwiConfig {
+            providers,
+            model_list,
+            router_settings: wiwi_config::models::RouterSettings::default(),
+            general_settings: GeneralSettings::default(),
+            wiwi_settings: WiwiSettings::default(),
+            cache_settings: CacheSettings::default(),
+            healer: HealerSettings::default(),
+            telemetry: TelemetrySettings::default(),
+            realtime: RealtimeSettings::default(),
+        };
+        Arc::new(Router::new(&cfg).unwrap())
+    }
+
+    fn cost_engine() -> SharedCostEngine {
+        let mut engine = CostEngine::new(None);
+        engine.register("openai/gpt-test", 1e-6, 2e-6);
+        Arc::new(RwLock::new(engine))
+    }
+
+    fn gateway_for(base_url: &str, deployments: usize) -> Arc<Gateway> {
+        Gateway::new(router_for(base_url, deployments), cost_engine(), true)
+    }
+
+    fn ctx(stream: bool) -> RequestContext {
+        let req = ir::Request {
+            model: "g".to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                parts: vec![Part::Text(TextPart { text: "hello".into(), cache_control: None })],
+            }],
+            stream,
+            tools: vec![ir::Tool {
+                name: "lookup".into(),
+                description: "find".into(),
+                parameters_json_schema: json!({"type": "object"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut ctx = RequestContext::new(Surface::Chat, req);
+        ctx.group = Some("g".to_string());
+        ctx
+    }
+
+    async fn serve_once(status: u16, extra: Vec<(&'static str, String)>, body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut resp = format!("HTTP/1.1 {status} X\r\n").into_bytes();
+            for (k, v) in extra {
+                resp.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+            }
+            resp.extend_from_slice(
+                format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
+            );
+            resp.extend_from_slice(&body);
+            let _ = sock.write_all(&resp).await;
+            let _ = sock.flush().await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn completion_body() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "id": "c1",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hello there"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        }))
+        .unwrap()
+    }
+
+    fn sse_body() -> Vec<u8> {
+        [
+            r#"data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            "",
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+            "",
+            "data: [DONE]",
+            "",
+            "",
+        ]
+        .join("\n")
+        .into_bytes()
+    }
+
+    #[test]
+    fn flatten_text_includes_tool_schemas_and_media_is_separate() {
+        let base_ctx = ctx(false);
+        let text = flatten_request_text(&base_ctx);
+        assert!(text.contains("hello"));
+        assert!(text.contains("lookup"));
+        assert!(text.contains("parameters") || text.contains("object"));
+        assert_eq!(media_tokens(&base_ctx), 0);
+        let mut with_image = ctx(false);
+        with_image.ir_req.messages[0].parts.push(Part::Image(ir::ImagePart {
+            b64: Some("A".repeat(400)),
+            mime: "image/png".into(),
+            ..Default::default()
+        }));
+        assert!(media_tokens(&with_image) > 0);
+    }
+
+    #[test]
+    fn speaks_messages_follows_the_wire_not_the_provider_name() {
+        let router = router_for("https://x/v1", 1);
+        let (_, deps) = router.resolve_group("g");
+        let dep = deps[0].clone();
+        assert!(!speaks_messages(&dep));
+        assert!(prompt_includes_cached(&dep));
+    }
+
+    #[test]
+    fn merge_sums_usage_and_dedupes_warnings() {
+        let mut origin = ctx(false);
+        origin.usage = Some(ir::Usage { prompt_tokens: 5, completion_tokens: 2, ..Default::default() });
+        origin.cost = 0.01;
+        origin
+            .metadata
+            .insert("translation_warnings".into(), json!(["a"]));
+        let mut resumed = ctx(false);
+        resumed.usage = Some(ir::Usage {
+            prompt_tokens: 7,
+            completion_tokens: 3,
+            cached_tokens: 2,
+            estimated: true,
+            ..Default::default()
+        });
+        resumed.cost = 0.02;
+        resumed.cache_hit = true;
+        resumed
+            .metadata
+            .insert("translation_warnings".into(), json!(["a", "b"]));
+        merged_stream_usage(&mut resumed, 0.5);
+        merge_resume_context(&mut origin, Some(&resumed));
+        let u = origin.usage.unwrap();
+        assert_eq!((u.prompt_tokens, u.completion_tokens, u.cached_tokens), (12, 5, 2));
+        assert!(u.estimated);
+        assert!((origin.cost - 0.03).abs() < 1e-12);
+        assert!(origin.cache_hit);
+        let warnings = origin.metadata["translation_warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let su = origin.stream_usage.unwrap();
+        assert_eq!((su.prompt, su.output), (7, 3));
+        assert!((su.cost - 0.5).abs() < 1e-12);
+    }
+
+    fn merged_stream_usage(ctx: &mut RequestContext, cost: f64) {
+        ctx.stream_usage = Some(dl::UsageFinal {
+            prompt: 7,
+            output: 3,
+            cost,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn accumulated_usage_sums_the_attempt_frames() {
+        let mut origin = ctx(false);
+        origin.usage = Some(ir::Usage { prompt_tokens: 4, completion_tokens: 1, ..Default::default() });
+        origin.cost = 0.1;
+        let mut resumed = ctx(false);
+        resumed.usage = Some(ir::Usage { prompt_tokens: 6, completion_tokens: 2, ..Default::default() });
+        resumed.cost = 0.2;
+        let total = accumulated_stream_usage(&origin, &[resumed]).unwrap();
+        assert_eq!((total.prompt, total.output), (10, 3));
+        assert!((total.cost - 0.3).abs() < 1e-12);
+        assert!(accumulated_stream_usage(&ctx(false), &[]).is_none());
+    }
+
+    #[test]
+    fn log_event_reports_rate_and_attempts() {
+        let mut ctx = ctx(true);
+        ctx.usage = Some(ir::Usage {
+            prompt_tokens: 10,
+            completion_tokens: 100,
+            ..Default::default()
+        });
+        ctx.cost = 0.5;
+        ctx.status = 200;
+        ctx.note_attempt("g/gpt-test", "p", "k", "ok", 120, "", "gpt-test");
+        let started = ctx.started;
+        ctx.first_token_at = Some(started + Duration::from_millis(200));
+        ctx.last_token_at = Some(started + Duration::from_millis(2200));
+        let ev = build_log_event(&ctx);
+        assert_eq!(ev.tok_out, 100);
+        assert_eq!(ev.attempts.len(), 1);
+        assert_eq!(ev.attempts[0]["key"], json!("k"));
+        assert!((ev.ttft_ms - 200.0).abs() < 1.0);
+        assert!((ev.tps - 50.0).abs() < 0.5, "{}", ev.tps);
+        assert!(ev.was_stream);
+        assert_eq!(ev.model_group, "g");
+    }
+
+    #[tokio::test]
+    async fn complete_decodes_prices_and_logs_the_attempt() {
+        let base = serve_once(200, vec![("content-type", "application/json".into())], completion_body()).await;
+        let gw = gateway_for(&base, 1);
+        let mut ctx = ctx(false);
+        let turn = gw.complete(&mut ctx).await.unwrap();
+        assert_eq!(turn.text, "hello there");
+        assert_eq!(turn.usage.prompt_tokens, 10);
+        let usage = ctx.usage.unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (10, 5));
+        // 10 fresh input @ $1e-6 + 5 output @ $2e-6.
+        assert!((ctx.cost - (10e-6 + 10e-6)).abs() < 1e-12, "{}", ctx.cost);
+        assert_eq!(ctx.attempts.len(), 1);
+        assert_eq!(ctx.attempts[0].status, "ok");
+    }
+
+    #[tokio::test]
+    async fn upstream_429_is_classified_and_cools_the_key() {
+        let base = serve_once(
+            429,
+            vec![("retry-after", "7".into())],
+            br#"{"error":{"message":"slow down"}}"#.to_vec(),
+        )
+        .await;
+        let gw = gateway_for(&base, 1);
+        let mut ctx = ctx(false);
+        let err = gw.complete(&mut ctx).await.unwrap_err();
+        assert_eq!((err.status, err.etype.as_str()), (429, "rate_limit_error"));
+        assert_eq!(err.retry_after, Some(7.0));
+        let acct = gw.router.provider("p0").unwrap();
+        assert_eq!(acct.get_key("k0").unwrap().status, "cooling");
+    }
+
+    #[tokio::test]
+    async fn a_failing_first_deployment_fails_over_to_the_second() {
+        // One server answers 500, a second answers 200. The router picks
+        // providers by cross-provider WRR, so both are candidates.
+        let bad = serve_once(500, vec![], br#"{"error":{"message":"boom"}}"#.to_vec()).await;
+        let good = serve_once(200, vec![("content-type", "application/json".into())], completion_body()).await;
+        let mut providers = Vec::new();
+        let mut model_list = Vec::new();
+        for (i, base) in [bad.as_str(), good.as_str()].iter().enumerate() {
+            providers.push(wiwi_config::models::ProviderDef {
+                name: format!("p{i}"),
+                provider: wiwi_config::models::ProviderType::Openai,
+                base_url: Some((*base).to_string()),
+                timeout_s: Some(5.0),
+                extra_headers: Default::default(),
+                round_robin: true,
+                enabled: true,
+                keys: vec![key_def(&format!("k{i}"))],
+                alias_id: None,
+            });
+            let params: wiwi_config::models::DeploymentParams =
+                serde_json::from_value(json!({"provider": format!("p{i}"), "model": "gpt-test"})).unwrap();
+            model_list.push(wiwi_config::models::ModelEntry {
+                model_name: "g".to_string(),
+                wiwi_params: params,
+            });
+        }
+        let cfg = wiwi_config::models::WiwiConfig {
+            providers,
+            model_list,
+            router_settings: wiwi_config::models::RouterSettings::default(),
+            general_settings: GeneralSettings::default(),
+            wiwi_settings: WiwiSettings::default(),
+            cache_settings: CacheSettings::default(),
+            healer: HealerSettings::default(),
+            telemetry: TelemetrySettings::default(),
+            realtime: RealtimeSettings::default(),
+        };
+        let router = Arc::new(Router::new(&cfg).unwrap());
+        let gw = Gateway::new(router, cost_engine(), true);
+        let mut ctx = ctx(false);
+        let turn = gw.complete(&mut ctx).await.unwrap();
+        assert_eq!(turn.text, "hello there");
+        assert_eq!(ctx.attempts.len(), 2, "{:?}", ctx.attempts);
+        assert!(ctx.attempts.iter().any(|a| a.status == "http_500"));
+    }
+
+    #[tokio::test]
+    async fn streaming_emits_one_start_text_usage_finish_and_end() {
+        let base = serve_once(
+            200,
+            vec![("content-type", "text/event-stream".into())],
+            sse_body(),
+        )
+        .await;
+        let gw = gateway_for(&base, 1);
+        let mut ctx = ctx(true);
+        ctx.ir_req.stream_options_include_usage = true;
+        let mut out = gw.stream(ctx);
+        let mut deltas: Vec<dl::IRStreamDelta> = Vec::new();
+        while let Some(item) = out.rx.recv().await {
+            if let StreamItem::Delta(d) = item {
+                deltas.push(d);
+            }
+        }
+        let ctx = out.handle.await.unwrap();
+        let starts = deltas
+            .iter()
+            .filter(|d| matches!(d, dl::IRStreamDelta::StreamStart(_)))
+            .count();
+        assert_eq!(starts, 1, "{deltas:?}");
+        let text: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                dl::IRStreamDelta::TextDelta(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hi");
+        assert!(deltas.iter().any(|d| matches!(d, dl::IRStreamDelta::UsageFinal(_))));
+        assert!(deltas.iter().any(|d| matches!(d, dl::IRStreamDelta::Finish(_))));
+        assert!(matches!(deltas.last(), Some(dl::IRStreamDelta::StreamEnd)));
+        let usage = ctx.usage.expect("priced");
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 2));
+        assert!(ctx.cost > 0.0);
+        assert!(ctx.first_token_at.is_some());
+        assert_eq!(ctx.attempts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_surfaces_an_upstream_error_envelope() {
+        let body = [
+            r#"data: {"error":{"message":"model exploded","type":"api_error"}}"#,
+            "",
+            "",
+        ]
+        .join("\n")
+        .into_bytes();
+        let base = serve_once(200, vec![("content-type", "text/event-stream".into())], body).await;
+        let gw = gateway_for(&base, 1);
+        let out = gw.stream(ctx(true));
+        let mut rx = out.rx;
+        let mut saw_error = false;
+        while let Some(item) = rx.recv().await {
+            if let StreamItem::Delta(dl::IRStreamDelta::StreamError(e)) = item {
+                assert_eq!(e.message, "model exploded");
+                saw_error = true;
+            }
+        }
+        assert!(saw_error);
+        let _ = out.handle.await;
+    }
+}
