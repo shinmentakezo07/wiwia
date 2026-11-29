@@ -198,22 +198,31 @@ docker compose up --build
 ```
 
 Postgres 16 + Redis + wiwi together, a `wiwi_data` volume, `DATABASE_URL` defaulted to the bundled Postgres.
-Override with `DATABASE_URL=sqlite+aiosqlite:///…` to stay on SQLite. The three-stage build installs Python deps,
-builds the SPA, then produces one runtime image that runs as non-root `wiwi` (uid 10001).
+Override with `DATABASE_URL=sqlite+aiosqlite:///…` to stay on SQLite. The four-stage build installs Python deps,
+builds the SPA, compiles the Rust backend, then produces one runtime image that runs as non-root `wiwi` (uid 10001).
+
+The image carries **both** backends. Pick which one serves with `WIWI_BACKEND` in `.env` (or the environment) —
+`python` (default) or `rust` — then `docker compose up -d`. No rebuild: the entrypoint selects the binary at start.
+
+```bash
+# .env
+WIWI_BACKEND=rust     # or python (alias py / rs both work)
+```
 
 ### 🐍 Run the backend
 
-`wiwi` is the only backend. Start it bare, or with the Vite dev server for console work:
+Two backends implement the same HTTP contract, config file and env vars; choose with `WIWI_BACKEND`.
 
 | Environment | Command |
 |---|---|
-| Server only | `wiwi --config wiwi.yaml` |
-| Backend + Vite UI | `./start.sh` |
-| Docker / Compose | `docker compose up --build` |
+| Server only (Python) | `wiwi --config wiwi.yaml` |
+| Server only (Rust) | `cargo run -p wiwi-server --bin wiwi -- --config wiwi.yaml` (in `wiwi-rust/`) |
+| Backend + Vite UI | `./start.sh` (reads `WIWI_BACKEND` from the environment or `.env`) |
+| Docker / Compose | `docker compose up --build` (`WIWI_BACKEND` picks the backend) |
 
 The Docker runtime image uses `DATABASE_URL=sqlite+aiosqlite:////app/data/wiwi.db` by default and persists
 the journal under `/data/journals`. A platform that injects `PORT` (Railway, Render, Fly) gets the gateway on
-that port via `docker/entrypoint-backend.sh`.
+that port via `docker/entrypoint-backend.sh` — for either backend.
 
 **Railway:** keep `WIWI_CONFIG` and `DATABASE_URL` set, and use managed Postgres for durable Railway state. `PORT` selects
 the listen port in the container, and `/health` is the healthcheck.

@@ -1,29 +1,73 @@
 #!/usr/bin/env bash
-# start.sh — install web deps, then run the Python backend (wiwi/, the only
-# backend) AND the Vite dev server together with interleaved, prefixed logs.
-# Ctrl-C stops both.
+# start.sh — install web deps, then run the chosen backend AND the Vite dev
+# server together with interleaved, prefixed logs. Ctrl-C stops both.
 #
-# The backend ALWAYS runs this checkout's code: PYTHONPATH pins the repo
+# Backend selection: WIWI_BACKEND=python|rust (aliases: py|rs; default python).
+#   python — wiwi/, FastAPI (python3 -m wiwi.main)
+#   rust   — wiwi-rust/, axum (cargo build + target/debug/wiwi)
+# Both read the same wiwi.yaml and the same env contract, so only the process
+# that answers changes. Set it in .env (loaded by docker compose) or export it
+# before running this script.
+#
+# The Python backend ALWAYS runs this checkout's code: PYTHONPATH pins the repo
 # first, so a stale site-packages install or an editable install pointing at a
 # different checkout can never shadow it (that failure mode surfaced as
 # "unsupported provider type 'opencode'" with new code in the tree).
 # Frontend uses npm, matching web/package-lock.json.
 set -euo pipefail
 
-# No positional arguments: the Go backend (and the `./start.sh go|py`
-# selector) was removed, so a leftover `go`/`py` arg would otherwise start
-# Python silently while the caller believes they chose something.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+cd "$SCRIPT_DIR"
+
+# No positional arguments: use WIWI_BACKEND to choose the backend. A stray
+# `go`/`py` arg would otherwise start Python silently while the caller believes
+# they chose something.
 if [ "$#" -ge 1 ]; then
-    echo "ERROR: start.sh takes no arguments (the Go backend was removed; Python is the only backend)." >&2
-    exit 1
-fi
-if [ -n "${WIWI_BACKEND:-}" ]; then
-    echo "ERROR: WIWI_BACKEND is no longer read (the Go backend was removed; Python is the only backend)." >&2
+    echo "ERROR: start.sh takes no arguments; set WIWI_BACKEND=python|rust instead." >&2
     exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-cd "$SCRIPT_DIR"
+# Read one KEY=value out of a dotenv file. Needed because the backends load
+# .env themselves, but the backend CHOICE is consumed here — by the shell, before
+# either process exists — so without this a `WIWI_BACKEND=rust` in .env was
+# silently ignored and Python started. Quotes and a trailing inline comment are
+# stripped; a missing file or key yields an empty string.
+read_env_backend() {
+    local file="$1" line
+    [ -r "$file" ] || return 0
+    line="$(grep -m1 -E '^[[:space:]]*(export[[:space:]]+)?WIWI_BACKEND[[:space:]]*=' "$file" || true)"
+    [ -n "$line" ] || return 0
+    line="${line#*=}"              # drop KEY=
+    line="${line%%#*}"             # drop an inline " # comment"
+    line="${line//\"/}"            # strip double quotes
+    line="${line//\'/}"            # strip single quotes
+    line="${line//[[:space:]]/}"   # strip all whitespace
+    printf '%s' "$line"
+}
+
+# Real environment wins over .env, matching the backends' dotenv
+# `override = false`. BACKEND_SOURCE only feeds the one-line echo below.
+BACKEND_SOURCE="the environment (WIWI_BACKEND)"
+if [ -z "${WIWI_BACKEND:-}" ]; then
+    WIWI_BACKEND="$(read_env_backend "$SCRIPT_DIR/.env")"
+    if [ -n "$WIWI_BACKEND" ]; then
+        BACKEND_SOURCE="$SCRIPT_DIR/.env"
+    else
+        BACKEND_SOURCE="the default (nothing set)"
+    fi
+fi
+
+BACKEND="${WIWI_BACKEND:-python}"
+BACKEND="$(printf '%s' "$BACKEND" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+case "$BACKEND" in
+    ""|python|py) BACKEND="python" ;;
+    rust|rs)      BACKEND="rust" ;;
+    *)
+        echo "ERROR: WIWI_BACKEND='${WIWI_BACKEND}' is not a known backend (use python or rust)." >&2
+        exit 1
+        ;;
+esac
+echo "==> Backend: ${BACKEND} (from ${BACKEND_SOURCE})"
 
 PROXY_PORT="${WIWI_PORT:-4000}"
 WEB_PORT="${WIWI_WEB_PORT:-5173}"
@@ -121,17 +165,28 @@ kill_port "$WEB_PORT"
 
 # --- 3. backend preflight ----------------------------------------------------
 
-# Verify the backend resolves to THIS checkout (see the header).
-echo "==> Verifying Python backend code ..."
-WIWI_SRC="$("$PYBIN" -c 'import wiwi, os; print(os.path.realpath(wiwi.__file__))')"
-WIWI_WANT="$(realpath "$SCRIPT_DIR/wiwi/__init__.py" 2>/dev/null || "$PYBIN" -c 'import os; print(os.path.realpath("wiwi/__init__.py"))')"
-if [ -z "$WIWI_SRC" ] || [ "$WIWI_SRC" != "$WIWI_WANT" ]; then
-    echo "ERROR: 'import wiwi' resolves to '${WIWI_SRC:-<failed>}' instead of this checkout:"
-    echo "       $WIWI_WANT"
-    echo "Install deps into ambient python3 (uv pip install -e '.[dev]') and retry."
-    exit 1
+if [ "$BACKEND" = "python" ]; then
+    # Verify the backend resolves to THIS checkout (see the header).
+    echo "==> Verifying Python backend code ..."
+    WIWI_SRC="$("$PYBIN" -c 'import wiwi, os; print(os.path.realpath(wiwi.__file__))')"
+    WIWI_WANT="$(realpath "$SCRIPT_DIR/wiwi/__init__.py" 2>/dev/null || "$PYBIN" -c 'import os; print(os.path.realpath("wiwi/__init__.py"))')"
+    if [ -z "$WIWI_SRC" ] || [ "$WIWI_SRC" != "$WIWI_WANT" ]; then
+        echo "ERROR: 'import wiwi' resolves to '${WIWI_SRC:-<failed>}' instead of this checkout:"
+        echo "       $WIWI_WANT"
+        echo "Install deps into ambient python3 (uv pip install -e '.[dev]') and retry."
+        exit 1
+    fi
+    echo "    backend code: $WIWI_SRC"
+else
+    # Rust: the binary is built from this checkout's wiwi-rust/ workspace, so
+    # the "stale install" failure mode above cannot occur. Just require cargo.
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "ERROR: WIWI_BACKEND=rust needs cargo on PATH (rustup: https://rustup.rs)." >&2
+        exit 1
+    fi
+    echo "==> Verifying Rust toolchain ..."
+    echo "    cargo: $(cargo --version)"
 fi
-echo "    backend code: $WIWI_SRC"
 
 # --- 4. redis for the response cache --------------------------------------
 # Start a Redis container and point the gateway at it so the exact-match
@@ -176,8 +231,8 @@ elif ! command -v docker >/dev/null 2>&1; then
 else
     echo "==> Starting Redis in Docker (host port $REDIS_PORT) ..."
     if ensure_redis; then
-        # Exported before the backend launches. The Python server reads
-        # REDIS_URL directly; the Go config reads it as an env fallback.
+        # Exported before the backend launches. Both backends read REDIS_URL
+        # (Python via general_settings.redis_url, Rust in its config layer).
         export REDIS_URL="redis://127.0.0.1:${REDIS_PORT}/0"
         echo "    redis ready; REDIS_URL=$REDIS_URL"
     else
@@ -190,16 +245,27 @@ fi
 # process PID, not the pipeline subshell. This makes liveness checks and
 # cleanup work on the actual server process.
 
-echo "==> Starting wiwi backend on :$PROXY_PORT ..."
+echo "==> Starting wiwi backend (${BACKEND}) on :$PROXY_PORT ..."
 CMD_ARGS=(--config "$SCRIPT_DIR/wiwi.yaml" --port "$PROXY_PORT")
-if [ "$RELOAD" = "1" ]; then
+if [ "$RELOAD" = "1" ] && [ "$BACKEND" = "python" ]; then
+    # Only Python has a file watcher (uvicorn). The Rust CLI accepts --reload
+    # as a no-op log line and takes a SINGLE --reload-dir, so passing a
+    # comma-separated list to it would make clap reject the duplicate flag.
     CMD_ARGS+=(--reload)
     IFS=',' read -ra DIRS <<< "$RELOAD_DIRS"
     for d in "${DIRS[@]}"; do
         CMD_ARGS+=(--reload-dir "$d")
     done
 fi
-if [ -n "$WIWI_BIN" ]; then
+if [ "$BACKEND" = "rust" ]; then
+    # Build the debug binary once, then run it. Same --config/--port flag shape
+    # as the Python CLI; `cargo run` would add its own noise, so run the binary
+    # directly and keep the prefixed log stream.
+    echo "==> Building Rust backend (cargo build -p wiwi-server --bin wiwi) ..."
+    ( cd "$SCRIPT_DIR/wiwi-rust" && cargo build -p wiwi-server --bin wiwi )
+    RUST_BIN="$SCRIPT_DIR/wiwi-rust/target/debug/wiwi"
+    "$RUST_BIN" "${CMD_ARGS[@]}" > >(prefixed "backend") 2>&1 &
+elif [ -n "$WIWI_BIN" ]; then
     # Explicit override only — skips the repo pin above. Make sure it points
     # at the code you intend to run.
     echo "    (using WIWI_BIN override: $WIWI_BIN)"

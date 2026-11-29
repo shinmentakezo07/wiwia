@@ -41,6 +41,7 @@ injected as environment variables at runtime, which is exactly how
 | Variable | Purpose |
 |---|---|
 | `WIWI_MASTER_KEY` | Admin API/UI access. **Required and already set.** The gateway refuses to start without it (`no session secret configured … Refusing to start with a default secret, which would allow forged admin sessions`), so a fresh Space reaches `RUNTIME_ERROR` until this secret exists. |
+| `WIWI_BACKEND` | Which implementation serves this Space: `python` (default) or `rust`. The image carries both binaries and the entrypoint picks one at start, so this is a restart-only change. Both read the same `wiwi.yaml` and secrets, so nothing else needs to change when you switch. |
 | `DATABASE_URL` | Already set by the deploy to SQLite under `/data`. Override with a Postgres URL to survive restarts. |
 | `WIWI_STREAM_JOURNAL_DIR` | Already set by the image to `/data/journals`. Must be under `/data` (the only writable path in a Space container). Set it if you move `DATABASE_URL` elsewhere and want the stream journal to follow. An unwritable journal directory is reported at startup as `stream_journal_dir_unwritable` and costs SSE reconnect-resume, not availability. |
 | `WIWI_TRUSTED_PROXIES` | Comma-separated proxy CIDRs, e.g. `10.0.0.0/8`. Set this to make wiwi trust the Space's ingress' `X-Forwarded-Proto`, which is what turns on the session cookie's `Secure` flag and `https://` OAuth callback URLs behind the Space's TLS terminator. Unset means no forwarded header is trusted (the safe default), so sessions still work — the cookie is just not marked `Secure`. No master key needs to be published to set it. |
@@ -76,6 +77,11 @@ The admin SPA is baked into the image at build time by the repo's `Dockerfile`
 ## Build
 
 The Space builds the repo's root `Dockerfile` — the same multi-stage image used
-by `docker compose up --build`, plus a `mkdir -p /data` so the SQLite database
-has somewhere writable to live. The Space listens on port `4000` (`app_port`
-above); the container is told so explicitly rather than relying on the default.
+by `docker compose up --build`: Python deps, the built SPA, the Rust backend,
+then one runtime image carrying both backends (`WIWI_BACKEND` picks one at
+start). The image also `mkdir -p /data` so the SQLite database has somewhere
+writable to live. The Space listens on port `4000` (`app_port` above); the
+container is told so explicitly rather than relying on the default.
+
+Because the image now compiles the Rust backend too, the first Space build is
+longer than it used to be (subsequent builds reuse the cached layers).

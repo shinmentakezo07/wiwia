@@ -251,3 +251,37 @@ cargo test --workspace --no-fail-fast
 
 `wiwi-rust/README.md` is the short version of this document (layout, run, gate,
 gaps) and is the one to read before touching the tree.
+
+---
+
+## 9. Running the two backends side by side
+
+Both implementations answer the same HTTP contract from the same `wiwi.yaml` and
+the same environment, so the deployment shape is one image with two binaries and
+one selector.
+
+- **Selector:** `WIWI_BACKEND` — `python` (default) or `rust`; aliases `py`/`rs`.
+  An unrecognized value is a hard error, never a silent fallback: an operator who
+  typo'd `rsut` must not be handed the Python gateway believing it is Rust.
+- **Image:** the root `Dockerfile` builds both (`py-builder`, `web-builder`,
+  `rust-builder`) into one runtime image. The Rust binary is installed as
+  `wiwi-rs` because `cargo build -p wiwi-server --bin wiwi` names its artifact
+  `wiwi` — the same name as the Python console script, which would shadow it on
+  `PATH`.
+- **Port:** `wiwi.main` resolves the listen port itself (flag > `PORT` >
+  `wiwi.yaml`). The Rust CLI has no `PORT` awareness (only `--port`), so
+  `docker/entrypoint-backend.sh` resolves `PORT` for the Rust branch and passes
+  it explicitly; otherwise a platform that injects `PORT` (Railway, Render, Fly)
+  would get the gateway on a port its edge proxy never talks to.
+- **Local dev:** `./start.sh` honours the same variable (`python` runs
+  `python3 -m wiwi.main` from the checkout, `rust` builds and runs
+  `wiwi-rust/target/debug/wiwi`). It reads `WIWI_BACKEND` from the environment or
+  — when that is unset — from the repo-root `.env`, because the selector is
+  consumed by the shell before either backend (each of which loads `.env` for its
+  own config) is started; the first line of output names the backend and where
+  the choice came from. Reload flags are Python-only — the Rust CLI has no file
+  watcher and takes a single `--reload-dir`, so a comma list would be rejected by
+  clap.
+- **Cost:** the Rust stage compiles the workspace in release mode, so the first
+  `docker build` (and the first HuggingFace Space build) is noticeably longer;
+  later builds reuse the layer.

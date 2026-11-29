@@ -27,13 +27,18 @@ services:
       retries: 10
     restart: unless-stopped
 
-  # Python backend + the admin SPA it serves. Set env vars to activate
-  # providers; absent keys are filtered out at load time.
+  # The gateway (Python or Rust — the image carries both; WIWI_BACKEND picks
+  # one at start). Set env vars to activate providers; absent keys are
+  # filtered out at load time.
   wiwi:
     build: .
     ports: ["4000:4000"]
     env_file: [.env]
     environment:
+      # Which backend serves the gateway: `python` (default) or `rust`.
+      # The image carries both binaries; the entrypoint picks from this value,
+      # so switching is `docker compose up -d` after editing .env — no rebuild.
+      WIWI_BACKEND: ${WIWI_BACKEND:-python}
       WIWI_MASTER_KEY: ${WIWI_MASTER_KEY:-sk-wiwi-master-change-me}
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://wiwi:wiwi@postgres:5432/wiwi}
       # Optional: shared response cache. Leave empty to use the in-memory

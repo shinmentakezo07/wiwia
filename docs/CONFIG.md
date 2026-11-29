@@ -555,6 +555,7 @@ DATABASE_URL=postgresql+asyncpg://user:pass@host/db wiwi --config wiwi.yaml
 | `DATABASE_URL` | Overrides `general_settings.database_url`. |
 | `REDIS_URL` | Overrides `general_settings.redis_url`. |
 | `WIWI_TRUSTED_PROXIES` | Overrides `general_settings.trusted_proxies`. Comma- or whitespace-separated CIDRs, e.g. `10.0.0.0/8,127.0.0.1/32`. Unset/empty trusts no forwarded header (fail-closed, AUDIT #73). This is the knob to set when TLS terminates at a proxy in front of a container whose `wiwi.yaml` is baked into the image. |
+| `WIWI_BACKEND` | Which implementation serves the gateway: `python` (default; alias `py`) or `rust` (alias `rs`). Read by `docker/entrypoint-backend.sh` (the image carries both binaries, so switching is a restart) and by `start.sh` for local dev, which reads it from the environment **or** the repo-root `.env` — the backends load `.env` themselves, but the selector is consumed by the shell before either process starts. The real environment wins over `.env`, and an unrecognized value is a hard error, not a silent fallback. |
 | `WIWI_SESSION_SECRET` | Session signing key (32-byte hex). Defaults to the master key (the process refuses to start with neither). |
 | `WIWI_STATIC_DIR` | Directory holding the built SPA (default: `wiwi/server/static`). |
 | `WIWI_PORT` | Backend port used by `start.sh` (default 4000). The CLI's own `--port` flag is authoritative when given. |

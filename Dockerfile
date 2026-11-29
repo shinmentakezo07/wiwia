@@ -1,6 +1,14 @@
-# wiwi — multi-stage build producing the runtime image for the Python backend
-# (wiwi/, FastAPI). The admin SPA is built in the same image and served by the
-# gateway from wiwi/server/static/.
+# wiwi — multi-stage build producing the runtime image for BOTH backends.
+#
+# The repo carries two implementations of the same gateway (same routes, same
+# dialects, same wiwi.yaml): the Python/FastAPI one in wiwi/ and the Rust/axum
+# port in wiwi-rust/. This image builds both and carries both binaries; the
+# entrypoint (docker/entrypoint-backend.sh) picks which one to run at container
+# start from WIWI_BACKEND (.env: `python` default, or `rust`). Switching
+# backends is therefore a restart with a different env value — no rebuild.
+#
+# The admin SPA is built once and served by either backend from
+# /app/wiwi/server/static (both read WIWI_STATIC_DIR).
 
 # Stage 1: Python dependencies + package install
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS py-builder
@@ -24,7 +32,21 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-# Stage 3: Final runtime image
+# Stage 3: Build the Rust backend (wiwi-rust, axum). Same workspace the repo
+# ships; `cargo build --release -p wiwi-server --bin wiwi` produces the `wiwi`
+# binary we install as /usr/local/bin/wiwi-rs so it cannot shadow the Python
+# console script of the same name.
+#
+# rusqlite is built with `bundled` (compiles sqlite3 from C) and reqwest/sqlx
+# use rustls + webpki roots, so no system OpenSSL or CA bundle is needed.
+FROM rust:1-bookworm AS rust-builder
+WORKDIR /src
+# Copy the whole workspace: Cargo.toml lists every crate as a path member, so a
+# partial copy cannot resolve the manifest.
+COPY wiwi-rust/ /src/
+RUN cargo build --release -p wiwi-server --bin wiwi
+
+# Stage 4: Final runtime image
 FROM python:3.12-slim-bookworm
 RUN useradd -m -u 10001 wiwi
 WORKDIR /app
@@ -32,8 +54,12 @@ WORKDIR /app
 # Python venv from the builder
 COPY --from=py-builder /app/.venv /app/.venv
 
+# Rust binary from the builder, under a distinct name (see stage 3).
+COPY --from=rust-builder /src/target/release/wiwi /usr/local/bin/wiwi-rs
+RUN chmod +x /usr/local/bin/wiwi-rs
+
 # Built web assets — the vite build outputs to wiwi/server/static/
-# Set WIWI_STATIC_DIR so app.py finds them.
+# Set WIWI_STATIC_DIR so both app.py and the Rust spa_static find them.
 COPY --from=web-builder /wiwi/server/static/ /app/wiwi/server/static/
 ENV WIWI_STATIC_DIR=/app/wiwi/server/static
 
@@ -42,8 +68,9 @@ ENV WIWI_STATIC_DIR=/app/wiwi/server/static
 # providers; absent keys are filtered out at load time.
 COPY wiwi.yaml.example /app/wiwi.yaml
 
-# Entrypoint: PORT-aware launcher. Must live in the image directory mounted
-# nowhere else, so COPY at /app/entrypoint-backend.sh.
+# Entrypoint: backend-aware, PORT-aware launcher (picks Python or Rust from
+# WIWI_BACKEND). Must live in the image directory mounted nowhere else, so COPY
+# at /app/entrypoint-backend.sh.
 COPY docker/entrypoint-backend.sh /app/entrypoint-backend.sh
 RUN chmod +x /app/entrypoint-backend.sh
 
@@ -64,6 +91,9 @@ RUN mkdir -p /app/data && chown wiwi:wiwi /app/data \
 
 ENV WIWI_STREAM_JOURNAL_DIR=/data/journals
 
+# The Python venv is on PATH for the entrypoint's Python branch (console script
+# `wiwi`). DATABASE_URL is the SQLite default; both backends normalise the
+# sqlite+aiosqlite:// form (the Rust open_db rewrites it to sqlite:).
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     DATABASE_URL=sqlite+aiosqlite:////app/data/wiwi.db
@@ -74,10 +104,10 @@ EXPOSE 4000
 # Render, Fly) expects the process to answer there — that is where its edge
 # proxy and its own healthcheck talk — so the container probe follows the
 # same variable instead of assuming 4000. With PORT unset the shipped
-# default (and the HuggingFace Space's app_port) still applies.
+# default (and the HuggingFace Space's app_port) still applies. The probe uses
+# the stdlib http client, available in both backends' runtime (Python is in the
+# base image regardless of which backend serves).
 HEALTHCHECK --interval=30s --timeout=3s \
     CMD python -c "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','4000')+'/health')" || exit 1
-# No CMD: the entrypoint owns the flags. A CMD carrying --port would be the
-# CLI's "explicit flag" and beat PORT (wiwi.main precedence), so a platform
-# injecting PORT would get a container answering on the wrong port.
+# No CMD: the entrypoint owns the flags and the backend choice.
 ENTRYPOINT ["/app/entrypoint-backend.sh"]

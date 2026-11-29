@@ -9,6 +9,11 @@ __pycache__/
 *.pyo
 .pytest_cache/
 
+# Rust (wiwi-rust/) — the build cache is huge and rebuilt in-image anyway;
+# shipping it would balloon the build context for no benefit.
+wiwi-rust/target/
+wiwi-rust/**/target/
+
 # Live config & secrets (tracked template: wiwi.yaml.example)
 wiwi.yaml
 key.md
