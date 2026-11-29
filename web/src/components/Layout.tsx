@@ -190,6 +190,7 @@ export function AdminLayout() {
 
   const drawerRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
 
   const isAdmin = user?.role === "admin";
   // Fold the admin-only sections into their user counterparts by title so
@@ -232,6 +233,16 @@ export function AdminLayout() {
 
   // Close mobile sidebar on route change
   useEffect(() => setMobileOpen(false), [location.pathname]);
+
+  // Reset scroll position on route change — <main> below is a single
+  // persistent scroll container shared by every /console/* page (React
+  // Router swaps the Outlet content in place, it doesn't remount the
+  // scroll container), so without this a page opened while scrolled down
+  // on the previous page inherits that scroll offset instead of starting
+  // at the top.
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0, left: 0, behavior: "instant" as ScrollBehavior });
+  }, [location.pathname]);
 
   // Leaving the mobile breakpoint drops the overlay drawer entirely.
   useEffect(() => {
@@ -616,7 +627,7 @@ export function AdminLayout() {
           } as React.CSSProperties
         }
       >
-        <main className="admin-scroll h-full overflow-y-auto">
+        <main ref={mainRef} className="admin-scroll h-full overflow-y-auto">
           <div className="admin-stagger mx-auto max-w-[1400px] p-4 sm:p-6 lg:p-8">
             <Outlet />
           </div>

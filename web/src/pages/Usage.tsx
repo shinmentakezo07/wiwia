@@ -69,6 +69,7 @@ import {
   mean,
 } from "@/lib/format";
 import { logsToCsv, mergeLogs } from "@/lib/csv";
+import { scrollMainToTop } from "@/lib/scroll";
 import {
   ImportCsvButton,
   ImportedCsvNotice,
@@ -1352,7 +1353,10 @@ export function UsagePage() {
                   <button
                     type="button"
                     className="admin-pager-btn"
-                    onClick={() => setGroupPage(Math.max(0, safeGroupPage - 1))}
+                    onClick={() => {
+                      setGroupPage(Math.max(0, safeGroupPage - 1));
+                      scrollMainToTop();
+                    }}
                     disabled={safeGroupPage === 0}
                     aria-label="Previous page"
                   >
@@ -1373,7 +1377,10 @@ export function UsagePage() {
                         <button
                           type="button"
                           className={`admin-pager-btn${i === safeGroupPage ? " is-active" : ""}`}
-                          onClick={() => setGroupPage(i)}
+                          onClick={() => {
+                            setGroupPage(i);
+                            scrollMainToTop();
+                          }}
                           aria-current={i === safeGroupPage ? "page" : undefined}
                         >
                           {i + 1}
@@ -1383,7 +1390,10 @@ export function UsagePage() {
                   <button
                     type="button"
                     className="admin-pager-btn"
-                    onClick={() => setGroupPage(Math.min(groupPageCount - 1, safeGroupPage + 1))}
+                    onClick={() => {
+                      setGroupPage(Math.min(groupPageCount - 1, safeGroupPage + 1));
+                      scrollMainToTop();
+                    }}
                     disabled={safeGroupPage >= groupPageCount - 1}
                     aria-label="Next page"
                   >
