@@ -21,11 +21,12 @@
 //!
 //! **Postgres parity:** every statement is shared verbatim between the two
 //! arms; only parameter binding and the dialect-specific introspection
-//! (`PRAGMA table_info` vs `information_schema.columns`) differ. The Postgres
-//! arm mirrors the Python statements exactly but is untested here (the test
-//! suite has no Postgres server, same as the Python suite which only runs
-//! SQLite); typed `SqlVal` nulls exist specifically so `$N` NULL binds carry
-//! the column's type on Postgres, where an untyped NULL is rejected.
+//! (`PRAGMA table_info` vs `information_schema.columns`) differ. Typed
+//! `SqlVal` nulls exist specifically so `$N` NULL binds carry the column's
+//! type on Postgres, where an untyped NULL is rejected. Postgres integers come
+//! in three widths while SQLite stores all of them in 8 bytes, so the row
+//! readers widen INT4/INT2 rather than demanding INT8 — see `pg_int` and
+//! `tests/pg_int_widths.rs` (opt-in: `WIWI_TEST_PG_URL`).
 
 mod keys;
 mod service;
@@ -141,30 +142,50 @@ impl DbRow {
     }
 
     pub fn real(&self, i: usize) -> Result<f64, sqlx::Error> {
-        match self {
-            DbRow::Sqlite(r) => r.try_get(i),
-            DbRow::Postgres(r) => r.try_get(i),
-        }
+        self.opt_real(i)?.ok_or_else(|| sqlx::Error::ColumnDecode {
+            index: i.to_string(),
+            source: "expected a numeric value".into(),
+        })
     }
 
+    /// Read a float column at either width.
+    ///
+    /// Postgres `REAL` is FLOAT4 and `DOUBLE PRECISION` is FLOAT8; sqlx will not
+    /// hand FLOAT4 to `f64`. The Python widens `REAL` columns at startup
+    /// (`widen_pg_floats`), but a column that predates that migration — or a
+    /// database whose DDL ran outside this process — must still read.
     pub fn opt_real(&self, i: usize) -> Result<Option<f64>, sqlx::Error> {
         match self {
             DbRow::Sqlite(r) => r.try_get(i),
-            DbRow::Postgres(r) => r.try_get(i),
+            DbRow::Postgres(r) => {
+                if let Ok(v) = r.try_get::<Option<f64>, _>(i) {
+                    return Ok(v); // FLOAT8
+                }
+                r.try_get::<Option<f32>, _>(i).map(|v| v.map(f64::from)) // FLOAT4
+            }
         }
     }
 
     pub fn int(&self, i: usize) -> Result<i64, sqlx::Error> {
-        match self {
-            DbRow::Sqlite(r) => r.try_get(i),
-            DbRow::Postgres(r) => r.try_get(i),
-        }
+        self.opt_int(i)?.ok_or_else(|| sqlx::Error::ColumnDecode {
+            index: i.to_string(),
+            source: "expected an integer value".into(),
+        })
     }
 
+    /// Read an integer column whatever width the server reports.
+    ///
+    /// Postgres has three integer widths and these schemas use the smaller
+    /// ones: the DDL (and SQLAlchemy's `Integer` before it) declares
+    /// `SERIAL`/`INTEGER`, which are INT4, while `i64` is INT8. sqlx refuses
+    /// that combination outright — `mismatched types; Rust type Option<i64>
+    /// (as SQL type INT8) is not compatible with SQL type INT4` — so ask for
+    /// each width in turn and widen. SQLite stores every integer in 8 bytes,
+    /// so it only ever needs the `i64` arm.
     pub fn opt_int(&self, i: usize) -> Result<Option<i64>, sqlx::Error> {
         match self {
             DbRow::Sqlite(r) => r.try_get(i),
-            DbRow::Postgres(r) => r.try_get(i),
+            DbRow::Postgres(r) => pg_int(r, i),
         }
     }
 
@@ -173,17 +194,56 @@ impl DbRow {
     /// The Python reads `rpm` out of an INTEGER column with SQLite's dynamic
     /// typing, so a non-integral value written before the whole-number rule
     /// (`create_key` historically accepted `rpm=2.5`) is REAL at rest and
-    /// still readable. This getter keeps that tolerance.
+    /// still readable. This getter keeps that tolerance, and covers the same
+    /// INT4/INT8 split that [`Self::opt_int`] documents.
     pub fn opt_num(&self, i: usize) -> Result<Option<f64>, sqlx::Error> {
-        let (int_res, real_res) = match self {
-            DbRow::Sqlite(r) => (r.try_get::<Option<i64>, _>(i), r.try_get::<Option<f64>, _>(i)),
-            DbRow::Postgres(r) => (r.try_get::<Option<i64>, _>(i), r.try_get::<Option<f64>, _>(i)),
-        };
-        match int_res {
-            Ok(v) => Ok(v.map(|x| x as f64)),
-            Err(_) => real_res,
+        match self.opt_int(i) {
+            Ok(Some(v)) => Ok(Some(v as f64)),
+            // NULL in an integer column: the float arm would report a type
+            // mismatch for that NULL (`expected FLOAT8, found INT4`), which
+            // says nothing useful about the row.
+            Ok(None) => Ok(None),
+            Err(int_err) => match self.opt_real(i) {
+                Ok(v) => Ok(v),
+                Err(_) => Err(int_err),
+            },
         }
     }
+}
+
+/// Decode a Postgres integer column at every width the server can report.
+///
+/// `i64` first because it is the widest and the only one SQLite uses; then
+/// INT4 (`SERIAL`/`INTEGER`) and INT2 (`SMALLINT`). A NULL answers `Some(None)`
+/// at whichever width matches, so a nullable INT4 column reads as `None`
+/// rather than a type error.
+fn pg_int(r: &PgRow, i: usize) -> Result<Option<i64>, sqlx::Error> {
+    if let Ok(v) = r.try_get::<Option<i64>, _>(i) {
+        return Ok(v);
+    }
+    if let Ok(v) = r.try_get::<Option<i32>, _>(i) {
+        return Ok(v.map(i64::from));
+    }
+    if let Ok(v) = r.try_get::<Option<i16>, _>(i) {
+        return Ok(v.map(i64::from));
+    }
+    // Nothing matched: report the column's real type, not the one we asked for.
+    Err(sqlx::Error::ColumnDecode {
+        index: i.to_string(),
+        source: format!(
+            "expected an integer, found SQL type {}",
+            pg_type_name(r, i)
+        )
+        .into(),
+    })
+}
+
+/// The server's own name for column `i` (`INT4`, `TEXT`, …) for error text.
+fn pg_type_name(r: &PgRow, i: usize) -> String {
+    use sqlx::{TypeInfo, ValueRef};
+    r.try_get_raw(i)
+        .map(|v| v.type_info().name().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 /// Translate SQLAlchemy-style `:name` parameters into the dialect's bind

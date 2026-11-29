@@ -43,6 +43,17 @@ Config precedence matches the Python: `--config` > `WIWI_CONFIG` (inline YAML) >
 variable. `WIWI_MASTER_KEY` is required (the server refuses to start without a
 session secret).
 
+`DATABASE_URL` takes the string a managed provider prints, verbatim — Neon's
+`postgresql://…?sslmode=require&channel_binding=require`, including its
+`-pooler` host (sqlx's statement cache is disabled there, because PgBouncer
+cannot honour it). SQLite stays the default. The Postgres arm needs a server, so
+its coverage is opt-in:
+
+```bash
+WIWI_TEST_PG_URL=postgres://user:pass@host/db \
+  cargo test -p wiwi-auth -p wiwi-logging --test pg_int_widths
+```
+
 ## Gate
 
 ```bash

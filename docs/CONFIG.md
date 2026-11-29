@@ -542,6 +542,25 @@ This is the recommended way to keep secrets out of config files.
 DATABASE_URL=postgresql+asyncpg://user:pass@host/db wiwi --config wiwi.yaml
 ```
 
+### Managed Postgres (Neon, Supabase, Railway)
+
+Both backends accept the connection string a managed provider prints, verbatim:
+
+- **Every scheme spelling** works: `postgres://`, `postgresql://`, and SQLAlchemy's
+  `postgresql+asyncpg://` / `postgresql+psycopg://` / `postgresql+psycopg2://` (the driver suffix
+  is stripped before the pool is created). Surrounding whitespace/newlines are trimmed, so a value
+  pasted out of a dashboard is usable as-is.
+- **TLS follows the URL.** Neon prints `?sslmode=require`, which both backends honour as "TLS, no
+  certificate verification" — exactly libpq's `require`. With no `sslmode` the default still
+  negotiates TLS first and falls back to plaintext, so a local/containerised server keeps working.
+- **Pooled endpoints work.** A `-pooler` host (Neon's PgBouncer) or `?pgbouncer=true` disables the
+  Rust backend's server-side prepared-statement cache; without that, the second query on a pooled
+  connection fails with `prepared statement "sqlx_s_1" does not exist`. `channel_binding=require`
+  and other libpq-only parameters are ignored rather than rejected.
+- **Integer columns read at any width.** Postgres `SMALLINT`/`INTEGER`/`BIGSERIAL` columns decode
+  into the same reader as `BIGINT` (`SERIAL` and `INTEGER` are INT4, not INT8), which is what the
+  shipped DDL uses — see `rs.md` §10.
+
 ## `.env` loading
 
 `load_env()` (python-dotenv) loads `.env` from the CWD if it exists. Existing environment variables are never overwritten — `.env` only fills gaps. Provider keys, `DATABASE_URL`, `WIWI_MASTER_KEY`, `WIWI_CONFIG` all work from `.env`.

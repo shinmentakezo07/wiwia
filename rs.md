@@ -285,3 +285,54 @@ one selector.
 - **Cost:** the Rust stage compiles the workspace in release mode, so the first
   `docker build` (and the first HuggingFace Space build) is noticeably longer;
   later builds reuse the layer.
+
+---
+
+## 10. Postgres: the arm nobody ran
+
+Both suites (Python's and this port's) run on SQLite, and SQLite stores every
+integer in 8 bytes. The Rust DDL therefore read `SERIAL`/`INTEGER` columns as
+`i64` and the gap was invisible — until it met a real Postgres:
+
+```
+error occurred while decoding column 8: mismatched types;
+Rust type core::option::Option<i64> (as SQL type INT8)
+is not compatible with SQL type INT4
+```
+
+Postgres has three integer widths and the shipped DDL uses the two narrow ones
+(`SERIAL` is INT4, `SMALLINT` is INT2); sqlx refuses the INT8 request outright
+rather than converting, so **one** narrow column failed the whole query.
+
+The fix is at the two row-reader seams, not at the call sites:
+
+- `DbRow::opt_int`/`opt_num` (`crates/wiwi-auth/src/lib.rs`) and
+  `LogRow::opt_num` (`crates/wiwi-logging/src/db_sink.rs`) walk the widths —
+  INT8 → INT4 → INT2 — and widen, then fall through to FLOAT8/FLOAT4 for the
+  numeric columns SQLite's dynamic typing can produce. `opt_int`'s failure path
+  now names the column's actual SQL type instead of the one that was requested.
+- `DbRow::opt_real` accepts FLOAT4 as well, so a `REAL` column that predates
+  `widen_pg_floats` still reads.
+
+Connections were the second half. `open_db` (`crates/wiwi-server/src/state.rs`)
+now normalizes every URL spelling (SQLAlchemy's `+asyncpg`/`+psycopg` suffixes,
+`postgresql://`, `postgres://`, stray whitespace), sets `application_name`, and
+disables sqlx's statement cache for PgBouncer endpoints (`-pooler` hosts,
+`pgbouncer=true`) — the shape Neon/Supabase/Railway hand out. TLS follows the
+URL's `sslmode`, so Neon's `?sslmode=require` works while a local container
+still connects in plaintext.
+
+Verification is opt-in rather than baked into the suite, because it needs a
+server:
+
+```bash
+docker run -d --name wiwi-pg -e POSTGRES_PASSWORD=wiwi -e POSTGRES_USER=wiwi \
+  -e POSTGRES_DB=wiwi -p 55432:5432 postgres:16-alpine
+WIWI_TEST_PG_URL=postgres://wiwi:wiwi@127.0.0.1:55432/wiwi \
+  cargo test -p wiwi-auth -p wiwi-logging --test pg_int_widths
+```
+
+Those tests assert both directions: the values read correctly, **and** a strict
+INT8 decode of the same column still fails with `INT4` — so the regression stays
+pinned instead of quietly passing because a future sqlx release starts
+converting.

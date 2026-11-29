@@ -1539,3 +1539,27 @@ the common 1365px laptop viewport left ~146px per tile — enough for
 "P95 LATEN…" / "THROUGHP…". **Fix:** six-up now starts at `2xl` (1536px+);
 `sm`–`xl` stay 3-up, where every label fits.
 ---
+
+### 620. Rust backend: every query failed on Postgres (`INT8` decode of `INT4`)
+
+**Severity:** 🔴 High · **Status: fixed**
+**Files:** `wiwi-rust/crates/wiwi-auth/src/lib.rs` (`DbRow::opt_int` / `opt_num` /
+`opt_real`), `wiwi-rust/crates/wiwi-logging/src/db_sink.rs` (`LogRow::opt_num`),
+`wiwi-rust/crates/wiwi-server/src/state.rs` (`open_db`)
+
+**Trigger:** point the Rust backend (`WIWI_BACKEND=rust`, any `DATABASE_URL`) at
+Postgres. Reads fail with `error occurred while decoding column 8: mismatched
+types; Rust type core::option::Option<i64> (as SQL type INT8) is not compatible
+with SQL type INT4`. The shipped DDL declares `SERIAL`/`INTEGER`, which Postgres
+reports as INT4, while the readers asked for `i64` (INT8). Both test suites run
+on SQLite, where every integer is 8 bytes, so the Postgres arm was never
+exercised and the mismatch could not surface in CI.
+**Fix:** the row readers walk INT8 → INT4 → INT2 and widen (FLOAT8 → FLOAT4 on
+the numeric path, so a `REAL` column predating `widen_pg_floats` still reads),
+and a failed decode now names the column's real SQL type. `open_db` normalizes
+every URL spelling, trims pasted whitespace, sets `application_name`, and
+disables sqlx's statement cache for PgBouncer endpoints so Neon's `-pooler`
+hosts work; TLS follows `sslmode`. Regression coverage is opt-in against a live
+server (`WIWI_TEST_PG_URL=… cargo test -p wiwi-auth -p wiwi-logging --test
+pg_int_widths`) and asserts the old strict INT8 decode still fails, so the
+regression stays pinned.

@@ -15,8 +15,11 @@
 //!
 //! Postgres parity: every statement is shared verbatim between the two arms
 //! (the Python's if-self._is_pg branches differ only in DDL and the
-//! column-introspection query); the Postgres arm is untested here, exactly
-//! as the Python suite only exercises SQLite.
+//! column-introspection query). Postgres integers have three widths while
+//! SQLite stores all of them in 8 bytes, so `LogRow::opt_num` tries INT8, INT4
+//! and INT2 in turn — an INT8-only decode of the shipped `SERIAL`/`INTEGER`
+//! columns fails the whole query (covered by `tests/pg_int_widths.rs`, which is
+//! opt-in via `WIWI_TEST_PG_URL`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -361,18 +364,38 @@ impl LogRow {
 
     /// Read a numeric column as f64 whatever storage class it landed in
     /// (SQLite's dynamic typing; SUM() over INTEGERs stays INTEGER).
+    ///
+    /// Postgres adds a second axis: its integers come in three widths and
+    /// these schemas use the narrow ones (`SERIAL`/`INTEGER` are INT4, while
+    /// `tok_in` and friends are read as `i64`/INT8), so an INT8-only decode
+    /// fails the whole query with `mismatched types; Rust type Option<i64>
+    /// (as SQL type INT8) is not compatible with SQL type INT4`. Try each
+    /// width, then fall through to the float arms — `SUM(tok_in)` over INT4
+    /// comes back as INT8, and a REAL column arrives as FLOAT8.
     pub fn opt_num(&self, i: usize) -> Result<Option<f64>, sqlx::Error> {
-        let (int_res, real_res) = match self {
-            LogRow::Sqlite(r) => {
-                (r.try_get::<Option<i64>, _>(i), r.try_get::<Option<f64>, _>(i))
-            }
+        match self {
+            LogRow::Sqlite(r) => match r.try_get::<Option<i64>, _>(i) {
+                Ok(v) => Ok(v.map(|x| x as f64)),
+                Err(_) => r.try_get::<Option<f64>, _>(i),
+            },
             LogRow::Postgres(r) => {
-                (r.try_get::<Option<i64>, _>(i), r.try_get::<Option<f64>, _>(i))
+                if let Ok(v) = r.try_get::<Option<i64>, _>(i) {
+                    return Ok(v.map(|x| x as f64)); // INT8, and every SUM/COUNT
+                }
+                if let Ok(v) = r.try_get::<Option<i32>, _>(i) {
+                    return Ok(v.map(f64::from)); // INT4 (SERIAL / INTEGER)
+                }
+                if let Ok(v) = r.try_get::<Option<i16>, _>(i) {
+                    return Ok(v.map(f64::from)); // INT2 (SMALLINT)
+                }
+                match r.try_get::<Option<f64>, _>(i) {
+                    Ok(v) => Ok(v), // DOUBLE PRECISION
+                    Err(e) => match r.try_get::<Option<f32>, _>(i) {
+                        Ok(v) => Ok(v.map(f64::from)), // REAL (FLOAT4)
+                        Err(_) => Err(e),
+                    },
+                }
             }
-        };
-        match int_res {
-            Ok(v) => Ok(v.map(|x| x as f64)),
-            Err(_) => real_res,
         }
     }
 }
