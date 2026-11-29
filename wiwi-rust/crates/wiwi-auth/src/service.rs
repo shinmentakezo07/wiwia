@@ -403,6 +403,16 @@ impl AuthService {
 
     /// The engine, for callers that share it (tests construct a
     /// `UserService` over the same engine, mirroring the Python).
+    /// The SHA-256 hex digest of the configured master key.
+    ///
+    /// Exposed read-only so the backup restore can refuse a `vkeys` row whose
+    /// `key_hash` equals the master credential — the master lives in config,
+    /// not the table, and must not be smuggled in through a restore
+    /// (`wiwi/server/backup.py`'s `master_hash` check).
+    pub fn master_hash(&self) -> &str {
+        &self.master_hash
+    }
+
     pub fn db(&self) -> &Db {
         &self.db
     }

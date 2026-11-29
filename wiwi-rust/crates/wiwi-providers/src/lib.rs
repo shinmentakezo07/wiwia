@@ -4,6 +4,7 @@ pub mod anthropic_adapter;
 pub mod bai_adapter;
 pub mod base;
 pub mod cline_adapter;
+pub mod cline_oauth;
 pub mod cline_version;
 pub mod deepseek;
 pub mod hermes_adapter;

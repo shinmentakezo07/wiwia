@@ -15,15 +15,15 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::Router;
-use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
 
 use wiwi_auth::mask_key;
-use wiwi_providers::hermes_oauth;
+use wiwi_providers::{cline_oauth, hermes_oauth};
 use wiwi_router::{Deployment, ProviderAccount, ProviderKey};
 
-use crate::app::{json_body, json_response, require_admin, SharedState};
+use crate::app::{json_body, json_response, request_is_https, require_admin, SharedState};
 use crate::errors::APIError;
 
 
@@ -50,6 +50,57 @@ async fn cline_record(state: &SharedState, provider: &str) -> Option<Map<String,
         .ok()
         .flatten()
         .and_then(|v| v.as_object().cloned())
+}
+
+/// Absolute base URL (scheme + host) for building the browser-callback URL
+/// Cline redirects back to. Port of `_request_base` in the Python module:
+/// `wiwi_settings.public_url` wins when configured (trusted operator
+/// config); otherwise the request's own `Host` header is used, with the
+/// scheme resolved through `request_is_https` so a deployment behind an
+/// external TLS terminator does not downgrade the callback to plaintext.
+/// `X-Forwarded-Host` is deliberately not honoured — it is client
+/// controlled and trusting it would let an attacker redirect the
+/// authorization code to their own origin.
+async fn request_base(state: &SharedState, headers: &HeaderMap) -> String {
+    let cfg = state.config.read().await;
+    let cfg_url = cfg.wiwi_settings.public_url.trim().trim_end_matches('/').to_string();
+    if !cfg_url.is_empty() {
+        return cfg_url;
+    }
+    let trusted = cfg.general_settings.trusted_proxies.clone();
+    drop(cfg);
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let scheme = if request_is_https(headers, &trusted) { "https" } else { "http" };
+    format!("{scheme}://{host}")
+}
+
+/// Port of `_cline_callback_redirect`: redirect the browser back to the
+/// SPA's `return_path` with query params signalling success/failure. This
+/// is a browser-navigation endpoint, not an API call, so every outcome —
+/// including failure — is a redirect, never a bare JSON error body.
+fn cline_callback_redirect(return_path: &str, provider: &str, email: Option<&str>, error: Option<&str>) -> Response {
+    let mut params: Vec<(String, String)> = vec![("cline_provider".to_string(), provider.to_string())];
+    if let Some(email) = email {
+        params.push(("cline_connected".to_string(), "1".to_string()));
+        params.push(("cline_email".to_string(), email.to_string()));
+    }
+    if let Some(error) = error {
+        params.push(("cline_error".to_string(), error.to_string()));
+    }
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .finish();
+    let sep = if return_path.contains('?') { '&' } else { '?' };
+    Redirect::to(&format!("{return_path}{sep}{query}")).into_response()
+}
+
+/// Port of `_cline_callback_error` — the missing-code/state 400. Every
+/// OTHER failure after the pending session is resolved is a browser
+/// redirect (see `cline_callback_redirect`); this one bare JSON 400 is the
+/// one case Python's own handler uses it for too (code/state entirely
+/// absent, before any session — and thus any `return_path` — is known).
+fn cline_callback_error(message: impl Into<String>) -> Response {
+    err(400, "invalid_request_error", message)
 }
 
 pub async fn cline_status(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
@@ -150,28 +201,7 @@ pub async fn cline_connect(State(state): State<SharedState>, headers: HeaderMap,
     if acct.provider_type != "cline" {
         return err(400, "invalid_request_error", format!("provider '{provider}' is not a Cline account"));
     }
-    let label = "default".to_string();
-    let mut keys = acct.keys();
-    match keys.iter_mut().find(|k| k.label == label) {
-        Some(k) => {
-            k.secret = access.clone();
-            k.enabled = true;
-            k.recover(true);
-        }
-        None => keys.push(ProviderKey::new(&label, &access, 1, true)),
-    }
-    acct.set_keys(keys);
-    if let Some(store) = state.config_store().await {
-        let _ = store.update_key(&provider, &label, Some(&access), None, Some(true)).await;
-        let record = json!({
-            "access_token": access,
-            "refresh_token": refresh,
-            "expires_at": expires_at,
-            "connected_at": wiwi_recovery::wall_clock(),
-            "label": label,
-        });
-        let _ = store.set_setting(&cline_setting_key(&provider), &record).await;
-    }
+    let label = cline_store_token(&state, &acct, &provider, &access, refresh.as_deref(), expires_at).await;
     audit(&state, &actor.username, "cline_oauth.connect", &provider, Value::Null).await;
     json_response(
         200,
@@ -184,6 +214,46 @@ pub async fn cline_connect(State(state): State<SharedState>, headers: HeaderMap,
         }),
         &[],
     )
+}
+
+/// Shared persist path for a freshly obtained Cline access token: writes it
+/// onto the account's `default` pool key (creating the key if absent,
+/// re-enabling and recovering it if present) and, when a config store is
+/// attached, mirrors it onto the `cline_oauth:<provider>` settings record.
+/// Both `cline_connect` (paste-code) and the browser-redirect callback land
+/// their token through this one path so the two flows cannot drift apart.
+/// Returns the pool-key label the token was written to.
+async fn cline_store_token(
+    state: &SharedState,
+    acct: &Arc<ProviderAccount>,
+    provider: &str,
+    access: &str,
+    refresh: Option<&str>,
+    expires_at: Option<f64>,
+) -> String {
+    let label = "default".to_string();
+    let mut keys = acct.keys();
+    match keys.iter_mut().find(|k| k.label == label) {
+        Some(k) => {
+            k.secret = access.to_string();
+            k.enabled = true;
+            k.recover(true);
+        }
+        None => keys.push(ProviderKey::new(&label, access, 1, true)),
+    }
+    acct.set_keys(keys);
+    if let Some(store) = state.config_store().await {
+        let _ = store.update_key(provider, &label, Some(access), None, Some(true)).await;
+        let record = json!({
+            "access_token": access,
+            "refresh_token": refresh,
+            "expires_at": expires_at,
+            "connected_at": wiwi_recovery::wall_clock(),
+            "label": label,
+        });
+        let _ = store.set_setting(&cline_setting_key(provider), &record).await;
+    }
+    label
 }
 
 pub async fn cline_auto_connect(
@@ -249,6 +319,77 @@ pub async fn cline_login_url(State(state): State<SharedState>, headers: HeaderMa
         }),
         &[],
     )
+}
+
+/// `GET /cline/oauth/callback` — Cline redirects the browser here with
+/// `?code=[REDACTED_PARAM]&state=[REDACTED_PARAM] after a successful login. Port of
+/// `cline_oauth.py`'s `cline_oauth_callback`.
+///
+/// Deliberately NOT admin-gated: the admin auth already happened when the
+/// pending session was created (there is no such minting path wired up in
+/// this port today — see the module doc comment on `cline_oauth_pending`
+/// below). The single-use `state` token is itself the secret that
+/// authorizes this one callback, exactly as it is in the Python reference.
+///
+/// Every outcome after the code/state presence check is a browser redirect
+/// to the session's `return_path`, never a bare JSON error: this endpoint
+/// is a browser-navigation target, not an API call.
+pub async fn cline_oauth_callback(
+    State(state): State<SharedState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let code = q.get("code").map(|s| s.trim().to_string()).unwrap_or_default();
+    let state_token = q.get("state").map(|s| s.trim().to_string()).unwrap_or_default();
+    if code.is_empty() || state_token.is_empty() {
+        return cline_callback_error("missing code or state");
+    }
+    // Single-use: popped on read, not just on success — a leaked or retried
+    // token must not authorize a second callback.
+    let sess = state.oauth_pending.write().await.remove(&state_token);
+    let Some(sess) = sess else {
+        return cline_callback_error("invalid or expired session");
+    };
+    // Enforce the pending session's own TTL on the read path (mirrors
+    // `hermes_poll`'s handling of its own `oauth_pending` entries): expiry
+    // must not depend solely on a sweep that runs when some *other* flow
+    // starts, or a leaked/unused token never ages out.
+    let created_at = sess.get("created_at").and_then(Value::as_f64).unwrap_or(0.0);
+    let ttl_s = sess.get("ttl_s").and_then(Value::as_f64).unwrap_or(600.0);
+    if wiwi_recovery::wall_clock() - created_at > ttl_s {
+        return cline_callback_error("invalid or expired session");
+    }
+    let provider = sess.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
+    let return_path = sess.get("return_path").and_then(Value::as_str).unwrap_or("/console/oauth").to_string();
+    let Some(acct) = state.router.provider(&provider) else {
+        return cline_callback_redirect(&return_path, &provider, None, Some("provider no longer exists"));
+    };
+    let tokens = match cline_oauth::exchange_code(&code) {
+        Ok(t) => t,
+        Err(e) => {
+            return cline_callback_redirect(&return_path, &provider, None, Some(&format!("invalid code: {e}")));
+        }
+    };
+    if acct.keys().is_empty() {
+        return cline_callback_redirect(&return_path, &provider, None, Some("provider has no pool keys"));
+    }
+    cline_store_token(
+        &state,
+        &acct,
+        &provider,
+        &tokens.access_token,
+        tokens.refresh_token.as_deref(),
+        cline_oauth::parse_expires_at(tokens.expires_at.as_deref()),
+    )
+    .await;
+    audit(
+        &state,
+        "master",
+        "cline_oauth.connect",
+        &provider,
+        json!({"email": tokens.email, "flow": "auto"}),
+    )
+    .await;
+    cline_callback_redirect(&return_path, &provider, tokens.email.as_deref(), None)
 }
 
 pub async fn cline_disconnect(
@@ -707,20 +848,13 @@ pub async fn hermes_disconnect(
 #[allow(dead_code)]
 fn _dep(_: &Deployment) {}
 
-/// The OAuth routes are registered by `admin::router` (they share the admin
-/// state and the dashboard's `/admin/*` prefix); this empty router keeps the
-/// module's own factory available for tests.
+/// The `/admin/*` OAuth routes are registered by `admin::router` (they share
+/// the admin state and the dashboard's `/admin/*` prefix) — this factory does
+/// NOT duplicate them. It carries only the one route this module uniquely
+/// owns and `admin::router` cannot: the public, non-admin-gated
+/// `GET /cline/oauth/callback` the browser redirects back to after a Cline
+/// login. `create_app` must merge this router (see `app.rs`) or the redirect
+/// flow 404s even though the paste-code flow still works.
 pub fn router() -> Router<SharedState> {
-    Router::new()
-        .route("/admin/cline/oauth/status", axum::routing::get(cline_status))
-        .route("/admin/cline/oauth/connect", axum::routing::post(cline_connect))
-        .route("/admin/cline/oauth/auto-connect", axum::routing::post(cline_auto_connect))
-        .route("/admin/cline/oauth/login-url", axum::routing::post(cline_login_url))
-        .route("/admin/cline/oauth/disconnect", axum::routing::post(cline_disconnect))
-        .route("/admin/cline/oauth/refresh", axum::routing::post(cline_refresh))
-        .route("/admin/hermes/oauth/status", axum::routing::get(hermes_status))
-        .route("/admin/hermes/oauth/device-code", axum::routing::post(hermes_device_code))
-        .route("/admin/hermes/oauth/poll", axum::routing::post(hermes_poll))
-        .route("/admin/hermes/oauth/refresh", axum::routing::post(hermes_refresh))
-        .route("/admin/hermes/oauth/disconnect", axum::routing::post(hermes_disconnect))
+    Router::new().route("/cline/oauth/callback", axum::routing::get(cline_oauth_callback))
 }

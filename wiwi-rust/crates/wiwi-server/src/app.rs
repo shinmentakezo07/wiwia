@@ -912,7 +912,8 @@ pub fn create_app(state: SharedState) -> Router {
         .merge(crate::routers::system::router())
         .merge(crate::routers::public::router())
         .merge(crate::routers::auth::router())
-        .merge(crate::routers::admin::router());
+        .merge(crate::routers::admin::router())
+        .merge(crate::routers::oauth::router());
 
     if let Some(dir) = crate::spa_static::resolve_static_dir() {
         let spa = Arc::new(crate::spa_static::SpaStatic::new(dir));

@@ -2077,40 +2077,19 @@ async fn patch_user(
 
 // -- backup ------------------------------------------------------------------
 
-const SECTIONS: &[&str] = &[
-    "providers", "keys", "deployments", "aliases", "settings", "prices", "users", "vkeys",
-    "logs", "rollups", "audit", "responses",
-];
-const DEFAULT_SECTIONS: &[&str] = &[
-    "providers", "keys", "deployments", "aliases", "settings", "prices", "users", "vkeys",
-];
-
-fn parse_sections(raw: Option<&String>, default: &[&str]) -> Result<Vec<String>, Response> {
-    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
-        return Ok(default.iter().map(|s| s.to_string()).collect());
-    };
-    let wanted: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    for s in &wanted {
-        if !SECTIONS.contains(&s.as_str()) {
-            return Err(err(
-                400,
-                "invalid_request_error",
-                format!("unknown backup section(s): {s}; valid sections are {}", SECTIONS.join(", ")),
-            ));
-        }
-    }
-    Ok(SECTIONS
-        .iter()
-        .filter(|s| wanted.iter().any(|w| w == *s))
-        .map(|s| s.to_string())
-        .collect())
-}
-
+/// Query-string boolean: `1/true/yes/on` (case-insensitive) means true.
+///
+/// Shared by the backup export and the Cline model-cache refresh.
 fn truthy(raw: Option<&String>) -> bool {
     raw.map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
 }
 
+/// `GET /admin/backup` — whole-gateway JSON export.
+///
+/// The document shape, section set, redaction and counts all live in
+/// `crate::backup`; this handler only owns auth, query parsing and the
+/// `no-store` cache header (the payload carries credentials on request).
 async fn export_backup(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -2120,217 +2099,41 @@ async fn export_backup(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let sections = match parse_sections(q.get("sections"), DEFAULT_SECTIONS) {
+    let sections = match crate::backup::parse_sections(
+        q.get("sections").map(String::as_str),
+        &crate::backup::default_sections(),
+    ) {
         Ok(s) => s,
-        Err(r) => return r,
+        Err(e) => return e.into_response(),
     };
-    let include_secrets = truthy(q.get("include_secrets"));
-    let mut doc = Map::new();
-    doc.insert("version".into(), json!(1));
-    doc.insert("sections".into(), json!(sections));
-    let db = state.db().await;
-    let (mono, wall) = now();
-    if sections.iter().any(|s| s == "providers") {
-        let mut providers = Vec::new();
-        for name in state.router.provider_names() {
-            if let Some(a) = state.router.provider(&name) {
-                let mut v = provider_view(&a, mono, wall);
-                if let Some(obj) = v.as_object_mut() {
-                    obj.remove("healthy");
-                    obj.remove("keys");
-                }
-                providers.push(v);
-            }
-        }
-        doc.insert("providers".into(), Value::Array(providers));
-    }
-    if sections.iter().any(|s| s == "keys") {
-        let mut keys = Vec::new();
-        for name in state.router.provider_names() {
-            if let Some(a) = state.router.provider(&name) {
-                for k in a.keys() {
-                    keys.push(json!({
-                        "provider": name,
-                        "label": k.label,
-                        "secret": if include_secrets { k.secret.clone() } else { String::new() },
-                        "weight": k.weight,
-                        "enabled": k.enabled,
-                    }));
-                }
-            }
-        }
-        doc.insert("keys".into(), Value::Array(keys));
-    }
-    if sections.iter().any(|s| s == "deployments") {
-        let mut deps = Vec::new();
-        for (gname, list) in state.router.groups_snapshot() {
-            for d in list {
-                deps.push(json!({
-                    "group": gname,
-                    "provider": d.provider.name,
-                    "model_id": d.model_id,
-                    "weight": d.weight,
-                    "rpm": d.rpm,
-                    "tpm": d.tpm,
-                    "timeout": d.timeout,
-                    "max_tokens": d.max_tokens,
-                }));
-            }
-        }
-        doc.insert("deployments".into(), Value::Array(deps));
-    }
-    if sections.iter().any(|s| s == "aliases") {
-        let aliases: Map<String, Value> = state
-            .router
-            .settings
-            .model_group_alias
-            .iter()
-            .map(|(k, v)| (k.clone(), alias_value_to_json(v)))
-            .collect();
-        doc.insert("aliases".into(), Value::Object(aliases));
-    }
-    if let Some(db) = &db {
-        let store = ConfigStore::new(db.clone());
-        if sections.iter().any(|s| s == "settings") {
-            let mut settings = Map::new();
-            if let Ok(rows) = db.fetch_all("SELECT key, value FROM settings", &[]).await {
-                for r in rows {
-                    let key = r.text(0).unwrap_or_default();
-                    let value = r
-                        .text(1)
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                        .unwrap_or(Value::Null);
-                    let secret = key.starts_with("cline_oauth:") || key.starts_with("hermes_oauth:");
-                    settings.insert(
-                        key,
-                        if secret && !include_secrets { Value::Null } else { value },
-                    );
-                }
-            }
-            doc.insert("settings".into(), Value::Object(settings));
-        }
-        if sections.iter().any(|s| s == "prices") {
-            let prices = store.load_prices().await.unwrap_or_default();
-            let mut out = Map::new();
-            for (id, entry) in prices {
-                out.insert(id, entry);
-            }
-            doc.insert("prices".into(), Value::Object(out));
-        }
-        if sections.iter().any(|s| s == "users") {
-            if let Ok(rows) = db
-                .fetch_all(
-                    "SELECT id, username, role, disabled, created_at, password_hash FROM users",
-                    &[],
-                )
-                .await
-            {
-                let users: Vec<Value> = rows
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "id": r.text(0).unwrap_or_default(),
-                            "username": r.text(1).unwrap_or_default(),
-                            "role": r.text(2).unwrap_or_default(),
-                            "disabled": r.int(3).unwrap_or(0) != 0,
-                            "created_at": r.real(4).unwrap_or(0.0),
-                            "password_hash": if include_secrets { r.text(5).unwrap_or_default() } else { String::new() },
-                        })
-                    })
-                    .collect();
-                doc.insert("users".into(), Value::Array(users));
-            }
-        }
-        if sections.iter().any(|s| s == "vkeys") {
-            if let Ok(rows) = db
-                .fetch_all(
-                    "SELECT id, key_hash, key_alias, models, max_budget, spend_to_date, rpm, tpm, \
-                     expires_at, disabled, owner_id, priority FROM vkeys",
-                    &[],
-                )
-                .await
-            {
-                let vkeys: Vec<Value> = rows
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "id": r.text(0).unwrap_or_default(),
-                            "key_hash": r.text(1).unwrap_or_default(),
-                            "alias": r.text(2).unwrap_or_default(),
-                            "models": serde_json::from_str::<Value>(&r.text(3).unwrap_or_else(|_| "[]".into())).unwrap_or(json!([])),
-                            "max_budget": r.opt_real(4).unwrap_or(None),
-                            "spend_to_date": r.real(5).unwrap_or(0.0),
-                            "rpm": r.opt_int(6).unwrap_or(None),
-                            "tpm": r.opt_int(7).unwrap_or(None),
-                            "expires_at": r.opt_real(8).unwrap_or(None),
-                            "disabled": r.int(9).unwrap_or(0) != 0,
-                            "owner_id": r.opt_text(10).unwrap_or(None),
-                            "priority": r.opt_text(11).unwrap_or(None),
-                        })
-                    })
-                    .collect();
-                doc.insert("vkeys".into(), Value::Array(vkeys));
-            }
-        }
-        if sections.iter().any(|s| s == "logs") {
-            if let Some(sink) = state.logs.db_sink() {
-                if let Ok(rows) = sink.read_requests(1_000_000, None, 0, 0).await {
-                    doc.insert(
-                        "logs".into(),
-                        Value::Array(rows.into_iter().map(Value::Object).collect()),
-                    );
-                }
-            }
-        }
-        if sections.iter().any(|s| s == "audit") {
-            if let Some(sink) = state.logs.db_sink() {
-                let rows = sink.read_audit(1_000_000).await.unwrap_or_default();
-                doc.insert(
-                    "audit".into(),
-                    Value::Array(rows.into_iter().map(Value::Object).collect()),
-                );
-            }
-        }
-    }
-    let counts: Map<String, Value> = doc
-        .iter()
-        .filter(|(k, _)| k.as_str() != "version" && k.as_str() != "sections")
-        .map(|(k, v)| {
-            let n = match v {
-                Value::Array(a) => a.len(),
-                Value::Object(m) => m.len(),
-                _ => 0,
-            };
-            (k.clone(), json!(n))
-        })
-        .collect();
-    doc.insert("counts".into(), Value::Object(counts.clone()));
-    audit(&state, &actor.username, "backup.export", &sections.join(","), Value::Object(counts)).await;
-    json_response(200, Value::Object(doc), &[("Cache-Control", "no-store".to_string())])
+    let opts = crate::backup::BuildOptions {
+        include_secrets: crate::backup::truthy(q.get("include_secrets")),
+        include_bodies: crate::backup::truthy(q.get("include_bodies")),
+        sections: sections.clone(),
+        log_days: q
+            .get("log_days")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(30),
+        log_limit: q
+            .get("log_limit")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0),
+    };
+    let doc = match crate::backup::build_backup(&state, opts).await {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let counts = doc.get("counts").cloned().unwrap_or_else(|| json!({}));
+    audit(&state, &actor.username, "backup.export", &sections.join(","), counts).await;
+    json_response(200, doc, &[("Cache-Control", "no-store".to_string())])
 }
 
-/// A validated import plan: the parsed sections plus their row counts.
-struct Plan {
-    sections: Vec<String>,
-    doc: Map<String, Value>,
-    counts: Map<String, Value>,
-}
-
-fn validate_backup(doc: &Map<String, Value>, sections: Vec<String>) -> Result<Plan, Response> {
-    let mut counts = Map::new();
-    for s in &sections {
-        let n = match doc.get(s) {
-            Some(Value::Array(a)) => a.len() as i64,
-            Some(Value::Object(m)) => m.len() as i64,
-            Some(Value::Null) | None => 0,
-            _ => return Err(err(400, "invalid_request_error", format!("section '{s}' has the wrong type"))),
-        };
-        counts.insert(s.clone(), json!(n));
-    }
-    Ok(Plan { sections, doc: doc.clone(), counts })
-}
-
+/// `POST /admin/backup/import` — merge a backup document into this gateway.
+///
+/// Validation runs first and writes nothing, so `?dry_run=1` is the same pass
+/// without the mutation. Apply is merge-only; the only deletions a document can
+/// trigger are source-recorded ones (a `detached` deployment, an alias
+/// tombstone). Bulk sections report `{written, failed}` per section.
 async fn import_backup(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -2345,152 +2148,41 @@ async fn import_backup(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    // No `?sections` means "merge what the document carries".
-    let sections = match parse_sections(
-        q.get("sections"),
-        &SECTIONS.iter().filter(|s| body.contains_key(**s)).copied().collect::<Vec<_>>(),
+    // No `?sections` means "merge what the document carries" (AUDIT #510).
+    let sections = match crate::backup::parse_import_sections(
+        q.get("sections").map(String::as_str),
+        &body,
     ) {
         Ok(s) => s,
-        Err(r) => return r,
+        Err(e) => return e.into_response(),
     };
-    let plan = match validate_backup(&body, sections) {
+    let plan = match crate::backup::validate_backup(&state, &body, sections).await {
         Ok(p) => p,
-        Err(r) => return r,
+        Err(e) => return e.into_response(),
     };
-    if truthy(q.get("dry_run")) {
+    if crate::backup::truthy(q.get("dry_run")) {
         return json_response(
             200,
-            json!({"dry_run": true, "sections": plan.sections, "counts": plan.counts}),
+            json!({
+                "dry_run": true,
+                "sections": plan.sections,
+                "counts": plan.summary_counts(),
+            }),
             &[],
         );
     }
-    let mut result = Map::new();
-    if plan.sections.iter().any(|s| s == "providers") {
-        if let Some(list) = body.get("providers").and_then(Value::as_array) {
-            let mut n = 0;
-            for p in list {
-                let name = p.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                let ptype = p.get("provider_type").and_then(Value::as_str).unwrap_or("").to_string();
-                if name.is_empty() || fresh_adapter(&ptype).is_none() {
-                    continue;
-                }
-                if state.router.provider(&name).is_some() {
-                    continue; // merge-only: existing accounts are left alone
-                }
-                let base_url = p
-                    .get("base_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| wiwi_router::default_base_url(&ptype));
-                let acct = Arc::new(ProviderAccount::new(
-                    &name,
-                    &ptype,
-                    &base_url,
-                    state.router.settings.timeout,
-                    Default::default(),
-                    p.get("round_robin").and_then(Value::as_bool).unwrap_or(true),
-                    p.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                    Vec::new(),
-                    p.get("alias_id").and_then(Value::as_str).map(str::to_string),
-                ));
-                state.router.upsert_provider(acct);
-                n += 1;
-            }
-            result.insert("providers".into(), json!(n));
-        }
-    }
-    if plan.sections.iter().any(|s| s == "keys") {
-        if let Some(list) = body.get("keys").and_then(Value::as_array) {
-            let mut n = 0;
-            for k in list {
-                let pname = k.get("provider").and_then(Value::as_str).unwrap_or("");
-                let label = k.get("label").and_then(Value::as_str).unwrap_or("");
-                let secret = k.get("secret").and_then(Value::as_str).unwrap_or("");
-                let Some(acct) = state.router.provider(pname) else { continue };
-                if label.is_empty() || acct.get_key(label).is_some() {
-                    continue;
-                }
-                let mut keys = acct.keys();
-                keys.push(ProviderKey::new(
-                    label,
-                    secret,
-                    k.get("weight").and_then(Value::as_i64).unwrap_or(1),
-                    k.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                ));
-                acct.set_keys(keys);
-                n += 1;
-            }
-            result.insert("keys".into(), json!(n));
-        }
-    }
-    if plan.sections.iter().any(|s| s == "deployments") {
-        if let Some(list) = body.get("deployments").and_then(Value::as_array) {
-            let mut n = 0;
-            for d in list {
-                let gname = d.get("group").and_then(Value::as_str).unwrap_or("").to_string();
-                let pname = d.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
-                let model = d.get("model_id").and_then(Value::as_str).unwrap_or("").to_string();
-                if gname.is_empty() || pname.is_empty() || model.is_empty() {
-                    continue;
-                }
-                let Some(acct) = state.router.provider(&pname) else { continue };
-                if state.router.group(&gname).iter().any(|x| x.provider.name == pname && x.model_id == model) {
-                    continue;
-                }
-                let dep = Deployment::new(
-                    &gname,
-                    acct,
-                    &model,
-                    d.get("weight").and_then(Value::as_i64).unwrap_or(1),
-                    d.get("rpm").and_then(Value::as_i64),
-                    d.get("tpm").and_then(Value::as_i64),
-                    d.get("timeout").and_then(Value::as_f64),
-                    d.get("max_tokens").and_then(Value::as_i64),
-                    Default::default(),
-                    Map::new(),
-                    true,
-                    None,
-                    false,
-                    None,
-                );
-                state.router.add_deployment(Arc::new(dep));
-                n += 1;
-            }
-            state.router.rebuild_cross_provider_pools();
-            result.insert("deployments".into(), json!(n));
-        }
-    }
-    if plan.sections.iter().any(|s| s == "settings") {
-        if let Some(settings) = body.get("settings").and_then(Value::as_object) {
-            if let Some(store) = store_of(&state).await {
-                let mut n = 0;
-                for (k, v) in settings {
-                    if v.is_null() {
-                        continue;
-                    }
-                    if store.set_setting(k, v).await.is_ok() {
-                        n += 1;
-                    }
-                }
-                result.insert("settings".into(), json!(n));
-            }
-        }
-    }
-    if plan.sections.iter().any(|s| s == "prices") {
-        if let Some(prices) = body.get("prices").and_then(Value::as_object) {
-            if let Some(store) = store_of(&state).await {
-                let mut n = 0;
-                for (model, entry) in prices {
-                    if store.upsert_price(model, entry).await.is_ok() {
-                        n += 1;
-                    }
-                }
-                result.insert("prices".into(), json!(n));
-            }
-        }
-    }
-    result.insert("sections".into(), json!(plan.sections));
-    audit(&state, &actor.username, "backup.import", "", Value::Object(result.clone())).await;
+    let result = match crate::backup::apply_backup(&state, &plan).await {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    audit(
+        &state,
+        &actor.username,
+        "backup.import",
+        "",
+        Value::Object(result.clone()),
+    )
+    .await;
     json_response(200, Value::Object(result), &[])
 }
 

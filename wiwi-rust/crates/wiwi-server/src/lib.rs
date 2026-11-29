@@ -9,6 +9,7 @@
 //! integration test asserts the axum app's real route set equals it.
 
 pub mod app;
+pub mod backup;
 pub mod errors;
 pub mod metrics;
 pub mod playground;

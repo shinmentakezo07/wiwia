@@ -448,6 +448,19 @@ impl Router {
         self.alias_to_provider.lock().unwrap().clone()
     }
 
+    /// The *effective* model-group alias table: the live admin overlay when one
+    /// has been applied, else the YAML-built `settings.model_group_alias`.
+    ///
+    /// `set_aliases` installs the overlay; this is its read counterpart, used
+    /// by the backup export's alias-overlay diff (`_export_aliases` in
+    /// `wiwi/server/backup.py`).
+    pub fn aliases_snapshot(&self) -> IndexMap<String, wiwi_config::models::AliasValue> {
+        match self.alias_override.lock().unwrap().clone() {
+            Some(live) => live,
+            None => self.settings.model_group_alias.clone(),
+        }
+    }
+
     /// Replace the live model-group alias table (the admin PATCH path).
     pub fn set_aliases(&self, live: IndexMap<String, wiwi_config::models::AliasValue>) {
         let mut guard = self.alias_override.lock().unwrap();

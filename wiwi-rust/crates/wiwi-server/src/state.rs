@@ -77,6 +77,15 @@ impl ConfigStore {
                 model_id TEXT PRIMARY KEY,
                 entry TEXT NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS model_price_scopes (
+                model_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                input_cost_per_token DOUBLE PRECISION NOT NULL DEFAULT 0,
+                output_cost_per_token DOUBLE PRECISION NOT NULL DEFAULT 0,
+                cache_read_input_cost_per_token DOUBLE PRECISION,
+                cache_creation_input_cost_per_token DOUBLE PRECISION,
+                PRIMARY KEY (model_id, scope)
+            )",
             "CREATE TABLE IF NOT EXISTS stored_responses (
                 id TEXT PRIMARY KEY,
                 created_at DOUBLE PRECISION NOT NULL,
@@ -351,6 +360,52 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Upsert a deployment row with every column a restore can carry.
+    ///
+    /// Port of the `add_deployment` upsert the Python backup restore relies on
+    /// (an omitted limit is written as NULL only because the caller supplies
+    /// the target's existing value; see `backup::_apply_deployments`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_deployment(
+        &self,
+        group: &str,
+        provider: &str,
+        model_id: &str,
+        weight: i64,
+        rpm: Option<i64>,
+        tpm: Option<i64>,
+        timeout: Option<f64>,
+        max_tokens: Option<i64>,
+        prompt_cache: Option<bool>,
+    ) -> Result<(), sqlx::Error> {
+        self.db
+            .execute(
+                "INSERT INTO deployments (group_name, provider_name, model_id, weight, \
+                 rpm, tpm, timeout, max_tokens, prompt_cache, detached) VALUES \
+                 (:g, :p, :m, :w, :rpm, :tpm, :timeout, :max_tokens, :pc, 0) \
+                 ON CONFLICT (group_name, provider_name, model_id) DO UPDATE SET \
+                 weight = EXCLUDED.weight, rpm = EXCLUDED.rpm, tpm = EXCLUDED.tpm, \
+                 timeout = EXCLUDED.timeout, max_tokens = EXCLUDED.max_tokens, \
+                 prompt_cache = EXCLUDED.prompt_cache, detached = 0",
+                &[
+                    ("g", SqlVal::text(group)),
+                    ("p", SqlVal::text(provider)),
+                    ("m", SqlVal::text(model_id)),
+                    ("w", SqlVal::Int(Some(weight))),
+                    ("rpm", SqlVal::Int(rpm)),
+                    ("tpm", SqlVal::Int(tpm)),
+                    ("timeout", SqlVal::Real(timeout)),
+                    ("max_tokens", SqlVal::Int(max_tokens)),
+                    (
+                        "pc",
+                        SqlVal::Int(prompt_cache.map(|b| if b { 1 } else { 0 })),
+                    ),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Port of `update_deployment_weight`.
     pub async fn update_deployment_weight(
         &self,
@@ -438,6 +493,82 @@ impl ConfigStore {
             out.push((id, entry));
         }
         Ok(out)
+    }
+
+    /// Port of `load_price_scopes` — per-scope overrides grouped by model.
+    ///
+    /// Returns `(model_id, scope, rates)` where *rates* carries the four cost
+    /// columns the export emits. Port of the Python's per-scope rows so the
+    /// `prices` backup section round-trips its `providers` map.
+    pub async fn load_price_scopes(
+        &self,
+    ) -> Result<Vec<(String, String, Map<String, Value>)>, sqlx::Error> {
+        let rows = self
+            .db
+            .fetch_all(
+                "SELECT model_id, scope, input_cost_per_token, output_cost_per_token, \
+                 cache_read_input_cost_per_token, cache_creation_input_cost_per_token \
+                 FROM model_price_scopes",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            let model_id = r.text(0).unwrap_or_default();
+            let scope = r.text(1).unwrap_or_default();
+            let mut rates = Map::new();
+            rates.insert(
+                "input_cost_per_token".into(),
+                json!(r.opt_real(2).unwrap_or(None).unwrap_or(0.0)),
+            );
+            rates.insert(
+                "output_cost_per_token".into(),
+                json!(r.opt_real(3).unwrap_or(None).unwrap_or(0.0)),
+            );
+            if let Ok(Some(v)) = r.opt_real(4) {
+                rates.insert("cache_read_input_cost_per_token".into(), json!(v));
+            }
+            if let Ok(Some(v)) = r.opt_real(5) {
+                rates.insert("cache_creation_input_cost_per_token".into(), json!(v));
+            }
+            out.push((model_id, scope, rates));
+        }
+        Ok(out)
+    }
+
+    /// Port of `upsert_price_scope`.
+    pub async fn upsert_price_scope(
+        &self,
+        model_id: &str,
+        scope: &str,
+        rates: &Map<String, Value>,
+    ) -> Result<(), sqlx::Error> {
+        let input = rates.get("input_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0);
+        let output = rates.get("output_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0);
+        let cache_read = rates.get("cache_read_input_cost_per_token").and_then(Value::as_f64);
+        let cache_create =
+            rates.get("cache_creation_input_cost_per_token").and_then(Value::as_f64);
+        self.db
+            .execute(
+                "INSERT INTO model_price_scopes (model_id, scope, input_cost_per_token, \
+                 output_cost_per_token, cache_read_input_cost_per_token, \
+                 cache_creation_input_cost_per_token) VALUES \
+                 (:m, :s, :i, :o, :cr, :cc) ON CONFLICT (model_id, scope) DO UPDATE SET \
+                 input_cost_per_token = EXCLUDED.input_cost_per_token, \
+                 output_cost_per_token = EXCLUDED.output_cost_per_token, \
+                 cache_read_input_cost_per_token = EXCLUDED.cache_read_input_cost_per_token, \
+                 cache_creation_input_cost_per_token = EXCLUDED.cache_creation_input_cost_per_token",
+                &[
+                    ("m", SqlVal::text(model_id)),
+                    ("s", SqlVal::text(scope)),
+                    ("i", SqlVal::Real(Some(input))),
+                    ("o", SqlVal::Real(Some(output))),
+                    ("cr", SqlVal::Real(cache_read)),
+                    ("cc", SqlVal::Real(cache_create)),
+                ],
+            )
+            .await?;
+        Ok(())
     }
 
     /// Port of `set_setting`.

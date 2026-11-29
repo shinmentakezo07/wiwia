@@ -3235,8 +3235,10 @@ name = "wiwi-providers"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "percent-encoding",
  "regex",
  "reqwest",
  "serde",
@@ -3244,6 +3246,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "url",
  "wiwi-config",
  "wiwi-ir",
  "wiwi-recovery",
@@ -3323,6 +3326,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "wiwi-auth",
  "wiwi-cache",

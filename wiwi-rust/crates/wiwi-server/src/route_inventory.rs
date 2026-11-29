@@ -134,6 +134,13 @@ pub fn expected_routes() -> Vec<ExpectedRoute> {
     v.push(route("POST", "/admin/hermes/oauth/refresh"));
     v.push(route("POST", "/admin/hermes/oauth/disconnect"));
 
+    // ---- public: cline oauth browser redirect (cline_oauth.py) ------------
+    // Not admin-gated: the single-use `state` token in the query string is
+    // itself the secret. Registered by `routers::oauth::router`, merged
+    // separately in `app::create_app` (admin::router only carries the
+    // `/admin/cline/oauth/*` and `/admin/hermes/oauth/*` surfaces).
+    v.push(route("GET", "/cline/oauth/callback"));
+
     v
 }
 
@@ -160,8 +167,9 @@ mod tests {
         let (v1, admin) = expected_counts();
         assert_eq!(v1, 9, "v1 route count drifted from the Python baseline");
         assert_eq!(admin, 54, "admin route count drifted from the Python baseline");
-        // Plus auth (5) + public (1) + health (1).
-        assert_eq!(expected_routes().len(), 9 + 54 + 7);
+        // Plus auth (5) + public (1) + health (1) + the public Cline OAuth
+        // browser-redirect callback (1, not admin-gated — see its push above).
+        assert_eq!(expected_routes().len(), 9 + 54 + 8);
     }
 
     /// No duplicate (method, path) pairs.
