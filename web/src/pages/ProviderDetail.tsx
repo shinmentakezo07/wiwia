@@ -1493,16 +1493,8 @@ export function AccountSettingsCard(props: { p: Provider; onError: (m: string) =
             className="font-mono"
           />
         </Field>
-        <div className="flex items-end">
-          <div className="flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--dash-line)] bg-white/[0.01] px-3 py-2.5">
-            <div className="min-w-0">
-              <p className="text-[13px] font-medium text-[var(--admin-text)]">
-                Enabled
-              </p>
-              <p className="text-[11px] text-[var(--admin-text-dim)]">
-                Off: deployments report unavailable. Keys are kept.
-              </p>
-            </div>
+        <Field label="Enabled" hint="Off: deployments report unavailable. Keys are kept.">
+          <div className="flex h-9 items-center">
             <Toggle
               label="Enable provider account"
               checked={enabled}
@@ -1510,7 +1502,7 @@ export function AccountSettingsCard(props: { p: Provider; onError: (m: string) =
               className="after:absolute after:-inset-3 after:content-['']"
             />
           </div>
-        </div>
+        </Field>
         {error && <div className="sm:col-span-2 lg:col-span-4"><ErrorText>{error}</ErrorText></div>}
         <div className="flex justify-end sm:col-span-2 lg:col-span-4">
           <Button disabled={!dirty || save.isPending} onClick={() => save.mutate()}>
