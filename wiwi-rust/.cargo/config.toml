@@ -1,0 +1,4 @@
+# Lightning persistence layer drops directories named `target` on studio restart.
+# Keep the build cache under ~/.cache, which survives restarts.
+[build]
+target-dir = "/teamspace/studios/this_studio/.cache/cargo-target/wiwi-rust"

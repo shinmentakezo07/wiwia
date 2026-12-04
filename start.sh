@@ -4,7 +4,7 @@
 #
 # Backend selection: WIWI_BACKEND=python|rust (aliases: py|rs; default python).
 #   python — wiwi/, FastAPI (python3 -m wiwi.main)
-#   rust   — wiwi-rust/, axum (cargo build + target/debug/wiwi)
+#   rust   — wiwi-rust/, axum (cargo build; binary from the persisted cargo cache — see section 5)
 # Both read the same wiwi.yaml and the same env contract, so only the process
 # that answers changes. Set it in .env (loaded by docker compose) or export it
 # before running this script.
@@ -151,8 +151,18 @@ trap cleanup EXIT INT TERM
 # `npm ci` is the frozen-lockfile install: it installs strictly from
 # web/package-lock.json and fails if package.json has drifted, which is
 # exactly what `bun install --frozen-lockfile` used to do here.
-echo "==> Installing web dependencies (npm) in $WEB_DIR ..."
-(cd "$WEB_DIR" && npm ci)
+#
+# Lightning Studio restarts wipe `node_modules` (a documented persistence
+# exclusion), so a fresh boot must reinstall. Repeated runs in the same
+# session skip it: npm ci stamps node_modules/.package-lock.json, so the
+# install is only redone when node_modules is missing or the lockfile moved.
+if [ ! -f "$WEB_DIR/node_modules/.package-lock.json" ] \
+   || [ "$WEB_DIR/package-lock.json" -nt "$WEB_DIR/node_modules/.package-lock.json" ]; then
+    echo "==> Installing web dependencies (npm) in $WEB_DIR ..."
+    (cd "$WEB_DIR" && npm ci)
+else
+    echo "==> Web dependencies up to date — skipping npm ci"
+fi
 DEV_CMD=(npm run dev -- --port "$WEB_PORT")
 
 # --- 2. free up the ports ----------------------------------------------------
@@ -261,9 +271,17 @@ if [ "$BACKEND" = "rust" ]; then
     # Build the debug binary once, then run it. Same --config/--port flag shape
     # as the Python CLI; `cargo run` would add its own noise, so run the binary
     # directly and keep the prefixed log stream.
+    #
+    # wiwi-rust/.cargo/config.toml keeps the build cache under
+    # ~/.cache/cargo-target/wiwi-rust because Lightning Studio restarts wipe
+    # every directory named `target`. Prefer that binary; machines without
+    # the config fall back to the default ./target location.
     echo "==> Building Rust backend (cargo build -p wiwi-server --bin wiwi) ..."
     ( cd "$SCRIPT_DIR/wiwi-rust" && cargo build -p wiwi-server --bin wiwi )
-    RUST_BIN="$SCRIPT_DIR/wiwi-rust/target/debug/wiwi"
+    RUST_BIN="$HOME/.cache/cargo-target/wiwi-rust/debug/wiwi"
+    if [ ! -x "$RUST_BIN" ]; then
+        RUST_BIN="$SCRIPT_DIR/wiwi-rust/target/debug/wiwi"
+    fi
     "$RUST_BIN" "${CMD_ARGS[@]}" > >(prefixed "backend") 2>&1 &
 elif [ -n "$WIWI_BIN" ]; then
     # Explicit override only — skips the repo pin above. Make sure it points
