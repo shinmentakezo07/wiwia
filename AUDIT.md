@@ -430,15 +430,20 @@ fact already ended.
 
 ---
 
-## 🟠 Awaiting visual confirmation — the Playground beam backdrop invalidated its composite every frame during scroll (2026-10-24)
+## ✅ Fixed — the Playground beam backdrop invalidated its composite every frame during scroll (2026-10-24)
 
-**Section status:** fixed on the code side (scroll-gesture freeze + dropped `mix-blend-mode`/`mask-image` from `.pg-workbench-beams` as the #518 escalation); the only open item is the visual confirmation on the reporting display.
+**Section status:** fixed — #518 (scroll-gesture freeze + blend/mask escalation), visually confirmed 2026-12-04 in software-rendered (SwiftShader) headless Chromium at 1440×900 and 375×812.
 
 ### 518. Scrolling a Playground chat flickers/glitches because the fixed animated SVG is blend-composited over the scroll
 
 **Severity:** 🟠 High on software-rendered displays (the flicker is visible; the
-empty-chat snap of #517 is related but separate) · **Status: fixed (scroll-
-gesture freeze + #518 escalation applied), pending visual confirmation on the reporting display**
+empty-chat snap of #517 is related but separate) · **Status: fixed** — scroll-gesture
+freeze + `mix-blend-mode`/`mask-image` escalation applied and confirmed 2026-12-04 in
+software-rasterized headless Chromium (the same no-GPU compositing class as the trigger):
+computed style `mix-blend-mode: normal` and `mask-image: none` on `.pg-workbench-beams`;
+SMIL clock frozen during wheel gestures and resumed after the 250 ms idle window; backdrop
+frame-stable during an active gesture (mean pixel diff ≤ 0.006); `prefers-reduced-motion`
+still hides the beams. Verification harness in `.verify/audit518/` (gitignored).
 
 **Where:** `web/src/components/HeroBeamBackdrop.tsx` (SMIL `<animate
 attributeName="offset">` gradients on every beam stroke) rendered by
