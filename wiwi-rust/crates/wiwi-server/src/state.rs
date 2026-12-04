@@ -6,6 +6,7 @@
 //! admin mutation surface the dashboard actually calls.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::Arc;
 use std::time::Instant;
@@ -866,6 +867,13 @@ pub struct AppState {
     pub spend_charge_failures: AtomicI64,
     pub shutdown: AtomicBool,
     pub started: Instant,
+    /// Background Cline OAuth token auto-refresh. `None` until `start_oauth_refreshers`
+    /// is called from startup (mirrors Python's `state.cline_refresh`).
+    pub cline_refresh: RwLock<Option<Arc<wiwi_providers::cline_auto_refresh::ClineAutoRefresh>>>,
+    /// Background Hermes (Nous Portal) OAuth token auto-refresh. `None` until
+    /// `start_oauth_refreshers` is called from startup (mirrors Python's
+    /// `state.hermes_refresh`).
+    pub hermes_refresh: RwLock<Option<Arc<wiwi_providers::hermes_auto_refresh::HermesAutoRefresh>>>,
 }
 
 impl AppState {
@@ -927,6 +935,8 @@ impl AppState {
             spend_charge_failures: AtomicI64::new(0),
             shutdown: AtomicBool::new(false),
             started: Instant::now(),
+            cline_refresh: RwLock::new(None),
+            hermes_refresh: RwLock::new(None),
         }))
     }
 
@@ -1138,7 +1148,155 @@ impl AppState {
 
     pub async fn shutdown(&self) {
         self.shutdown.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(w) = self.hermes_refresh.write().await.take() {
+            w.stop().await;
+        }
+        if let Some(w) = self.cline_refresh.write().await.take() {
+            w.stop().await;
+        }
         self.logs.stop().await;
+    }
+
+    /// Start the Cline and Hermes OAuth background auto-refreshers and wire
+    /// their on-demand 401 hooks onto the gateway. Port of the lifespan
+    /// sequence in wiwi/server/app.py. Call once, after init_db has attached
+    /// a config store.
+    pub async fn start_oauth_refreshers(self: &Arc<Self>) {
+        self.start_cline_refresher().await;
+        self.start_hermes_refresher().await;
+    }
+
+    async fn start_cline_refresher(self: &Arc<Self>) {
+        let this1 = self.clone();
+        let this2 = self.clone();
+        let this3 = self.clone();
+        let deps = wiwi_providers::cline_auto_refresh::ClineRefreshDeps {
+            get_setting: std::sync::Arc::new(move |key: String| {
+                let this = this1.clone();
+                Box::pin(async move {
+                    match this.config_store().await {
+                        Some(store) => store.get_setting(&key).await.ok().flatten(),
+                        None => None,
+                    }
+                }) as std::pin::Pin<Box<dyn Future<Output = Option<serde_json::Value>> + Send>>
+            }),
+            set_setting: std::sync::Arc::new(move |key: String, value: serde_json::Value| {
+                let this = this2.clone();
+                Box::pin(async move {
+                    if let Some(store) = this.config_store().await {
+                        let _ = store.set_setting(&key, &value).await;
+                    }
+                }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+            }),
+            provider_types: {
+                let this = self.clone();
+                std::sync::Arc::new(move || {
+                    let this = this.clone();
+                    futures::executor::block_on(this.provider_types_snapshot())
+                })
+            },
+            provider_keys: {
+                let this = self.clone();
+                std::sync::Arc::new(move |provider: String| this.provider_keys_snapshot(&provider))
+            },
+            store_key_credential: std::sync::Arc::new(move |provider: String, label: String, access_token_value: String| {
+                let this = this3.clone();
+                Box::pin(async move {
+                    // In-memory pool first: a rotated single-use token must land
+                    // on the live key before the DB write below, and the key's
+                    // health resets (mirrors k.recover(force=True)).
+                    if let Some(acct) = this.router.provider(&provider) {
+                        acct.update_key(&label, |k| {
+                            k.secret = access_token_value.clone();
+                            k.enabled = true;
+                            k.recover(true);
+                        });
+                    }
+                    if let Some(store) = this.config_store().await {
+                        let _ = store
+                            .update_key(&provider, &label, Some(&access_token_value), None, Some(true))
+                            .await;
+                    }
+                }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+            }),
+        };
+        let worker = wiwi_providers::cline_auto_refresh::ClineAutoRefresh::new(deps);
+        worker.start();
+        let gw = self.gateway.read().await.clone();
+        gw.set_cline_refresh(wiwi_providers::cline_auto_refresh::refresh_for_provider(worker.clone()));
+        *self.cline_refresh.write().await = Some(worker);
+    }
+    /// Hermes mirrors the Cline wiring above, with two deltas: there is no
+    /// settings record (each account lives on its pool key as a
+    /// `hermes:<json>` credential blob, so the refresh result is written back
+    /// to that key), and the on-demand 401 hook is keyed by provider type on
+    /// the gateway's refresh_hooks map instead of the legacy cline slot.
+    async fn start_hermes_refresher(self: &Arc<Self>) {
+        let this1 = self.clone();
+        let deps = wiwi_providers::hermes_auto_refresh::HermesRefreshDeps {
+            provider_types: {
+                let this = self.clone();
+                std::sync::Arc::new(move || {
+                    let this = this.clone();
+                    futures::executor::block_on(this.provider_types_snapshot())
+                })
+            },
+            provider_keys: {
+                let this = self.clone();
+                std::sync::Arc::new(move |provider: String| this.provider_keys_snapshot(&provider))
+            },
+            update_key_credential: std::sync::Arc::new(move |provider: String, label: String, credential_value: String| {
+                let this = this1.clone();
+                Box::pin(async move {
+                    // Only the named account's key is touched — a rotation must
+                    // never clobber a sibling account's credential (AUDIT
+                    // #427). In-memory pool first; the DB write is the durable
+                    // copy. `enabled` is deliberately not forced: a token
+                    // rotation is not an operator enable/disable action.
+                    if let Some(acct) = this.router.provider(&provider) {
+                        acct.update_key(&label, |k| {
+                            k.secret = credential_value.clone();
+                            k.recover(true);
+                        });
+                    }
+                    if let Some(store) = this.config_store().await {
+                        let _ = store
+                            .update_key(&provider, &label, Some(&credential_value), None, None)
+                            .await;
+                    }
+                }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+            }),
+        };
+        let worker = wiwi_providers::hermes_auto_refresh::HermesAutoRefresh::new(deps);
+        worker.start();
+        let gw = self.gateway.read().await.clone();
+        gw.set_refresh_hook(
+            "hermes",
+            wiwi_providers::hermes_auto_refresh::refresh_for_provider(worker.clone()),
+        );
+        *self.hermes_refresh.write().await = Some(worker);
+    }
+    async fn provider_types_snapshot(&self) -> Vec<(String, String)> {
+        self.router
+            .provider_names()
+            .into_iter()
+            .filter_map(|name| {
+                self.router
+                    .provider(&name)
+                    .map(|acct| (name, acct.provider_type.clone()))
+            })
+            .collect()
+    }
+
+    fn provider_keys_snapshot(&self, provider: &str) -> Vec<(String, String)> {
+        match self.router.provider(provider) {
+            Some(acct) => acct
+                .keys()
+                .into_iter()
+                .map(|k| (k.label, k.secret))
+                .collect(),
+            None => Vec::new(),
+        }
     }
 }
 

@@ -222,6 +222,111 @@ pub fn jwt_credential_claims(access_token: &str) -> Map<String, Value> {
     jwt_claims(access_token)
 }
 
+/// Unrecoverable Cline refresh error codes: the grant is permanently dead,
+/// a human must re-login. Port of `_UNRECOVERABLE_CODES`.
+const UNRECOVERABLE_CODES: &[&str] = &["invalid_grant", "invalid_request"];
+
+/// Outcome of a refresh attempt against Cline's `/auth/refresh` endpoint.
+/// Port of `refresh_token`'s three-way return (dict / unrecoverable-dict /
+/// None), made explicit as an enum since Rust has no dynamic dict return.
+#[derive(Debug, Clone)]
+pub enum RefreshOutcome {
+    /// Rotated successfully.
+    Ok {
+        access_token: String,
+        refresh_token: String,
+        /// Present only when Cline's response included a parseable `expiresAt`.
+        expires_in: Option<i64>,
+        expires_at: Option<String>,
+    },
+    /// The refresh grant is permanently dead (`invalid_grant` /
+    /// `invalid_request`); stop retrying, a human must re-login.
+    Unrecoverable { code: String },
+    /// Transient failure (network, 5xx, malformed body) — retry later.
+    Transient,
+}
+
+fn cline_http_client() -> Result<reqwest::Client, ()> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|_| ())
+}
+
+/// Extract Cline's error `code` field from a non-200 response body.
+/// Port of `_extract_error_code` — tolerant of a non-JSON or shapeless body.
+fn extract_error_code(body_text: &str) -> Option<String> {
+    let data: Value = serde_json::from_str(body_text).ok()?;
+    let obj = data.as_object()?;
+    obj.get("code")
+        .or_else(|| obj.get("error"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// POST the refresh token to Cline's refresh endpoint.
+///
+/// Port of `wiwi.providers.cline_oauth.refresh_token`. Returns `Ok` with the
+/// rotated tokens on success, `Unrecoverable` when the grant is permanently
+/// dead (re-login required), or `Transient` on a network/parse error or any
+/// other non-200 (retry later via the circuit breaker).
+pub async fn refresh_token(refresh_token_value: &str) -> RefreshOutcome {
+    let Ok(client) = cline_http_client() else { return RefreshOutcome::Transient };
+    let resp = client
+        .post(format!("{CLINE_API_BASE}/auth/refresh"))
+        .json(&serde_json::json!({
+            "refreshToken": refresh_token_value,
+            "grantType": "refresh_token",
+            "clientType": "extension",
+        }))
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(_) => return RefreshOutcome::Transient,
+    };
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let body_text = resp.text().await.unwrap_or_default();
+        if let Some(code) = extract_error_code(&body_text) {
+            if UNRECOVERABLE_CODES.contains(&code.as_str()) {
+                return RefreshOutcome::Unrecoverable { code };
+            }
+        }
+        return RefreshOutcome::Transient;
+    }
+    let payload: Value = match resp.json().await {
+        Ok(p) => p,
+        Err(_) => return RefreshOutcome::Transient,
+    };
+    let data = payload.get("data").filter(|d| d.is_object()).unwrap_or(&payload);
+    let Some(access) = data.get("accessToken").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return RefreshOutcome::Transient;
+    };
+    let refresh = data
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(refresh_token_value)
+        .to_string();
+    let mut expires_in = None;
+    let mut expires_at = None;
+    if let Some(exp_str) = data.get("expiresAt").and_then(Value::as_str) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp_str) {
+            let now = wiwi_recovery::wall_clock();
+            let secs = (dt.timestamp() as f64 - now).max(1.0) as i64;
+            expires_in = Some(secs.max(1));
+            expires_at = Some(exp_str.to_string());
+        }
+    }
+    RefreshOutcome::Ok {
+        access_token: access.to_string(),
+        refresh_token: refresh,
+        expires_in,
+        expires_at,
+    }
+}
+
 /// Stable, non-reversible id of the access token an OAuth record issued —
 /// used to tell which pool keys a rotation may overwrite (see the Python
 /// docstring for the full ownership rationale).
