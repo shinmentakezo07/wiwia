@@ -7,6 +7,7 @@
 
 import { Link } from "react-router-dom";
 import type { PointerEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Boxes,
@@ -62,12 +63,41 @@ const INCLUDED = [
 
 const DEFAULT_SECONDARY_CTA = { label: "Explore Enterprise", to: "/enterprise" };
 
-/** Track the pointer so the card's radial spotlight follows it. */
+/** Track the pointer so the card's radial spotlight follows it, coalesced to one write per frame. */
 function trackSpotlight(e: PointerEvent<HTMLElement>) {
   const el = e.currentTarget;
-  const r = el.getBoundingClientRect();
-  el.style.setProperty("--x", `${e.clientX - r.left}px`);
-  el.style.setProperty("--y", `${e.clientY - r.top}px`);
+  const x = e.clientX;
+  const y = e.clientY;
+  const pending = (el as HTMLElement & { _spotlightRaf?: number })._spotlightRaf;
+  if (pending) return;
+  (el as HTMLElement & { _spotlightRaf?: number })._spotlightRaf = requestAnimationFrame(() => {
+    const r = el.getBoundingClientRect();
+    el.style.setProperty("--x", `${x - r.left}px`);
+    el.style.setProperty("--y", `${y - r.top}px`);
+    (el as HTMLElement & { _spotlightRaf?: number })._spotlightRaf = undefined;
+  });
+}
+
+/** True once the element has scrolled into view; stays true afterward (used to gate CSS animations). */
+function useInView<T extends HTMLElement>() {
+  const ref = useRef<T | null>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return { ref, inView };
 }
 
 export function EnterpriseShowcase(props: {
@@ -81,9 +111,10 @@ export function EnterpriseShowcase(props: {
   const CardHeading = props.headingLevel === "h1" ? "h2" : "h3";
   const secondary =
     props.secondaryCta === undefined ? DEFAULT_SECONDARY_CTA : props.secondaryCta;
+  const { ref: sectionRef, inView } = useInView<HTMLElement>();
 
   return (
-    <section className="scroll-reveal relative">
+    <section ref={sectionRef} className={`scroll-reveal relative ${inView ? "ent-in-view" : ""}`}>
       {/* soft outer halo so the panel lifts off the page */}
       <div
         className="pointer-events-none absolute -inset-x-6 -inset-y-10 -z-10 opacity-70 blur-3xl"

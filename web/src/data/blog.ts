@@ -316,6 +316,184 @@ docker compose up --build                    # + Postgres, health-gated
     ],
     related: ["prompt-caching-deep-dive", "multi-provider-routing"],
   },
+  {
+    slug: "resumable-streams",
+    date: "2026-12-02",
+    title: "Resumable streams: picking up an SSE response where it broke",
+    summary:
+      "A dropped connection mid-stream used to mean re-billing the whole turn. wiwi journals every frame so a reconnect replays exactly what the client missed.",
+    category: "Engineering",
+    readMinutes: 7,
+    intro:
+      "A streamed completion is one long HTTP response. When the connection drops mid-turn, the client keeps the tokens it already rendered and loses everything after them — while the model keeps generating into a socket nobody reads. wiwi's stream journal turns that tail into a replayable tape: re-POST the same request, name the last frame you processed, and continue from there.",
+    facts: [
+      { label: "Resume key", value: "x-wiwi-stream-id + Last-Event-ID" },
+      { label: "Journal", value: "Per-request JSONL, on by default" },
+      { label: "Retention", value: "stream_journal_ttl_s (600 s default)" },
+      { label: "Cursor", value: "Monotonic SSE event ids" },
+    ],
+    sections: [
+      {
+        heading: "SSE has no retransmit",
+        paragraphs: [
+          "A TCP retransmit can recover a lost packet. Nothing recovers a closed connection, a proxy that reaped an idle stream, or a laptop that slept. The client's SSE parser sees the stream end and has no way to ask for \"the rest\". The usual workaround is to start over: resend the prompt, pay the input again, and hope the model lands somewhere near the same answer.",
+          "That is a bad deal precisely where streaming matters most: long agent turns with big cached prefixes and expensive output. The first N tokens are already paid for, so losing them is a double charge, not just a UX glitch.",
+        ],
+      },
+      {
+        heading: "Every frame goes on a tape",
+        paragraphs: [
+          "wiwi assigns each encoded SSE frame a monotonic id and appends it to a per-request journal (`stream_journal_enabled`, on by default; JSONL under `stream_journal_dir`, 600 s TTL and a 1 MB cap per journal). The journal stores what the client actually received, already re-encoded in its own dialect — not raw upstream chunks. That matters: a resumed Anthropic stream must replay Anthropic frames even if the original upstream spoke OpenAI.",
+          "Journals are swept at startup and opportunistically at finish, so the tape stays bounded: a few minutes of retention, not a transcript archive.",
+        ],
+      },
+      {
+        heading: "Resume is a re-POST",
+        paragraphs: [
+          "The client reconnects by sending the same request again with two headers: `x-wiwi-stream-id` naming the original stream (wiwi's request id), and `Last-Event-ID` naming the last frame it applied. The body is the same request; the headers are the cursor.",
+        ],
+        code: {
+          label: "bash",
+          code: `curl -N http://localhost:4000/v1/chat/completions \\
+  -H "Authorization: Bearer sk-wiwi-…" \\
+  -H "Content-Type: application/json" \\
+  -H "x-wiwi-stream-id: 3f9a1c7e9b42d001" \\
+  -H "Last-Event-ID: 41" \\
+  -d @same-request.json`,
+        },
+      },
+      {
+        heading: "What happens on reconnect",
+        paragraphs: [
+          "The gateway checks the journal before routing. Frames after id 41 are replayed in order, then the live stream continues if the original upstream is still producing. If the journal is gone — TTL expired, a restart without the journal directory, or the byte cap was hit — the request simply starts fresh upstream: resume is an optimization, never a correctness requirement.",
+          "The subtle part is the cursor. `Last-Event-ID` names a single frame, and the journal's ids are the client-visible ones, so \"resume after 41\" means exactly the frames the client has not applied yet. Event ids are on by default (`stream_event_ids`) for the same reason: a journal whose cursor the client cannot express is useless.",
+        ],
+        callout:
+          "A stream journal is a retransmit buffer, not a chat history. It exists to make a dropped connection cheap; it is swept in minutes and never becomes a second source of truth.",
+      },
+    ],
+    related: ["ai-gateway-101", "prompt-caching-deep-dive"],
+  },
+  {
+    slug: "reasoning-translation",
+    date: "2026-11-19",
+    title: "Reasoning is not one knob: translating effort, budgets, and thinking modes",
+    summary:
+      "OpenAI takes an effort string, Anthropic a token budget or adaptive mode, Gemini a thinking budget. The gateway keeps the intent, not the spelling.",
+    category: "Engineering",
+    readMinutes: 6,
+    intro:
+      "Every provider models \"think harder\" differently: OpenAI takes an effort level, Anthropic takes a token budget or an adaptive mode, Gemini takes a thinking budget, and Claude Code sends yet another field. A gateway that forwards one knob and drops the rest silently changes how much the model thinks. wiwi's IR keeps four knobs and resolves them in a documented precedence order.",
+    facts: [
+      { label: "IR knobs", value: "reasoning_effort · thinking_budget · thinking_type · effort" },
+      { label: "Effort ladder", value: "low 1024 · medium 8000 · high 32000 · xhigh 64000" },
+      { label: "OpenAI-shaped", value: "Effort string passed natively" },
+      { label: "Anthropic", value: "budget_tokens, adaptive, or output_config.effort" },
+    ],
+    sections: [
+      {
+        heading: "Four fields, one intent",
+        paragraphs: [
+          "`GenParams` carries `reasoning_effort` (the OpenAI-style level), `thinking_budget` (the token count), `thinking_type` (`enabled`, `adaptive`, `disabled`) and `effort` (Anthropic's own `output_config.effort`). They are not aliases: a caller can set several at once, and each provider understands a different subset. Two accessors, `effective_reasoning_effort()` and `effective_thinking_budget()`, collapse them into one answer per question.",
+        ],
+      },
+      {
+        heading: "The precedence ladder",
+        bullets: [
+          "An explicit `reasoning_effort` wins.",
+          "`thinking_type: disabled` maps to `none` and outranks everything else — an off switch must not be re-enabled by a sibling knob.",
+          "Anthropic's explicit `output_config.effort` is next.",
+          "A token budget is mapped through the inverse ladder.",
+          "`thinking_type: enabled` falls back to `medium`; `adaptive` stays unset because the model drives it.",
+        ],
+      },
+      {
+        paragraphs: [
+          "The order is not academic. A mode outranking a budget once rewrote `{type: enabled, budget_tokens: 32000}` to `medium`, silently halving a caller's explicit budget on non-Anthropic backends. The reverse hole was worse: a mode-only request produced no reasoning control at all, so thinking was silently off for a caller who turned it on.",
+        ],
+      },
+      {
+        heading: "Mapping is lossy in both directions",
+        paragraphs: [
+          "An unknown effort returns `None` — thinking off — rather than an arbitrary budget, so a typo never silently turns reasoning on. The same rule covers malformed input: a non-numeric budget, a boolean, or NaN degrades to \"no resolvable budget\" instead of raising inside an adapter's `encode_request` and turning a client mistake into a 500.",
+        ],
+        code: {
+          label: "python",
+          code: `effort_to_thinking_budget("medium")  # 8000
+thinking_budget_to_effort(8000)      # "medium"
+thinking_budget_to_effort(0)         # "none"  (thinking disabled)`,
+        },
+      },
+      {
+        heading: "Why this is gateway work",
+        paragraphs: [
+          "A client should not have to know which backend it landed on. A Claude Code session may be served by GPT, so Anthropic's effort field has to survive the translation in the other direction; an OpenAI SDK caller asking for `reasoning_effort: high` against an Anthropic deployment has to become a real budget. The gateway is the only layer that sees both spellings at once.",
+        ],
+        callout:
+          "The knob is the client's intent; the budget is the provider's dialect. The gateway's job is to keep the intent, not the spelling.",
+      },
+    ],
+    related: ["multi-provider-routing", "ai-gateway-101"],
+  },
+  {
+    slug: "one-gateway-many-clients",
+    date: "2026-11-06",
+    title: "Claude Code, Codex, and the OpenAI SDK on one gateway",
+    summary:
+      "Three clients, three wire dialects, one endpoint. Point each tool at wiwi and let the gateway re-encode responses into whatever the client expects.",
+    category: "Guides",
+    readMinutes: 5,
+    intro:
+      "This is the practical version of the hub-and-spoke pitch: Claude Code speaks Anthropic Messages, Codex speaks the OpenAI Responses API, and the OpenAI SDK speaks Chat Completions. wiwi decodes all three into one IR and re-encodes each response in the caller's own dialect, so one gateway serves all of them.",
+    facts: [
+      { label: "Claude Code", value: "POST /v1/messages" },
+      { label: "Codex CLI", value: "POST /v1/responses" },
+      { label: "OpenAI SDK", value: "POST /v1/chat/completions" },
+      { label: "Auth", value: "Virtual keys, SHA-256 at rest" },
+    ],
+    sections: [
+      {
+        heading: "Each client keeps its own dialect",
+        paragraphs: [
+          "Nothing is forced into a lowest common denominator. Each inbound codec decodes its wire format into the shared IR, the router picks a deployment, and the same surface's encoder re-emits the result: streaming deltas included, tool calls included, errors included. A Claude Code client backed by GPT never sees an OpenAI frame.",
+        ],
+      },
+      {
+        heading: "Point the clients at it",
+        paragraphs: [
+          "Mint virtual keys in the console. Budgets, rate limits, and model access attach to the key rather than the tool, so the same Claude Code install can hold a cheap key for autocomplete and a larger one for long agent runs.",
+        ],
+        code: {
+          label: "bash",
+          code: `# Claude Code
+export ANTHROPIC_BASE_URL=http://localhost:4000
+export ANTHROPIC_API_KEY=sk-wiwi-…
+
+# Codex CLI
+export OPENAI_BASE_URL=http://localhost:4000/v1
+export OPENAI_API_KEY=sk-wiwi-…
+
+# OpenAI SDK
+client = OpenAI(base_url="http://localhost:4000/v1", api_key="sk-wiwi-…")`,
+        },
+      },
+      {
+        heading: "Headers are part of the dialect",
+        paragraphs: [
+          "Anthropic Messages is header-and-body coupled: `anthropic-beta` gates features the body then relies on. Stripping the header while forwarding the body produces hard 400s and silently disables header-only capabilities, so wiwi forwards the inbound headers the client expects the upstream to see.",
+        ],
+      },
+      {
+        heading: "What the client never sees",
+        paragraphs: [
+          "Routing, key pools, cooldowns, retries, fallbacks, and pricing all happen behind the dialect boundary. When a deployment fails over mid-request, the response still arrives in the caller's format, from a client's point of view indistinguishable from a first try.",
+        ],
+        callout:
+          "One endpoint is not one behavior: each client keeps its own wire format, streaming contract, and error shape. The gateway is the only thing that has to know all three.",
+      },
+    ],
+    related: ["ai-gateway-101", "multi-provider-routing"],
+  },
 ];
 
 export function postBySlug(slug: string): BlogPost | undefined {
