@@ -28,6 +28,22 @@ import {
 
 const USERNAME_RE = /^[a-zA-Z0-9_-]+$/;
 
+// Lightweight client-side strength signal — not a policy gate (the server is
+// the source of truth for the 8-character minimum). Rewards length and a mix
+// of character classes so a longer passphrase can out-score a short
+// "complex" password, which is the stronger real-world predictor.
+function passwordStrength(pw: string): { score: 0 | 1 | 2 | 3 | 4; label: string; color: string } {
+  let score = 0;
+  if (pw.length >= 8) score++;
+  if (pw.length >= 12) score++;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
+  if (/\d/.test(pw) && /[^A-Za-z0-9]/.test(pw)) score++;
+  const capped = Math.min(score, 4) as 0 | 1 | 2 | 3 | 4;
+  const labels = ["", "Weak", "Fair", "Good", "Strong"];
+  const colors = ["", "#f87171", "#fb923c", "#facc15", "#4ade80"];
+  return { score: capped, label: labels[capped], color: colors[capped] };
+}
+
 const PROVIDERS = [
   { label: "OpenAI", Icon: OpenAIIcon, from: "#60a5fa", to: "#a5b4fc" },
   { label: "Anthropic", Icon: AnthropicIcon, from: "#a5b4fc", to: "#c4b5fd" },
@@ -49,6 +65,7 @@ export function SignupPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [capsLock, setCapsLock] = useState(false);
   const userRef = useRef<HTMLInputElement>(null);
 
   // Same rule as Login: autofocus only on hover-capable devices so touch
@@ -64,6 +81,13 @@ export function SignupPage() {
   const uBad = uLen > 0 && (uLen < 3 || uLen > 32 || !USERNAME_RE.test(u));
   const pBad = pLen > 0 && pLen < 8;
   const canSubmit = uLen >= 3 && uLen <= 32 && USERNAME_RE.test(u) && pLen >= 8 && !busy;
+  const strength = passwordStrength(p);
+
+  function handleCapsLock(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (typeof e.getModifierState === "function") {
+      setCapsLock(e.getModifierState("CapsLock"));
+    }
+  }
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -274,6 +298,8 @@ export function SignupPage() {
                         aria-invalid={pBad || undefined}
                         aria-describedby="su-password-hint"
                         onChange={(e) => setPassword(e.target.value)}
+                        onKeyDown={handleCapsLock}
+                        onKeyUp={handleCapsLock}
                         className="admin-input h-12 w-full pl-10 pr-12 text-[15px]"
                       />
                       <button
@@ -293,6 +319,28 @@ export function SignupPage() {
                     >
                       {pBad ? `Use at least 8 characters (${8 - pLen} more).` : "Use at least 8 characters."}
                     </p>
+                    {capsLock && (
+                      <p className="lg-caps-warning" role="status">
+                        <TriangleAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                        Caps Lock is on
+                      </p>
+                    )}
+                    {pLen > 0 && (
+                      <div aria-live="polite">
+                        <div className="lg-strength-meter" aria-hidden="true">
+                          {[0, 1, 2, 3].map((i) => (
+                            <span
+                              key={i}
+                              className="lg-strength-bar"
+                              style={{ background: i < strength.score ? strength.color : undefined }}
+                            />
+                          ))}
+                        </div>
+                        <p className="lg-strength-label" style={{ color: strength.color || "#71717a" }}>
+                          {strength.label || "Too short"}
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   {error && (

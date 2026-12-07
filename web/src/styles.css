@@ -3648,11 +3648,11 @@ select.admin-input option {
 .ent-beam { opacity: 0; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .ent-beam {
+  .ent-in-view .ent-beam {
     opacity: 1;
     animation: ent-beam-fall 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
   }
-  .ent-chip { animation: ent-chip-glow 3s ease-in-out infinite; }
+  .ent-in-view .ent-chip { animation: ent-chip-glow 3s ease-in-out infinite; }
 }
 
 /* Quickstart terminal: beam travelling down the step spine + blinking caret */
@@ -6735,4 +6735,60 @@ mark.mc-hit {
 @keyframes wiwi-plan-in {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }
+}
+
+
+/* === login/signup: caps-lock + strength meter + card glow (visual enhancement) === */
+
+@keyframes lg-card-glow {
+  0%, 100% {
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.02),
+      0 24px 60px -20px rgba(0, 0, 0, 0.75),
+      0 0 80px -30px rgba(99, 102, 241, 0.25);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.03),
+      0 26px 70px -18px rgba(0, 0, 0, 0.8),
+      0 0 110px -26px rgba(129, 140, 248, 0.42);
+  }
+}
+
+.lg-login-card { animation: lg-card-glow 6s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .lg-login-card { animation: none; }
+}
+
+.lg-caps-warning {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #fbbf24;
+  animation: lg-nudge 0.32s ease;
+}
+
+.lg-strength-meter {
+  display: flex;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.lg-strength-bar {
+  height: 4px;
+  flex: 1;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  transition: background-color 0.25s ease;
+}
+
+.lg-strength-label {
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }

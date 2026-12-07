@@ -14,6 +14,7 @@ import { RequireAdmin, RequireUser } from "@/components/guards";
 import "@/styles.css";
 
 const LoginPage = lazyRoute(() => import("@/pages/Login").then((m) => ({ default: m.LoginPage })));
+const AdminLoginPage = lazyRoute(() => import("@/pages/AdminLogin").then((m) => ({ default: m.AdminLoginPage })));
 const SignupPage = lazyRoute(() => import("@/pages/Signup").then((m) => ({ default: m.SignupPage })));
 const LandingPage = lazyRoute(() => import("@/pages/Landing").then((m) => ({ default: m.LandingPage })));
 const PlaygroundPage = lazyRoute(() => import("@/pages/Playground").then((m) => ({ default: m.PlaygroundPage })));
@@ -166,6 +167,7 @@ function AppRoutes() {
       {/* Auth */}
       <Route path="/login" element={user ? <Navigate to="/console" replace /> : <LoginPage />} />
       <Route path="/signup" element={user ? <Navigate to="/console" replace /> : <SignupPage />} />
+      <Route path="/admin-login" element={user ? <Navigate to="/console" replace /> : <AdminLoginPage />} />
 
       {/* Guarded admin shell */}
       <Route

@@ -37,19 +37,16 @@ const SIGNALS = [
 ];
 
 export function LoginPage() {
-  const { login, loginWithMaster } = useAuth();
+  const { login } = useAuth();
   const navigate = useNavigate();
-  const [mode, setMode] = useState<"user" | "admin">("user");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [key, setKey] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [showKey, setShowKey] = useState(false);
+  const [capsLock, setCapsLock] = useState(false);
   const userRef = useRef<HTMLInputElement>(null);
   const passRef = useRef<HTMLInputElement>(null);
-  const keyRef = useRef<HTMLInputElement>(null);
   const retryRef = useRef(false);
 
   // Land on the credential field, not the page chrome — but only on
@@ -66,10 +63,9 @@ export function LoginPage() {
   useEffect(() => {
     if (busy || !retryRef.current) return;
     retryRef.current = false;
-    const field = (mode === "user" ? passRef : keyRef).current;
-    field?.focus();
-    field?.select();
-  }, [busy, mode]);
+    passRef.current?.focus();
+    passRef.current?.select();
+  }, [busy]);
 
   // Beam refs (4 providers → hub) for the showcase and compact diagram.
   const showcaseRef = useRef<HTMLDivElement>(null);
@@ -81,23 +77,21 @@ export function LoginPage() {
     useRef<HTMLDivElement>(null),
   ];
 
-  function switchMode(next: "user" | "admin") {
-    setMode(next);
-    setError(null);
-    // Continue where the operator was: into the first field of the new mode.
-    (next === "user" ? userRef : keyRef).current?.focus();
+  // Password managers and OS layouts make a stray Caps Lock easy to miss in a
+  // masked field — surface it inline rather than letting a sign-in fail
+  // silently against the wrong case.
+  function handleCapsLock(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (typeof e.getModifierState === "function") {
+      setCapsLock(e.getModifierState("CapsLock"));
+    }
   }
 
   // The form is noValidate so an empty submit gets the same inline alert
   // as a rejected credential, with focus sent to the field to fix —
   // native validation bubbles would float outside the card's design.
   function missingField(): { ref: React.RefObject<HTMLInputElement | null>; msg: string } | null {
-    if (mode === "user") {
-      if (!username.trim()) return { ref: userRef, msg: "Enter your username." };
-      if (!password) return { ref: passRef, msg: "Enter your password." };
-    } else if (!key.trim()) {
-      return { ref: keyRef, msg: "Enter the gateway master key." };
-    }
+    if (!username.trim()) return { ref: userRef, msg: "Enter your username." };
+    if (!password) return { ref: passRef, msg: "Enter your password." };
     return null;
   }
 
@@ -113,8 +107,7 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      if (mode === "user") await login(username.trim(), password);
-      else await loginWithMaster(key.trim());
+      await login(username.trim(), password);
       navigate("/console", { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sign-in failed");
@@ -289,12 +282,10 @@ export function LoginPage() {
                     <div className="min-w-0 pt-0.5">
                       <p className="lg-eyebrow">Console access</p>
                       <h2 id="lg-title" className="mt-1 text-xl font-semibold tracking-tight text-zinc-50 sm:text-[1.35rem]">
-                        {mode === "user" ? "Welcome back" : "Admin sign-in"}
+                        Welcome back
                       </h2>
                       <p className="mt-1 text-sm text-zinc-400">
-                        {mode === "user"
-                          ? "Use your account to manage models, keys, and spend."
-                          : "Authenticate with the gateway master key."}
+                        Use your account to manage models, keys, and spend.
                       </p>
                     </div>
                   </div>
@@ -306,52 +297,8 @@ export function LoginPage() {
                   aria-labelledby="lg-title"
                   noValidate
                 >
-                  {/* Mode choice — radios, not tabs: there is no tabpanel, the
-                      form below simply swaps its credential fields. Native
-                      inputs give arrow-key selection and correct semantics;
-                      the visible label carries the 44px target. */}
-                  <fieldset className="lg-seg">
-                    <legend className="sr-only">Sign-in method</legend>
-                    <div
-                      className="lg-seg-indicator"
-                      style={{ transform: mode === "admin" ? "translateX(calc(100% + 4px))" : "translateX(0)" }}
-                      aria-hidden="true"
-                    />
-                    <label>
-                      <input
-                        type="radio"
-                        name="lg-mode"
-                        value="user"
-                        className="sr-only"
-                        checked={mode === "user"}
-                        disabled={busy}
-                        onChange={() => switchMode("user")}
-                      />
-                      <span className="lg-seg-option relative z-[1] inline-flex h-11 min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg px-3 text-sm font-medium transition-colors">
-                        <UserRound className="h-4 w-4" aria-hidden="true" />
-                        <span>Account</span>
-                      </span>
-                    </label>
-                    <label>
-                      <input
-                        type="radio"
-                        name="lg-mode"
-                        value="admin"
-                        className="sr-only"
-                        checked={mode === "admin"}
-                        disabled={busy}
-                        onChange={() => switchMode("admin")}
-                      />
-                      <span className="lg-seg-option relative z-[1] inline-flex h-11 min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg px-3 text-sm font-medium transition-colors">
-                        <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                        <span>Admin key</span>
-                      </span>
-                    </label>
-                  </fieldset>
-
-                  <div className="lg-card-form mt-5 space-y-4 sm:mt-6">
-                    {mode === "user" ? (
-                      <>
+                  <div className="lg-card-form space-y-4">
+                    <>
                         <div className="space-y-1.5">
                           <label htmlFor="lg-user" className="block text-[13px] font-medium text-zinc-300">Username</label>
                           <div className="group relative">
@@ -381,6 +328,8 @@ export function LoginPage() {
                               autoComplete="current-password"
                               value={password}
                               onChange={(e) => { setPassword(e.target.value); setError(null); }}
+                              onKeyDown={handleCapsLock}
+                              onKeyUp={handleCapsLock}
                               placeholder="••••••••"
                               required
                               disabled={busy}
@@ -396,43 +345,14 @@ export function LoginPage() {
                               {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                             </button>
                           </div>
+                          {capsLock && (
+                            <p className="lg-caps-warning" role="status">
+                              <TriangleAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                              Caps Lock is on
+                            </p>
+                          )}
                         </div>
                       </>
-                    ) : (
-                      <div className="space-y-1.5">
-                        <label htmlFor="lg-key" className="block text-[13px] font-medium text-zinc-300">Master key</label>
-                        <div className="group relative">
-                          <ShieldCheck className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500 transition-colors group-focus-within:text-zinc-300" aria-hidden="true" />
-                          <input
-                            id="lg-key"
-                            ref={keyRef}
-                            className="admin-input h-12 w-full pl-10 pr-12 font-mono text-[13px]"
-                            type={showKey ? "text" : "password"}
-                            autoComplete="off"
-                            spellCheck={false}
-                            value={key}
-                            onChange={(e) => { setKey(e.target.value); setError(null); }}
-                            placeholder="sk-…"
-                            required
-                            disabled={busy}
-                            autoCapitalize="none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowKey((s) => !s)}
-                            disabled={busy}
-                            className="absolute right-1.5 top-1/2 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.05] hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 disabled:opacity-50"
-                            aria-label={showKey ? "Hide master key" : "Show master key"}
-                            aria-pressed={showKey}
-                          >
-                            {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                          </button>
-                        </div>
-                        <p className="pt-1 text-xs leading-relaxed text-zinc-500">
-                          Full administrative access. Use a personal account for day-to-day work.
-                        </p>
-                      </div>
-                    )}
 
                     {error && (
                       <div
@@ -454,7 +374,7 @@ export function LoginPage() {
                         <><Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> Signing in…</>
                       ) : (
                         <>
-                          {mode === "user" ? "Sign in" : "Sign in with master key"}
+                          Sign in
                           <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
                         </>
                       )}
@@ -470,16 +390,21 @@ export function LoginPage() {
                       Create an account
                     </Link>
                   </p>
+                  <p className="mt-3 text-center text-[13px] text-zinc-500">
+                    Administrator?{" "}
+                    <Link
+                      to="/admin-login"
+                      className="inline-flex min-h-11 items-center font-medium text-zinc-300 underline decoration-zinc-600 underline-offset-4 transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+                    >
+                      Sign in with the master key
+                    </Link>
+                  </p>
                 </form>
 
                 <div className="lg-card-footer border-t border-white/[0.06] bg-white/[0.015] px-5 py-3 sm:px-8 sm:py-4">
                   <div className="flex items-center justify-center gap-2 text-xs text-zinc-500">
                     <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
-                    <span>
-                      {mode === "user"
-                        ? "Sent only to your gateway — sign-in uses a secure session cookie."
-                        : "The master key stays in this browser to authorize admin requests."}
-                    </span>
+                    <span>Sent only to your gateway — sign-in uses a secure session cookie.</span>
                   </div>
                 </div>
               </div>
