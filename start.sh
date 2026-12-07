@@ -81,6 +81,43 @@ export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 RELOAD="${WIWI_RELOAD:-1}"          # set WIWI_RELOAD=0 to disable backend reload
 RELOAD_DIRS="${WIWI_RELOAD_DIRS:-wiwi}"  # comma-separated, e.g. "wiwi,tests"
 
+# --- node/npm resolution -----------------------------------------------------
+#
+# Do not trust the ambient `npm`: on this Studio image /settings/.noderc wraps
+# node/npm in lazy shell functions that call nvm.sh, and nvm.sh hard-refuses to
+# load while `npm_config_prefix` is exported (it is, inherited from the conda
+# nvm install and/or an npx-launched parent). The result is a bare
+# `nvm is not compatible with the "npm_config_prefix"` error and no install.
+# `npm_config_local_prefix` is poison too: it names the project that spawned
+# the shell (e.g. .../trails), so npm would run against the wrong root.
+#
+# Scrub those, then resolve a real binary with `type -P` (which ignores shell
+# functions) so every invocation below bypasses the nvm shim entirely.
+unset npm_config_prefix NPM_CONFIG_PREFIX
+unset npm_config_local_prefix NPM_CONFIG_LOCAL_PREFIX
+unset npm_config_global_prefix NPM_CONFIG_GLOBAL_PREFIX
+unset npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG
+unset npm_config_node_gyp NPM_CONFIG_NODE_GYP
+unset npm_execpath npm_node_execpath npm_lifecycle_event npm_lifecycle_script
+unset npm_command npm_package_json
+
+NPM_BIN="$(type -P npm 2>/dev/null || true)"
+if [ -z "$NPM_BIN" ]; then
+    # npm is not on PATH (nvm was never activated for this shell): take the
+    # newest nvm-managed install directly instead of sourcing nvm.sh.
+    for cand in "${NVM_DIR:-$HOME/.nvm}"/versions/node/*/bin/npm; do
+        [ -x "$cand" ] && NPM_BIN="$cand"
+    done
+fi
+if [ -z "$NPM_BIN" ]; then
+    echo "ERROR: npm not found on PATH (or under \${NVM_DIR:-~/.nvm}/versions/node/*/bin)." >&2
+    echo "       Install Node 20+ (nvm install 22) or put npm on PATH and retry." >&2
+    exit 1
+fi
+# Put the matching node next to the chosen npm first, so npm lifecycle scripts
+# and the Vite shebang (#!/usr/bin/env node) resolve to the same install.
+export PATH="$(dirname "$NPM_BIN"):$PATH"
+
 # --- helpers ----------------------------------------------------------------
 
 kill_port() {
@@ -159,11 +196,11 @@ trap cleanup EXIT INT TERM
 if [ ! -f "$WEB_DIR/node_modules/.package-lock.json" ] \
    || [ "$WEB_DIR/package-lock.json" -nt "$WEB_DIR/node_modules/.package-lock.json" ]; then
     echo "==> Installing web dependencies (npm) in $WEB_DIR ..."
-    (cd "$WEB_DIR" && npm ci)
+    (cd "$WEB_DIR" && "$NPM_BIN" ci)
 else
     echo "==> Web dependencies up to date — skipping npm ci"
 fi
-DEV_CMD=(npm run dev -- --port "$WEB_PORT")
+DEV_CMD=("$NPM_BIN" run dev -- --port "$WEB_PORT")
 
 # --- 2. free up the ports ----------------------------------------------------
 
