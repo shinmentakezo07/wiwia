@@ -617,12 +617,10 @@ async fn start_stream(
         let mut completed = false;
         let mut errored = false;
         let mut first_opt = first;
-        let mut ctx = match out.handle.await {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        // The pump finished; replay its items from the receiver. The first
-        // item was taken above, so feed it before draining.
+        // Forward items live as the pump produces them. Awaiting the pump's
+        // handle first buffered the whole turn (no streaming) and deadlocked
+        // once the bounded channel filled (Playground stuck on loading). The
+        // request context is collected after the receiver drains.
         loop {
             let item = match first_opt.take() {
                 Some(i) => Some(i),
@@ -636,7 +634,6 @@ async fn start_stream(
                     }
                     if let dl::IRStreamDelta::StreamError(_) = d {
                         errored = true;
-                        ctx.status = 502;
                     }
                     if let Some(chunk) = encoder.feed(&d) {
                         if !chunk.is_empty() {
@@ -658,6 +655,16 @@ async fn start_stream(
                     }
                 }
             }
+        }
+        // Drop the receiver so a pump still sending (client disconnected)
+        // unblocks, then collect its context for logging/spend.
+        drop(out.rx);
+        let mut ctx = match out.handle.await {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if errored {
+            ctx.status = 502;
         }
         // Terminal frames, in the dialect's required order.
         if errored {
