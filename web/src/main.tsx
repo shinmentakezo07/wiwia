@@ -78,7 +78,11 @@ localStorage.setItem("wiwi.theme", "dark");
 function redirectOnAuthError(e: unknown) {
   if (!(e instanceof ApiError) || e.status !== 401) return;
   clearToken();
-  if (!window.location.pathname.endsWith("/login")) {
+  // Never bounce off an auth page: a rejected key on /admin-login (or a
+  // stale probe on /signup) must stay put so the form can show the error.
+  const path = window.location.pathname.replace(/\/+$/, "");
+  const onAuthPage = ["/login", "/signup", "/admin-login"].some((p) => path.endsWith(p));
+  if (!onAuthPage) {
     window.location.assign(`${import.meta.env.BASE_URL}login`);
   }
 }
@@ -167,7 +171,10 @@ function AppRoutes() {
       {/* Auth */}
       <Route path="/login" element={user ? <Navigate to="/console" replace /> : <LoginPage />} />
       <Route path="/signup" element={user ? <Navigate to="/console" replace /> : <SignupPage />} />
-      <Route path="/admin-login" element={user ? <Navigate to="/console" replace /> : <AdminLoginPage />} />
+      <Route
+        path="/admin-login"
+        element={user?.role === "admin" ? <Navigate to="/console" replace /> : <AdminLoginPage />}
+      />
 
       {/* Guarded admin shell */}
       <Route
