@@ -6,7 +6,7 @@
 // table and card rendering to keep in sync. Create and edit share one dialog.
 
 import type { ReactNode } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -14,12 +14,20 @@ import {
   ArrowUp,
   Check,
   ChevronUp,
+  Clock,
+  Gauge,
   KeyRound,
+  LayoutGrid,
+  List as ListIcon,
   MoreHorizontal,
+  Pencil,
   Plus,
+  Power,
+  ShieldCheck,
+  Trash2,
   X,
 } from "lucide-react";
-import { deleteKey, disableKey, generateKey, listKeys, patchKey } from "@/api/client";
+import { deleteKey, disableKey, generateKey, getKeyUsage, listKeys, patchKey } from "@/api/client";
 import type { VirtualKey } from "@/api/types";
 import {
   Badge,
@@ -198,9 +206,13 @@ function SummaryStrip(props: { keys: VirtualKey[]; nowMs: number }) {
   return (
     <section
       aria-label="Key summary"
-      className="mb-4 grid overflow-hidden rounded-xl border border-[var(--admin-border)] bg-[var(--admin-surface)] lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]"
+      className="relative mb-5 grid overflow-hidden rounded-2xl border border-[var(--admin-border)] bg-[var(--admin-surface)] shadow-[0_1px_0_rgba(255,255,255,0.04)_inset,0_12px_32px_-16px_rgba(0,0,0,0.6)] lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]"
     >
-      <div className="min-w-0 p-5">
+      <div
+        aria-hidden
+        className="pointer-events-none absolute -left-24 -top-24 h-64 w-64 rounded-full bg-[var(--admin-accent)] opacity-[0.07] blur-3xl"
+      />
+      <div className="relative min-w-0 p-6">
         <div className="flex items-center justify-between gap-3">
           <p className="admin-label">Lifetime spend</p>
           <span className="font-mono text-[10.5px] tabular-nums text-[var(--admin-text-dim)]">
@@ -208,7 +220,7 @@ function SummaryStrip(props: { keys: VirtualKey[]; nowMs: number }) {
           </span>
         </div>
         <p className="mt-2 flex flex-wrap items-baseline gap-x-3 font-mono tabular-nums">
-          <span className="text-[2rem] font-semibold leading-none tracking-tight text-[var(--admin-text)]">
+          <span className="bg-gradient-to-b from-white to-white/70 bg-clip-text text-[2.25rem] font-semibold leading-none tracking-tight text-transparent">
             {fmtUsd(spend)}
           </span>
           <span className="text-[12px] text-[var(--admin-text-dim)]">
@@ -222,7 +234,7 @@ function SummaryStrip(props: { keys: VirtualKey[]; nowMs: number }) {
             <div
               role="img"
               aria-label={`Spend split: ${top.map((k) => `${k.alias} ${fmtUsd(k.spend_to_date)}`).join(", ")}`}
-              className="mt-4 flex h-2 gap-0.5 overflow-hidden rounded-full"
+              className="mt-5 flex h-2.5 gap-0.5 overflow-hidden rounded-full bg-white/[0.04] ring-1 ring-inset ring-white/5"
             >
               {top.map((k, i) => (
                 <span key={k.id} className={SHADE[i]} style={{ flexGrow: k.spend_to_date, flexBasis: 0 }} />
@@ -255,7 +267,7 @@ function SummaryStrip(props: { keys: VirtualKey[]; nowMs: number }) {
         {side.map((it, i) => (
           <div
             key={it.label}
-            className={`flex min-w-0 flex-col justify-center border-[var(--admin-border)] px-4 py-3 lg:flex-row lg:items-baseline lg:justify-between lg:gap-3 ${
+            className={`relative flex min-w-0 flex-col justify-center border-[var(--admin-border)] px-5 py-3.5 transition-colors hover:bg-white/[0.02] lg:flex-row lg:items-baseline lg:justify-between lg:gap-3 ${
               i % 2 === 1 ? "border-l" : ""
             } ${i >= 2 ? "border-t" : ""} ${i > 0 ? "lg:border-t" : "lg:border-t-0"} lg:border-l-0`}
           >
@@ -354,18 +366,27 @@ function KeyRow(props: {
 
   return (
     <li
-      className={`relative px-4 py-4 pl-5 transition-colors hover:bg-white/[0.015] before:absolute before:inset-y-3 before:left-0 before:w-0.5 before:rounded-r-full before:content-[''] ${STATUS_RAIL[status]} ${
+      className={`group relative px-4 py-4 pl-5 transition-all duration-150 hover:bg-white/[0.025] focus-within:bg-white/[0.025] before:absolute before:transition-all group-hover:before:inset-y-2 before:inset-y-3 before:left-0 before:w-0.5 before:rounded-r-full before:content-[''] ${STATUS_RAIL[status]} ${
         status === "disabled" ? "opacity-70" : ""
       }`}
     >
       <div className="grid items-center gap-x-6 gap-y-3 md:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,0.9fr)_auto]">
         {/* identity */}
-        <div className="min-w-0">
+        <div className="flex min-w-0 items-start gap-3">
+          <div
+            aria-hidden
+            className="relative mt-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-[var(--admin-border)] bg-gradient-to-b from-white/[0.06] to-white/[0.01] text-[var(--admin-text-muted)] transition-colors group-hover:text-[var(--admin-text)]"
+          >
+            <KeyRound size={15} />
+            <span
+              className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--admin-surface)] ${STATUS_DOT[status]} ${status === "active" ? "shadow-[0_0_8px_rgba(52,211,153,0.6)]" : ""}`}
+            />
+          </div>
+          <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
-            <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT[status]}`} />
             <h3 className="min-w-0 truncate text-[13.5px] font-medium text-[var(--admin-text)]">{k.alias}</h3>
             <span
-              className={`shrink-0 text-[10px] font-semibold uppercase tracking-[0.08em] ${STATUS_TEXT[status]}`}
+              className={`shrink-0 rounded-full border border-current/20 bg-current/[0.06] px-1.5 py-px text-[9.5px] font-semibold uppercase tracking-[0.08em] ${STATUS_TEXT[status]}`}
             >
               {status}
             </span>
@@ -398,6 +419,7 @@ function KeyRow(props: {
                 {k.priority}
               </Badge>
             )}
+          </div>
           </div>
         </div>
 
@@ -479,6 +501,264 @@ function KeyRow(props: {
   );
 }
 
+/* -------------------------------------------------------------------- cards */
+
+/** Circular budget gauge: percent of cap used, or ∞ when uncapped. */
+function BudgetRing(props: { k: VirtualKey }) {
+  const used = budgetUsed(props.k);
+  const pct = used == null ? 0 : Math.min(1, used);
+  const r = 22;
+  const c = 2 * Math.PI * r;
+  const tone =
+    used == null ? "" : used >= 1 ? "stroke-red-400" : used >= NEAR_CAP ? "stroke-amber-400" : "stroke-emerald-400";
+  return (
+    <div className="relative grid h-14 w-14 shrink-0 place-items-center">
+      <svg viewBox="0 0 56 56" className="absolute inset-0 -rotate-90" aria-hidden>
+        <circle cx="28" cy="28" r={r} fill="none" strokeWidth="4" className="stroke-white/[0.07]" />
+        {used != null && (
+          <circle
+            cx="28"
+            cy="28"
+            r={r}
+            fill="none"
+            strokeWidth="4"
+            strokeLinecap="round"
+            strokeDasharray={c}
+            strokeDashoffset={c * (1 - pct)}
+            className={`${tone} transition-[stroke-dashoffset] duration-700 ease-out`}
+          />
+        )}
+      </svg>
+      <span className="font-mono text-[11px] font-semibold tabular-nums text-[var(--admin-text)]">
+        {used != null ? `${Math.round(used * 100)}%` : "∞"}
+      </span>
+    </div>
+  );
+}
+
+/** 24h hourly request sparkline with a soft area fill; flat dashed line when idle. */
+function Sparkline(props: { requests?: number[]; cost?: number[]; status: Status }) {
+  const data = props.requests ?? [];
+  const W = 240;
+  const H = 36;
+  const total = data.reduce((s, v) => s + v, 0);
+  const spend = (props.cost ?? []).reduce((s, v) => s + v, 0);
+  const max = Math.max(1, ...data);
+  const stroke = props.status === "active" ? "var(--admin-accent)" : "#71717a";
+  const gid = `spark-${useId().replace(/:/g, "")}`;
+  const pts = data.map((v, i) => [
+    data.length > 1 ? (i / (data.length - 1)) * W : W / 2,
+    H - 3 - (v / max) * (H - 6),
+  ]);
+  const line = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  return (
+    <div className="mt-3">
+      <div className="mb-1 flex items-baseline justify-between text-[10.5px] text-[var(--admin-text-dim)]">
+        <span className="admin-label">Last 24h</span>
+        <span className="font-mono tabular-nums">
+          {fmtInt(total)} req · {fmtUsd(spend)}
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        preserveAspectRatio="none"
+        className="h-9 w-full"
+        role="img"
+        aria-label={`${fmtInt(total)} requests in the last 24 hours`}
+      >
+        {total === 0 || pts.length < 2 ? (
+          <line x1="0" x2={W} y1={H - 3} y2={H - 3} stroke="rgba(255,255,255,0.12)" strokeDasharray="3 4" />
+        ) : (
+          <>
+            <defs>
+              <linearGradient id={gid} x1="0" x2="0" y1="0" y2="1">
+                <stop offset="0%" stopColor={stroke} stopOpacity="0.35" />
+                <stop offset="100%" stopColor={stroke} stopOpacity="0" />
+              </linearGradient>
+            </defs>
+            <path d={`${line} L${W},${H} L0,${H} Z`} fill={`url(#${gid})`} />
+            <path d={line} fill="none" stroke={stroke} strokeWidth="1.5" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+          </>
+        )}
+      </svg>
+    </div>
+  );
+}
+
+const CARD_GLOW: Record<Status, string> = {
+  active: "via-emerald-400/60",
+  expired: "via-amber-400/60",
+  disabled: "via-zinc-500/40",
+};
+
+function KeyCard(props: {
+  k: VirtualKey;
+  usage?: { cost: number[]; requests: number[] };
+  nowMs: number;
+  onEdit: (k: VirtualKey) => void;
+  onError: (m: string) => void;
+}) {
+  const { k, nowMs } = props;
+  const status = keyStatus(k);
+  const { armed, setArmed, toggle, revoke } = useKeyActions(k, props.onError);
+  const soon = k.expires_at != null && !k.disabled && k.expires_at * 1000 - nowMs <= EXPIRY_WARN_MS;
+  const shown = k.models.slice(0, 4);
+  const rest = k.models.length - shown.length;
+  const held = k.budget_reserved ?? 0;
+
+  return (
+    <li
+      className={`group relative flex min-w-0 flex-col overflow-hidden rounded-2xl border border-[var(--admin-border-hover)] bg-gradient-to-b from-white/[0.04] to-white/[0.01] p-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-white/[0.14] hover:shadow-[0_18px_40px_-22px_rgba(0,0,0,0.95)] motion-reduce:transition-none motion-reduce:hover:translate-y-0 ${
+        status === "disabled" ? "opacity-70" : ""
+      }`}
+    >
+      <div aria-hidden className={`absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent to-transparent ${CARD_GLOW[status]}`} />
+
+      {/* header */}
+      <div className="flex min-w-0 items-start gap-3">
+        <div className="relative grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-white/[0.08] bg-gradient-to-br from-[var(--admin-accent)]/20 to-[var(--admin-accent-violet)]/10 text-[var(--admin-text)]">
+          <KeyRound size={16} aria-hidden />
+          <span
+            aria-hidden
+            className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[#0a0a0a] ${STATUS_DOT[status]} ${
+              status === "active" ? "shadow-[0_0_8px_rgba(52,211,153,0.7)]" : ""
+            }`}
+          />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-2">
+            <h3 className="min-w-0 truncate text-[14px] font-semibold text-[var(--admin-text)]">{k.alias}</h3>
+            <span
+              className={`ml-auto shrink-0 rounded-full border border-current/25 px-2 py-px text-[9.5px] font-semibold uppercase tracking-[0.08em] ${STATUS_TEXT[status]}`}
+            >
+              {status}
+            </span>
+          </div>
+          <div className="mt-0.5 flex min-w-0 items-center gap-1">
+            <code className="min-w-0 truncate font-mono text-[10.5px] text-[var(--admin-text-dim)]" title={k.id}>
+              {k.id}
+            </code>
+            <CopyButton
+              text={k.id}
+              className="shrink-0 px-1.5 py-0.5 text-[10px] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* budget */}
+      <div className="mt-4 flex items-center gap-3.5 rounded-xl border border-white/[0.05] bg-black/30 p-3">
+        <BudgetRing k={k} />
+        <div className="min-w-0 flex-1">
+          <p className="admin-label">Spend</p>
+          <p className="mt-0.5 truncate font-mono text-[15px] font-semibold tabular-nums text-[var(--admin-text)]">
+            {fmtUsd(k.spend_to_date)}
+            <span className="text-[12px] font-normal text-[var(--admin-text-dim)]">
+              {k.max_budget != null ? ` / ${fmtUsd(k.max_budget)}` : " · no cap"}
+            </span>
+          </p>
+          {held > 0 && (
+            <p className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--admin-text-dim)]">{fmtUsd(held)} in flight</p>
+          )}
+        </div>
+      </div>
+
+      <Sparkline requests={props.usage?.requests} cost={props.usage?.cost} status={status} />
+
+      {/* limits */}
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        {[
+          { label: "RPM", v: k.rpm },
+          { label: "TPM", v: k.tpm },
+        ].map((l) => (
+          <div key={l.label} className="flex items-center gap-2 rounded-lg bg-white/[0.03] px-2.5 py-2">
+            <Gauge size={13} aria-hidden className="shrink-0 text-[var(--admin-text-dim)]" />
+            <span className="font-mono text-[12.5px] tabular-nums text-[var(--admin-text)]">
+              {l.v != null ? fmtInt(l.v) : "∞"}
+            </span>
+            <span className="ml-auto text-[10px] uppercase tracking-wider text-[var(--admin-text-dim)]">{l.label}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* models */}
+      <div className="mt-3 flex min-h-6 flex-wrap items-center gap-1">
+        {k.models.length === 0 ? (
+          <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--admin-text-dim)]">
+            <ShieldCheck size={12} aria-hidden /> All models
+          </span>
+        ) : (
+          <>
+            {shown.map((m) => (
+              <Badge key={m} tone="blue">
+                {m}
+              </Badge>
+            ))}
+            {rest > 0 && (
+              <Badge tone="gray" title={k.models.slice(4).join(", ")}>
+                +{rest}
+              </Badge>
+            )}
+          </>
+        )}
+        {k.priority && (
+          <Badge tone="violet" title="Priority lane">
+            {k.priority}
+          </Badge>
+        )}
+      </div>
+
+      {/* footer */}
+      <div className="mt-auto flex items-center gap-1.5 border-t border-white/[0.05] pt-3">
+        <span
+          title={k.expires_at != null ? fmtDateTime(k.expires_at) : undefined}
+          className={`mr-auto inline-flex min-w-0 items-center gap-1.5 truncate text-[11.5px] ${
+            soon ? "text-amber-400" : "text-[var(--admin-text-dim)]"
+          }`}
+        >
+          <Clock size={12} aria-hidden className="shrink-0" />
+          {k.expires_at != null ? `Expires ${fmtExpiryRelative(k.expires_at, nowMs)}` : "Never expires"}
+        </span>
+        {armed ? (
+          <>
+            <Button variant="danger" className="px-3" disabled={revoke.isPending} onClick={() => revoke.mutate()}>
+              {revoke.isPending ? "Revoking…" : "Confirm"}
+            </Button>
+            <Button variant="ghost" className="px-2.5" aria-label="Cancel revoke" onClick={() => setArmed(false)}>
+              <X size={14} aria-hidden />
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button variant="ghost" className="px-2.5" aria-label={`Edit ${k.alias}`} title="Edit" onClick={() => props.onEdit(k)}>
+              <Pencil size={14} aria-hidden />
+            </Button>
+            <Button
+              variant="ghost"
+              className={`px-2.5 ${k.disabled ? "text-emerald-400" : ""}`}
+              aria-label={k.disabled ? `Enable ${k.alias}` : `Disable ${k.alias}`}
+              title={k.disabled ? "Enable" : "Disable"}
+              disabled={toggle.isPending}
+              onClick={() => toggle.mutate()}
+            >
+              <Power size={14} aria-hidden />
+            </Button>
+            <Button
+              variant="ghost"
+              className="px-2.5 hover:text-red-400"
+              aria-label={`Revoke ${k.alias}`}
+              title="Revoke"
+              onClick={() => setArmed(true)}
+            >
+              <Trash2 size={14} aria-hidden />
+            </Button>
+          </>
+        )}
+      </div>
+    </li>
+  );
+}
+
 /* ------------------------------------------------------------------ toolbar */
 
 /** Desktop column guide for the ledger list. Rows are one responsive grid, so
@@ -488,7 +768,7 @@ function KeyListHeader() {
   return (
     <div
       aria-hidden="true"
-      className="hidden gap-x-6 border-b border-[var(--admin-border)] px-4 py-2 pl-5 md:grid md:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,0.9fr)_auto] md:items-center"
+      className="hidden gap-x-6 border-b border-[var(--admin-border)] bg-white/[0.015] px-4 py-2.5 pl-5 md:grid md:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,0.9fr)_auto] md:items-center"
     >
       <span className="admin-label">Key</span>
       <span className="admin-label">Budget use</span>
@@ -511,7 +791,7 @@ function FilterTabs(props: { value: Filter; onChange: (f: Filter) => void; count
             onClick={() => props.onChange(f.id)}
             className={`inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 ${
               on
-                ? "bg-[#1a1a1a] text-[var(--admin-text)]"
+                ? "bg-[#1c1c1c] text-[var(--admin-text)] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08),0_1px_2px_rgba(0,0,0,0.4)]"
                 : "text-[var(--admin-text-muted)] hover:bg-[#141414] hover:text-[var(--admin-text)]"
             }`}
           >
@@ -647,14 +927,24 @@ const EXPIRY_PRESETS: { value: string; label: string }[] = [
 ];
 
 /** Labelled group inside the dialog; groups are separated by a hairline. */
-function Group(props: { title: string; desc?: string; children: ReactNode }) {
+function Group(props: { title: string; desc?: string; step?: number; children: ReactNode }) {
   return (
-    <section className="space-y-3 border-t border-white/[0.06] pt-5 first:border-t-0 first:pt-0">
-      <div>
-        <h4 className="admin-label">{props.title}</h4>
-        {props.desc && <p className="mt-0.5 text-[11.5px] text-[var(--admin-text-dim)]">{props.desc}</p>}
+    <section className="relative rounded-2xl border border-white/[0.06] bg-gradient-to-b from-white/[0.03] to-transparent p-4 sm:p-5">
+      <div className="mb-4 flex items-start gap-3">
+        {props.step != null && (
+          <span
+            aria-hidden
+            className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-gradient-to-br from-[var(--admin-accent)] to-[var(--admin-accent-violet)] font-mono text-[12px] font-semibold text-white shadow-[0_4px_14px_-4px_var(--admin-accent-glow)]"
+          >
+            {props.step}
+          </span>
+        )}
+        <div className="min-w-0">
+          <h4 className="text-[13.5px] font-semibold text-[var(--admin-text)]">{props.title}</h4>
+          {props.desc && <p className="mt-0.5 text-[12px] text-[var(--admin-text-dim)]">{props.desc}</p>}
+        </div>
       </div>
-      {props.children}
+      <div className="space-y-3">{props.children}</div>
     </section>
   );
 }
@@ -806,17 +1096,32 @@ function KeyDialog(props: { target: VirtualKey | "new"; lanes: string[]; onClose
         onClose={props.onClose}
       >
         <div className="space-y-4">
-          <div className="rounded-xl border border-white/[0.08] bg-black/45 p-4">
-            <p className="admin-label mb-1.5">Secret key</p>
-            <p className="break-all font-mono text-[14px] leading-relaxed text-[var(--admin-text)]">{created.key}</p>
+          <div className="relative overflow-hidden rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-emerald-400/[0.08] via-black/50 to-[var(--admin-accent)]/[0.08] p-5">
+            <div aria-hidden className="pointer-events-none absolute -right-10 -top-10 h-32 w-32 rounded-full bg-emerald-400/20 blur-3xl" />
+            <div className="relative flex items-center justify-between gap-3">
+              <p className="admin-label flex items-center gap-1.5">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
+                Secret key · shown once
+              </p>
+              <CopyButton text={created.key} className="shrink-0 px-2.5 py-1 text-[11px]" />
+            </div>
+            <p className="relative mt-3 select-all break-all rounded-lg bg-black/40 px-3.5 py-3 font-mono text-[15px] leading-relaxed tracking-wide text-[var(--admin-text)] ring-1 ring-inset ring-white/[0.06]">
+              {created.key}
+            </p>
           </div>
           <p className="flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-[#1a1408] px-3.5 py-3 text-[12px] leading-relaxed text-amber-200">
             <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber-400" />
             Only a SHA-256 hash is stored. Keep this key in your secret manager.
           </p>
-          <p className="break-all font-mono text-[12px] text-[var(--admin-text-muted)]">
-            Authorization: Bearer <span className="text-[var(--admin-text)]">{created.key}</span>
-          </p>
+          <div className="overflow-hidden rounded-xl border border-white/[0.07] bg-black/50">
+            <div className="flex items-center justify-between border-b border-white/[0.06] px-3.5 py-2">
+              <span className="admin-label">Use it</span>
+              <CopyButton text={`Authorization: Bearer ${created.key}`} className="px-2 py-0.5 text-[10.5px]" />
+            </div>
+            <pre className="overflow-x-auto px-3.5 py-3 font-mono text-[12px] leading-relaxed text-[var(--admin-text-muted)]">
+              <span className="text-violet-300">Authorization</span>: Bearer <span className="text-emerald-300">{created.key}</span>
+            </pre>
+          </div>
           <div className="flex flex-col-reverse gap-2.5 border-t border-[var(--admin-border)] pt-4 sm:flex-row sm:justify-end">
             <CopyButton text={created.key} />
             <Button onClick={props.onClose}>Done</Button>
@@ -863,14 +1168,14 @@ function KeyDialog(props: { target: VirtualKey | "new"; lanes: string[]; onClose
     >
       <form
         id="key-form"
-        className="-mr-2 min-h-0 flex-1 space-y-5 overflow-y-auto pr-2"
+        className="-mr-2 min-h-0 flex-1 space-y-3 overflow-y-auto pr-2"
         onSubmit={(e) => {
           e.preventDefault();
           submit();
         }}
       >
         {!edit && (
-          <Group title="Identity" desc="Who this key is for and how its secret is made.">
+          <Group step={1} title="Identity" desc="Who this key is for and how its secret is made.">
             <Field label="Name" hint="A label for where this key is used.">
               <Input
                 value={name}
@@ -910,10 +1215,9 @@ function KeyDialog(props: { target: VirtualKey | "new"; lanes: string[]; onClose
           </Group>
         )}
 
-        <Group title="Limits" desc="Leave a field empty for no limit.">
+        <Group step={edit ? 1 : 2} title="Limits" desc="Leave a field empty for no limit.">
           {!edit && (
-            <div role="group" aria-label="Limit presets" className="flex flex-wrap items-center gap-1.5">
-              <span className="admin-label mr-1">Start from</span>
+            <div role="group" aria-label="Limit presets" className="grid gap-2 sm:grid-cols-3">
               {PRESETS.map((p) => {
                 const on =
                   p.budget === budget &&
@@ -932,13 +1236,19 @@ function KeyDialog(props: { target: VirtualKey | "new"; lanes: string[]; onClose
                       setExpiry(p.ttl);
                       setHours("");
                     }}
-                    className={`min-h-11 rounded-full border px-3.5 text-[12.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 ${
+                    className={`relative min-h-11 rounded-xl border px-3.5 py-2.5 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 ${
                       on
-                        ? "border-indigo-400/25 bg-[var(--admin-accent-soft)] text-[var(--admin-text)]"
-                        : "border-white/[0.08] text-[var(--admin-text-muted)] hover:bg-white/[0.05] hover:text-[var(--admin-text)]"
+                        ? "border-[var(--admin-accent)]/50 bg-[var(--admin-accent-soft)] shadow-[0_0_0_3px_var(--admin-accent-soft)]"
+                        : "border-white/[0.08] bg-black/30 hover:border-white/15 hover:bg-white/[0.04]"
                     }`}
                   >
-                    {p.label}
+                    <span className="flex items-center justify-between gap-2 text-[12.5px] font-semibold text-[var(--admin-text)]">
+                      {p.label}
+                      {on && <Check size={13} aria-hidden className="text-[var(--admin-accent)]" />}
+                    </span>
+                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[var(--admin-text-dim)]">
+                      {p.budget ? `$${p.budget}` : "no cap"} · {p.rpm || "∞"} rpm{p.ttl ? ` · ${p.ttl}h` : ""}
+                    </span>
                   </button>
                 );
               })}
@@ -974,7 +1284,7 @@ function KeyDialog(props: { target: VirtualKey | "new"; lanes: string[]; onClose
           </div>
         </Group>
 
-        <Group title="Access" desc="When the key stops working and which models it can reach.">
+        <Group step={edit ? 2 : 3} title="Access" desc="When the key stops working and which models it can reach.">
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Expires in" hint={edit ? "Counted from now." : "Counted from creation."}>
               <Select value={expiry} onChange={setExpiry} options={expiryOptions} className="w-full" />
@@ -1036,6 +1346,7 @@ function KeyDialog(props: { target: VirtualKey | "new"; lanes: string[]; onClose
 
 export function VirtualKeysPage() {
   const query = useQuery({ queryKey: ["keys"], queryFn: listKeys, refetchInterval: 30_000 });
+  const usage = useQuery({ queryKey: ["keys-usage", 24], queryFn: () => getKeyUsage(24), refetchInterval: 60_000 });
   const nowMs = useNow();
   const [pageError, setPageError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -1043,6 +1354,30 @@ export function VirtualKeysPage() {
   const [sort, setSort] = useState<Sort>("name");
   const [dir, setDir] = useState<"asc" | "desc">("asc");
   const [dialog, setDialog] = useState<VirtualKey | "new" | null>(null);
+  const [view, setView] = useState<"grid" | "list">(() =>
+    typeof localStorage !== "undefined" && localStorage.getItem("vk-view") === "list" ? "list" : "grid",
+  );
+  useEffect(() => {
+    localStorage.setItem("vk-view", view);
+  }, [view]);
+  // Shortcuts: N = new key, G = card view, L = list view. Ignored while typing,
+  // with modifiers held, or while the dialog is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || dialog != null) return;
+      const el = document.activeElement as HTMLElement | null;
+      const tag = el?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
+      const k = e.key.toLowerCase();
+      if (k === "n") {
+        e.preventDefault();
+        setDialog("new");
+      } else if (k === "g") setView("grid");
+      else if (k === "l") setView("list");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dialog]);
 
   const all = query.data?.keys ?? [];
   // Lane names ride the same response; empty when none are configured, in
@@ -1067,8 +1402,9 @@ export function VirtualKeysPage() {
         title="Virtual Keys"
         subtitle="Client credentials callers authenticate with: per-key budgets, rate limits and model access."
         right={
-          <Button onClick={() => setDialog("new")}>
+          <Button onClick={() => setDialog("new")} title="New key (N)" aria-keyshortcuts="N">
             <Plus size={14} /> New key
+            <kbd className="ml-1 hidden rounded border border-current/30 px-1 font-mono text-[10px] leading-4 opacity-60 sm:inline">N</kbd>
           </Button>
         }
       />
@@ -1083,9 +1419,9 @@ export function VirtualKeysPage() {
 
       <Card>
         {query.isLoading && (
-          <div className="space-y-px p-4">
-            {[0, 1, 2].map((i) => (
-              <div key={i} className="admin-skeleton h-[68px] w-full rounded-lg" />
+          <div className="grid gap-3 p-4 sm:grid-cols-2 2xl:grid-cols-3">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className="admin-skeleton h-[260px] w-full rounded-2xl" />
             ))}
           </div>
         )}
@@ -1096,10 +1432,13 @@ export function VirtualKeysPage() {
         )}
 
         {query.data && all.length === 0 && (
-          <div className="flex flex-col items-center gap-3 px-4 py-14 text-center">
-            <KeyRound size={20} className="text-[var(--admin-text-dim)]" />
-            <div>
-              <p className="text-[13.5px] font-medium text-[var(--admin-text)]">No virtual keys yet</p>
+          <div className="relative flex flex-col items-center gap-4 overflow-hidden px-4 py-20 text-center">
+            <div aria-hidden className="pointer-events-none absolute left-1/2 top-6 h-40 w-40 -translate-x-1/2 rounded-full bg-[var(--admin-accent)] opacity-[0.12] blur-3xl" />
+            <div className="relative grid h-14 w-14 place-items-center rounded-2xl border border-white/10 bg-gradient-to-br from-[var(--admin-accent)]/25 to-[var(--admin-accent-violet)]/15 shadow-[0_10px_30px_-10px_var(--admin-accent-glow)]">
+              <KeyRound size={22} className="text-[var(--admin-text)]" />
+            </div>
+            <div className="relative">
+              <p className="text-[16px] font-semibold text-[var(--admin-text)]">No virtual keys yet</p>
               <p className="mt-1 text-[12px] text-[var(--admin-text-dim)]">
                 Issue a credential to give an app its own budget, rate limits and model access.
               </p>
@@ -1135,6 +1474,29 @@ export function VirtualKeysPage() {
                   >
                     {dir === "asc" ? <ArrowUp size={14} /> : <ArrowDown size={14} />}
                   </Button>
+                  <div role="radiogroup" aria-label="Layout" className="flex shrink-0 rounded-lg border border-white/[0.08] bg-black/40 p-0.5">
+                    {([
+                      { id: "grid", icon: LayoutGrid, label: "Card view (G)" },
+                      { id: "list", icon: ListIcon, label: "List view (L)" },
+                    ] as const).map((o) => (
+                      <button
+                        key={o.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={view === o.id}
+                        aria-label={o.label}
+                        title={o.label}
+                        onClick={() => setView(o.id)}
+                        className={`grid h-9 w-9 place-items-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 ${
+                          view === o.id
+                            ? "bg-white/[0.09] text-[var(--admin-text)] ring-1 ring-inset ring-white/10"
+                            : "text-[var(--admin-text-dim)] hover:text-[var(--admin-text)]"
+                        }`}
+                      >
+                        <o.icon size={15} aria-hidden />
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
               <FilterTabs value={filter} onChange={setFilter} counts={counts} />
@@ -1154,6 +1516,12 @@ export function VirtualKeysPage() {
                   Clear search and filters
                 </button>
               </EmptyState>
+            ) : view === "grid" ? (
+              <ul className="grid gap-3 p-4 sm:grid-cols-2 2xl:grid-cols-3">
+                {visible.map((k) => (
+                  <KeyCard key={k.id} k={k} usage={usage.data?.keys[k.id]} nowMs={nowMs} onEdit={setDialog} onError={setPageError} />
+                ))}
+              </ul>
             ) : (
               <>
                 <KeyListHeader />

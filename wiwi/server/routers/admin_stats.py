@@ -51,6 +51,19 @@ def make_router(state, *, _err):
         # same request (AUDIT_REPORT M12).
         return ORJSONResponse(stats_mod.overview(evs, minutes))
 
+    @api.get("/keys-usage")
+    async def admin_stats_keys_usage(actor: CurrentUser, hours: int = 24):
+        """Hourly spend/request series per virtual key (for key-card sparklines)."""
+        kids: list[str] | None = None
+        if actor.role != "admin":
+            kids = [k["id"] for k in await state.auth.list_keys_for_owner(actor.id)]
+        sink = state.logs.db_sink
+        hours = max(1, min(hours, 720))
+        if sink is None:
+            return ORJSONResponse({"bucket_seconds": 3600, "start": 0,
+                                   "buckets": hours, "keys": {}})
+        return ORJSONResponse(await sink.read_key_usage(hours, key_ids=kids))
+
     @api.get("/timeseries")
     async def admin_stats_timeseries(request: Request, actor: CurrentUser,
                                      bucket: str = "minute",

@@ -97,6 +97,7 @@ pub fn expected_routes() -> Vec<ExpectedRoute> {
     // ---- admin: stats (admin_stats.py) ------------------------------------
     v.push(route("GET", "/admin/stats/overview"));
     v.push(route("GET", "/admin/stats/timeseries"));
+    v.push(route("GET", "/admin/stats/keys-usage"));
 
     // ---- admin: pricing (admin_pricing.py) --------------------------------
     v.push(route("GET", "/admin/pricing"));

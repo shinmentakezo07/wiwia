@@ -1929,6 +1929,75 @@ impl DBSink {
 
     // -- timeseries --------------------------------------------------------------------
 
+    /// Port of read_key_usage — hourly per-key spend and request series over
+    /// the last `hours` (1..=720), raw rows plus rollups so history survives
+    /// pruning. Every series is exactly `hours` long, oldest first.
+    /// `Some(&[])` (non-admin with no keys) yields an empty `keys` map.
+    pub async fn read_key_usage(
+        &self,
+        hours: i64,
+        key_ids: Option<&[String]>,
+    ) -> Result<Map<String, Value>, SinkError> {
+        let bs: i64 = 3600;
+        let hours = hours.clamp(1, 720);
+        let now = now_epoch_s();
+        let start = ((now / bs as f64).floor() as i64 - (hours - 1)) * bs;
+        let mut keys: std::collections::BTreeMap<String, (Vec<f64>, Vec<i64>)> =
+            std::collections::BTreeMap::new();
+        if !key_ids.is_some_and(|k| k.is_empty()) {
+            let mut params: Vec<(&str, Val)> =
+                vec![("bs", Val::int(bs)), ("cutoff", Val::real(start as f64))];
+            let mut kf = "";
+            if let Some(k) = key_ids {
+                params.push(("kids", Val::Texts(k.to_vec())));
+                kf = " AND key_id IN :kids";
+            }
+            let (rb, bb) = if self.is_pg {
+                ("FLOOR(ts / :bs) * :bs", "FLOOR(bucket_ts / :bs) * :bs")
+            } else {
+                ("CAST(ts / :bs AS INTEGER) * :bs", "CAST(bucket_ts / :bs AS INTEGER) * :bs")
+            };
+            let sqls = [
+                format!(
+                    "SELECT key_id, {rb} AS b, SUM(cost), COUNT(*) FROM request_logs \
+                     WHERE ts >= :cutoff AND key_id != ''{kf} GROUP BY key_id, b"
+                ),
+                format!(
+                    "SELECT key_id, {bb} AS b, SUM(cost), SUM(requests) FROM request_rollups \
+                     WHERE bucket_ts >= :cutoff AND key_id != ''{kf} GROUP BY key_id, b"
+                ),
+            ];
+            for sql in &sqls {
+                for r in self.db.fetch_all(sql, &params).await? {
+                    let kid = r.text(0)?;
+                    let b = r.opt_real(1)?.unwrap_or(0.0).floor() as i64;
+                    let i = (b - start).div_euclid(bs);
+                    if i < 0 || i >= hours {
+                        continue;
+                    }
+                    let e = keys
+                        .entry(kid)
+                        .or_insert_with(|| (vec![0.0; hours as usize], vec![0; hours as usize]));
+                    e.0[i as usize] += r.opt_real(2)?.unwrap_or(0.0);
+                    e.1[i as usize] += r.opt_int(3)?.unwrap_or(0);
+                }
+            }
+        }
+        let mut km = Map::new();
+        for (kid, (cost, reqs)) in keys {
+            let mut s = Map::new();
+            s.insert("cost".into(), Value::from(cost));
+            s.insert("requests".into(), Value::from(reqs));
+            km.insert(kid, Value::Object(s));
+        }
+        let mut out = Map::new();
+        out.insert("bucket_seconds".into(), Value::from(bs));
+        out.insert("start".into(), Value::from(start));
+        out.insert("buckets".into(), Value::from(hours));
+        out.insert("keys".into(), Value::Object(km));
+        Ok(out)
+    }
+
     /// Port of read_timeseries — DB-backed buckets with the same shape as
     /// the in-memory stats.timeseries(). minutes == 0 means all-time.
     pub async fn read_timeseries(

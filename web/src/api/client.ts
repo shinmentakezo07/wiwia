@@ -360,6 +360,16 @@ export const deleteKey = (id: string) =>
 export const getOverview = (minutes: number) =>
   api<OverviewStats>(`/admin/stats/overview?minutes=${minutes}`);
 
+export interface KeyUsageSeries {
+  bucket_seconds: number;
+  start: number;
+  buckets: number;
+  keys: Record<string, { cost: number[]; requests: number[] }>;
+}
+
+export const getKeyUsage = (hours = 24) =>
+  api<KeyUsageSeries>(`/admin/stats/keys-usage?hours=${hours}`);
+
 export const getTimeseries = (metric: TimeseriesMetric, minutes: number) =>
   api<TimeseriesResponse>(
     `/admin/stats/timeseries?bucket=minute&metric=${metric}&minutes=${minutes}`,

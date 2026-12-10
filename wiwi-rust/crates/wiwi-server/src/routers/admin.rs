@@ -94,6 +94,7 @@ pub fn router() -> Router<SharedState> {
         // -- stats -----------------------------------------------------------
         .route("/admin/stats/overview", get(stats_overview))
         .route("/admin/stats/timeseries", get(stats_timeseries))
+        .route("/admin/stats/keys-usage", get(stats_keys_usage))
         // -- pricing ---------------------------------------------------------
         .route("/admin/pricing", get(list_pricing))
         .route("/admin/pricing/{model_id}", put(put_pricing).delete(delete_pricing))
@@ -1717,6 +1718,35 @@ async fn stats_overview(
         .filter(|e| kids.as_ref().is_none_or(|k| k.contains(&e.key_id)))
         .collect();
     json_response(200, crate::stats::overview(&evs, minutes, wiwi_recovery::wall_clock()), &[])
+}
+
+/// Port of admin_stats_keys_usage — hourly per-key spend/request series.
+async fn stats_keys_usage(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let actor = match require_user(&state, &headers).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let hours: i64 = q
+        .get("hours")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24)
+        .clamp(1, 720);
+    let kids = restricted_key_ids(&state, &actor).await;
+    if let Some(sink) = state.logs.db_sink() {
+        return match sink.read_key_usage(hours, kids.as_deref()).await {
+            Ok(v) => json_response(200, Value::Object(v), &[]),
+            Err(e) => err(500, "api_error", e.to_string()),
+        };
+    }
+    json_response(
+        200,
+        serde_json::json!({"bucket_seconds": 3600, "start": 0, "buckets": hours, "keys": {}}),
+        &[],
+    )
 }
 
 async fn stats_timeseries(

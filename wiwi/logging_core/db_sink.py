@@ -1817,6 +1817,49 @@ class DBSink:
             },
         }
 
+    async def read_key_usage(self, hours: int,
+                             key_ids: list[str] | None = None) -> dict:
+        """Hourly per-key spend and request counts over the last *hours*.
+
+        Returns ``{"bucket_seconds": 3600, "start": t0, "buckets": n,
+        "keys": {key_id: {"cost": [...], "requests": [...]}}}`` with every
+        series exactly ``n`` long (oldest first). Raw rows and hourly rollups
+        are both read so history survives pruning. ``key_ids`` restricts the
+        result (non-admin callers); an empty list yields no keys.
+        """
+        bs = 3600
+        hours = max(1, min(int(hours), 24 * 30))
+        now = time.time()
+        start = (int(now // bs) - (hours - 1)) * bs
+        out: dict = {"bucket_seconds": bs, "start": start, "buckets": hours, "keys": {}}
+        if key_ids is not None and not key_ids:
+            return out
+        params: dict = {"cutoff": float(start), "bs": bs}
+        kf = ""
+        if key_ids is not None:
+            params["kids"] = key_ids
+            kf = " AND key_id IN :kids"
+        raw_sql = ("SELECT key_id, FLOOR(ts / :bs) * :bs AS b, SUM(cost) AS c, COUNT(*) AS r "
+                   "FROM request_logs WHERE ts >= :cutoff AND key_id != ''" + kf +
+                   " GROUP BY key_id, b")
+        roll_sql = ("SELECT key_id, FLOOR(bucket_ts / :bs) * :bs AS b, SUM(cost) AS c, SUM(requests) AS r "
+                    "FROM request_rollups WHERE bucket_ts >= :cutoff AND key_id != ''" + kf +
+                    " GROUP BY key_id, b")
+        keys: dict = out["keys"]
+        async with self.engine.connect() as conn:
+            for sql in (raw_sql, roll_sql):
+                stmt = sa.text(sql)
+                if key_ids is not None:
+                    stmt = stmt.bindparams(sa.bindparam("kids", expanding=True))
+                for kid, b, c, r in (await conn.execute(stmt, params)).all():
+                    i = int((float(b) - start) // bs)
+                    if not 0 <= i < hours:
+                        continue
+                    s = keys.setdefault(kid, {"cost": [0.0] * hours, "requests": [0] * hours})
+                    s["cost"][i] += float(c or 0)
+                    s["requests"][i] += int(r or 0)
+        return out
+
     async def read_timeseries(self, bucket_seconds: int, metric: str,
                               minutes: int, key_ids: list[str] | None = None) -> dict:
         """DB-backed timeseries with the same dict shape as stats.timeseries().
