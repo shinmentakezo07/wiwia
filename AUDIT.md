@@ -1568,3 +1568,82 @@ hosts work; TLS follows `sslmode`. Regression coverage is opt-in against a live
 server (`WIWI_TEST_PG_URL=… cargo test -p wiwi-auth -p wiwi-logging --test
 pg_int_widths`) and asserts the old strict INT8 decode still fails, so the
 regression stays pinned.
+
+---
+
+### 621. Rust backend: a streamed Responses turn was stored with an empty `output`
+
+**Severity:** 🟠 Medium · **Status: fixed**
+**Files:** `wiwi-rust/crates/wiwi-server/src/app.rs` (`start_stream`)
+
+**Trigger:** `POST /v1/responses` with `stream: true`, then a follow-up carrying
+`previous_response_id`. The stored copy was built from a default
+`AssistantTurn` holding only usage and a stop reason, so its `output` array was
+empty and the continuation replayed none of the assistant's answer (text, tool
+calls, encrypted reasoning). Non-streaming turns were stored correctly.
+**Fix:** the pump captures the turn's IR deltas and rebuilds the payload through
+`ResponsesStreamEncoder::rebuild_stored_payload`, the same rebuild the Python
+performs, so the stored object matches the terminal object the client saw.
+
+---
+
+### 622. Rust backend: a connect-time stream failure leaked its reservations
+
+**Severity:** 🟠 Medium · **Status: fixed**
+**Files:** `wiwi-rust/crates/wiwi-server/src/app.rs` (`start_stream`)
+
+**Trigger:** a streaming request whose first delta is a `StreamError` (upstream
+down, refused before output). The context returned by the pump was dropped, so
+the request was never logged and the budget reserved at admission stayed held
+against the key until restart.
+**Fix:** the pump is joined, the context marked 502 and logged, and the budget
+reservation released, mirroring the non-streaming refusal path. Regression:
+`connect_time_stream_failure_is_a_json_502`.
+
+---
+
+### 623. Rust backend: `Retry-After` was dropped on upstream errors
+
+**Severity:** 🟡 Low · **Status: fixed**
+**Files:** `wiwi-rust/crates/wiwi-server/src/app.rs` (`run_chat_like`)
+
+**Trigger:** an upstream refusal stating a retry window (429, 529, a spent
+quota). The Python sends `Retry-After: int(max(1.0, retry_after))`; the Rust
+read the value and discarded it, so clients backed off on their own schedule.
+**Fix:** the header is set from the same rounding.
+
+---
+
+### 624. Rust backend: request bodies were capped at axum's 2 MiB default
+
+**Severity:** 🟡 Low · **Status: fixed**
+**Files:** `wiwi-rust/crates/wiwi-server/src/app.rs` (`create_app`, `json_body`)
+
+**Trigger:** a request body over 2 MiB. `max_request_body_mb` defaults to 50,
+but bodies arrived through axum's `Bytes` extractor, whose own 2 MiB limit sat
+in front of `json_body`: a larger configured cap had no effect, and an
+oversized body got axum's plain-text rejection instead of a 413 in the caller's
+dialect.
+**Fix:** the extractor default is disabled; `json_body` is the single enforcement
+point. Regression: `oversized_body_is_a_dialect_413_not_the_extractor_default`.
+
+---
+
+### 625. Rust backend: the test gate was red and unenforced
+
+**Severity:** 🟡 Low · **Status: fixed**
+**Files:** `wiwi-rust/crates/wiwi-server/src/route_inventory.rs`,
+`wiwi-rust/crates/wiwi-providers/src/{cline_version,opencode_version}.rs`,
+`.github/workflows/ci.yml`
+
+**Trigger:** `cargo test --workspace` failed two tests. The route tripwire
+asserted 54 `/admin` routes while Python, the inventory and the app all served
+55 (`/admin/stats/keys-usage`). `cline_version`'s tests seeded and reset one
+process-wide cache concurrently, failing only in a full-crate run. No cargo job
+existed in CI, so neither could be caught.
+**Fix:** the tripwire and README carry 55 (71 routes); the cache tests in both
+version modules run under a module test lock; CI runs `cargo fmt --check`,
+`cargo clippy --workspace --all-targets -- -D warnings` and the test suite. The
+workspace is now formatted, clippy-clean (162 warning lines before), carries no
+unused dependency, and the std lock-poison `unwrap()`s are gone (those files use
+`parking_lot`).
