@@ -91,7 +91,13 @@ pub fn system_blocks_or_text(messages: &[ir::Message]) -> System {
             .collect();
         return System::Blocks(blocks);
     }
-    System::Text(text_parts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n"))
+    System::Text(
+        text_parts
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 fn json_schema_instruction(schema: Option<&Map<String, Value>>) -> String {
@@ -111,7 +117,9 @@ pub fn with_response_format_instruction(
     system: System,
     response_format: Option<&ir::ResponseFormat>,
 ) -> System {
-    let Some(rf) = response_format else { return system };
+    let Some(rf) = response_format else {
+        return system;
+    };
     let instruction = match rf {
         ir::ResponseFormat::Text => return system,
         ir::ResponseFormat::JsonObject => JSON_ONLY_INSTRUCTION.to_string(),
@@ -134,7 +142,8 @@ fn prefix_token_estimate(req: &ir::Request) -> i64 {
     for t in &req.tools {
         chars += t.name.chars().count() as i64;
         chars += t.description.chars().count() as i64;
-        if let Ok(rendered) = serde_json::to_string(&Value::Object(t.parameters_json_schema.clone()))
+        if let Ok(rendered) =
+            serde_json::to_string(&Value::Object(t.parameters_json_schema.clone()))
         {
             chars += rendered.chars().count() as i64;
         }
@@ -154,7 +163,11 @@ fn prefix_token_estimate(req: &ir::Request) -> i64 {
 
 fn count_breakpoints(req: &ir::Request) -> usize {
     let mut n = 0;
-    n += req.tools.iter().filter(|t| t.cache_control.is_some()).count();
+    n += req
+        .tools
+        .iter()
+        .filter(|t| t.cache_control.is_some())
+        .count();
     for m in &req.messages {
         for p in &m.parts {
             let cc = match p {
@@ -251,11 +264,16 @@ impl AnthropicAdapter {
             return false;
         }
         if count_breakpoints(req) > 0
-            || body.map(|b| b.contains_key("cache_control")).unwrap_or(false)
+            || body
+                .map(|b| b.contains_key("cache_control"))
+                .unwrap_or(false)
         {
             return false;
         }
-        let min_tokens = match params.get("prompt_cache_min_tokens").and_then(ir::coerce_int) {
+        let min_tokens = match params
+            .get("prompt_cache_min_tokens")
+            .and_then(ir::coerce_int)
+        {
             Some(n) if n > 0 => n,
             _ => DEFAULT_PROMPT_CACHE_MIN_TOKENS,
         };
@@ -286,10 +304,7 @@ impl AnthropicAdapter {
             if idx >= 0 {
                 if let Some(slot) = system.get_mut(idx as usize).and_then(Value::as_object_mut) {
                     if !slot.contains_key("cache_control") {
-                        slot.insert(
-                            "cache_control".to_string(),
-                            json!({"type": "ephemeral"}),
-                        );
+                        slot.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
                     }
                 }
             }
@@ -471,8 +486,7 @@ impl ProviderAdapter for AnthropicAdapter {
                         blocks.push(Value::Object(ub));
                     }
                     ir::Part::ToolResult(r) => {
-                        if r.block_type != "tool_result"
-                            && !paired_hosted.contains(&r.tool_use_id)
+                        if r.block_type != "tool_result" && !paired_hosted.contains(&r.tool_use_id)
                         {
                             let mut kept = false;
                             if !r.content.is_empty() {
@@ -596,7 +610,11 @@ impl ProviderAdapter for AnthropicAdapter {
         // Structured outputs ride natively as output_config.format (json_schema
         // only); json_object stays a system instruction.
         match g.response_format.as_ref() {
-            Some(ir::ResponseFormat::JsonSchema { json_schema, name, strict }) => {
+            Some(ir::ResponseFormat::JsonSchema {
+                json_schema,
+                name,
+                strict,
+            }) => {
                 let mut fmt = Map::new();
                 fmt.insert("type".to_string(), json!("json_schema"));
                 fmt.insert(
@@ -658,8 +676,7 @@ impl ProviderAdapter for AnthropicAdapter {
             body.insert("thinking".to_string(), json!({"type": "adaptive"}));
         } else if g.thinking_type.as_deref() != Some("disabled") {
             let mut thinking_enabled = g.thinking_budget.is_some()
-                || (g.reasoning_effort.is_some()
-                    && g.reasoning_effort.as_deref() != Some("none"))
+                || (g.reasoning_effort.is_some() && g.reasoning_effort.as_deref() != Some("none"))
                 || g.thinking_type.as_deref() == Some("enabled");
             if g.thinking_budget == Some(0) {
                 thinking_enabled = false;
@@ -671,10 +688,7 @@ impl ProviderAdapter for AnthropicAdapter {
                         let budget = budget.max(MIN_THINKING_BUDGET);
                         // `max_tokens` must exceed `budget_tokens`; only lift a
                         // POSITIVE cap (a zero cap is the pre-warm signal).
-                        let current = body
-                            .get("max_tokens")
-                            .and_then(ir::coerce_int)
-                            .unwrap_or(0);
+                        let current = body.get("max_tokens").and_then(ir::coerce_int).unwrap_or(0);
                         if current > 0 && current <= budget {
                             body.insert("max_tokens".to_string(), json!(budget + 1024));
                         }
@@ -693,10 +707,8 @@ impl ProviderAdapter for AnthropicAdapter {
             .unwrap_or(true);
         let extras = req.extras.clone();
         for (k, v) in &extras {
-            if ANTHROPIC_STANDARD.contains(&k.as_str()) || !drop_params {
-                if !body.contains_key(k) {
-                    body.insert(k.clone(), v.clone());
-                }
+            if (ANTHROPIC_STANDARD.contains(&k.as_str()) || !drop_params) && !body.contains_key(k) {
+                body.insert(k.clone(), v.clone());
             }
         }
 
@@ -710,7 +722,9 @@ impl ProviderAdapter for AnthropicAdapter {
             );
         }
         for name in unhonoured_platform_params(&extras) {
-            self.warn(format!("'{name}' has no Messages API equivalent and was dropped"));
+            self.warn(format!(
+                "'{name}' has no Messages API equivalent and was dropped"
+            ));
         }
 
         if !req.tools.is_empty() {
@@ -739,13 +753,17 @@ impl ProviderAdapter for AnthropicAdapter {
                     rendered.push(Value::Object(entry));
                     continue;
                 };
-                let wt = bt::wire_type_for("anthropic", builtin).map(str::to_string).or_else(|| {
-                    bt::passthrough_wire_type("anthropic", t.builtin_config.as_ref())
-                });
+                let wt = bt::wire_type_for("anthropic", builtin)
+                    .map(str::to_string)
+                    .or_else(|| bt::passthrough_wire_type("anthropic", t.builtin_config.as_ref()));
                 let Some(wt) = wt else {
                     self.warn(format!(
                         "builtin tool '{}' has no Messages API equivalent and was dropped",
-                        if t.name.is_empty() { builtin.as_str() } else { t.name.as_str() }
+                        if t.name.is_empty() {
+                            builtin.as_str()
+                        } else {
+                            t.name.as_str()
+                        }
                     ));
                     continue;
                 };
@@ -753,11 +771,20 @@ impl ProviderAdapter for AnthropicAdapter {
                 entry.insert("type".to_string(), json!(wt));
                 entry.insert(
                     "name".to_string(),
-                    json!(if t.name.is_empty() { builtin.clone() } else { t.name.clone() }),
+                    json!(if t.name.is_empty() {
+                        builtin.clone()
+                    } else {
+                        t.name.clone()
+                    }),
                 );
                 let empty = Map::new();
                 let cfg = t.builtin_config.as_ref().unwrap_or(&empty);
-                for k in ["max_uses", "allowed_domains", "blocked_domains", "user_location"] {
+                for k in [
+                    "max_uses",
+                    "allowed_domains",
+                    "blocked_domains",
+                    "user_location",
+                ] {
                     if let Some(v) = cfg.get(k) {
                         entry.insert(k.to_string(), v.clone());
                     }
@@ -772,14 +799,21 @@ impl ProviderAdapter for AnthropicAdapter {
             }
             let disable = g.disable_parallel_tool_use;
             let mut tc_obj: Option<Map<String, Value>> = match req.tool_choice.as_ref() {
-                Some(ir::ToolChoice::None) => Some(json!({"type": "none"}).as_object().unwrap().clone()),
-                Some(ir::ToolChoice::Auto) => Some(json!({"type": "auto"}).as_object().unwrap().clone()),
+                Some(ir::ToolChoice::None) => {
+                    Some(json!({"type": "none"}).as_object().unwrap().clone())
+                }
+                Some(ir::ToolChoice::Auto) => {
+                    Some(json!({"type": "auto"}).as_object().unwrap().clone())
+                }
                 Some(ir::ToolChoice::Required) => {
                     Some(json!({"type": "any"}).as_object().unwrap().clone())
                 }
-                Some(ir::ToolChoice::Named(name)) => {
-                    Some(json!({"type": "tool", "name": name}).as_object().unwrap().clone())
-                }
+                Some(ir::ToolChoice::Named(name)) => Some(
+                    json!({"type": "tool", "name": name})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
                 None => None,
             };
             if let Some(tc) = tc_obj.as_mut() {
@@ -806,7 +840,9 @@ impl ProviderAdapter for AnthropicAdapter {
         let data = as_dict(&data);
         let mut turn = ir::AssistantTurn::default();
         for block in as_list(data.get("content").unwrap_or(&Value::Null)) {
-            let Some(block) = block.as_object() else { continue };
+            let Some(block) = block.as_object() else {
+                continue;
+            };
             let btype = block.get("type").and_then(Value::as_str);
             match btype {
                 Some("text") => {
@@ -832,10 +868,7 @@ impl ProviderAdapter for AnthropicAdapter {
                     turn.thinking.push(ir::ThinkingPart {
                         text: String::new(),
                         block_type: ir::ThinkingBlockType::RedactedThinking,
-                        data: block
-                            .get("data")
-                            .and_then(Value::as_str)
-                            .map(String::from),
+                        data: block.get("data").and_then(Value::as_str).map(String::from),
                         ..Default::default()
                     });
                 }
@@ -913,10 +946,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let Some(payload) = payload.as_object() else {
             return Vec::new();
         };
-        let etype = payload
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or(event);
+        let etype = payload.get("type").and_then(Value::as_str).unwrap_or(event);
         let mut out: Vec<dl::IRStreamDelta> = Vec::new();
         match etype {
             "message_start" => {
@@ -926,7 +956,11 @@ impl ProviderAdapter for AnthropicAdapter {
                 self.pending_cached = token_count(u.get("cache_read_input_tokens"));
                 self.pending_cache_creation = token_count(u.get("cache_creation_input_tokens"));
                 out.push(dl::IRStreamDelta::StreamStart(dl::StreamStart {
-                    model: m.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
+                    model: m
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                     prompt: self.pending_prompt,
                     cached: self.pending_cached,
                     cache_creation: self.pending_cache_creation,
@@ -1059,7 +1093,9 @@ impl ProviderAdapter for AnthropicAdapter {
                 };
                 if let Some(idx) = idx.filter(|i| self.tool_indices.contains(i)) {
                     self.tool_indices.remove(&idx);
-                    out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: idx }));
+                    out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                        index: idx,
+                    }));
                 }
             }
             "message_delta" => {
@@ -1077,7 +1113,10 @@ impl ProviderAdapter for AnthropicAdapter {
                 }));
                 out.push(dl::IRStreamDelta::Finish(dl::Finish {
                     stop_reason: Some(stop_reason_in(d.get("stop_reason").and_then(Value::as_str))),
-                    stop_sequence: d.get("stop_sequence").and_then(Value::as_str).map(String::from),
+                    stop_sequence: d
+                        .get("stop_sequence")
+                        .and_then(Value::as_str)
+                        .map(String::from),
                 }));
             }
             "message_stop" => out.push(dl::IRStreamDelta::StreamEnd),
@@ -1152,11 +1191,18 @@ mod tests {
     use super::*;
 
     fn text_part(s: &str) -> ir::Part {
-        ir::Part::Text(ir::TextPart { text: s.to_string(), cache_control: None })
+        ir::Part::Text(ir::TextPart {
+            text: s.to_string(),
+            cache_control: None,
+        })
     }
 
     fn req(messages: Vec<ir::Message>) -> ir::Request {
-        ir::Request { model: "m".into(), messages, ..Default::default() }
+        ir::Request {
+            model: "m".into(),
+            messages,
+            ..Default::default()
+        }
     }
 
     fn encode(a: &mut AnthropicAdapter, r: &ir::Request) -> Map<String, Value> {
@@ -1171,12 +1217,21 @@ mod tests {
             ir::Message {
                 role: ir::Role::System,
                 parts: vec![
-                    ir::Part::Text(ir::TextPart { text: "a".into(), cache_control: None }),
-                    ir::Part::Text(ir::TextPart { text: "b".into(), cache_control: Some(cc) }),
+                    ir::Part::Text(ir::TextPart {
+                        text: "a".into(),
+                        cache_control: None,
+                    }),
+                    ir::Part::Text(ir::TextPart {
+                        text: "b".into(),
+                        cache_control: Some(cc),
+                    }),
                     text_part(""),
                 ],
             },
-            ir::Message { role: ir::Role::User, parts: vec![text_part("hi")] },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            },
         ];
         match system_blocks_or_text(&msgs) {
             System::Blocks(b) => {
@@ -1191,9 +1246,18 @@ mod tests {
     fn mid_conversation_system_stays_in_messages() {
         let mut a = AnthropicAdapter::new();
         let r = req(vec![
-            ir::Message { role: ir::Role::System, parts: vec![text_part("top")] },
-            ir::Message { role: ir::Role::User, parts: vec![text_part("hi")] },
-            ir::Message { role: ir::Role::System, parts: vec![text_part("mid")] },
+            ir::Message {
+                role: ir::Role::System,
+                parts: vec![text_part("top")],
+            },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            },
+            ir::Message {
+                role: ir::Role::System,
+                parts: vec![text_part("mid")],
+            },
         ]);
         let body = encode(&mut a, &r);
         assert_eq!(body["system"], json!("top"));
@@ -1206,8 +1270,14 @@ mod tests {
     fn adjacent_same_role_messages_merge() {
         let mut a = AnthropicAdapter::new();
         let r = req(vec![
-            ir::Message { role: ir::Role::User, parts: vec![text_part("one")] },
-            ir::Message { role: ir::Role::User, parts: vec![text_part("two")] },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("one")],
+            },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("two")],
+            },
         ]);
         let body = encode(&mut a, &r);
         let msgs = body["messages"].as_array().unwrap();
@@ -1259,14 +1329,23 @@ mod tests {
         }]);
         let body = encode(&mut a, &r);
         assert!(body["messages"][0]["content"][0]["type"] != json!("server_tool_use"));
-        assert!(a.warnings.iter().any(|w| w.contains("unpaired provider-hosted")));
+        assert!(a
+            .warnings
+            .iter()
+            .any(|w| w.contains("unpaired provider-hosted")));
     }
 
     #[test]
     fn max_tokens_zero_survives_as_prewarm() {
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.gen_params.max_tokens = Some(0);
-        assert_eq!(encode(&mut AnthropicAdapter::new(), &r)["max_tokens"], json!(0));
+        assert_eq!(
+            encode(&mut AnthropicAdapter::new(), &r)["max_tokens"],
+            json!(0)
+        );
         r.gen_params.max_tokens = None;
         assert_eq!(
             encode(&mut AnthropicAdapter::new(), &r)["max_tokens"],
@@ -1276,29 +1355,43 @@ mod tests {
 
     #[test]
     fn thinking_budget_is_clamped_and_lifts_max_tokens() {
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.gen_params.thinking_budget = Some(100);
         r.gen_params.max_tokens = Some(50);
         let body = encode(&mut AnthropicAdapter::new(), &r);
-        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 1024}));
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
+        );
         assert_eq!(body["max_tokens"], json!(2048));
         // budget 0 disables thinking entirely.
         r.gen_params.thinking_budget = Some(0);
         r.gen_params.max_tokens = Some(100);
         let body = encode(&mut AnthropicAdapter::new(), &r);
-        assert!(body.get("thinking").is_none());
+        assert!(!body.contains_key("thinking"));
     }
 
     #[test]
     fn json_schema_rides_output_config() {
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.gen_params.response_format = Some(ir::ResponseFormat::JsonSchema {
-            json_schema: [("type".to_string(), json!("object"))].into_iter().collect(),
+            json_schema: [("type".to_string(), json!("object"))]
+                .into_iter()
+                .collect(),
             name: Some("s".into()),
             strict: Some(true),
         });
         let body = encode(&mut AnthropicAdapter::new(), &r);
-        assert_eq!(body["output_config"]["format"]["type"], json!("json_schema"));
+        assert_eq!(
+            body["output_config"]["format"]["type"],
+            json!("json_schema")
+        );
         assert_eq!(body["output_config"]["format"]["name"], json!("s"));
         // json_object is a system instruction instead.
         let mut r2 = req(vec![ir::Message {
@@ -1308,17 +1401,20 @@ mod tests {
         r2.gen_params.response_format = Some(ir::ResponseFormat::JsonObject);
         let body = encode(&mut AnthropicAdapter::new(), &r2);
         assert_eq!(body["system"], json!(JSON_ONLY_INSTRUCTION));
-        assert!(body.get("output_config").is_none());
+        assert!(!body.contains_key("output_config"));
     }
 
     #[test]
     fn seeds_and_platform_params_are_reported() {
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.gen_params.seed = Some(1);
         r.extras.insert("logit_bias".to_string(), json!({}));
         let mut a = AnthropicAdapter::new();
         let body = encode(&mut a, &r);
-        assert!(body.get("seed").is_none());
+        assert!(!body.contains_key("seed"));
         assert!(a.warnings.iter().any(|w| w.contains("seed")));
         assert!(a.warnings.iter().any(|w| w.contains("logit_bias")));
     }
@@ -1382,13 +1478,17 @@ mod tests {
             json!({"type":"content_block_start","index":1,
                 "content_block":{"type":"tool_use","id":"t1","name":"f"}}),
         );
-        assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(o) if o.index == 1 && o.id == "t1"));
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(o) if o.index == 1 && o.id == "t1")
+        );
         let out = ev(
             &mut a,
             json!({"type":"content_block_delta","index":1,
                 "delta":{"type":"input_json_delta","partial_json":"{\"a\":"}}),
         );
-        assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == "{\"a\":"));
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == "{\"a\":")
+        );
         let out = ev(&mut a, json!({"type":"content_block_stop","index":1}));
         assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallClose(c) if c.index == 1));
     }
@@ -1416,8 +1516,12 @@ mod tests {
             json!({"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},
                 "usage":{"output_tokens":3}}),
         );
-        assert!(matches!(&out[0], dl::IRStreamDelta::UsageFinal(u) if u.prompt == 9 && u.output == 3));
-        assert!(matches!(&out[1], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::Length)));
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::UsageFinal(u) if u.prompt == 9 && u.output == 3)
+        );
+        assert!(
+            matches!(&out[1], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::Length))
+        );
     }
 
     #[test]

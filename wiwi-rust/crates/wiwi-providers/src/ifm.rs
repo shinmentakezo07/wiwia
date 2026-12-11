@@ -59,7 +59,7 @@ pub fn normalize_reasoning_effort(effort: Option<&str>) -> Option<&'static str> 
 pub fn flatten_content(content: &Value) -> (String, BTreeSet<String>) {
     let mut dropped: BTreeSet<String> = BTreeSet::new();
     match content {
-        Value::String(s) => return (s.clone(), dropped),
+        Value::String(s) => (s.clone(), dropped),
         Value::Array(parts) => {
             let mut texts = String::new();
             for part in parts {
@@ -113,9 +113,15 @@ pub fn shape_messages(messages: &mut [Value], warnings: &mut Vec<String>) {
             }
         }
         if m.get("role").and_then(Value::as_str) == Some("assistant") {
-            let has_reasoning = m.get("reasoning_content").map(Value::is_string).unwrap_or(false);
+            let has_reasoning = m
+                .get("reasoning_content")
+                .map(Value::is_string)
+                .unwrap_or(false);
             if !has_reasoning {
-                m.insert("reasoning_content".to_string(), Value::String(String::new()));
+                m.insert(
+                    "reasoning_content".to_string(),
+                    Value::String(String::new()),
+                );
             }
         }
     }
@@ -226,6 +232,9 @@ mod tests {
         let mut grown = messages.clone();
         grown.push(json!({"role": "user", "content": "more"}));
         assert_eq!(a, conversation_session_id(&grown, "m", None));
-        assert_eq!(conversation_session_id(&messages, "m", Some("client-1")), "client-1");
+        assert_eq!(
+            conversation_session_id(&messages, "m", Some("client-1")),
+            "client-1"
+        );
     }
 }

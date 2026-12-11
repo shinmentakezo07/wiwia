@@ -89,8 +89,9 @@ impl NimAdapter {
             if let Some(aliases) = self.tool_aliases.get(&tc.name) {
                 if !aliases.is_empty() {
                     tc.args = unalias_nim_tool_args(&tc.args, aliases);
-                    tc.raw_args =
-                        Some(serde_json::to_string(&Value::Object(tc.args.clone())).unwrap_or_default());
+                    tc.raw_args = Some(
+                        serde_json::to_string(&Value::Object(tc.args.clone())).unwrap_or_default(),
+                    );
                 }
             }
         }
@@ -112,10 +113,12 @@ impl NimAdapter {
             fragment = serde_json::to_string(&Value::Object(unalias_nim_tool_args(&args, aliases)))
                 .unwrap_or(fragment);
         }
-        out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-            index: idx,
-            args_fragment: fragment,
-        }));
+        out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+            dl::ToolCallArgsDelta {
+                index: idx,
+                args_fragment: fragment,
+            },
+        ));
     }
 
     /// Port of `_flush_open_tools` — drains buffered args before each Close.
@@ -134,7 +137,9 @@ impl NimAdapter {
                 }));
             }
             self.flush_buffered_args(open_idx, &mut out);
-            out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: open_idx }));
+            out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                index: open_idx,
+            }));
         }
         self.inner.open_tool_indices.clear();
         self.inner.tool_names.clear();
@@ -146,11 +151,7 @@ impl NimAdapter {
     }
 
     /// Port of `_feed_safely` — on a protocol error, reset and pass through.
-    fn feed_safely(
-        framer: &mut MiniMaxFramer,
-        chunk: &str,
-        _which: &str,
-    ) -> String {
+    fn feed_safely(framer: &mut MiniMaxFramer, chunk: &str, _which: &str) -> String {
         match framer.feed(chunk) {
             Ok(visible) => visible,
             Err(_) => {
@@ -206,7 +207,9 @@ impl NimAdapter {
                 &mut self.inner.tool_names,
             ),
             Err(NimToolProtocolError(_)) => {
-                vec![dl::IRStreamDelta::TextDelta(dl::TextDelta { text: block.to_string() })]
+                vec![dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                    text: block.to_string(),
+                })]
             }
         }
     }
@@ -225,7 +228,10 @@ impl ProviderAdapter for NimAdapter {
 
     fn headers(&self, key: &ProviderKeyRef) -> HashMap<String, String> {
         let mut h = HashMap::new();
-        h.insert("Authorization".to_string(), format!("Bearer {}", key.secret));
+        h.insert(
+            "Authorization".to_string(),
+            format!("Bearer {}", key.secret),
+        );
         h
     }
 
@@ -420,7 +426,9 @@ impl ProviderAdapter for NimAdapter {
             if !content.is_empty() {
                 let visible = Self::feed_safely(&mut self.content_framer, content, "content");
                 if !visible.is_empty() {
-                    out.push(dl::IRStreamDelta::TextDelta(dl::TextDelta { text: visible }));
+                    out.push(dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                        text: visible,
+                    }));
                 }
                 if let Some(block) = self.content_framer.tool_block.clone() {
                     out.extend(self.emit_native_calls(&block));
@@ -486,10 +494,12 @@ impl ProviderAdapter for NimAdapter {
                                 .or_default()
                                 .push_str(&coerce_args_fragment(args));
                         } else {
-                            out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                                index: idx,
-                                args_fragment: coerce_args_fragment(args),
-                            }));
+                            out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+                                dl::ToolCallArgsDelta {
+                                    index: idx,
+                                    args_fragment: coerce_args_fragment(args),
+                                },
+                            ));
                         }
                     }
                     continue;
@@ -510,7 +520,9 @@ impl ProviderAdapter for NimAdapter {
                             }));
                         }
                         self.flush_buffered_args(idx, &mut out);
-                        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: idx }));
+                        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                            index: idx,
+                        }));
                     }
                     self.inner.open_tool_indices.insert(idx);
                     self.inner.open_tool_ids.insert(idx, call_id.clone());
@@ -520,13 +532,8 @@ impl ProviderAdapter for NimAdapter {
                         .insert(idx, (wire_id(call_id), name_fragment.clone()));
                 }
             } else if !name_fragment.is_empty() && self.inner.open_tool_indices.contains(&idx) {
-                let accumulated = self
-                    .inner
-                    .tool_names
-                    .get(&idx)
-                    .cloned()
-                    .unwrap_or_default()
-                    + &name_fragment;
+                let accumulated =
+                    self.inner.tool_names.get(&idx).cloned().unwrap_or_default() + &name_fragment;
                 self.inner.tool_names.insert(idx, accumulated.clone());
                 if let Some(slot) = self.inner.pending_opens.get_mut(&idx) {
                     slot.1 = accumulated;
@@ -567,10 +574,12 @@ impl ProviderAdapter for NimAdapter {
                         .or_default()
                         .push_str(&coerce_args_fragment(args));
                 } else {
-                    out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                        index: idx,
-                        args_fragment: coerce_args_fragment(args),
-                    }));
+                    out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+                        dl::ToolCallArgsDelta {
+                            index: idx,
+                            args_fragment: coerce_args_fragment(args),
+                        },
+                    ));
                 }
             }
         }
@@ -609,10 +618,19 @@ impl ProviderAdapter for NimAdapter {
 }
 
 fn chat_kwargs(body: &mut Map<String, Value>) -> &mut Map<String, Value> {
-    if !body.get("chat_template_kwargs").map(|v| v.is_object()).unwrap_or(false) {
-        body.insert("chat_template_kwargs".to_string(), Value::Object(Map::new()));
+    if !body
+        .get("chat_template_kwargs")
+        .map(|v| v.is_object())
+        .unwrap_or(false)
+    {
+        body.insert(
+            "chat_template_kwargs".to_string(),
+            Value::Object(Map::new()),
+        );
     }
-    body.get_mut("chat_template_kwargs").and_then(Value::as_object_mut).unwrap()
+    body.get_mut("chat_template_kwargs")
+        .and_then(Value::as_object_mut)
+        .unwrap()
 }
 
 fn wire_id(v: &Value) -> String {
@@ -627,13 +645,19 @@ mod tests {
     use super::*;
 
     fn text_part(s: &str) -> ir::Part {
-        ir::Part::Text(ir::TextPart { text: s.to_string(), cache_control: None })
+        ir::Part::Text(ir::TextPart {
+            text: s.to_string(),
+            cache_control: None,
+        })
     }
 
     fn req() -> ir::Request {
         ir::Request {
             model: "m".into(),
-            messages: vec![ir::Message { role: ir::Role::User, parts: vec![text_part("hi")] }],
+            messages: vec![ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            }],
             ..Default::default()
         }
     }
@@ -648,7 +672,7 @@ mod tests {
         let mut r = req();
         r.gen_params.reasoning_effort = Some("high".into());
         let body = encode(&mut a, &r);
-        assert!(body.get("reasoning_effort").is_none());
+        assert!(!body.contains_key("reasoning_effort"));
         assert_eq!(
             body["chat_template_kwargs"],
             json!({"thinking": true, "enable_thinking": true, "reasoning_budget": 2048})
@@ -674,8 +698,8 @@ mod tests {
         r.extras.insert("logit_bias".to_string(), json!({}));
         r.extras.insert("store".to_string(), json!(true));
         let body = encode(&mut a, &r);
-        assert!(body.get("logit_bias").is_none());
-        assert!(body.get("store").is_none());
+        assert!(!body.contains_key("logit_bias"));
+        assert!(!body.contains_key("store"));
         assert!(a.inner.warnings.iter().any(|w| w.contains("logit_bias")));
     }
 
@@ -744,13 +768,18 @@ mod tests {
         a.set_tool_context(&body);
         let out = a.decode_stream_event(
             "",
-            &chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
-                "function":{"name":"f","arguments":"{\"_nim_arg_type\":\"x\"}"}}]}}]})),
+            &chunk(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
+                "function":{"name":"f","arguments":"{\"_nim_arg_type\":\"x\"}"}}]}}]}),
+            ),
         );
         // Only the Open is emitted; the args are buffered.
         assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(o) if o.name == "f"));
         assert_eq!(out.len(), 1, "{out:?}");
-        let out = a.decode_stream_event("", &chunk(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})));
+        let out = a.decode_stream_event(
+            "",
+            &chunk(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})),
+        );
         let args: Vec<&dl::IRStreamDelta> = out
             .iter()
             .filter(|d| matches!(d, dl::IRStreamDelta::ToolCallArgsDelta(_)))
@@ -798,8 +827,10 @@ mod tests {
         let mut a = NimAdapter::new();
         let out = a.decode_stream_event(
             "",
-            &chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
-                "function":{"name":"f","arguments":"{}"}}]}}]})),
+            &chunk(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
+                "function":{"name":"f","arguments":"{}"}}]}}]}),
+            ),
         );
         assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(_)));
         // A frame whose content is a stray namespace degrades to plain text.
@@ -807,6 +838,9 @@ mod tests {
             "",
             &chunk(json!({"choices":[{"delta":{"content":"]<]minimax[>[<bogus>"}}]})),
         );
-        assert!(matches!(&out[0], dl::IRStreamDelta::TextDelta(_)), "{out:?}");
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::TextDelta(_)),
+            "{out:?}"
+        );
     }
 }

@@ -65,9 +65,7 @@ fn unwrap_envelope(data: Value) -> Value {
 /// True when the client explicitly set a thinking-related variable.
 fn client_sent_thinking(req: &ir::Request) -> bool {
     let gp = &req.gen_params;
-    gp.reasoning_effort.is_some()
-        || gp.thinking_budget.is_some()
-        || gp.thinking_type.is_some()
+    gp.reasoning_effort.is_some() || gp.thinking_budget.is_some() || gp.thinking_type.is_some()
 }
 
 fn current_platform() -> String {
@@ -137,7 +135,11 @@ impl ProviderAdapter for ClineAdapter {
     }
 
     fn build_url(&self, base_url: &str, _model_id: &str, _stream: bool) -> String {
-        let base = if base_url.is_empty() { CLINE_BASE } else { base_url };
+        let base = if base_url.is_empty() {
+            CLINE_BASE
+        } else {
+            base_url
+        };
         format!("{}/chat/completions", base.trim_end_matches('/'))
     }
 
@@ -236,13 +238,19 @@ mod tests {
     use super::*;
 
     fn text_part(s: &str) -> ir::Part {
-        ir::Part::Text(ir::TextPart { text: s.to_string(), cache_control: None })
+        ir::Part::Text(ir::TextPart {
+            text: s.to_string(),
+            cache_control: None,
+        })
     }
 
     fn req() -> ir::Request {
         ir::Request {
             model: "m".into(),
-            messages: vec![ir::Message { role: ir::Role::User, parts: vec![text_part("hi")] }],
+            messages: vec![ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            }],
             ..Default::default()
         }
     }
@@ -257,13 +265,15 @@ mod tests {
     fn headers_carry_the_fingerprint_and_task_id() {
         let mut a = ClineAdapter::new();
         a.set_header_context(
-            [("task_id".to_string(), "task-9".to_string())].into_iter().collect(),
+            [("task_id".to_string(), "task-9".to_string())]
+                .into_iter()
+                .collect(),
         );
         let h = a.headers(&ProviderKeyRef::new("k", "tok"));
         assert_eq!(h["Authorization"], "Bearer workos:tok");
         assert_eq!(h["X-Task-ID"], "task-9");
         assert_eq!(h["X-Title"], "Cline");
-        assert!(h["X-CLIENT-VERSION"].len() > 0);
+        assert!(!h["X-CLIENT-VERSION"].is_empty());
     }
 
     #[test]
@@ -276,8 +286,14 @@ mod tests {
     #[test]
     fn build_url_falls_back_to_the_cline_base() {
         let a = ClineAdapter::new();
-        assert_eq!(a.build_url("", "m", true), format!("{CLINE_BASE}/chat/completions"));
-        assert_eq!(a.build_url("https://x/v1/", "m", false), "https://x/v1/chat/completions");
+        assert_eq!(
+            a.build_url("", "m", true),
+            format!("{CLINE_BASE}/chat/completions")
+        );
+        assert_eq!(
+            a.build_url("https://x/v1/", "m", false),
+            "https://x/v1/chat/completions"
+        );
     }
 
     #[test]
@@ -287,13 +303,17 @@ mod tests {
         let body = a.encode_request(&r, "m", &Map::new());
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["reasoning_effort"], json!("xhigh"));
-        assert!(body.get("stream_options").is_none());
+        assert!(!body.contains_key("stream_options"));
         // An explicit thinking knob leaves Cline's default alone: the base
         // adapter's own mapping for the budget is what rides the wire.
         let mut r2 = req();
         r2.gen_params.thinking_budget = Some(2048);
         let body = a.encode_request(&r2, "m", &Map::new());
-        assert_ne!(body.get("reasoning_effort"), Some(&json!("xhigh")), "{body:?}");
+        assert_ne!(
+            body.get("reasoning_effort"),
+            Some(&json!("xhigh")),
+            "{body:?}"
+        );
     }
 
     #[test]

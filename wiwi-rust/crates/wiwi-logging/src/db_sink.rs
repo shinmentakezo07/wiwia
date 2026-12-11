@@ -21,9 +21,9 @@
 //! columns fails the whole query (covered by `tests/pg_int_widths.rs`, which is
 //! opt-in via `WIWI_TEST_PG_URL`).
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -253,12 +253,20 @@ impl LogDb {
             LogDb::Sqlite(p) => {
                 let (sql, binds) = translate_named(sql, false, params);
                 let q = bind_all!(sqlx::query::<sqlx::Sqlite>(&sql), binds);
-                Ok(q.fetch_all(p).await?.into_iter().map(LogRow::Sqlite).collect())
+                Ok(q.fetch_all(p)
+                    .await?
+                    .into_iter()
+                    .map(LogRow::Sqlite)
+                    .collect())
             }
             LogDb::Postgres(p) => {
                 let (sql, binds) = translate_named(sql, true, params);
                 let q = bind_all!(sqlx::query::<sqlx::Postgres>(&sql), binds);
-                Ok(q.fetch_all(p).await?.into_iter().map(LogRow::Postgres).collect())
+                Ok(q.fetch_all(p)
+                    .await?
+                    .into_iter()
+                    .map(LogRow::Postgres)
+                    .collect())
             }
         }
     }
@@ -295,12 +303,20 @@ impl LogTx {
             LogTx::Sqlite(tx) => {
                 let (sql, binds) = translate_named(sql, false, params);
                 let q = bind_all!(sqlx::query::<sqlx::Sqlite>(&sql), binds);
-                Ok(q.fetch_all(&mut **tx).await?.into_iter().map(LogRow::Sqlite).collect())
+                Ok(q.fetch_all(&mut **tx)
+                    .await?
+                    .into_iter()
+                    .map(LogRow::Sqlite)
+                    .collect())
             }
             LogTx::Postgres(tx) => {
                 let (sql, binds) = translate_named(sql, true, params);
                 let q = bind_all!(sqlx::query::<sqlx::Postgres>(&sql), binds);
-                Ok(q.fetch_all(&mut **tx).await?.into_iter().map(LogRow::Postgres).collect())
+                Ok(q.fetch_all(&mut **tx)
+                    .await?
+                    .into_iter()
+                    .map(LogRow::Postgres)
+                    .collect())
             }
         }
     }
@@ -352,10 +368,12 @@ impl LogRow {
     }
 
     pub fn int(&self, i: usize) -> Result<i64, sqlx::Error> {
-        self.opt_num(i)?.map(|v| v as i64).ok_or_else(|| sqlx::Error::ColumnDecode {
-            index: i.to_string(),
-            source: "expected a numeric value".into(),
-        })
+        self.opt_num(i)?
+            .map(|v| v as i64)
+            .ok_or_else(|| sqlx::Error::ColumnDecode {
+                index: i.to_string(),
+                source: "expected a numeric value".into(),
+            })
     }
 
     pub fn opt_int(&self, i: usize) -> Result<Option<i64>, sqlx::Error> {
@@ -586,8 +604,13 @@ CREATE TABLE IF NOT EXISTS request_rollups (
 /// columns makes the upsert idempotent; serving_model (the deployment's
 /// model id, the tail of '<group>/<model_id>') lets retroactive pricing
 /// still find these rows after the raw ones are gone.
-pub const ROLLUP_KEY_COLS: &[&str] =
-    &["bucket_ts", "key_id", "model_group", "provider", "serving_model"];
+pub const ROLLUP_KEY_COLS: &[&str] = &[
+    "bucket_ts",
+    "key_id",
+    "model_group",
+    "provider",
+    "serving_model",
+];
 
 pub const ROLLUP_ADDITIVE: &[&str] = &[
     "requests",
@@ -878,7 +901,7 @@ impl DBSink {
     // -- read cache ----------------------------------------------------------
 
     fn cache_get(&self, key: &str) -> Option<CacheVal> {
-        let mut cache = self.query_cache.lock().unwrap();
+        let mut cache = self.query_cache.lock();
         match cache.get(key) {
             Some((v, ts, _)) if ts.elapsed().as_secs_f64() < CACHE_TTL => Some(v.clone()),
             Some(_) => {
@@ -891,7 +914,7 @@ impl DBSink {
     }
 
     fn cache_put(&self, key: String, v: CacheVal) {
-        let mut cache = self.query_cache.lock().unwrap();
+        let mut cache = self.query_cache.lock();
         if cache.len() >= CACHE_MAX_ENTRIES {
             // Two-phase sweep, same shape as AuthService: expired entries
             // first, then the oldest-written half if everything is fresh
@@ -912,7 +935,7 @@ impl DBSink {
     /// Drop all cached query results — called by both write paths so a row
     /// is never hidden from the next read by the TTL window.
     pub fn invalidate_cache(&self) {
-        self.query_cache.lock().unwrap().clear();
+        self.query_cache.lock().clear();
     }
 
     // -- lifecycle / migration ------------------------------------------------
@@ -920,10 +943,26 @@ impl DBSink {
     /// Port of startup — DDL for the four tables + the additive migration,
     /// in one transaction like the Python's engine.begin() block.
     pub async fn startup(&self) -> Result<(), sqlx::Error> {
-        let request_ddl = if self.is_pg { REQUEST_DDL_PG } else { REQUEST_DDL_SQLITE };
-        let audit_ddl = if self.is_pg { AUDIT_DDL_PG } else { AUDIT_DDL_SQLITE };
-        let rollup_ddl = if self.is_pg { ROLLUP_DDL_PG } else { ROLLUP_DDL_SQLITE };
-        let sweep_ddl = if self.is_pg { SWEEP_LOCK_DDL_PG } else { SWEEP_LOCK_DDL_SQLITE };
+        let request_ddl = if self.is_pg {
+            REQUEST_DDL_PG
+        } else {
+            REQUEST_DDL_SQLITE
+        };
+        let audit_ddl = if self.is_pg {
+            AUDIT_DDL_PG
+        } else {
+            AUDIT_DDL_SQLITE
+        };
+        let rollup_ddl = if self.is_pg {
+            ROLLUP_DDL_PG
+        } else {
+            ROLLUP_DDL_SQLITE
+        };
+        let sweep_ddl = if self.is_pg {
+            SWEEP_LOCK_DDL_PG
+        } else {
+            SWEEP_LOCK_DDL_SQLITE
+        };
         let mut tx = self.db.begin().await?;
         tx.execute(request_ddl, &[]).await?;
         tx.execute(audit_ddl, &[]).await?;
@@ -964,7 +1003,10 @@ impl DBSink {
     /// Release the retention lock (delete the row).
     pub async fn release_sweep_lock(&self, name: &str) -> Result<(), sqlx::Error> {
         self.db
-            .execute("DELETE FROM sweep_locks WHERE name = :n", &[("n", Val::text(name))])
+            .execute(
+                "DELETE FROM sweep_locks WHERE name = :n",
+                &[("n", Val::text(name))],
+            )
             .await
             .map(|_| ())
     }
@@ -1113,7 +1155,10 @@ impl DBSink {
                     acc.unpriced_tok_out += tok_out;
                 }
                 let hk = hists.entry(k).or_insert_with(|| {
-                    HIST_SERIES.iter().map(|n| ((*n).to_string(), Hist::new())).collect()
+                    HIST_SERIES
+                        .iter()
+                        .map(|n| ((*n).to_string(), Hist::new()))
+                        .collect()
                 });
                 for (name, v) in [("tps", tps), ("ttft_ms", ttft), ("latency_ms", latency)] {
                     if v != 0.0 {
@@ -1142,7 +1187,11 @@ impl DBSink {
             .collect::<Vec<_>>()
             .join(", ");
         let cols = ROLLUP_COLS.join(", ");
-        let placeholders = ROLLUP_COLS.iter().map(|c| format!(":{c}")).collect::<Vec<_>>().join(", ");
+        let placeholders = ROLLUP_COLS
+            .iter()
+            .map(|c| format!(":{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let upsert_sql = "INSERT INTO request_rollups (".to_string()
             + &cols
             + ") VALUES ("
@@ -1311,7 +1360,11 @@ impl DBSink {
             return Ok(());
         }
         let cols = COLS.join(", ");
-        let vals = COLS.iter().map(|c| format!(":{c}")).collect::<Vec<_>>().join(", ");
+        let vals = COLS
+            .iter()
+            .map(|c| format!(":{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sql = "INSERT INTO request_logs (".to_string() + &cols + ") VALUES (" + &vals + ")";
         let rows: Vec<Vec<(&'static str, Val)>> = batch.iter().map(log_event_row).collect();
         let attempt: Result<(), sqlx::Error> = async {
@@ -1339,11 +1392,7 @@ impl DBSink {
     /// row rolls back only itself. Never raises on a row-level failure; a
     /// genuinely unavailable database makes every row fail and the caller
     /// decides whether to propagate.
-    async fn write_requests_rowwise(
-        &self,
-        sql: &str,
-        rows: &[Vec<(&'static str, Val)>],
-    ) -> usize {
+    async fn write_requests_rowwise(&self, sql: &str, rows: &[Vec<(&'static str, Val)>]) -> usize {
         let mut written = 0usize;
         for row in rows {
             let request_id = row
@@ -1404,7 +1453,10 @@ impl DBSink {
         let cutoff = now_epoch_s() - retention_days as f64 * 86400.0;
         let n = self
             .db
-            .execute("DELETE FROM audit_logs WHERE ts < :cutoff", &[("cutoff", Val::real(cutoff))])
+            .execute(
+                "DELETE FROM audit_logs WHERE ts < :cutoff",
+                &[("cutoff", Val::real(cutoff))],
+            )
             .await?;
         self.invalidate_cache();
         Ok(n as i64)
@@ -1472,7 +1524,10 @@ impl DBSink {
         Ok(rows)
     }
 
-    async fn read_audit_uncached(&self, limit: i64) -> Result<Vec<Map<String, Value>>, sqlx::Error> {
+    async fn read_audit_uncached(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<Map<String, Value>>, sqlx::Error> {
         let rows = self
             .db
             .fetch_all(
@@ -1564,7 +1619,9 @@ impl DBSink {
         if let Some(CacheVal::Rows(rows)) = self.cache_get(&ckey) {
             return Ok(rows);
         }
-        let result = self.read_requests_uncached(limit, key_ids, minutes, offset).await?;
+        let result = self
+            .read_requests_uncached(limit, key_ids, minutes, offset)
+            .await?;
         if !result.is_empty() {
             self.cache_put(ckey, CacheVal::Rows(result.clone()));
         }
@@ -1618,9 +1675,8 @@ impl DBSink {
             return Ok(None);
         }
         let cols = COLS.join(", ");
-        let mut sql = "SELECT ".to_string()
-            + &cols
-            + " FROM request_logs WHERE request_id = :request_id";
+        let mut sql =
+            "SELECT ".to_string() + &cols + " FROM request_logs WHERE request_id = :request_id";
         let mut params: Vec<(&str, Val)> = vec![("request_id", Val::text(request_id))];
         if let Some(kids) = key_ids {
             if !kids.is_empty() {
@@ -1634,7 +1690,7 @@ impl DBSink {
         let mut result = request_row(&r)?;
         // The one place usage_estimated is bool-ified (see the Python).
         let was = result["usage_estimated"].clone();
-        result.insert("usage_estimated".into(), Value::Bool(was != Value::from(0)));
+        result.insert("usage_estimated".into(), Value::Bool(was != 0));
         Ok(Some(result))
     }
 
@@ -1677,7 +1733,11 @@ impl DBSink {
         if let Some(k) = &kids {
             params.push(("kids", Val::Texts(k.clone())));
         }
-        let key_and = if kids.is_some() { " AND key_id IN :kids" } else { "" };
+        let key_and = if kids.is_some() {
+            " AND key_id IN :kids"
+        } else {
+            ""
+        };
         let where_clause = if minutes > 0 {
             if kids.is_some() {
                 "WHERE ts >= :cutoff AND key_id IN :kids"
@@ -1750,7 +1810,10 @@ impl DBSink {
             let rows = self
                 .db
                 .fetch_all(
-                    &("SELECT ".to_string() + col + " FROM request_logs " + &where_s
+                    &("SELECT ".to_string()
+                        + col
+                        + " FROM request_logs "
+                        + &where_s
                         + " ORDER BY id DESC LIMIT 5000"),
                     &params,
                 )
@@ -1799,9 +1862,18 @@ impl DBSink {
             }),
         );
         m.insert("tok_in".into(), Value::from(tok_in + roll.tok_in));
-        m.insert("tok_cached".into(), Value::from(tok_cached + roll.tok_cached));
-        m.insert("tok_cache_creation".into(), Value::from(tok_cc + roll.tok_cache_creation));
-        m.insert("tok_reasoning".into(), Value::from(tok_reasoning + roll.tok_reasoning));
+        m.insert(
+            "tok_cached".into(),
+            Value::from(tok_cached + roll.tok_cached),
+        );
+        m.insert(
+            "tok_cache_creation".into(),
+            Value::from(tok_cc + roll.tok_cache_creation),
+        );
+        m.insert(
+            "tok_reasoning".into(),
+            Value::from(tok_reasoning + roll.tok_reasoning),
+        );
         m.insert("tok_out".into(), Value::from(tok_out + roll.tok_out));
         m.insert(
             "estimated_requests".into(),
@@ -1818,7 +1890,11 @@ impl DBSink {
         );
         m.insert(
             "tps_avg".into(),
-            num(if tps_n > 0 { round_to(tps_sum / tps_n as f64, 2) } else { 0.0 }),
+            num(if tps_n > 0 {
+                round_to(tps_sum / tps_n as f64, 2)
+            } else {
+                0.0
+            }),
         );
         m.insert("tps_p95".into(), num(round_to(pct(&tps_values, "tps"), 2)));
         // Coverage of tps_avg: only streaming requests with a measurable
@@ -1826,12 +1902,24 @@ impl DBSink {
         // per-window count, not the size of the capped sample.
         m.insert(
             "tps_sample_ratio".into(),
-            num(tps_sample_ratio(tps_samples_raw + roll.tps_count, requests_total)),
+            num(tps_sample_ratio(
+                tps_samples_raw + roll.tps_count,
+                requests_total,
+            )),
         );
-        m.insert("ttft_p95_ms".into(), num(round_to(pct(&ttft_values, "ttft_ms"), 1)));
-        m.insert("latency_p95_ms".into(), num(round_to(pct(&lat_values, "latency_ms"), 1)));
+        m.insert(
+            "ttft_p95_ms".into(),
+            num(round_to(pct(&ttft_values, "ttft_ms"), 1)),
+        );
+        m.insert(
+            "latency_p95_ms".into(),
+            num(round_to(pct(&lat_values, "latency_ms"), 1)),
+        );
         m.insert("cost".into(), num(round_to(cost + roll.cost, 6)));
-        m.insert("cache_savings".into(), num(round_to(cache_savings + roll.cache_savings, 6)));
+        m.insert(
+            "cache_savings".into(),
+            num(round_to(cache_savings + roll.cache_savings, 6)),
+        );
         Ok(m)
     }
 
@@ -1955,7 +2043,10 @@ impl DBSink {
             let (rb, bb) = if self.is_pg {
                 ("FLOOR(ts / :bs) * :bs", "FLOOR(bucket_ts / :bs) * :bs")
             } else {
-                ("CAST(ts / :bs AS INTEGER) * :bs", "CAST(bucket_ts / :bs AS INTEGER) * :bs")
+                (
+                    "CAST(ts / :bs AS INTEGER) * :bs",
+                    "CAST(bucket_ts / :bs AS INTEGER) * :bs",
+                )
             };
             let sqls = [
                 format!(
@@ -2038,8 +2129,13 @@ impl DBSink {
         metric: &str,
         minutes: i64,
     ) -> Map<String, Value> {
-        let n_fill: i64 = if minutes > 0 { (minutes * 60 / bucket_seconds).max(1) } else { 0 };
-        let mut bucket_start = (now_epoch_s() / bucket_seconds as f64).floor() as i64 * bucket_seconds;
+        let n_fill: i64 = if minutes > 0 {
+            (minutes * 60 / bucket_seconds).max(1)
+        } else {
+            0
+        };
+        let mut bucket_start =
+            (now_epoch_s() / bucket_seconds as f64).floor() as i64 * bucket_seconds;
         if minutes > 0 {
             bucket_start -= (n_fill - 1) * bucket_seconds;
         }
@@ -2132,7 +2228,7 @@ impl DBSink {
         if minutes > 0 {
             roll_where.push_str("WHERE bucket_ts >= :cutoff");
         }
-        if let Some(k) = &kids {
+        if let Some(_k) = &kids {
             if roll_where.is_empty() {
                 roll_where.push_str("WHERE key_id IN :kids");
             } else {
@@ -2230,8 +2326,14 @@ impl DBSink {
             let mut b = Map::new();
             b.insert("t".into(), Value::from(t));
             if metric == "tokens" {
-                b.insert("tok_in".into(), Value::from(r.as_ref().map_or(0, |x| x.tok_in)));
-                b.insert("tok_cached".into(), Value::from(r.as_ref().map_or(0, |x| x.tok_cached)));
+                b.insert(
+                    "tok_in".into(),
+                    Value::from(r.as_ref().map_or(0, |x| x.tok_in)),
+                );
+                b.insert(
+                    "tok_cached".into(),
+                    Value::from(r.as_ref().map_or(0, |x| x.tok_cached)),
+                );
                 b.insert(
                     "tok_cache_creation".into(),
                     Value::from(r.as_ref().map_or(0, |x| x.tok_cache_creation)),
@@ -2240,7 +2342,10 @@ impl DBSink {
                     "tok_reasoning".into(),
                     Value::from(r.as_ref().map_or(0, |x| x.tok_reasoning)),
                 );
-                b.insert("tok_out".into(), Value::from(r.as_ref().map_or(0, |x| x.tok_out)));
+                b.insert(
+                    "tok_out".into(),
+                    Value::from(r.as_ref().map_or(0, |x| x.tok_out)),
+                );
             } else {
                 b.insert(
                     "tps_avg".into(),
@@ -2331,18 +2436,27 @@ impl DBSink {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let Some(entry) = rate_for(&provider) else { continue };
+                let Some(entry) = rate_for(&provider) else {
+                    continue;
+                };
                 let per_in = entry.input_cost_per_token;
                 let per_out = entry.output_cost_per_token;
                 let per_cached = entry.cache_read_input_cost_per_token.unwrap_or(per_in);
                 let per_cc = entry.cache_creation_input_cost_per_token.unwrap_or(per_in);
-                let model_id =
-                    serving.get("model_id").and_then(Value::as_str).unwrap_or("").to_string();
+                let model_id = serving
+                    .get("model_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let inc = includes_cached(&provider, &model_id);
                 // Mirror gateway.prompt_includes_cached: the flag follows
                 // the wire shape of the usage, not the provider type (AUDIT
                 // #227 is the bug this rule fixed).
-                let uncached_prompt = if inc { (tok_in - tok_cached).max(0) } else { tok_in };
+                let uncached_prompt = if inc {
+                    (tok_in - tok_cached).max(0)
+                } else {
+                    tok_in
+                };
                 let new_cost = round_to(
                     uncached_prompt as f64 * per_in
                         + tok_cached as f64 * per_cached
@@ -2400,7 +2514,9 @@ impl DBSink {
             .map(|t| {
                 format!(
                     "%/{}",
-                    t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+                    t.replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_")
                 )
             })
             .collect();
@@ -2416,8 +2532,7 @@ impl DBSink {
             clauses.push(format!("serving_model = :tail{i}"));
             owned.push((format!("tail{i}"), Val::text(tv.clone())));
         }
-        let params: Vec<(&str, Val)> =
-            owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let params: Vec<(&str, Val)> = owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         let rows = self
             .db
             .fetch_all(
@@ -2432,7 +2547,12 @@ impl DBSink {
             .await?;
         let rows: Vec<_> = rows
             .into_iter()
-            .filter(|r| shares_model_tail(match_tail, r.opt_text(3).ok().flatten().unwrap_or_default().as_str()))
+            .filter(|r| {
+                shares_model_tail(
+                    match_tail,
+                    r.opt_text(3).ok().flatten().unwrap_or_default().as_str(),
+                )
+            })
             .collect();
         if rows.is_empty() {
             return Ok(key_deltas);
@@ -2446,7 +2566,9 @@ impl DBSink {
             let tc = r.opt_int(6)?.unwrap_or(0);
             let tcc = r.opt_int(7)?.unwrap_or(0);
             let to = r.opt_int(8)?.unwrap_or(0);
-            let Some(entry) = rate_for(&provider) else { continue };
+            let Some(entry) = rate_for(&provider) else {
+                continue;
+            };
             let per_in = entry.input_cost_per_token;
             let per_out = entry.output_cost_per_token;
             let per_cached = entry.cache_read_input_cost_per_token.unwrap_or(per_in);
@@ -2554,8 +2676,10 @@ pub fn serving_attempt(
     if entries.is_empty() {
         return None;
     }
-    let dicts: Vec<Map<String, Value>> =
-        entries.into_iter().map(|a| a.as_object().cloned().unwrap_or_default()).collect();
+    let dicts: Vec<Map<String, Value>> = entries
+        .into_iter()
+        .map(|a| a.as_object().cloned().unwrap_or_default())
+        .collect();
     let serving = dicts
         .iter()
         .rev()
@@ -2565,14 +2689,24 @@ pub fn serving_attempt(
     let Some(tail) = match_tail else {
         return Some(serving);
     };
-    let recorded = serving.get("model_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let recorded = serving
+        .get("model_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     if let Some(rec) = recorded {
         // Mirror CostEngine._lookup in BOTH directions (whole remaining
         // path segments), so 'vendor/ox-alpha' is not a tail of
         // 'stealth/ox-alpha' nor the reverse.
-        return if shares_model_tail(tail, rec) { Some(serving) } else { None };
+        return if shares_model_tail(tail, rec) {
+            Some(serving)
+        } else {
+            None
+        };
     }
-    let dep = serving.get("deployment").and_then(Value::as_str).unwrap_or("");
+    let dep = serving
+        .get("deployment")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if dep.ends_with(&format!("/{tail}")) {
         Some(serving)
     } else {
@@ -2600,7 +2734,9 @@ async fn table_cols(
             .filter_map(|r| r.opt_text(0).ok().flatten())
             .collect::<HashSet<String>>())
     } else {
-        let rows = tx.fetch_all(&format!("PRAGMA table_info({table})"), &[]).await?;
+        let rows = tx
+            .fetch_all(&format!("PRAGMA table_info({table})"), &[])
+            .await?;
         Ok(rows
             .into_iter()
             .filter_map(|r| r.opt_text(1).ok().flatten())
@@ -2624,8 +2760,11 @@ async fn migrate(tx: &mut LogTx, is_pg: bool) -> Result<(), sqlx::Error> {
         ("error_message", "TEXT DEFAULT ''"),
     ] {
         if !cols.contains(col) {
-            tx.execute(&format!("ALTER TABLE request_logs ADD COLUMN {col} {decl}"), &[])
-                .await?;
+            tx.execute(
+                &format!("ALTER TABLE request_logs ADD COLUMN {col} {decl}"),
+                &[],
+            )
+            .await?;
         }
     }
     let rcols = table_cols(tx, "request_rollups", is_pg).await?;
@@ -2633,14 +2772,18 @@ async fn migrate(tx: &mut LogTx, is_pg: bool) -> Result<(), sqlx::Error> {
         // The loop yields &(&str, &str): `contains` borrows the str, so
         // deref the double reference once (HashSet<String> borrows as str).
         if !rcols.contains(*col) {
-            tx.execute(&format!("ALTER TABLE request_rollups ADD COLUMN {col} {decl}"), &[])
-                .await?;
+            tx.execute(
+                &format!("ALTER TABLE request_rollups ADD COLUMN {col} {decl}"),
+                &[],
+            )
+            .await?;
         }
     }
     // The rollup unique index gained serving_model as a dimension; drop +
     // recreate so a database created by the earlier 4-column version does
     // not keep the narrower index (every ON CONFLICT target would fail).
-    tx.execute("DROP INDEX IF EXISTS idx_rollup_unique", &[]).await?;
+    tx.execute("DROP INDEX IF EXISTS idx_rollup_unique", &[])
+        .await?;
     for idx in [
         "CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs(ts)",
         "CREATE INDEX IF NOT EXISTS idx_request_logs_key_id ON request_logs(key_id)",
@@ -2674,7 +2817,10 @@ fn log_event_row(e: &LogEvent) -> Vec<(&'static str, Val)> {
         ("key_id", Val::text(e.key_id.as_str())),
         ("model_group", Val::text(e.model_group.as_str())),
         ("provider", Val::text(e.provider.as_str())),
-        ("provider_key_label", Val::text(e.provider_key_label.as_str())),
+        (
+            "provider_key_label",
+            Val::text(e.provider_key_label.as_str()),
+        ),
         ("status", Val::int(e.status)),
         ("error_code", Val::text(e.error_code.as_str())),
         ("error_message", Val::text(e.error_message.as_str())),
@@ -2691,7 +2837,10 @@ fn log_event_row(e: &LogEvent) -> Vec<(&'static str, Val)> {
         ("was_stream", Val::int(i64::from(e.was_stream))),
         ("cache_hit", Val::int(i64::from(e.cache_hit))),
         ("cache_savings", Val::real(e.cache_savings)),
-        ("response_cache_hit", Val::int(i64::from(e.response_cache_hit))),
+        (
+            "response_cache_hit",
+            Val::int(i64::from(e.response_cache_hit)),
+        ),
         (
             "attempts",
             Val::text(serde_json::to_string(&e.attempts).unwrap_or_else(|_| "[]".into())),
@@ -2699,8 +2848,7 @@ fn log_event_row(e: &LogEvent) -> Vec<(&'static str, Val)> {
         (
             "translation_warnings",
             Val::text(
-                serde_json::to_string(&e.translation_warnings)
-                    .unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&e.translation_warnings).unwrap_or_else(|_| "[]".into()),
             ),
         ),
         (
@@ -2721,7 +2869,9 @@ fn log_event_row(e: &LogEvent) -> Vec<(&'static str, Val)> {
 }
 
 fn num(v: f64) -> Value {
-    serde_json::Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null)
+    serde_json::Number::from_f64(v)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
 }
 
 /// Port of _request_row — add the public-log fields to one stored row. Key
@@ -2738,45 +2888,96 @@ fn request_row(r: &LogRow) -> Result<Map<String, Value>, sqlx::Error> {
     };
     let mut d = Map::new();
     d.insert("ts".into(), num(r.opt_real(0)?.unwrap_or(0.0)));
-    d.insert("request_id".into(), Value::String(r.opt_text(1)?.unwrap_or_default()));
-    d.insert("surface".into(), Value::String(r.opt_text(2)?.unwrap_or_default()));
-    d.insert("key_alias".into(), Value::String(r.opt_text(3)?.unwrap_or_default()));
-    d.insert("key_id".into(), Value::String(r.opt_text(4)?.unwrap_or_default()));
-    d.insert("model_group".into(), Value::String(r.opt_text(5)?.unwrap_or_default()));
-    d.insert("provider".into(), Value::String(r.opt_text(6)?.unwrap_or_default()));
+    d.insert(
+        "request_id".into(),
+        Value::String(r.opt_text(1)?.unwrap_or_default()),
+    );
+    d.insert(
+        "surface".into(),
+        Value::String(r.opt_text(2)?.unwrap_or_default()),
+    );
+    d.insert(
+        "key_alias".into(),
+        Value::String(r.opt_text(3)?.unwrap_or_default()),
+    );
+    d.insert(
+        "key_id".into(),
+        Value::String(r.opt_text(4)?.unwrap_or_default()),
+    );
+    d.insert(
+        "model_group".into(),
+        Value::String(r.opt_text(5)?.unwrap_or_default()),
+    );
+    d.insert(
+        "provider".into(),
+        Value::String(r.opt_text(6)?.unwrap_or_default()),
+    );
     d.insert(
         "provider_key_label".into(),
         Value::String(r.opt_text(7)?.unwrap_or_default()),
     );
     d.insert("status".into(), Value::from(r.opt_int(8)?.unwrap_or(200)));
-    d.insert("error_code".into(), Value::String(r.opt_text(9)?.unwrap_or_default()));
-    d.insert("error_message".into(), Value::String(r.opt_text(10)?.unwrap_or_default()));
+    d.insert(
+        "error_code".into(),
+        Value::String(r.opt_text(9)?.unwrap_or_default()),
+    );
+    d.insert(
+        "error_message".into(),
+        Value::String(r.opt_text(10)?.unwrap_or_default()),
+    );
     d.insert("tok_in".into(), Value::from(r.opt_int(11)?.unwrap_or(0)));
-    d.insert("tok_cached".into(), Value::from(r.opt_int(12)?.unwrap_or(0)));
-    d.insert("tok_cache_creation".into(), Value::from(r.opt_int(13)?.unwrap_or(0)));
-    d.insert("tok_reasoning".into(), Value::from(r.opt_int(14)?.unwrap_or(0)));
+    d.insert(
+        "tok_cached".into(),
+        Value::from(r.opt_int(12)?.unwrap_or(0)),
+    );
+    d.insert(
+        "tok_cache_creation".into(),
+        Value::from(r.opt_int(13)?.unwrap_or(0)),
+    );
+    d.insert(
+        "tok_reasoning".into(),
+        Value::from(r.opt_int(14)?.unwrap_or(0)),
+    );
     d.insert("tok_out".into(), Value::from(r.opt_int(15)?.unwrap_or(0)));
     // (Parity: _request_row leaves usage_estimated as the stored int —
     // only read_request_by_id bool-ifies it.)
-    d.insert("usage_estimated".into(), Value::from(r.opt_int(16)?.unwrap_or(0)));
+    d.insert(
+        "usage_estimated".into(),
+        Value::from(r.opt_int(16)?.unwrap_or(0)),
+    );
     d.insert("tps".into(), num(r.opt_real(17)?.unwrap_or(0.0)));
     d.insert("ttft_ms".into(), num(r.opt_real(18)?.unwrap_or(0.0)));
     d.insert("latency_ms".into(), num(r.opt_real(19)?.unwrap_or(0.0)));
     d.insert("cost".into(), num(r.opt_real(20)?.unwrap_or(0.0)));
-    d.insert("was_stream".into(), Value::Bool(r.opt_int(21)?.unwrap_or(0) != 0));
-    d.insert("cache_hit".into(), Value::Bool(r.opt_int(22)?.unwrap_or(0) != 0));
+    d.insert(
+        "was_stream".into(),
+        Value::Bool(r.opt_int(21)?.unwrap_or(0) != 0),
+    );
+    d.insert(
+        "cache_hit".into(),
+        Value::Bool(r.opt_int(22)?.unwrap_or(0) != 0),
+    );
     d.insert("cache_savings".into(), num(r.opt_real(23)?.unwrap_or(0.0)));
     d.insert(
         "response_cache_hit".into(),
         Value::Bool(r.opt_int(24)?.unwrap_or(0) != 0),
     );
-    d.insert("attempts".into(), parse_or(r.opt_text(25)?, Value::Array(Vec::new())));
+    d.insert(
+        "attempts".into(),
+        parse_or(r.opt_text(25)?, Value::Array(Vec::new())),
+    );
     d.insert(
         "translation_warnings".into(),
         parse_or(r.opt_text(26)?, Value::Array(Vec::new())),
     );
-    d.insert("request_body".into(), parse_or(r.opt_text(27)?, Value::Null));
-    d.insert("response_body".into(), parse_or(r.opt_text(28)?, Value::Null));
+    d.insert(
+        "request_body".into(),
+        parse_or(r.opt_text(27)?, Value::Null),
+    );
+    d.insert(
+        "response_body".into(),
+        parse_or(r.opt_text(28)?, Value::Null),
+    );
     d.insert("stream".into(), Value::String("request".into()));
     d.insert("level".into(), Value::String(String::new()));
     d.insert("message".into(), Value::String(String::new()));
@@ -2931,7 +3132,10 @@ mod tests {
                 "claude-sonnet-4"
             ]
         );
-        assert!(shares_model_tail("claude-sonnet-4", "anthropic/claude-sonnet-4"));
+        assert!(shares_model_tail(
+            "claude-sonnet-4",
+            "anthropic/claude-sonnet-4"
+        ));
         assert!(shares_model_tail(
             "openrouter/anthropic/claude-sonnet-4",
             "anthropic/claude-sonnet-4"
@@ -2986,7 +3190,10 @@ mod tests {
 
     #[test]
     fn model_id_recovery_prefers_the_exact_group_prefix() {
-        let a = json!({"deployment": "minimax/minimax-m3/MiniMax-M3"}).as_object().unwrap().clone();
+        let a = json!({"deployment": "minimax/minimax-m3/MiniMax-M3"})
+            .as_object()
+            .unwrap()
+            .clone();
         // slash-bearing group strips exactly
         assert_eq!(
             model_id_from_attempt(&a, Some("minimax/minimax-m3")),
@@ -2994,7 +3201,10 @@ mod tests {
         );
         // unknown group falls back to the first-segment strip
         assert_eq!(model_id_from_attempt(&a, None), "minimax-m3/MiniMax-M3");
-        let b = json!({"deployment": "bare-model"}).as_object().unwrap().clone();
+        let b = json!({"deployment": "bare-model"})
+            .as_object()
+            .unwrap()
+            .clone();
         assert_eq!(model_id_from_attempt(&b, Some("g")), "bare-model");
     }
 
@@ -3031,11 +3241,19 @@ mod tests {
         assert_eq!(keys.len(), 36);
 
         // empty key scope: no rows, no leak
-        assert!(s.read_requests(10, Some(&[]), 0, 0).await.unwrap().is_empty());
+        assert!(s
+            .read_requests(10, Some(&[]), 0, 0)
+            .await
+            .unwrap()
+            .is_empty());
 
         let by_id = s.read_request_by_id("r-1000", None).await.unwrap().unwrap();
         assert_eq!(by_id["usage_estimated"], json!(false));
-        assert!(s.read_request_by_id("r-1000", Some(&[])).await.unwrap().is_none());
+        assert!(s
+            .read_request_by_id("r-1000", Some(&[]))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -3064,7 +3282,9 @@ mod tests {
         let old = now_epoch_s() - 3.0 * 86400.0;
         let batch: Vec<LogEvent> = (0..3).map(|i| evt(old + i as f64)).collect();
         s.write_requests(&batch).await.expect("old rows");
-        s.write_requests(&[evt(now_epoch_s())]).await.expect("new row");
+        s.write_requests(&[evt(now_epoch_s())])
+            .await
+            .expect("new row");
 
         let deleted = s.prune_old_requests(1).await.expect("prune");
         assert_eq!(deleted, 3);
@@ -3089,29 +3309,46 @@ mod tests {
         let deleted = s.enforce_log_cap(3).await.expect("cap");
         assert_eq!(deleted, 2, "same-ts boundary trims exactly to the cap");
         assert_eq!(s.read_requests(10, None, 0, 0).await.unwrap().len(), 3);
-        assert_eq!(s.read_overview(0, None).await.unwrap()["requests"], json!(5));
+        assert_eq!(
+            s.read_overview(0, None).await.unwrap()["requests"],
+            json!(5)
+        );
     }
 
     #[tokio::test]
     async fn sweep_lock_take_release_and_stale_reclaim() {
         let s = sink().await;
-        assert!(s.acquire_sweep_lock("log_retention", STALE_LOCK_S).await.unwrap());
+        assert!(s
+            .acquire_sweep_lock("log_retention", STALE_LOCK_S)
+            .await
+            .unwrap());
         assert!(
-            !s.acquire_sweep_lock("log_retention", STALE_LOCK_S).await.unwrap(),
+            !s.acquire_sweep_lock("log_retention", STALE_LOCK_S)
+                .await
+                .unwrap(),
             "a live sibling holds the row"
         );
         s.release_sweep_lock("log_retention").await.unwrap();
-        assert!(s.acquire_sweep_lock("log_retention", STALE_LOCK_S).await.unwrap());
+        assert!(s
+            .acquire_sweep_lock("log_retention", STALE_LOCK_S)
+            .await
+            .unwrap());
         s.release_sweep_lock("log_retention").await.unwrap();
         // a crashed holder leaves a stale row, reclaimed by its age
         s.db()
             .execute(
                 "INSERT INTO sweep_locks (name, ts) VALUES (:n, :ts)",
-                &[("n", Val::text("log_retention")), ("ts", Val::real(now_epoch_s() - 1000.0))],
+                &[
+                    ("n", Val::text("log_retention")),
+                    ("ts", Val::real(now_epoch_s() - 1000.0)),
+                ],
             )
             .await
             .unwrap();
-        assert!(s.acquire_sweep_lock("log_retention", STALE_LOCK_S).await.unwrap());
+        assert!(s
+            .acquire_sweep_lock("log_retention", STALE_LOCK_S)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -3130,7 +3367,10 @@ mod tests {
         assert!(ov["tps_p95"].as_f64().unwrap() > 0.0);
 
         // empty scope keeps the fixed-grid bucket shape (AUDIT #86)
-        let ts = s.read_timeseries(60, "tokens", 10, Some(&[])).await.unwrap();
+        let ts = s
+            .read_timeseries(60, "tokens", 10, Some(&[]))
+            .await
+            .unwrap();
         let buckets = ts["buckets"].as_array().unwrap();
         assert_eq!(buckets.len(), 10, "n_buckets = 10*60/60");
         assert_eq!(
@@ -3152,8 +3392,8 @@ mod tests {
         let s = sink().await;
         let mut e = evt(now_epoch_s());
         e.cost = 0.0; // logged unpriced
-        // `write_requests` takes the event by value; keep what the row id
-        // needs before the move.
+                      // `write_requests` takes the event by value; keep what the row id
+                      // needs before the move.
         let ts = e.ts;
         s.write_requests(&[e]).await.expect("write");
         let rate = |p: &str| -> Option<RateEntry> {
@@ -3171,11 +3411,18 @@ mod tests {
         // includes_cached=true: uncached prompt 100-20=80
         // 80*0.01 + 20*0.005 + 50*0.02 = 1.9
         assert!((deltas["k1"] - 1.9).abs() < 1e-6, "got {deltas:?}");
-        let row = s.read_request_by_id(&format!("r-{}", ts), None).await.unwrap().unwrap();
+        let row = s
+            .read_request_by_id(&format!("r-{}", ts), None)
+            .await
+            .unwrap()
+            .unwrap();
         let cost = row["cost"].as_f64().unwrap();
         assert!((cost - 1.9).abs() < 1e-6, "cost repriced, got {cost}");
         // idempotent: nothing unpriced remains
-        let again = s.reprice_unpriced_history("retro-gpt", &rate, &|_, _| true).await.unwrap();
+        let again = s
+            .reprice_unpriced_history("retro-gpt", &rate, &|_, _| true)
+            .await
+            .unwrap();
         assert!(again.is_empty());
     }
 

@@ -40,7 +40,9 @@ pub type Hist = BTreeMap<i32, i64>;
 fn exp_table() -> &'static [f64] {
     static TABLE: OnceLock<Vec<f64>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        (0..=MAX_BIN).map(|i| (i as f64 / BINS_PER_DECADE as f64).exp()).collect()
+        (0..=MAX_BIN)
+            .map(|i| (i as f64 / BINS_PER_DECADE as f64).exp())
+            .collect()
     })
 }
 
@@ -67,7 +69,7 @@ pub fn bin_index(value: f64) -> i32 {
             hi = mid;
         }
     }
-    lo.max(1).min(MAX_BIN)
+    lo.clamp(1, MAX_BIN)
 }
 
 /// Port of `bin_edge` — representative value of bin `index`: its geometric
@@ -129,10 +131,14 @@ pub fn decode(text: Option<&str>) -> Hist {
     if obj.get("v").and_then(Value::as_i64) != Some(HIST_VERSION) {
         return out;
     }
-    let Some(Value::Object(bins)) = obj.get("b") else { return out };
+    let Some(Value::Object(bins)) = obj.get("b") else {
+        return out;
+    };
     for (k, v) in bins {
         // Python's int(k)/int(v) skip unparseable entries.
-        let Some(idx) = k.parse::<i32>().ok() else { continue };
+        let Some(idx) = k.parse::<i32>().ok() else {
+            continue;
+        };
         let Some(cnt) = as_int(v) else { continue };
         if idx > 0 && idx <= MAX_BIN && cnt > 0 {
             *out.entry(idx).or_insert(0) += cnt;
@@ -145,9 +151,7 @@ pub fn decode(text: Option<&str>) -> Hist {
 /// strings parse; anything else is an error (the entry is skipped).
 fn as_int(v: &Value) -> Option<i64> {
     match v {
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
@@ -176,7 +180,7 @@ pub fn merge(hists: &[Hist]) -> Hist {
 /// then exact — a two-sample p95 of `[40, 80]` reports 80, not the 77.5 its
 /// bin midpoint alone would give.
 pub fn percentile_with_samples(samples: &[f64], hist: Option<&Hist>) -> f64 {
-    if samples.is_empty() && hist.map_or(true, |h| h.is_empty()) {
+    if samples.is_empty() && hist.is_none_or(|h| h.is_empty()) {
         return 0.0;
     }
     let mut merged: Vec<f64> = samples.to_vec();
@@ -184,7 +188,7 @@ pub fn percentile_with_samples(samples: &[f64], hist: Option<&Hist>) -> f64 {
         if !h.is_empty() {
             for (idx, cnt) in h {
                 let edge = bin_edge(*idx);
-                merged.extend(std::iter::repeat(edge).take(*cnt as usize));
+                merged.extend(std::iter::repeat_n(edge, *cnt as usize));
             }
             merged.sort_by(|a, b| a.partial_cmp(b).expect("finite sample values"));
         }
@@ -228,7 +232,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next_f64(&mut self, lo: f64, hi: f64) -> f64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let unit = ((self.0 >> 33) as f64) / ((1u64 << 31) as f64);
             lo + unit * (hi - lo)
         }
@@ -238,7 +245,9 @@ mod tests {
         // Nearest-rank, the definition every consumer here uses.
         let mut s = values.to_vec();
         s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let target = 1usize.max((s.len() as f64 * 0.95).ceil() as usize).min(s.len());
+        let target = 1usize
+            .max((s.len() as f64 * 0.95).ceil() as usize)
+            .min(s.len());
         s[target - 1]
     }
 
@@ -267,8 +276,14 @@ mod tests {
         // the p95 error stays small across the distributions a gateway sees.
         let mut rng = Lcg(7);
         let cases: Vec<(&str, Vec<f64>)> = vec![
-            ("uniform tps", (0..500).map(|_| rng.next_f64(10.0, 100.0)).collect()),
-            ("uniform latency", (0..500).map(|_| rng.next_f64(5.0, 5000.0)).collect()),
+            (
+                "uniform tps",
+                (0..500).map(|_| rng.next_f64(10.0, 100.0)).collect(),
+            ),
+            (
+                "uniform latency",
+                (0..500).map(|_| rng.next_f64(5.0, 5000.0)).collect(),
+            ),
             (
                 "bimodal",
                 // one closure over the index — two chained closures would
@@ -302,7 +317,10 @@ mod tests {
             let got = percentile(&h, 0.95);
             let truth = true_p95(pop);
             let err = (got - truth).abs() / truth;
-            assert!(err < 0.08, "{label}: p95 off by {err:.1}% ({got} vs {truth})");
+            assert!(
+                err < 0.08,
+                "{label}: p95 off by {err:.1}% ({got} vs {truth})"
+            );
         }
     }
 
@@ -327,7 +345,7 @@ mod tests {
         assert!(decode(Some(r#"{"v": 99, "b": {"1": 1}}"#)).is_empty()); // wrong version
         assert!(decode(Some(r#"{"v": 1, "b": "nope"}"#)).is_empty());
         assert!(decode(Some(r#"{"v": 1, "b": {"x": 1}}"#)).is_empty()); // bad bin key
-        // Out-of-range / non-positive bins are dropped on decode.
+                                                                        // Out-of-range / non-positive bins are dropped on decode.
         let h = decode(Some(r#"{"v": 1, "b": {"200": 1, "0": 1, "-3": 1}}"#));
         assert!(h.is_empty());
     }

@@ -16,17 +16,16 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use serde_json::{json, Map, Value};
 
-use wiwi_auth::{mask_key, AuthInfo};
+use wiwi_auth::mask_key;
 use wiwi_config::models::alias_value_to_json;
 use wiwi_context::Surface;
-use wiwi_providers::base::{ProviderKeyRef, WiwiError};
+use wiwi_providers::base::ProviderKeyRef;
 use wiwi_providers::registry::fresh_adapter;
 use wiwi_router::{Deployment, ProviderAccount, ProviderKey};
 
-use crate::app::{json_body, json_response, ok, require_admin, require_user, SharedState};
+use crate::app::{json_body, json_response, require_admin, require_user, SharedState};
 use crate::errors::APIError;
 use crate::state::ConfigStore;
-
 
 fn surface() -> Surface {
     Surface::Chat
@@ -60,15 +59,24 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/providers", get(list_providers).post(add_provider))
         .route("/admin/providers/export", get(export_providers))
         .route("/admin/providers/import", post(import_providers))
-        .route("/admin/providers/{name}", delete(delete_provider).patch(patch_provider))
+        .route(
+            "/admin/providers/{name}",
+            delete(delete_provider).patch(patch_provider),
+        )
         .route("/admin/providers/{name}/models", get(provider_models))
         .route("/admin/providers/{name}/keys", post(add_provider_key))
         .route(
             "/admin/providers/{name}/keys/{label}",
             delete(delete_provider_key).patch(patch_provider_key),
         )
-        .route("/admin/providers/{name}/keys/{label}/secret", get(reveal_provider_key))
-        .route("/admin/providers/{name}/keys/{label}/test", post(test_provider_key))
+        .route(
+            "/admin/providers/{name}/keys/{label}/secret",
+            get(reveal_provider_key),
+        )
+        .route(
+            "/admin/providers/{name}/keys/{label}/test",
+            post(test_provider_key),
+        )
         // -- virtual keys ----------------------------------------------------
         .route("/admin/keys", get(list_keys))
         .route("/admin/keys/generate", post(generate_key))
@@ -76,10 +84,7 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/keys/{key_id}/disable", post(disable_key))
         // -- models / deployments / aliases ----------------------------------
         .route("/admin/models", get(admin_models))
-        .route(
-            "/admin/model-groups/{name}",
-            patch(patch_model_group),
-        )
+        .route("/admin/model-groups/{name}", patch(patch_model_group))
         .route(
             "/admin/model-groups/{name}/deployments",
             post(add_deployment).delete(delete_deployment),
@@ -87,7 +92,10 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/aliases", post(update_aliases))
         // -- logs ------------------------------------------------------------
         .route("/admin/logs/requests", get(request_logs))
-        .route("/admin/logs/requests/{request_id}/metrics", get(request_metrics))
+        .route(
+            "/admin/logs/requests/{request_id}/metrics",
+            get(request_metrics),
+        )
         .route("/admin/stream", get(admin_stream))
         .route("/admin/logs/proxy", get(proxy_logs))
         .route("/admin/logs/audit", get(audit_logs))
@@ -97,8 +105,14 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/stats/keys-usage", get(stats_keys_usage))
         // -- pricing ---------------------------------------------------------
         .route("/admin/pricing", get(list_pricing))
-        .route("/admin/pricing/{model_id}", put(put_pricing).delete(delete_pricing))
-        .route("/admin/alert-rules", get(get_alert_rules).put(put_alert_rules))
+        .route(
+            "/admin/pricing/{model_id}",
+            put(put_pricing).delete(delete_pricing),
+        )
+        .route(
+            "/admin/alert-rules",
+            get(get_alert_rules).put(put_alert_rules),
+        )
         // -- users -----------------------------------------------------------
         .route("/admin/users", get(list_users))
         .route("/admin/users/{uid}", patch(patch_user))
@@ -107,7 +121,10 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/backup/import", post(import_backup))
         // -- cline settings --------------------------------------------------
         .route("/admin/cline/models", get(cline_models))
-        .route("/admin/cline/settings", get(get_cline_settings).put(put_cline_settings))
+        .route(
+            "/admin/cline/settings",
+            get(get_cline_settings).put(put_cline_settings),
+        )
         .route(
             "/admin/cline/settings/default-models/{model_id}",
             delete(delete_cline_default),
@@ -192,7 +209,7 @@ fn provider_view(acct: &ProviderAccount, mono: f64, wall: f64) -> Value {
         "base_url": acct.base_url,
         "round_robin": acct.round_robin,
         "enabled": acct.enabled,
-        "alias_id": acct.alias_id.lock().unwrap().clone(),
+        "alias_id": acct.alias_id.lock().clone(),
         "healthy": acct.healthy(),
         "keys": acct.keys().iter().map(|k| key_view(k, mono, wall)).collect::<Vec<_>>(),
     })
@@ -226,14 +243,26 @@ async fn provider_catalog(State(state): State<SharedState>, headers: HeaderMap) 
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
-    let configured: BTreeSet<String> = state.router.providers_snapshot().iter().map(|p| p.provider_type.clone()).collect();
+    let configured: BTreeSet<String> = state
+        .router
+        .providers_snapshot()
+        .iter()
+        .map(|p| p.provider_type.clone())
+        .collect();
     let out: Vec<Value> = wiwi_router::builtin_provider_types()
         .into_iter()
         .map(|mut p| {
             if let Some(m) = p.as_object_mut() {
                 m.insert("builtin".to_string(), Value::Bool(true));
-                let pt = m.get("provider_type").and_then(Value::as_str).unwrap_or("").to_string();
-                m.insert("configured".to_string(), Value::Bool(configured.contains(&pt)));
+                let pt = m
+                    .get("provider_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                m.insert(
+                    "configured".to_string(),
+                    Value::Bool(configured.contains(&pt)),
+                );
             }
             p
         })
@@ -259,7 +288,11 @@ async fn list_providers(State(state): State<SharedState>, headers: HeaderMap) ->
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
         .collect();
-    json_response(200, json!({"providers": out, "alias_to_provider": aliases}), &[])
+    json_response(
+        200,
+        json!({"providers": out, "alias_to_provider": aliases}),
+        &[],
+    )
 }
 
 async fn reveal_provider_key(
@@ -275,9 +308,20 @@ async fn reveal_provider_key(
         return err(404, "not_found_error", format!("unknown provider '{name}'"));
     };
     let Some(key) = acct.get_key(&label) else {
-        return err(404, "not_found_error", format!("unknown key '{label}' on provider '{name}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown key '{label}' on provider '{name}'"),
+        );
     };
-    audit(&state, &actor.username, "provider_key.reveal", &format!("{name}/{label}"), json!({})).await;
+    audit(
+        &state,
+        &actor.username,
+        "provider_key.reveal",
+        &format!("{name}/{label}"),
+        json!({}),
+    )
+    .await;
     json_response(200, json!({"label": label, "secret": key.secret}), &[])
 }
 
@@ -294,18 +338,31 @@ async fn test_provider_key(
         return err(404, "not_found_error", format!("unknown provider '{name}'"));
     };
     let Some(key) = acct.get_key(&label) else {
-        return err(404, "not_found_error", format!("unknown key '{label}' on provider '{name}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown key '{label}' on provider '{name}'"),
+        );
     };
     let body = match json_body(&state, &headers, "/admin/providers", body, None).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let model = body.get("model").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if model.is_empty() {
         return err(400, "invalid_request_error", "model is required");
     }
     let Some(mut adapter) = fresh_adapter(&acct.provider_type) else {
-        return err(400, "invalid_request_error", format!("unknown provider type '{}'", acct.provider_type));
+        return err(
+            400,
+            "invalid_request_error",
+            format!("unknown provider type '{}'", acct.provider_type),
+        );
     };
     let kref = ProviderKeyRef::new(&label, &key.secret);
     let url = wiwi_providers::base::build_request_url(
@@ -319,7 +376,10 @@ async fn test_provider_key(
     let mut req = wiwi_ir::Request::new(&model);
     req.messages.push(wiwi_ir::Message {
         role: wiwi_ir::Role::User,
-        parts: vec![wiwi_ir::Part::Text(wiwi_ir::TextPart { text: "ping".into(), cache_control: None })],
+        parts: vec![wiwi_ir::Part::Text(wiwi_ir::TextPart {
+            text: "ping".into(),
+            cache_control: None,
+        })],
     });
     req.gen_params.max_tokens = Some(1);
     let payload = adapter.encode_request(&req, &model, &Map::new());
@@ -344,7 +404,11 @@ async fn test_provider_key(
             } else {
                 "error"
             };
-            let detail = if status == 200 { String::new() } else { text.chars().take(300).collect() };
+            let detail = if status == 200 {
+                String::new()
+            } else {
+                text.chars().take(300).collect()
+            };
             json_response(
                 200,
                 json!({
@@ -387,7 +451,11 @@ async fn patch_provider_key(
         return err(404, "not_found_error", format!("unknown provider '{name}'"));
     };
     if acct.get_key(&label).is_none() {
-        return err(404, "not_found_error", format!("unknown key '{label}' on provider '{name}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown key '{label}' on provider '{name}'"),
+        );
     }
     let body = match json_body(&state, &headers, "/admin/providers", body, None).await {
         Ok(b) => b,
@@ -401,10 +469,18 @@ async fn patch_provider_key(
     }
     if let Some(secret) = body.get("secret") {
         let Some(s) = secret.as_str() else {
-            return err(400, "invalid_request_error", "secret must be a non-empty string");
+            return err(
+                400,
+                "invalid_request_error",
+                "secret must be a non-empty string",
+            );
         };
         if s.trim().is_empty() {
-            return err(400, "invalid_request_error", "secret must be a non-empty string");
+            return err(
+                400,
+                "invalid_request_error",
+                "secret must be a non-empty string",
+            );
         }
     }
     let mut updated_key = None;
@@ -435,9 +511,18 @@ async fn patch_provider_key(
         let weight = diff.get("weight").and_then(Value::as_i64);
         let enabled = diff.get("enabled").and_then(Value::as_bool);
         let secret = updated_key.as_ref().map(|k| k.secret.clone());
-        let _ = store.update_key(&name, &label, secret.as_deref(), weight, enabled).await;
+        let _ = store
+            .update_key(&name, &label, secret.as_deref(), weight, enabled)
+            .await;
     }
-    audit(&state, &actor.username, "provider_key.update", &format!("{name}/{label}"), Value::Object(diff)).await;
+    audit(
+        &state,
+        &actor.username,
+        "provider_key.update",
+        &format!("{name}/{label}"),
+        Value::Object(diff),
+    )
+    .await;
     let (mono, wall) = now();
     match updated_key {
         Some(k) => json_response(200, json!({"key": key_view(&k, mono, wall)}), &[]),
@@ -462,7 +547,12 @@ async fn add_provider_key(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let label = body.get("label").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let label = body
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let secret = match body.get("key") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => String::new(),
@@ -472,16 +562,31 @@ async fn add_provider_key(
         return err(400, "invalid_request_error", "label and key are required");
     }
     if acct.get_key(&label).is_some() {
-        return err(409, "invalid_request_error", format!("key label '{label}' already exists"));
+        return err(
+            409,
+            "invalid_request_error",
+            format!("key label '{label}' already exists"),
+        );
     }
-    let weight = body.get("weight").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let weight = body
+        .get("weight")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
     let mut keys = acct.keys();
     keys.push(ProviderKey::new(&label, &secret, weight, true));
     acct.set_keys(keys);
     if let Some(store) = store_of(&state).await {
         let _ = store.add_key(&name, &label, &secret, weight, true).await;
     }
-    audit(&state, &actor.username, "provider_key.create", &format!("{name}/{label}"), json!({"weight": weight})).await;
+    audit(
+        &state,
+        &actor.username,
+        "provider_key.create",
+        &format!("{name}/{label}"),
+        json!({"weight": weight}),
+    )
+    .await;
     let (mono, wall) = now();
     let k = acct.get_key(&label);
     match k {
@@ -503,18 +608,37 @@ async fn delete_provider_key(
         return err(404, "not_found_error", format!("unknown provider '{name}'"));
     };
     if acct.get_key(&label).is_none() {
-        return err(404, "not_found_error", format!("unknown key '{label}' on provider '{name}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown key '{label}' on provider '{name}'"),
+        );
     }
-    let keys: Vec<ProviderKey> = acct.keys().into_iter().filter(|k| k.label != label).collect();
+    let keys: Vec<ProviderKey> = acct
+        .keys()
+        .into_iter()
+        .filter(|k| k.label != label)
+        .collect();
     acct.set_keys(keys);
     if let Some(store) = store_of(&state).await {
         let _ = store.delete_key(&name, &label).await;
     }
-    audit(&state, &actor.username, "provider_key.delete", &format!("{name}/{label}"), json!({})).await;
+    audit(
+        &state,
+        &actor.username,
+        "provider_key.delete",
+        &format!("{name}/{label}"),
+        json!({}),
+    )
+    .await;
     json_response(200, json!({"deleted": true, "label": label}), &[])
 }
 
-async fn add_provider(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn add_provider(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -523,7 +647,12 @@ async fn add_provider(State(state): State<SharedState>, headers: HeaderMap, body
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if name.is_empty() {
         return err(400, "invalid_request_error", "'name' is required");
     }
@@ -533,7 +662,11 @@ async fn add_provider(State(state): State<SharedState>, headers: HeaderMap, body
         .unwrap_or("openai-compatible")
         .to_string();
     if wiwi_providers::registry::fresh_adapter(&ptype).is_none() {
-        return err(400, "invalid_request_error", format!("unknown provider_type '{ptype}'"));
+        return err(
+            400,
+            "invalid_request_error",
+            format!("unknown provider_type '{ptype}'"),
+        );
     }
     if let Some(v) = body.get("base_url") {
         if !v.is_null() && !v.is_string() {
@@ -547,7 +680,11 @@ async fn add_provider(State(state): State<SharedState>, headers: HeaderMap, body
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| wiwi_router::default_base_url(&ptype));
-    let label = body.get("label").and_then(Value::as_str).unwrap_or("default").to_string();
+    let label = body
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_string();
     let secret = match body.get("key") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => String::new(),
@@ -557,7 +694,11 @@ async fn add_provider(State(state): State<SharedState>, headers: HeaderMap, body
         return err(400, "invalid_request_error", "key is required");
     }
     if state.router.provider(&name).is_some() {
-        return err(409, "invalid_request_error", format!("provider '{name}' already exists"));
+        return err(
+            409,
+            "invalid_request_error",
+            format!("provider '{name}' already exists"),
+        );
     }
     let keys = vec![ProviderKey::new(&label, &secret, 1, true)];
     let acct = Arc::new(ProviderAccount::new(
@@ -574,14 +715,34 @@ async fn add_provider(State(state): State<SharedState>, headers: HeaderMap, body
     state.router.upsert_provider(acct.clone());
     if let Some(store) = store_of(&state).await {
         let _ = store
-            .add_provider(&name, &ptype, &base_url, state.router.settings.timeout, &Map::new(), true, true, None)
+            .add_provider(
+                &name,
+                &ptype,
+                &base_url,
+                state.router.settings.timeout,
+                &Map::new(),
+                true,
+                true,
+                None,
+            )
             .await;
         let _ = store.add_key(&name, &label, &secret, 1, true).await;
     }
-    audit(&state, &actor.username, "provider.create", &name, json!({"provider_type": ptype})).await;
+    audit(
+        &state,
+        &actor.username,
+        "provider.create",
+        &name,
+        json!({"provider_type": ptype}),
+    )
+    .await;
     let (mono, wall) = now();
     let acct = state.router.provider(&name).unwrap_or(acct);
-    json_response(201, json!({"provider": provider_view(&acct, mono, wall)}), &[])
+    json_response(
+        201,
+        json!({"provider": provider_view(&acct, mono, wall)}),
+        &[],
+    )
 }
 
 async fn delete_provider(
@@ -607,7 +768,14 @@ async fn delete_provider(
     if let Some(store) = store_of(&state).await {
         let _ = store.delete_provider(&name).await;
     }
-    audit(&state, &actor.username, "provider.delete", &name, json!({"groups_touched": groups})).await;
+    audit(
+        &state,
+        &actor.username,
+        "provider.delete",
+        &name,
+        json!({"groups_touched": groups}),
+    )
+    .await;
     json_response(200, json!({"deleted": true, "name": name}), &[])
 }
 
@@ -635,7 +803,11 @@ async fn patch_provider(
         .unwrap_or(&old.provider_type)
         .to_string();
     if wiwi_providers::registry::fresh_adapter(&ptype).is_none() {
-        return err(400, "invalid_request_error", format!("unknown provider_type '{ptype}'"));
+        return err(
+            400,
+            "invalid_request_error",
+            format!("unknown provider_type '{ptype}'"),
+        );
     }
     if let Some(v) = body.get("base_url") {
         if !v.is_null() && !v.is_string() {
@@ -653,9 +825,15 @@ async fn patch_provider(
         .get("round_robin")
         .and_then(Value::as_bool)
         .unwrap_or(old.round_robin);
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(old.enabled);
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(old.enabled);
     if body.contains_key("alias_id") {
-        diff.insert("alias_id".into(), body.get("alias_id").cloned().unwrap_or(Value::Null));
+        diff.insert(
+            "alias_id".into(),
+            body.get("alias_id").cloned().unwrap_or(Value::Null),
+        );
     }
     if body.contains_key("base_url") {
         diff.insert("base_url".into(), json!(base_url));
@@ -673,7 +851,7 @@ async fn patch_provider(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     } else {
-        old.alias_id.lock().unwrap().clone()
+        old.alias_id.lock().clone()
     };
     let rebuilt = Arc::new(ProviderAccount::new(
         &name,
@@ -692,11 +870,21 @@ async fn patch_provider(
     fields.insert("base_url".into(), json!(base_url));
     fields.insert("round_robin".into(), json!(round_robin));
     fields.insert("enabled".into(), json!(enabled));
-    fields.insert("alias_id".into(), alias.map(Value::String).unwrap_or(Value::Null));
+    fields.insert(
+        "alias_id".into(),
+        alias.map(Value::String).unwrap_or(Value::Null),
+    );
     if let Some(store) = store_of(&state).await {
         let _ = store.update_provider(&name, &fields).await;
     }
-    audit(&state, &actor.username, "provider.update", &name, Value::Object(diff)).await;
+    audit(
+        &state,
+        &actor.username,
+        "provider.update",
+        &name,
+        Value::Object(diff),
+    )
+    .await;
     let (mono, wall) = now();
     match state.router.provider(&name) {
         Some(a) => json_response(200, json!({"provider": provider_view(&a, mono, wall)}), &[]),
@@ -733,7 +921,11 @@ async fn export_providers(State(state): State<SharedState>, headers: HeaderMap) 
     )
 }
 
-async fn import_providers(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn import_providers(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -748,8 +940,17 @@ async fn import_providers(State(state): State<SharedState>, headers: HeaderMap, 
     };
     let mut imported = 0;
     for p in &providers {
-        let name = p.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let ptype = p.get("provider_type").and_then(Value::as_str).unwrap_or("").to_string();
+        let name = p
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let ptype = p
+            .get("provider_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if name.is_empty() || wiwi_providers::registry::fresh_adapter(&ptype).is_none() {
             continue;
         }
@@ -780,28 +981,55 @@ async fn import_providers(State(state): State<SharedState>, headers: HeaderMap, 
             &base_url,
             state.router.settings.timeout,
             Default::default(),
-            p.get("round_robin").and_then(Value::as_bool).unwrap_or(true),
+            p.get("round_robin")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             p.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             keys,
-            p.get("alias_id").and_then(Value::as_str).map(str::to_string),
+            p.get("alias_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         ));
         state.router.upsert_provider(acct);
         imported += 1;
         if let Some(store) = store_of(&state).await {
             let _ = store
-                .add_provider(&name, &ptype, &base_url, state.router.settings.timeout, &Map::new(), true, true, None)
+                .add_provider(
+                    &name,
+                    &ptype,
+                    &base_url,
+                    state.router.settings.timeout,
+                    &Map::new(),
+                    true,
+                    true,
+                    None,
+                )
                 .await;
         }
     }
     if let Some(deps) = body.get("deployments").and_then(Value::as_array) {
         for d in deps {
-            let gname = d.get("group").and_then(Value::as_str).unwrap_or("").to_string();
-            let pname = d.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
-            let model = d.get("model_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let gname = d
+                .get("group")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let pname = d
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let model = d
+                .get("model_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if gname.is_empty() || pname.is_empty() || model.is_empty() {
                 continue;
             }
-            let Some(acct) = state.router.provider(&pname) else { continue };
+            let Some(acct) = state.router.provider(&pname) else {
+                continue;
+            };
             if state
                 .router
                 .group(&gname)
@@ -829,7 +1057,14 @@ async fn import_providers(State(state): State<SharedState>, headers: HeaderMap, 
             state.router.add_deployment(Arc::new(dep));
         }
     }
-    audit(&state, &actor.username, "provider.import", "", json!({"providers": imported})).await;
+    audit(
+        &state,
+        &actor.username,
+        "provider.import",
+        "",
+        json!({"providers": imported}),
+    )
+    .await;
     json_response(200, json!({"imported": imported}), &[])
 }
 
@@ -845,7 +1080,11 @@ async fn provider_models(
         return err(404, "not_found_error", format!("unknown provider '{name}'"));
     };
     let Some(key) = acct.keys().into_iter().find(|k| k.available()) else {
-        return err(409, "invalid_request_error", format!("no available key on provider '{name}'"));
+        return err(
+            409,
+            "invalid_request_error",
+            format!("no available key on provider '{name}'"),
+        );
     };
     let Some(adapter) = fresh_adapter(&acct.provider_type) else {
         return err(400, "invalid_request_error", "unknown provider type");
@@ -875,11 +1114,22 @@ async fn provider_models(
             let text = r.text().await.unwrap_or_default();
             err(
                 if status < 500 { status } else { 502 },
-                if status == 401 || status == 403 { "authentication_error" } else { "api_error" },
-                format!("provider returned HTTP {status}: {}", &text[..text.len().min(300)]),
+                if status == 401 || status == 403 {
+                    "authentication_error"
+                } else {
+                    "api_error"
+                },
+                format!(
+                    "provider returned HTTP {status}: {}",
+                    &text[..text.len().min(300)]
+                ),
             )
         }
-        Err(e) => err(502, "api_connection_error", format!("could not reach provider: {e}")),
+        Err(e) => err(
+            502,
+            "api_connection_error",
+            format!("could not reach provider: {e}"),
+        ),
     }
 }
 
@@ -889,6 +1139,7 @@ fn key_json(k: &wiwi_auth::KeyRecord) -> Value {
     serde_json::to_value(k).unwrap_or(Value::Null)
 }
 
+#[allow(clippy::result_large_err)]
 async fn auth_or_err(state: &SharedState) -> Result<Arc<wiwi_auth::AuthService>, Response> {
     state
         .auth
@@ -898,11 +1149,15 @@ async fn auth_or_err(state: &SharedState) -> Result<Arc<wiwi_auth::AuthService>,
         .ok_or_else(|| err(500, "api_error", "gateway not initialized"))
 }
 
+#[allow(clippy::result_large_err)]
 async fn owner_of(state: &SharedState, key_id: &str) -> Result<Option<String>, Response> {
     let auth = auth_or_err(state).await?;
-    auth.key_owner(key_id).await.map_err(|e| err(500, "api_error", e.to_string()))
+    auth.key_owner(key_id)
+        .await
+        .map_err(|e| err(500, "api_error", e.to_string()))
 }
 
+#[allow(clippy::result_large_err)]
 async fn require_owner(
     state: &SharedState,
     actor: &wiwi_auth::UserInfo,
@@ -917,7 +1172,11 @@ async fn require_owner(
     }
 }
 
-async fn generate_key(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn generate_key(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let actor = match require_user(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -930,7 +1189,13 @@ async fn generate_key(State(state): State<SharedState>, headers: HeaderMap, body
         Ok(a) => a,
         Err(e) => return e,
     };
-    let lanes = state.config.read().await.router_settings.priority_lanes.clone();
+    let lanes = state
+        .config
+        .read()
+        .await
+        .router_settings
+        .priority_lanes
+        .clone();
     if let Some(p) = body.get("priority").and_then(Value::as_str) {
         if !lanes.keys().any(|l| l == p) {
             return err(
@@ -953,7 +1218,10 @@ async fn generate_key(State(state): State<SharedState>, headers: HeaderMap, body
         rpm: body.get("rpm").cloned(),
         tpm: body.get("tpm").cloned(),
         ttl_seconds: body.get("ttl_seconds").cloned(),
-        custom_key: body.get("custom_key").and_then(Value::as_str).map(str::to_string),
+        custom_key: body
+            .get("custom_key")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         owner_id: crate::app::key_owner_id(&actor),
         priority: body.get("priority").cloned(),
     };
@@ -982,7 +1250,13 @@ async fn list_keys(State(state): State<SharedState>, headers: HeaderMap) -> Resp
         Ok(a) => a,
         Err(e) => return e,
     };
-    let lanes = state.config.read().await.router_settings.priority_lanes.clone();
+    let lanes = state
+        .config
+        .read()
+        .await
+        .router_settings
+        .priority_lanes
+        .clone();
     let keys: Vec<Value> = if actor.role == "admin" {
         match auth.list_keys().await {
             Ok(rows) => rows.iter().map(key_json).collect(),
@@ -1038,7 +1312,10 @@ async fn disable_key(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let disabled = body.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+    let disabled = body
+        .get("disabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let auth = match auth_or_err(&state).await {
         Ok(a) => a,
         Err(e) => return e,
@@ -1049,7 +1326,11 @@ async fn disable_key(
     audit(
         &state,
         &actor.username,
-        if disabled { "key.disable" } else { "key.enable" },
+        if disabled {
+            "key.disable"
+        } else {
+            "key.enable"
+        },
         &key_id,
         Value::Null,
     )
@@ -1157,18 +1438,44 @@ async fn add_deployment(
         .unwrap_or(&name)
         .trim()
         .to_string();
-    let pname = body.get("provider").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let model_id = body.get("model_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let pname = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let model_id = body
+        .get("model_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if gname.is_empty() || pname.is_empty() || model_id.is_empty() {
-        return err(400, "invalid_request_error", "group, provider and model_id are required");
+        return err(
+            400,
+            "invalid_request_error",
+            "group, provider and model_id are required",
+        );
     }
     if model_id.chars().any(char::is_whitespace) {
-        return err(400, "invalid_request_error", "model_id must not contain whitespace");
+        return err(
+            400,
+            "invalid_request_error",
+            "model_id must not contain whitespace",
+        );
     }
     let Some(acct) = state.router.provider(&pname) else {
-        return err(404, "not_found_error", format!("unknown provider '{pname}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{pname}'"),
+        );
     };
-    let weight = body.get("weight").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let weight = body
+        .get("weight")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
     if state
         .router
         .group(&gname)
@@ -1201,7 +1508,9 @@ async fn add_deployment(
     state.router.rebuild_cross_provider_pools();
     if let Some(store) = store_of(&state).await {
         let _ = store
-            .add_deployment(&gname, &pname, &model_id, weight, None, None, None, None, None)
+            .add_deployment(
+                &gname, &pname, &model_id, weight, None, None, None, None, None,
+            )
             .await;
     }
     audit(
@@ -1236,14 +1545,22 @@ async fn delete_deployment(
     };
     let gname = resolve_group_name(&state, &name);
     let Some(gname) = gname else {
-        return err(404, "not_found_error", format!("unknown model group '{name}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown model group '{name}'"),
+        );
     };
     let pname = q.get("provider").cloned().unwrap_or_default();
     let model_id = q.get("model_id").cloned().unwrap_or_default();
     let pname = pname.trim().to_string();
     let model_id = model_id.trim().to_string();
     if pname.is_empty() || model_id.is_empty() {
-        return err(400, "invalid_request_error", "provider and model_id query params are required");
+        return err(
+            400,
+            "invalid_request_error",
+            "provider and model_id query params are required",
+        );
     }
     let deps = state.router.group(&gname);
     let Some(match_dep) = deps
@@ -1257,7 +1574,9 @@ async fn delete_deployment(
             format!("no deployment {pname}/{model_id} on group '{gname}'"),
         );
     };
-    state.router.remove_deployments(&gname, |d| d.id == match_dep.id);
+    state
+        .router
+        .remove_deployments(&gname, |d| d.id == match_dep.id);
     state.router.rebuild_cross_provider_pools();
     let remaining = !state.router.group(&gname).is_empty();
     if let Some(store) = store_of(&state).await {
@@ -1304,7 +1623,11 @@ async fn patch_model_group(
         return err(403, "permission_error", "admin role required");
     }
     let Some(gname) = resolve_group_name(&state, &name) else {
-        return err(404, "not_found_error", format!("unknown model group '{name}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown model group '{name}'"),
+        );
     };
     let body = match json_body(&state, &headers, "/admin/models", body, None).await {
         Ok(b) => b,
@@ -1319,13 +1642,21 @@ async fn patch_model_group(
             .collect();
         for ident in weights.keys() {
             if !idents.contains_key(ident) {
-                return err(400, "invalid_request_error", format!("unknown deployments: ['{ident}']"));
+                return err(
+                    400,
+                    "invalid_request_error",
+                    format!("unknown deployments: ['{ident}']"),
+                );
             }
         }
         let mut applied = Map::new();
         for (ident, w) in weights {
             let Some(w) = w.as_i64().map(|v| v.max(1)) else {
-                return err(400, "invalid_request_error", format!("weight for '{ident}' must be an integer"));
+                return err(
+                    400,
+                    "invalid_request_error",
+                    format!("weight for '{ident}' must be an integer"),
+                );
             };
             // The weight is the authoritative per-deployment rotation value;
             // the router stores it on the shared Deployment, so rebuild the
@@ -1346,16 +1677,29 @@ async fn patch_model_group(
     }
     if let Some(strategy) = body.get("strategy").and_then(Value::as_str) {
         if !matches!(strategy, "simple-shuffle" | "least-busy" | "latency-based") {
-            return err(400, "invalid_request_error", format!("invalid strategy '{strategy}'"));
+            return err(
+                400,
+                "invalid_request_error",
+                format!("invalid strategy '{strategy}'"),
+            );
         }
         // RouterSettings is cloned into the Router, so the strategy override
         // is persisted in the settings table and applied on restart.
         if let Some(store) = store_of(&state).await {
-            let _ = store.set_setting("routing_strategy", &json!(strategy)).await;
+            let _ = store
+                .set_setting("routing_strategy", &json!(strategy))
+                .await;
         }
         result.insert("strategy".into(), json!(strategy));
     }
-    audit(&state, &actor.username, "model_group.update", &gname, Value::Object(result.clone())).await;
+    audit(
+        &state,
+        &actor.username,
+        "model_group.update",
+        &gname,
+        Value::Object(result.clone()),
+    )
+    .await;
     let mut out = Map::new();
     out.insert("group".into(), json!(gname));
     out.extend(result);
@@ -1397,18 +1741,27 @@ async fn update_aliases(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let set_map = body.get("set").and_then(Value::as_object).cloned().unwrap_or_default();
+    let set_map = body
+        .get("set")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let unset: Vec<String> = body
         .get("unset")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
     // Validation mirrors `_validate_alias_batch`: names must not collide with
     // a provider alias, and every target must resolve to a live group.
     let alias_conflicts = state.router.alias_map();
     let mut live = state.router.settings.model_group_alias.clone();
     for key in &unset {
-        live.remove(key);
+        live.shift_remove(key);
     }
     for (key, value) in &set_map {
         if alias_conflicts.contains_key(key) {
@@ -1420,14 +1773,26 @@ async fn update_aliases(
         }
         let target = match value {
             Value::String(s) => s.clone(),
-            Value::Object(m) => m.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
+            Value::Object(m) => m
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             _ => String::new(),
         };
         if target.is_empty() {
-            return err(400, "invalid_request_error", format!("alias '{key}' has no target"));
+            return err(
+                400,
+                "invalid_request_error",
+                format!("alias '{key}' has no target"),
+            );
         }
         if resolve_group_name(&state, &target).is_none() {
-            return err(400, "invalid_request_error", format!("alias '{key}' targets unknown group '{target}'"));
+            return err(
+                400,
+                "invalid_request_error",
+                format!("alias '{key}' targets unknown group '{target}'"),
+            );
         }
         let parsed: wiwi_config::models::AliasValue = serde_json::from_value(value.clone())
             .map_err(|_| ())
@@ -1439,7 +1804,9 @@ async fn update_aliases(
         .map(|(k, v)| (k.clone(), alias_value_to_json(v)))
         .collect();
     if let Some(store) = store_of(&state).await {
-        let _ = store.set_setting("model_group_alias", &Value::Object(overlay)).await;
+        let _ = store
+            .set_setting("model_group_alias", &Value::Object(overlay))
+            .await;
     }
     audit(
         &state,
@@ -1451,8 +1818,15 @@ async fn update_aliases(
     .await;
     // Live update: the router's alias table is rebuilt from the same map.
     state.router.set_aliases(live.clone());
-    let dumped: Map<String, Value> = live.iter().map(|(k, v)| (k.clone(), alias_value_to_json(v))).collect();
-    json_response(200, json!({"aliases": dumped, "set": set_map, "unset": unset}), &[])
+    let dumped: Map<String, Value> = live
+        .iter()
+        .map(|(k, v)| (k.clone(), alias_value_to_json(v)))
+        .collect();
+    json_response(
+        200,
+        json!({"aliases": dumped, "set": set_map, "unset": unset}),
+        &[],
+    )
 }
 
 // -- logs --------------------------------------------------------------------
@@ -1497,9 +1871,21 @@ async fn request_logs(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(10000).clamp(1, 50000);
-    let minutes: i64 = q.get("minutes").and_then(|v| v.parse().ok()).unwrap_or(0).max(0);
-    let offset: i64 = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0).max(0);
+    let limit: i64 = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10000)
+        .clamp(1, 50000);
+    let minutes: i64 = q
+        .get("minutes")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .max(0);
+    let offset: i64 = q
+        .get("offset")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .max(0);
     let kids = restricted_key_ids(&state, &actor).await;
     let logs: Vec<Value> = if let Some(sink) = state.logs.db_sink() {
         match sink
@@ -1515,7 +1901,11 @@ async fn request_logs(
             .sse
             .replay(wiwi_logging::events::LogStream::Request, 0)
             .await;
-        let mut evs: Vec<_> = ring.into_iter().map(|(_, e)| e).filter(|e| kids.as_ref().is_none_or(|k| k.contains(&e.key_id))).collect();
+        let mut evs: Vec<_> = ring
+            .into_iter()
+            .map(|(_, e)| e)
+            .filter(|e| kids.as_ref().is_none_or(|k| k.contains(&e.key_id)))
+            .collect();
         evs.reverse();
         if minutes > 0 {
             let cutoff = wiwi_recovery::wall_clock() - minutes as f64 * 60.0;
@@ -1527,7 +1917,11 @@ async fn request_logs(
             .map(|e| Value::Object(wiwi_logging::subsystem::public_dict(&e)))
             .collect()
     };
-    json_response(200, json!({"logs": logs}), &[("Cache-Control", "no-store".to_string())])
+    json_response(
+        200,
+        json!({"logs": logs}),
+        &[("Cache-Control", "no-store".to_string())],
+    )
 }
 
 async fn request_metrics(
@@ -1588,8 +1982,14 @@ async fn admin_stream(State(state): State<SharedState>, headers: HeaderMap) -> R
     let logs = state.logs.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
     tokio::spawn(async move {
-        let mut req_sub = logs.sse.subscribe(wiwi_logging::events::LogStream::Request).await;
-        let mut proxy_sub = logs.sse.subscribe(wiwi_logging::events::LogStream::Proxy).await;
+        let mut req_sub = logs
+            .sse
+            .subscribe(wiwi_logging::events::LogStream::Request)
+            .await;
+        let mut proxy_sub = logs
+            .sse
+            .subscribe(wiwi_logging::events::LogStream::Proxy)
+            .await;
         if tx.send(Ok(b": connected\n\n".to_vec())).await.is_err() {
             return;
         }
@@ -1599,7 +1999,11 @@ async fn admin_stream(State(state): State<SharedState>, headers: HeaderMap) -> R
             .replay(wiwi_logging::events::LogStream::Request, last_id)
             .await
         {
-            if tx.send(Ok(wiwi_logging::subsystem::encode_sse(seq, &evt))).await.is_err() {
+            if tx
+                .send(Ok(wiwi_logging::subsystem::encode_sse(seq, &evt)))
+                .await
+                .is_err()
+            {
                 return;
             }
             last_sent = last_sent.max(seq);
@@ -1607,10 +2011,7 @@ async fn admin_stream(State(state): State<SharedState>, headers: HeaderMap) -> R
         loop {
             let next = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
-                futures::future::select(
-                    Box::pin(req_sub.rx.recv()),
-                    Box::pin(proxy_sub.rx.recv()),
-                ),
+                futures::future::select(Box::pin(req_sub.rx.recv()), Box::pin(proxy_sub.rx.recv())),
             )
             .await;
             match next {
@@ -1664,7 +2065,11 @@ async fn proxy_logs(State(state): State<SharedState>, headers: HeaderMap) -> Res
         .rev()
         .map(|(_, e)| Value::Object(wiwi_logging::subsystem::public_dict(e)))
         .collect();
-    json_response(200, json!({"logs": logs}), &[("Cache-Control", "no-store".to_string())])
+    json_response(
+        200,
+        json!({"logs": logs}),
+        &[("Cache-Control", "no-store".to_string())],
+    )
 }
 
 async fn audit_logs(
@@ -1675,13 +2080,21 @@ async fn audit_logs(
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
-    let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(200).clamp(1, 5000);
+    let limit: i64 = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200)
+        .clamp(1, 5000);
     let logs = if let Some(sink) = state.logs.db_sink() {
         sink.read_audit(limit).await.unwrap_or_default()
     } else {
         state.logs.read_audit(limit as usize).await
     };
-    json_response(200, json!({"logs": logs}), &[("Cache-Control", "no-store".to_string())])
+    json_response(
+        200,
+        json!({"logs": logs}),
+        &[("Cache-Control", "no-store".to_string())],
+    )
 }
 
 // -- stats -------------------------------------------------------------------
@@ -1717,7 +2130,11 @@ async fn stats_overview(
         .map(|(_, e)| e)
         .filter(|e| kids.as_ref().is_none_or(|k| k.contains(&e.key_id)))
         .collect();
-    json_response(200, crate::stats::overview(&evs, minutes, wiwi_recovery::wall_clock()), &[])
+    json_response(
+        200,
+        crate::stats::overview(&evs, minutes, wiwi_recovery::wall_clock()),
+        &[],
+    )
 }
 
 /// Port of admin_stats_keys_usage — hourly per-key spend/request series.
@@ -1758,8 +2175,14 @@ async fn stats_timeseries(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let bucket = q.get("bucket").cloned().unwrap_or_else(|| "minute".to_string());
-    let metric = q.get("metric").cloned().unwrap_or_else(|| "tokens".to_string());
+    let bucket = q
+        .get("bucket")
+        .cloned()
+        .unwrap_or_else(|| "minute".to_string());
+    let metric = q
+        .get("metric")
+        .cloned()
+        .unwrap_or_else(|| "tokens".to_string());
     let minutes: i64 = q
         .get("minutes")
         .and_then(|v| v.parse().ok())
@@ -1768,7 +2191,10 @@ async fn stats_timeseries(
     let kids = restricted_key_ids(&state, &actor).await;
     if let Some(sink) = state.logs.db_sink() {
         let bs = crate::stats::bucket_size_for(minutes);
-        match sink.read_timeseries(bs, &metric, minutes, kids.as_deref()).await {
+        match sink
+            .read_timeseries(bs, &metric, minutes, kids.as_deref())
+            .await
+        {
             Ok(v) => return json_response(200, Value::Object(v), &[]),
             Err(e) => return err(500, "api_error", e.to_string()),
         }
@@ -1796,20 +2222,39 @@ fn entry_to_per_1m(model_id: &str, p: &Map<String, Value>, scope: Option<&str>) 
     entry.insert("model_id".into(), json!(model_id));
     entry.insert(
         "input_per_1m".into(),
-        json!(round6(p.get("input_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0) * 1_000_000.0)),
+        json!(round6(
+            p.get("input_cost_per_token")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                * 1_000_000.0
+        )),
     );
     entry.insert(
         "output_per_1m".into(),
-        json!(round6(p.get("output_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0) * 1_000_000.0)),
+        json!(round6(
+            p.get("output_cost_per_token")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                * 1_000_000.0
+        )),
     );
     if let Some(scope) = scope {
         entry.insert("provider".into(), json!(scope));
     }
-    if let Some(v) = p.get("cache_read_input_cost_per_token").and_then(Value::as_f64) {
+    if let Some(v) = p
+        .get("cache_read_input_cost_per_token")
+        .and_then(Value::as_f64)
+    {
         entry.insert("cache_read_per_1m".into(), json!(round6(v * 1_000_000.0)));
     }
-    if let Some(v) = p.get("cache_creation_input_cost_per_token").and_then(Value::as_f64) {
-        entry.insert("cache_creation_per_1m".into(), json!(round6(v * 1_000_000.0)));
+    if let Some(v) = p
+        .get("cache_creation_input_cost_per_token")
+        .and_then(Value::as_f64)
+    {
+        entry.insert(
+            "cache_creation_per_1m".into(),
+            json!(round6(v * 1_000_000.0)),
+        );
     }
     for k in ["max_input_tokens", "max_output_tokens", "mode"] {
         if let Some(v) = p.get(k) {
@@ -1834,11 +2279,18 @@ async fn list_pricing(State(state): State<SharedState>, headers: HeaderMap) -> R
             let list: Vec<Value> = scopes
                 .iter()
                 .map(|(scope, rates)| {
-                    entry_to_per_1m(model_id, rates.as_object().unwrap_or(&Map::new()), Some(scope))
+                    entry_to_per_1m(
+                        model_id,
+                        rates.as_object().unwrap_or(&Map::new()),
+                        Some(scope),
+                    )
                 })
                 .collect();
             if !list.is_empty() {
-                entry.as_object_mut().unwrap().insert("scopes".into(), Value::Array(list));
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("scopes".into(), Value::Array(list));
             }
         }
         models.push(entry);
@@ -1864,7 +2316,11 @@ async fn put_pricing(
             valid.insert(p);
         }
         if !valid.contains(scope) {
-            return err(400, "invalid_request_error", format!("unknown provider scope '{scope}'"));
+            return err(
+                400,
+                "invalid_request_error",
+                format!("unknown provider scope '{scope}'"),
+            );
         }
     }
     let body = match json_body(&state, &headers, "/admin/pricing", body, None).await {
@@ -1872,19 +2328,39 @@ async fn put_pricing(
         Err(e) => return e.into_response(),
     };
     let Some(ipt) = body.get("input_per_1m").and_then(Value::as_f64) else {
-        return err(400, "invalid_request_error", "'input_per_1m' and 'output_per_1m' are required numbers");
+        return err(
+            400,
+            "invalid_request_error",
+            "'input_per_1m' and 'output_per_1m' are required numbers",
+        );
     };
     let Some(opt) = body.get("output_per_1m").and_then(Value::as_f64) else {
-        return err(400, "invalid_request_error", "'input_per_1m' and 'output_per_1m' are required numbers");
+        return err(
+            400,
+            "invalid_request_error",
+            "'input_per_1m' and 'output_per_1m' are required numbers",
+        );
     };
     let mut entry = Map::new();
-    entry.insert("input_cost_per_token".into(), json!(round12(ipt / 1_000_000.0)));
-    entry.insert("output_cost_per_token".into(), json!(round12(opt / 1_000_000.0)));
+    entry.insert(
+        "input_cost_per_token".into(),
+        json!(round12(ipt / 1_000_000.0)),
+    );
+    entry.insert(
+        "output_cost_per_token".into(),
+        json!(round12(opt / 1_000_000.0)),
+    );
     if let Some(v) = body.get("cache_read_per_1m").and_then(Value::as_f64) {
-        entry.insert("cache_read_input_cost_per_token".into(), json!(round12(v / 1_000_000.0)));
+        entry.insert(
+            "cache_read_input_cost_per_token".into(),
+            json!(round12(v / 1_000_000.0)),
+        );
     }
     if let Some(v) = body.get("cache_creation_per_1m").and_then(Value::as_f64) {
-        entry.insert("cache_creation_input_cost_per_token".into(), json!(round12(v / 1_000_000.0)));
+        entry.insert(
+            "cache_creation_input_cost_per_token".into(),
+            json!(round12(v / 1_000_000.0)),
+        );
     }
     if let Some(v) = body.get("max_input_tokens").and_then(Value::as_i64) {
         entry.insert("max_input_tokens".into(), json!(v));
@@ -1914,20 +2390,24 @@ async fn put_pricing(
             let mut new_cost = wiwi_cost::CostEngine::new(Some(all));
             new_cost.register(
                 &model_id,
-                target.get("input_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0),
-                target.get("output_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0),
+                target
+                    .get("input_cost_per_token")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                target
+                    .get("output_cost_per_token")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
             );
             *cost = new_cost;
         } else {
-            cost.register(
-                &model_id,
-                ipt / 1_000_000.0,
-                opt / 1_000_000.0,
-            );
+            cost.register(&model_id, ipt / 1_000_000.0, opt / 1_000_000.0);
         }
     }
     if let Some(store) = store_of(&state).await {
-        let _ = store.upsert_price(&model_id, &Value::Object(entry.clone())).await;
+        let _ = store
+            .upsert_price(&model_id, &Value::Object(entry.clone()))
+            .await;
     }
     audit(
         &state,
@@ -1938,15 +2418,18 @@ async fn put_pricing(
     )
     .await;
     let mut result = entry_to_per_1m(&model_id, &entry, scope.as_deref());
-    result
-        .as_object_mut()
-        .unwrap()
-        .insert("retroactive".into(), json!({"applied": false, "keys": 0, "total_delta": 0.0}));
+    result.as_object_mut().unwrap().insert(
+        "retroactive".into(),
+        json!({"applied": false, "keys": 0, "total_delta": 0.0}),
+    );
     json_response(200, result, &[])
 }
 
 fn wiwi_provider_types() -> Vec<String> {
-    wiwi_config::PROVIDER_TYPES.iter().map(|s| s.to_string()).collect()
+    wiwi_config::PROVIDER_TYPES
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 async fn delete_pricing(
@@ -1980,7 +2463,11 @@ async fn delete_pricing(
             json!({"provider": scope}),
         )
         .await;
-        return json_response(200, json!({"deleted": existed, "model_id": model_id, "provider": scope}), &[]);
+        return json_response(
+            200,
+            json!({"deleted": existed, "model_id": model_id, "provider": scope}),
+            &[],
+        );
     }
     let existed = state.cost.read().prices().contains_key(&model_id);
     if existed {
@@ -1992,7 +2479,14 @@ async fn delete_pricing(
     if let Some(store) = store_of(&state).await {
         let _ = store.delete_price(&model_id).await;
     }
-    audit(&state, &actor.username, "pricing.delete", &model_id, Value::Null).await;
+    audit(
+        &state,
+        &actor.username,
+        "pricing.delete",
+        &model_id,
+        Value::Null,
+    )
+    .await;
     json_response(200, json!({"deleted": existed, "model_id": model_id}), &[])
 }
 
@@ -2003,7 +2497,11 @@ async fn get_alert_rules(State(state): State<SharedState>, headers: HeaderMap) -
     json_response(200, json!({"rules": *state.alert_rules.read().await}), &[])
 }
 
-async fn put_alert_rules(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn put_alert_rules(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -2017,7 +2515,9 @@ async fn put_alert_rules(State(state): State<SharedState>, headers: HeaderMap, b
     };
     *state.alert_rules.write().await = rules.clone();
     if let Some(store) = store_of(&state).await {
-        let _ = store.set_setting("alert_rules", &Value::Array(rules.clone())).await;
+        let _ = store
+            .set_setting("alert_rules", &Value::Array(rules.clone()))
+            .await;
     }
     audit(
         &state,
@@ -2072,7 +2572,11 @@ async fn patch_user(
         if cur.is_some_and(|c| c.role == "admin" && !c.disabled) {
             let count = users.count_admins().await.unwrap_or(0);
             if count <= 1 {
-                return err(400, "invalid_request_error", "cannot demote or disable the last admin");
+                return err(
+                    400,
+                    "invalid_request_error",
+                    "cannot demote or disable the last admin",
+                );
             }
         }
     }
@@ -2154,7 +2658,14 @@ async fn export_backup(
         Err(e) => return e.into_response(),
     };
     let counts = doc.get("counts").cloned().unwrap_or_else(|| json!({}));
-    audit(&state, &actor.username, "backup.export", &sections.join(","), counts).await;
+    audit(
+        &state,
+        &actor.username,
+        "backup.export",
+        &sections.join(","),
+        counts,
+    )
+    .await;
     json_response(200, doc, &[("Cache-Control", "no-store".to_string())])
 }
 
@@ -2179,13 +2690,11 @@ async fn import_backup(
         Err(e) => return e.into_response(),
     };
     // No `?sections` means "merge what the document carries" (AUDIT #510).
-    let sections = match crate::backup::parse_import_sections(
-        q.get("sections").map(String::as_str),
-        &body,
-    ) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
+    let sections =
+        match crate::backup::parse_import_sections(q.get("sections").map(String::as_str), &body) {
+            Ok(s) => s,
+            Err(e) => return e.into_response(),
+        };
     let plan = match crate::backup::validate_backup(&state, &body, sections).await {
         Ok(p) => p,
         Err(e) => return e.into_response(),
@@ -2224,7 +2733,11 @@ pub struct ClineModelsCache {
     ts: f64,
 }
 
-async fn cline_models(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+async fn cline_models(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
@@ -2238,7 +2751,9 @@ async fn cline_models(State(state): State<SharedState>, headers: HeaderMap, Quer
     }
     let mut chosen = None;
     for name in state.router.provider_names() {
-        let Some(acct) = state.router.provider(&name) else { continue };
+        let Some(acct) = state.router.provider(&name) else {
+            continue;
+        };
         if acct.provider_type != "cline" {
             continue;
         }
@@ -2248,7 +2763,11 @@ async fn cline_models(State(state): State<SharedState>, headers: HeaderMap, Quer
         }
     }
     let Some((acct, key)) = chosen else {
-        return err(409, "invalid_request_error", "no available Cline key — connect a Cline account first");
+        return err(
+            409,
+            "invalid_request_error",
+            "no available Cline key — connect a Cline account first",
+        );
     };
     let Some(adapter) = fresh_adapter("cline") else {
         return err(500, "api_error", "cline adapter unavailable");
@@ -2290,17 +2809,28 @@ async fn cline_models(State(state): State<SharedState>, headers: HeaderMap, Quer
             err(
                 if status < 500 { status } else { 502 },
                 etype,
-                format!("Cline returned HTTP {status}: {}", &text[..text.len().min(300)]),
+                format!(
+                    "Cline returned HTTP {status}: {}",
+                    &text[..text.len().min(300)]
+                ),
             )
         }
-        Err(e) => err(502, "api_connection_error", format!("could not reach Cline: {e}")),
+        Err(e) => err(
+            502,
+            "api_connection_error",
+            format!("could not reach Cline: {e}"),
+        ),
     }
 }
 
 async fn cline_default_models(state: &SharedState) -> Vec<String> {
     match state.config_store().await {
         Some(store) => match store.get_setting("cline_settings:default_models").await {
-            Ok(Some(Value::Array(a))) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            Ok(Some(Value::Array(a))) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
             _ => Vec::new(),
         },
         None => Vec::new(),
@@ -2311,10 +2841,18 @@ async fn get_cline_settings(State(state): State<SharedState>, headers: HeaderMap
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
-    json_response(200, json!({"default_models": cline_default_models(&state).await}), &[])
+    json_response(
+        200,
+        json!({"default_models": cline_default_models(&state).await}),
+        &[],
+    )
 }
 
-async fn put_cline_settings(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn put_cline_settings(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -2324,12 +2862,20 @@ async fn put_cline_settings(State(state): State<SharedState>, headers: HeaderMap
         Err(e) => return e.into_response(),
     };
     let Some(raw) = body.get("default_models").and_then(Value::as_array) else {
-        return err(400, "invalid_request_error", "default_models must be a list");
+        return err(
+            400,
+            "invalid_request_error",
+            "default_models must be a list",
+        );
     };
     let mut cleaned: Vec<String> = Vec::new();
     for x in raw {
         let Some(s) = x.as_str() else {
-            return err(400, "invalid_request_error", "default_models entries must be strings");
+            return err(
+                400,
+                "invalid_request_error",
+                "default_models entries must be strings",
+            );
         };
         let mid = s.trim();
         if !mid.is_empty() && !cleaned.iter().any(|c| c == mid) {
@@ -2337,10 +2883,16 @@ async fn put_cline_settings(State(state): State<SharedState>, headers: HeaderMap
         }
     }
     if cleaned.len() > 32 {
-        return err(400, "invalid_request_error", "default_models is capped at 32 entries");
+        return err(
+            400,
+            "invalid_request_error",
+            "default_models is capped at 32 entries",
+        );
     }
     if let Some(store) = state.config_store().await {
-        let _ = store.set_setting("cline_settings:default_models", &json!(cleaned)).await;
+        let _ = store
+            .set_setting("cline_settings:default_models", &json!(cleaned))
+            .await;
     }
     let applied = apply_cline_defaults(&state, &cleaned).await;
     audit(
@@ -2351,7 +2903,11 @@ async fn put_cline_settings(State(state): State<SharedState>, headers: HeaderMap
         json!({"applied": applied, "models": cleaned}),
     )
     .await;
-    json_response(200, json!({"default_models": cleaned, "applied": applied, "skipped": 0}), &[])
+    json_response(
+        200,
+        json!({"default_models": cleaned, "applied": applied, "skipped": 0}),
+        &[],
+    )
 }
 
 async fn apply_cline_defaults(state: &SharedState, models: &[String]) -> usize {
@@ -2432,7 +2988,9 @@ async fn delete_cline_default(
         .collect();
     if !cline_ids.is_empty() {
         removed = cline_ids.len();
-        state.router.remove_deployments(&group, |d| cline_ids.contains(&d.id));
+        state
+            .router
+            .remove_deployments(&group, |d| cline_ids.contains(&d.id));
         if let Some(store) = state.config_store().await {
             for (i, d) in state.router.group(&group).iter().enumerate() {
                 let _ = store
@@ -2450,5 +3008,9 @@ async fn delete_cline_default(
         json!({"removed_deployments": removed}),
     )
     .await;
-    json_response(200, json!({"deleted": mid, "removed_deployments": removed}), &[])
+    json_response(
+        200,
+        json!({"deleted": mid, "removed_deployments": removed}),
+        &[],
+    )
 }

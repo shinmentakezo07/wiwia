@@ -46,7 +46,8 @@ fn set_session_cookie(
 }
 
 fn clear_session_cookie(mut resp: Response) -> Response {
-    if let Ok(v) = HeaderValue::from_str("wiwi_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax") {
+    if let Ok(v) = HeaderValue::from_str("wiwi_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+    {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
@@ -60,8 +61,13 @@ async fn signup(State(state): State<SharedState>, headers: HeaderMap, body: Byte
     let users = match state.users.read().await.clone() {
         Some(u) => u,
         None => {
-            return APIError::new(500, "api_error", "user service not initialized", wiwi_context::Surface::Chat)
-                .into_response()
+            return APIError::new(
+                500,
+                "api_error",
+                "user service not initialized",
+                wiwi_context::Surface::Chat,
+            )
+            .into_response()
         }
     };
     let (Some(username), Some(password)) = (
@@ -76,7 +82,13 @@ async fn signup(State(state): State<SharedState>, headers: HeaderMap, body: Byte
         )
         .into_response();
     };
-    let trusted = state.config.read().await.general_settings.trusted_proxies.clone();
+    let trusted = state
+        .config
+        .read()
+        .await
+        .general_settings
+        .trusted_proxies
+        .clone();
     let scope = client_ip(&headers, None, &trusted);
     let (allowed, retry_after) = state.signup_throttle.try_consume(&scope);
     if !allowed {
@@ -87,16 +99,26 @@ async fn signup(State(state): State<SharedState>, headers: HeaderMap, body: Byte
             wiwi_context::Surface::Chat,
         )
         .into_response();
-        resp.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_str(&retry_after.to_string()).unwrap());
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after.to_string()).unwrap(),
+        );
         return resp;
     }
     let user = match users.create_user(username, password).await {
         Ok(u) => u,
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("already taken") { 409 } else { 400 };
-            let etype = if status == 409 { "conflict" } else { "invalid_request_error" };
+            let status = if msg.contains("already taken") {
+                409
+            } else {
+                400
+            };
+            let etype = if status == 409 {
+                "conflict"
+            } else {
+                "invalid_request_error"
+            };
             return APIError::new(status, etype, msg, wiwi_context::Surface::Chat).into_response();
         }
     };
@@ -119,13 +141,24 @@ async fn login(State(state): State<SharedState>, headers: HeaderMap, body: Bytes
     let users = match state.users.read().await.clone() {
         Some(u) => u,
         None => {
-            return APIError::new(500, "api_error", "user service not initialized", wiwi_context::Surface::Chat)
-                .into_response()
+            return APIError::new(
+                500,
+                "api_error",
+                "user service not initialized",
+                wiwi_context::Surface::Chat,
+            )
+            .into_response()
         }
     };
     let raw_user = body.get("username").and_then(Value::as_str).unwrap_or("");
     let norm_user = raw_user.trim().to_lowercase();
-    let trusted = state.config.read().await.general_settings.trusted_proxies.clone();
+    let trusted = state
+        .config
+        .read()
+        .await
+        .general_settings
+        .trusted_proxies
+        .clone();
     let ip = client_ip(&headers, None, &trusted);
     let mk = body.get("master_key").and_then(Value::as_str).unwrap_or("");
     let scope = if !mk.is_empty() {
@@ -142,12 +175,20 @@ async fn login(State(state): State<SharedState>, headers: HeaderMap, body: Bytes
             wiwi_context::Surface::Chat,
         )
         .into_response();
-        resp.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_str(&retry_after.to_string()).unwrap());
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after.to_string()).unwrap(),
+        );
         return resp;
     }
     if !mk.is_empty() {
-        let configured = state.config.read().await.general_settings.master_key.clone();
+        let configured = state
+            .config
+            .read()
+            .await
+            .general_settings
+            .master_key
+            .clone();
         if mk == configured {
             state.login_throttle.reset(&scope);
             let secret = users.session_secret().to_string();
@@ -159,20 +200,36 @@ async fn login(State(state): State<SharedState>, headers: HeaderMap, body: Bytes
             let secure = request_is_https(&headers, &trusted);
             return set_session_cookie(resp, &secret, SYNTHETIC_MASTER_ID, "admin", secure);
         }
-        return APIError::new(401, "authentication_error", "invalid master key", wiwi_context::Surface::Chat)
-            .into_response();
+        return APIError::new(
+            401,
+            "authentication_error",
+            "invalid master key",
+            wiwi_context::Surface::Chat,
+        )
+        .into_response();
     }
     let Some(password) = body.get("password").and_then(Value::as_str) else {
-        return APIError::new(401, "authentication_error", "invalid credentials", wiwi_context::Surface::Chat)
-            .into_response();
+        return APIError::new(
+            401,
+            "authentication_error",
+            "invalid credentials",
+            wiwi_context::Surface::Chat,
+        )
+        .into_response();
     };
-    let user = match users.verify(&norm_user, password).await {
-        Ok(u) => u,
-        Err(_) => None,
-    };
-    let Some(user) = user.filter(|u| !u.disabled) else {
-        return APIError::new(401, "authentication_error", "invalid credentials", wiwi_context::Surface::Chat)
-            .into_response();
+    let Some(user) = users
+        .verify(&norm_user, password)
+        .await
+        .unwrap_or(None)
+        .filter(|u| !u.disabled)
+    else {
+        return APIError::new(
+            401,
+            "authentication_error",
+            "invalid credentials",
+            wiwi_context::Surface::Chat,
+        )
+        .into_response();
     };
     state.login_throttle.reset(&scope);
     let secret = users.session_secret().to_string();
@@ -206,8 +263,13 @@ async fn playground_key(State(state): State<SharedState>, headers: HeaderMap) ->
         Err(e) => return e.into_response(),
     };
     if state.auth.read().await.is_none() {
-        return APIError::new(500, "api_error", "gateway not initialized", wiwi_context::Surface::Chat)
-            .into_response();
+        return APIError::new(
+            500,
+            "api_error",
+            "gateway not initialized",
+            wiwi_context::Surface::Chat,
+        )
+        .into_response();
     }
     match crate::playground::playground_bearer(&state, &actor).await {
         Ok(key) => json_response(200, json!({"key": key}), &[]),

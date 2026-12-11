@@ -1,8 +1,9 @@
 //! Port of `wiwi/cost/pricing.py` — cost engine: pricing table + token
 //! accounting.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
 
@@ -46,7 +47,9 @@ pub struct CostEngine {
 
 impl CostEngine {
     pub fn new(overrides: Option<HashMap<String, Map<String, Value>>>) -> Self {
-        CostEngine { prices: overrides.unwrap_or_default() }
+        CostEngine {
+            prices: overrides.unwrap_or_default(),
+        }
     }
 
     pub fn prices(&self) -> &HashMap<String, Map<String, Value>> {
@@ -65,8 +68,14 @@ impl CostEngine {
 
     pub fn register(&mut self, model_id: &str, input_per_token: f64, output_per_token: f64) {
         let mut entry = Map::new();
-        entry.insert("input_cost_per_token".to_string(), Value::from(input_per_token));
-        entry.insert("output_cost_per_token".to_string(), Value::from(output_per_token));
+        entry.insert(
+            "input_cost_per_token".to_string(),
+            Value::from(input_per_token),
+        );
+        entry.insert(
+            "output_cost_per_token".to_string(),
+            Value::from(output_per_token),
+        );
         if let Some(providers) = self.prices.get(model_id).and_then(|e| e.get("providers")) {
             if providers.as_object().is_some_and(|m| !m.is_empty()) {
                 entry.insert("providers".to_string(), providers.clone());
@@ -133,8 +142,7 @@ impl CostEngine {
             return 0.0;
         };
         let input_rate = rate_of(&p, "input_cost_per_token").unwrap_or(0.0);
-        let cache_rate =
-            rate_of(&p, "cache_read_input_cost_per_token").unwrap_or(input_rate);
+        let cache_rate = rate_of(&p, "cache_read_input_cost_per_token").unwrap_or(input_rate);
         let v = cached_tokens as f64 * (input_rate - cache_rate).max(0.0);
         (v * 1e8).round() / 1e8
     }
@@ -152,7 +160,10 @@ impl CostEngine {
         provider_name: Option<&str>,
     ) -> CostState {
         let Some(p) = self.lookup(model_id, provider_type, provider_name) else {
-            return CostState { cost: 0.0, unpriced: true };
+            return CostState {
+                cost: 0.0,
+                unpriced: true,
+            };
         };
         let prompt_tokens = prompt_tokens.max(0);
         let completion_tokens = completion_tokens.max(0);
@@ -173,7 +184,10 @@ impl CostEngine {
             + (cache_creation_tokens as f64) * cache_creation_rate
             + (completion_tokens as f64) * output_rate;
         // `round(total, 8)`
-        CostState { cost: (total * 1e8).round() / 1e8, unpriced: false }
+        CostState {
+            cost: (total * 1e8).round() / 1e8,
+            unpriced: false,
+        }
     }
 
     /// The effective rate dict for *model_id* on this provider, or None.
@@ -211,7 +225,9 @@ impl CostEngine {
             candidates.push(parts[i..].join("/"));
         }
         for key in candidates {
-            let Some(entry) = self.prices.get(&key) else { continue };
+            let Some(entry) = self.prices.get(&key) else {
+                continue;
+            };
             let merged = Self::merge_scoped(entry, provider_type, provider_name);
             // An entry with no usable rates (a scope-only entry whose scope
             // did not match) is not a price — keep walking rather than
@@ -259,8 +275,7 @@ impl CostEngine {
                 base.insert(k.clone(), v.clone());
             }
         }
-        if !base.contains_key("input_cost_per_token")
-            || !base.contains_key("output_cost_per_token")
+        if !base.contains_key("input_cost_per_token") || !base.contains_key("output_cost_per_token")
         {
             return None;
         }
@@ -359,12 +374,15 @@ fn model_to_encoding(model: &str) -> Option<&'static str> {
 /// Cache of tiktoken encoding instances, keyed by encoding name. The
 /// get_encoding call is expensive (BPE merge-table load); caching avoids
 /// repeating it on every `estimate_tokens` call.
+///
+/// `None` caches a model with no known encoding.
+type EncodingCache = HashMap<&'static str, Option<Arc<tiktoken_rs::CoreBPE>>>;
+
 fn get_tiktoken_encoding(model: &str) -> Option<Arc<tiktoken_rs::CoreBPE>> {
     let name = model_to_encoding(model)?;
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, Option<Arc<tiktoken_rs::CoreBPE>>>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<EncodingCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cache.lock();
     if let Some(cached) = guard.get(name) {
         return cached.clone();
     }
@@ -468,13 +486,19 @@ mod tests {
             })),
         );
         let e = CostEngine::new(Some(overrides));
-        assert!(close(e.cost("m", 1000, 0, 0, 0, true, Some("acme"), None), 0.002));
+        assert!(close(
+            e.cost("m", 1000, 0, 0, 0, true, Some("acme"), None),
+            0.002
+        ));
         assert!(close(
             e.cost("m", 1000, 0, 0, 0, true, Some("acme"), Some("acme-main")),
             0.003
         ));
         // unknown scope → base rate
-        assert!(close(e.cost("m", 1000, 0, 0, 0, true, Some("other"), None), 0.001));
+        assert!(close(
+            e.cost("m", 1000, 0, 0, 0, true, Some("other"), None),
+            0.001
+        ));
     }
 
     #[test]
@@ -487,8 +511,14 @@ mod tests {
             })),
         );
         let e = CostEngine::new(Some(overrides));
-        assert!(e.cost_with_status("s", 1, 1, 0, 0, true, Some("x"), None).unpriced);
-        assert!(e.cost_with_status("s", 1, 1, 0, 0, true, None, None).unpriced);
+        assert!(
+            e.cost_with_status("s", 1, 1, 0, 0, true, Some("x"), None)
+                .unpriced
+        );
+        assert!(
+            e.cost_with_status("s", 1, 1, 0, 0, true, None, None)
+                .unpriced
+        );
     }
 
     #[test]
@@ -504,7 +534,10 @@ mod tests {
         );
         let mut e = CostEngine::new(Some(overrides));
         e.register("m", 9e-6, 9e-6);
-        assert!(close(e.cost("m", 1000, 0, 0, 0, true, Some("x"), None), 0.005));
+        assert!(close(
+            e.cost("m", 1000, 0, 0, 0, true, Some("x"), None),
+            0.005
+        ));
         assert!(close(e.cost("m", 1000, 0, 0, 0, true, None, None), 0.009));
     }
 
@@ -552,7 +585,10 @@ mod tests {
         assert_eq!(model_to_encoding("GPT-4-turbo"), Some("cl100k_base"));
         assert_eq!(model_to_encoding("gpt-4"), Some("cl100k_base"));
         assert_eq!(model_to_encoding("gpt-3.5-turbo"), Some("cl100k_base"));
-        assert_eq!(model_to_encoding("text-embedding-3-small"), Some("cl100k_base"));
+        assert_eq!(
+            model_to_encoding("text-embedding-3-small"),
+            Some("cl100k_base")
+        );
         assert_eq!(model_to_encoding("claude-sonnet-4"), Some("cl100k_base"));
         assert_eq!(model_to_encoding("llama-3"), None);
     }

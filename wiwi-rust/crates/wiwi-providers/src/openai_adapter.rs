@@ -11,8 +11,7 @@ use wiwi_ir::translation as tr;
 use wiwi_streaming::deltas as dl;
 
 use crate::base::{
-    as_dict, as_list, as_str, coerce_args_fragment, ProviderAdapter, ProviderKeyRef,
-    WarningChannel,
+    as_dict, as_list, as_str, coerce_args_fragment, ProviderAdapter, ProviderKeyRef, WarningChannel,
 };
 
 /// Python's `_token_count` — a usage counter as the `int` the IR requires.
@@ -154,7 +153,11 @@ pub fn role_parts_to_content(
                 }
                 ir::Part::Audio(a) => {
                     content.ensure_parts();
-                    let mime = if a.mime.is_empty() { "audio/wav" } else { a.mime.as_str() };
+                    let mime = if a.mime.is_empty() {
+                        "audio/wav"
+                    } else {
+                        a.mime.as_str()
+                    };
                     let fmt = mime.strip_prefix("audio/").unwrap_or(mime);
                     content.push_part(json!({
                         "type": "input_audio",
@@ -168,7 +171,11 @@ pub fn role_parts_to_content(
                     } else if let Some(url) = d.url.as_ref().filter(|u| !u.is_empty()) {
                         content.push_part(json!({"type": "file", "file": {"file_data": url}}));
                     } else if let Some(b64) = d.b64.as_ref().filter(|b| !b.is_empty()) {
-                        let mime = if d.mime.is_empty() { "application/pdf" } else { d.mime.as_str() };
+                        let mime = if d.mime.is_empty() {
+                            "application/pdf"
+                        } else {
+                            d.mime.as_str()
+                        };
                         content.push_part(json!({
                             "type": "file",
                             "file": {"file_data": format!("data:{mime};base64,{b64}")},
@@ -235,8 +242,7 @@ Completions wire has no field for it"
                                 continue;
                             }
                             let url = image_url(img);
-                            parts_out
-                                .push(json!({"type": "image_url", "image_url": {"url": url}}));
+                            parts_out.push(json!({"type": "image_url", "image_url": {"url": url}}));
                         }
                         tool_content = Value::Array(parts_out);
                     }
@@ -281,15 +287,18 @@ fn image_url(img: &ir::ImagePart) -> String {
         Some(url) => url.clone(),
         None => format!(
             "data:{};base64,{}",
-            if img.mime.is_empty() { "image/png" } else { img.mime.as_str() },
+            if img.mime.is_empty() {
+                "image/png"
+            } else {
+                img.mime.as_str()
+            },
             img.b64.clone().unwrap_or_default()
         ),
     }
 }
 
 /// The provider types that share this adapter's wire shape.
-pub const OPENAI_WIRE_TYPES: &[&str] =
-    &["openai", "openai-compatible", "gmicloud", "bai"];
+pub const OPENAI_WIRE_TYPES: &[&str] = &["openai", "openai-compatible", "gmicloud", "bai"];
 
 /// Port of `OpenAIAdapter`.
 #[derive(Debug, Default)]
@@ -335,7 +344,9 @@ impl OpenAIAdapter {
                     block_type: Default::default(),
                 }));
             }
-            out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: idx }));
+            out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                index: idx,
+            }));
         }
         self.open_tool_indices.clear();
         self.tool_names.clear();
@@ -431,7 +442,10 @@ impl ProviderAdapter for OpenAIAdapter {
 
     fn headers(&self, key: &ProviderKeyRef) -> HashMap<String, String> {
         let mut h = HashMap::new();
-        h.insert("Authorization".to_string(), format!("Bearer {}", key.secret));
+        h.insert(
+            "Authorization".to_string(),
+            format!("Bearer {}", key.secret),
+        );
         h
     }
 
@@ -456,7 +470,9 @@ impl ProviderAdapter for OpenAIAdapter {
         deployment_params: &Map<String, Value>,
     ) -> Map<String, Value> {
         let g = &req.gen_params;
-        let ptype = deployment_params.get("provider_type").and_then(Value::as_str);
+        let ptype = deployment_params
+            .get("provider_type")
+            .and_then(Value::as_str);
         let emit_per_message_reasoning = !matches!(
             ptype,
             Some("openai-compatible" | "gmicloud" | "openrouter" | "bai" | "nvidia-nim")
@@ -494,8 +510,10 @@ impl ProviderAdapter for OpenAIAdapter {
         if let Some(ptc) = g.parallel_tool_calls {
             body.insert("parallel_tool_calls".to_string(), json!(ptc));
         }
-        let is_native_openai =
-            !matches!(ptype, Some("openai-compatible" | "gmicloud" | "nvidia-nim" | "bai"));
+        let is_native_openai = !matches!(
+            ptype,
+            Some("openai-compatible" | "gmicloud" | "nvidia-nim" | "bai")
+        );
         if let Some(effort) = g.effective_reasoning_effort() {
             const VALID_EFFORTS: &[&str] =
                 &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -511,7 +529,11 @@ impl ProviderAdapter for OpenAIAdapter {
                     ir::ResponseFormat::JsonObject => {
                         out.insert("type".to_string(), json!("json_object"));
                     }
-                    ir::ResponseFormat::JsonSchema { json_schema, name, strict } => {
+                    ir::ResponseFormat::JsonSchema {
+                        json_schema,
+                        name,
+                        strict,
+                    } => {
                         out.insert("type".to_string(), json!("json_schema"));
                         let mut js = Map::new();
                         js.insert(
@@ -558,7 +580,10 @@ impl ProviderAdapter for OpenAIAdapter {
         if req.stream && req.stream_options_include_usage {
             body.insert("stream_options".to_string(), json!({"include_usage": true}));
         }
-        if let Some(extra) = deployment_params.get("extra_body").and_then(Value::as_object) {
+        if let Some(extra) = deployment_params
+            .get("extra_body")
+            .and_then(Value::as_object)
+        {
             for (k, v) in extra {
                 if !body.contains_key(k) {
                     body.insert(k.clone(), v.clone());
@@ -588,10 +613,8 @@ impl ProviderAdapter for OpenAIAdapter {
             .map(|v| !py_falsy(v))
             .unwrap_or(true);
         for (k, v) in &req.extras {
-            if STANDARD.contains(&k.as_str()) || !drop_params {
-                if !body.contains_key(k) {
-                    body.insert(k.clone(), v.clone());
-                }
+            if (STANDARD.contains(&k.as_str()) || !drop_params) && !body.contains_key(k) {
+                body.insert(k.clone(), v.clone());
             }
         }
         // `top_k` is typed `int | None` in the IR, so the Python's
@@ -623,9 +646,7 @@ impl ProviderAdapter for OpenAIAdapter {
             .filter(|s| !s.is_empty())
             .map(String::from);
         let mut turn = ir::AssistantTurn {
-            text: content
-                .or_else(|| refusal.clone())
-                .unwrap_or_default(),
+            text: content.or_else(|| refusal.clone()).unwrap_or_default(),
             refusal: refusal.clone(),
             ..Default::default()
         };
@@ -654,14 +675,17 @@ impl ProviderAdapter for OpenAIAdapter {
                     serde_json::to_string(&Value::Object(o.clone())).unwrap_or_default(),
                 ),
                 Some(Value::String(s)) => {
-                    let raw = if s.is_empty() { "{}".to_string() } else { s.clone() };
+                    let raw = if s.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        s.clone()
+                    };
                     let parsed = match serde_json::from_str::<Value>(&raw) {
                         Ok(Value::Object(o)) => o,
                         Ok(_) => Map::new(),
                         Err(_) => {
-                            let repaired = wiwi_streaming::partial_json::repair_truncated_json(
-                                &raw, None,
-                            );
+                            let repaired =
+                                wiwi_streaming::partial_json::repair_truncated_json(&raw, None);
                             match serde_json::from_str::<Value>(&repaired) {
                                 Ok(Value::Object(o)) => o,
                                 _ => Map::new(),
@@ -680,9 +704,8 @@ impl ProviderAdapter for OpenAIAdapter {
                 ..Default::default()
             });
         }
-        turn.stop_reason = tr::normalize_finish_reason(
-            choice.get("finish_reason").unwrap_or(&Value::Null),
-        );
+        turn.stop_reason =
+            tr::normalize_finish_reason(choice.get("finish_reason").unwrap_or(&Value::Null));
         let u = as_dict(data.get("usage").unwrap_or(&Value::Null));
         let details_p = as_dict(u.get("prompt_tokens_details").unwrap_or(&Value::Null));
         let details_c = as_dict(u.get("completion_tokens_details").unwrap_or(&Value::Null));
@@ -810,10 +833,12 @@ impl ProviderAdapter for OpenAIAdapter {
                     self.tool_names.insert(idx, name_fragment.clone());
                     self.open_tool_ids.insert(idx, call_id.clone());
                     if let Some(args) = fn_.get("arguments").filter(|v| !py_falsy(v)) {
-                        out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                            index: idx,
-                            args_fragment: coerce_args_fragment(args),
-                        }));
+                        out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+                            dl::ToolCallArgsDelta {
+                                index: idx,
+                                args_fragment: coerce_args_fragment(args),
+                            },
+                        ));
                     }
                     continue;
                 }
@@ -832,7 +857,9 @@ impl ProviderAdapter for OpenAIAdapter {
                                 block_type: Default::default(),
                             }));
                         }
-                        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: idx }));
+                        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                            index: idx,
+                        }));
                     }
                     self.open_tool_indices.insert(idx);
                     self.open_tool_ids.insert(idx, call_id.clone());
@@ -841,12 +868,7 @@ impl ProviderAdapter for OpenAIAdapter {
                         .insert(idx, (wire_str(call_id), name_fragment.clone()));
                 }
             } else if !name_fragment.is_empty() && self.open_tool_indices.contains(&idx) {
-                let accumulated = self
-                    .tool_names
-                    .entry(idx)
-                    .or_default()
-                    .clone()
-                    + &name_fragment;
+                let accumulated = self.tool_names.entry(idx).or_default().clone() + &name_fragment;
                 self.tool_names.insert(idx, accumulated.clone());
                 if let Some(slot) = self.pending_opens.get_mut(&idx) {
                     slot.1 = accumulated;
@@ -876,10 +898,12 @@ impl ProviderAdapter for OpenAIAdapter {
                         block_type: Default::default(),
                     }));
                 }
-                out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                    index: idx,
-                    args_fragment: coerce_args_fragment(args),
-                }));
+                out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+                    dl::ToolCallArgsDelta {
+                        index: idx,
+                        args_fragment: coerce_args_fragment(args),
+                    },
+                ));
             }
         }
         if let Some(fr) = c.get("finish_reason").filter(|v| !py_falsy(v)) {
@@ -895,7 +919,9 @@ impl ProviderAdapter for OpenAIAdapter {
                         block_type: Default::default(),
                     }));
                 }
-                out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: open_idx }));
+                out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                    index: open_idx,
+                }));
             }
             self.open_tool_indices.clear();
             self.tool_names.clear();
@@ -937,11 +963,18 @@ mod tests {
     }
 
     fn text(s: &str) -> ir::Part {
-        ir::Part::Text(ir::TextPart { text: s.to_string(), cache_control: None })
+        ir::Part::Text(ir::TextPart {
+            text: s.to_string(),
+            cache_control: None,
+        })
     }
 
     fn req(messages: Vec<ir::Message>) -> ir::Request {
-        ir::Request { model: "m".into(), messages, ..Default::default() }
+        ir::Request {
+            model: "m".into(),
+            messages,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1023,7 +1056,10 @@ mod tests {
         assert_eq!(out[0]["content"], Value::Null);
         assert_eq!(out[0]["reasoning_content"], json!("why"));
         assert_eq!(out[0]["tool_calls"][0]["function"]["name"], json!("f"));
-        assert_eq!(out[0]["tool_calls"][0]["function"]["arguments"], json!("{\"a\":1}"));
+        assert_eq!(
+            out[0]["tool_calls"][0]["function"]["arguments"],
+            json!("{\"a\":1}")
+        );
     }
 
     #[test]
@@ -1084,7 +1120,10 @@ mod tests {
         );
         // No phantom function call; the result survives as assistant text.
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0]["content"][0], json!({"type": "text", "text": "hits"}));
+        assert_eq!(
+            out[0]["content"][0],
+            json!({"type": "text", "text": "hits"})
+        );
         assert!(out[0].get("tool_calls").is_none());
         assert_eq!(out[1]["role"], json!("assistant"));
         assert_eq!(out[1]["content"], json!("hits"));
@@ -1130,13 +1169,18 @@ mod tests {
     fn reasoning_effort_only_reaches_native_openai() {
         let mut r = req(vec![msg(ir::Role::User, vec![text("hi")])]);
         r.gen_params.reasoning_effort = Some("high".into());
-        assert_eq!(encode(&mut adapter(), &r, Some("openai"))["reasoning_effort"], json!("high"));
+        assert_eq!(
+            encode(&mut adapter(), &r, Some("openai"))["reasoning_effort"],
+            json!("high")
+        );
         assert!(encode(&mut adapter(), &r, Some("openai-compatible"))
             .get("reasoning_effort")
             .is_none());
         // An unknown level never reaches even a native endpoint.
         r.gen_params.reasoning_effort = Some("turbo".into());
-        assert!(encode(&mut adapter(), &r, Some("openai")).get("reasoning_effort").is_none());
+        assert!(encode(&mut adapter(), &r, Some("openai"))
+            .get("reasoning_effort")
+            .is_none());
     }
 
     #[test]
@@ -1145,8 +1189,12 @@ mod tests {
         r.gen_params.top_k = Some(5);
         let mut a = adapter();
         let body = encode(&mut a, &r, Some("openai"));
-        assert!(body.get("top_k").is_none());
-        assert!(a.warnings.iter().any(|w| w.contains("top_k")), "{:?}", a.warnings);
+        assert!(!body.contains_key("top_k"));
+        assert!(
+            a.warnings.iter().any(|w| w.contains("top_k")),
+            "{:?}",
+            a.warnings
+        );
         // A supports_top_k upstream gets the parameter instead.
         let mut a2 = adapter();
         a2.supports_top_k = true;
@@ -1165,8 +1213,12 @@ mod tests {
         }];
         let mut a = adapter();
         let body = encode(&mut a, &r, Some("openai"));
-        assert!(body.get("tools").is_none());
-        assert!(a.warnings.iter().any(|w| w.contains("provider-hosted")), "{:?}", a.warnings);
+        assert!(!body.contains_key("tools"));
+        assert!(
+            a.warnings.iter().any(|w| w.contains("provider-hosted")),
+            "{:?}",
+            a.warnings
+        );
     }
 
     #[test]
@@ -1208,10 +1260,9 @@ mod tests {
     fn stream_text_then_finish() {
         let mut a = adapter();
         let mut out = Vec::new();
-        out.extend(a.decode_stream_event(
-            "",
-            &chunk(json!({"choices":[{"delta":{"content":"hi"}}]})),
-        ));
+        out.extend(
+            a.decode_stream_event("", &chunk(json!({"choices":[{"delta":{"content":"hi"}}]}))),
+        );
         out.extend(a.decode_stream_event(
             "",
             &chunk(json!({"choices":[{"delta":{},"finish_reason":"stop"}]})),
@@ -1245,17 +1296,24 @@ mod tests {
         let mut a = adapter();
         let out = a.decode_stream_event(
             "",
-            &chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
-                "function":{"name":"look"}}]}}]})),
+            &chunk(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
+                "function":{"name":"look"}}]}}]}),
+            ),
         );
-        assert!(out.is_empty(), "Open must be deferred until the name completes");
+        assert!(
+            out.is_empty(),
+            "Open must be deferred until the name completes"
+        );
         let out = a.decode_stream_event(
             "",
             &chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,
                 "function":{"arguments":"{\"q\":1}"}}]}}]})),
         );
         assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(o) if o.name == "look"));
-        assert!(matches!(&out[1], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == "{\"q\":1}"));
+        assert!(
+            matches!(&out[1], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == "{\"q\":1}")
+        );
     }
 
     #[test]
@@ -1263,13 +1321,17 @@ mod tests {
         let mut a = adapter();
         let mut out = a.decode_stream_event(
             "",
-            &chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
-                "function":{"name":"f","arguments":"{\"a\":"}}]}}]})),
+            &chunk(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
+                "function":{"name":"f","arguments":"{\"a\":"}}]}}]}),
+            ),
         );
         out.extend(a.decode_stream_event(
             "",
-            &chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
-                "function":{"name":"f","arguments":"1}"}}]}}]})),
+            &chunk(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
+                "function":{"name":"f","arguments":"1}"}}]}}]}),
+            ),
         ));
         let opens = out
             .iter()
@@ -1286,7 +1348,9 @@ mod tests {
             &chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,
                 "function":{"name":"f","arguments":"{}"}}]}}]})),
         );
-        assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(o) if o.name == "f" && o.id.is_empty()));
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(o) if o.name == "f" && o.id.is_empty())
+        );
         assert!(matches!(&out[1], dl::IRStreamDelta::ToolCallArgsDelta(_)));
     }
 
@@ -1295,13 +1359,17 @@ mod tests {
         let mut a = adapter();
         a.decode_stream_event(
             "",
-            &chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
-                "function":{"name":"f"}}]}}]})),
+            &chunk(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
+                "function":{"name":"f"}}]}}]}),
+            ),
         );
         let out = a.decode_stream_event("", "[DONE]");
         assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(_)));
         assert!(matches!(&out[1], dl::IRStreamDelta::ToolCallClose(_)));
-        assert!(matches!(&out[2], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::ToolCall)));
+        assert!(
+            matches!(&out[2], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::ToolCall))
+        );
         assert!(matches!(out.last(), Some(dl::IRStreamDelta::StreamEnd)));
     }
 
@@ -1327,7 +1395,11 @@ mod tests {
         let mut a = adapter();
         assert!(a.decode_stream_event("", "not json").is_empty());
         assert!(a.decode_stream_event("", "5").is_empty());
-        assert!(a.decode_stream_event("", &chunk(json!({"choices": 5}))).is_empty());
-        assert!(a.decode_stream_event("", &chunk(json!({"choices":[null]}))).is_empty());
+        assert!(a
+            .decode_stream_event("", &chunk(json!({"choices": 5})))
+            .is_empty());
+        assert!(a
+            .decode_stream_event("", &chunk(json!({"choices":[null]})))
+            .is_empty());
     }
 }

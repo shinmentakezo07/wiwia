@@ -252,15 +252,17 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
             Some(Value::Object(m)) => m.clone(),
             _ => obj(vec![("type", s("object"))]),
         };
-        let mut tool = ir::Tool::default();
-        tool.name = str_or_empty(get(t, "name"));
-        tool.description = str_or_empty(get(t, "description"));
-        tool.parameters_json_schema = parameters_json_schema;
-        tool.strict = t.get("strict").and_then(tr::wire_bool_opt);
         // Responses defers a function by the same field name the Anthropic
         // surface uses, so it round-trips unchanged. (Python forwards a
         // non-bool verbatim; the IR field is `bool | None` here.)
-        tool.defer_loading = t.get("defer_loading").and_then(Value::as_bool);
+        let tool = ir::Tool {
+            name: str_or_empty(get(t, "name")),
+            description: str_or_empty(get(t, "description")),
+            parameters_json_schema,
+            strict: t.get("strict").and_then(tr::wire_bool_opt),
+            defer_loading: t.get("defer_loading").and_then(Value::as_bool),
+            ..Default::default()
+        };
         return tool;
     }
     if let Some(canonical) = bt::canonical_for("openai_responses", ttype.unwrap_or("")) {
@@ -279,10 +281,12 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
                 }
             }
         }
-        let mut tool = ir::Tool::default();
-        tool.name = canonical.to_string();
-        tool.builtin = Some(canonical.to_string());
-        tool.builtin_config = Some(config);
+        let tool = ir::Tool {
+            name: canonical.to_string(),
+            builtin: Some(canonical.to_string()),
+            builtin_config: Some(config),
+            ..Default::default()
+        };
         return tool;
     }
     // Unknown hosted tool (file_search, computer, ...): keep it builtin-shaped
@@ -292,7 +296,10 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
     // it with a warning. Both operands of `name or ttype` can be a non-string
     // — a null there crashes the fallback estimator (AUDIT #184/#186).
     let mut cfg = obj(vec![
-        (bt::WIRE_TYPE_KEY, ttype.map(Value::from).unwrap_or(Value::Null)),
+        (
+            bt::WIRE_TYPE_KEY,
+            ttype.map(Value::from).unwrap_or(Value::Null),
+        ),
         (bt::WIRE_SURFACE_KEY, s("openai_responses")),
     ]);
     let _ = &mut cfg; // (keep obj() construction obvious above)
@@ -523,27 +530,29 @@ pub fn decode_request(
 
     let raw_ptc = get(body, "parallel_tool_calls");
     let raw_reasoning = get(body, "reasoning");
-    let mut g = ir::GenParams::default();
-    g.temperature = get(body, "temperature").pipe(tr::coerce_float);
-    g.top_p = get(body, "top_p").pipe(tr::coerce_float);
-    g.max_tokens = get(body, "max_output_tokens").pipe(ir::coerce_int);
     // `stop` is not a documented Responses param, but clients that send it
     // mean the same thing; junk (true, 7, {...}) is not a stop sequence —
     // forwarding it verbatim 400'd naming nothing the caller sent (AUDIT #185).
-    g.stop = stop_list(get(body, "stop"));
-    g.seed = get(body, "seed").pipe(ir::coerce_int);
     // Same class as `max_output_tokens`: a non-int `top_k` was forwarded
     // upstream verbatim (AUDIT #187).
-    g.top_k = get(body, "top_k").pipe(ir::coerce_int);
-    g.parallel_tool_calls = raw_ptc.as_bool();
-    g.disable_parallel_tool_use = match raw_ptc {
-        Value::Bool(false) => Some(true),
-        _ => None,
+    let g = ir::GenParams {
+        temperature: get(body, "temperature").pipe(tr::coerce_float),
+        top_p: get(body, "top_p").pipe(tr::coerce_float),
+        max_tokens: get(body, "max_output_tokens").pipe(ir::coerce_int),
+        stop: stop_list(get(body, "stop")),
+        seed: get(body, "seed").pipe(ir::coerce_int),
+        top_k: get(body, "top_k").pipe(ir::coerce_int),
+        parallel_tool_calls: raw_ptc.as_bool(),
+        disable_parallel_tool_use: match raw_ptc {
+            Value::Bool(false) => Some(true),
+            _ => None,
+        },
+        reasoning_effort: raw_reasoning
+            .as_object()
+            .and_then(|r| effort_str(get(r, "effort"))),
+        response_format: decode_response_format(get(body, "text")),
+        ..Default::default()
     };
-    g.reasoning_effort = raw_reasoning
-        .as_object()
-        .and_then(|r| effort_str(get(r, "effort")));
-    g.response_format = decode_response_format(get(body, "text"));
 
     // Params decode_request maps onto the IR; everything else rides
     // Request.extras so adapters that forward standard OpenAI fields still
@@ -559,7 +568,10 @@ pub fn decode_request(
     // adapters' explicit forward list — the decoder was discarding it before
     // it got there (AUDIT #369). Flatten it to the bare string the adapter
     // expects, mirroring the Chat surface's `verbosity` field.
-    if let Some(verbosity) = get(body, "text").as_object().and_then(|t| t.get("verbosity")) {
+    if let Some(verbosity) = get(body, "text")
+        .as_object()
+        .and_then(|t| t.get("verbosity"))
+    {
         if let Some(v) = verbosity.as_str() {
             extras.insert("verbosity".to_string(), s(v));
         }
@@ -605,7 +617,11 @@ fn decode_message_item(item: &Map<String, Value>, messages: &mut Vec<ir::Message
             // `c.get("type", default)` defaults only a MISSING key; a null
             // or non-string type matches no arm (Python's None).
             let ctype = match co.get("type") {
-                None => Some(if role == "assistant" { "output_text" } else { "input_text" }),
+                None => Some(if role == "assistant" {
+                    "output_text"
+                } else {
+                    "input_text"
+                }),
                 Some(Value::String(v)) => Some(v.as_str()),
                 Some(_) => None,
             };
@@ -639,7 +655,10 @@ fn decode_message_item(item: &Map<String, Value>, messages: &mut Vec<ir::Message
                             continue;
                         }
                     }
-                    let url = co.get("image_url").filter(|v| truthy(v)).unwrap_or(&Value::Null);
+                    let url = co
+                        .get("image_url")
+                        .filter(|v| truthy(v))
+                        .unwrap_or(&Value::Null);
                     if let Some(img) = decode_image(url) {
                         parts.push(ir::Part::Image(img));
                     }
@@ -676,7 +695,10 @@ fn decode_message_item(item: &Map<String, Value>, messages: &mut Vec<ir::Message
                             }));
                         }
                         _ => {
-                            tracing::debug!(block_type = ctype, "responses_unsupported_content_block");
+                            tracing::debug!(
+                                block_type = ctype,
+                                "responses_unsupported_content_block"
+                            );
                         }
                     }
                 }
@@ -693,7 +715,10 @@ fn decode_message_item(item: &Map<String, Value>, messages: &mut Vec<ir::Message
     } else {
         ir::Role::User
     };
-    messages.push(ir::Message { role: ir_role, parts });
+    messages.push(ir::Message {
+        role: ir_role,
+        parts,
+    });
 }
 
 /// The `type: "function_call"` arm (AUDIT #368/#124/#184 guards included).
@@ -739,10 +764,11 @@ fn decode_function_call_output_item(
 ) -> Result<(), DialectError> {
     let raw_call_id = get(item, "call_id").as_str();
     if raw_call_id.is_none() || raw_call_id == Some("") {
-        return Err(DialectError::new("function_call_output is missing 'call_id'"));
+        return Err(DialectError::new(
+            "function_call_output is missing 'call_id'",
+        ));
     }
-    let mut part =
-        ir::ToolResultPart::new(raw_call_id.unwrap(), item_text(item));
+    let mut part = ir::ToolResultPart::new(raw_call_id.unwrap(), item_text(item));
     part.images = item_images(item);
     messages.push(ir::Message {
         role: ir::Role::Tool,
@@ -917,7 +943,11 @@ pub fn response_obj(
     let reason = incomplete_reason(stop);
     resp.insert(
         "status".to_string(),
-        s(if reason.is_some() { "incomplete" } else { "completed" }),
+        s(if reason.is_some() {
+            "incomplete"
+        } else {
+            "completed"
+        }),
     );
     resp.insert("model".to_string(), s(model));
     resp.insert(
@@ -1040,7 +1070,11 @@ pub fn builtin_is_tool_search(builtin: Option<&str>) -> bool {
 /// A tool search is a DIFFERENT item type from a web search: labelling a
 /// tool-search step as a web search told the client a search that never
 /// happened had run, and hid the real one.
-pub fn builtin_call_item(item_id: &str, query: &Value, builtin: Option<&str>) -> Map<String, Value> {
+pub fn builtin_call_item(
+    item_id: &str,
+    query: &Value,
+    builtin: Option<&str>,
+) -> Map<String, Value> {
     if builtin_is_tool_search(builtin) {
         return obj(vec![
             ("type", s("tool_search_call")),
@@ -1077,7 +1111,10 @@ pub fn builtin_query(arguments: &str) -> Value {
         serde_json::from_str(arguments).unwrap_or_else(|_| empty_obj())
     };
     match parsed {
-        Value::Object(m) => m.get("query").cloned().unwrap_or(Value::String(String::new())),
+        Value::Object(m) => m
+            .get("query")
+            .cloned()
+            .unwrap_or(Value::String(String::new())),
         _ => Value::String(String::new()),
     }
 }
@@ -1118,7 +1155,12 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     for t in &turn.thinking {
         // The blob rides on the item so the next turn can replay it
         // verbatim (AUDIT #355).
-        output.push(reasoning_item(&t.text, req_id, out_id, t.encrypted_content.as_deref()));
+        output.push(reasoning_item(
+            &t.text,
+            req_id,
+            out_id,
+            t.encrypted_content.as_deref(),
+        ));
         out_id += 1;
     }
     if !turn.text.is_empty() || (turn.thinking.is_empty() && turn.tool_calls.is_empty()) {
@@ -1355,7 +1397,10 @@ impl ResponsesStreamEncoder {
         }
         self.evt(
             "response.output_item.done",
-            obj(vec![("output_index", num(idx)), ("item", Value::Object(item))]),
+            obj(vec![
+                ("output_index", num(idx)),
+                ("item", Value::Object(item)),
+            ]),
         )
     }
 
@@ -1366,7 +1411,11 @@ impl ResponsesStreamEncoder {
     /// id was added as `ts_<req>_<n>` and completed as `ws_<req>_<n>`, so a
     /// client keying on the item id saw two items where the server had one.
     pub fn hosted_item_id(&self, n: i64, call_id: &str, builtin: Option<&str>) -> String {
-        let prefix = if builtin_is_tool_search(builtin) { "ts" } else { "ws" };
+        let prefix = if builtin_is_tool_search(builtin) {
+            "ts"
+        } else {
+            "ws"
+        };
         if !call_id.is_empty() {
             call_id.to_string()
         } else {
@@ -1382,7 +1431,11 @@ impl ResponsesStreamEncoder {
             // open_tool must name that sibling: StreamEnd calls close_item
             // before the final sweep, and None would leave the item
             // unfinished.
-            self.item_open = if self.tools.len() > 1 { Some("tool") } else { None };
+            self.item_open = if self.tools.len() > 1 {
+                Some("tool")
+            } else {
+                None
+            };
             self.open_tool = self.first_sibling(index);
         }
         let t = match self.tools.remove(&index) {
@@ -1396,7 +1449,7 @@ impl ResponsesStreamEncoder {
         // gateway pump and the Anthropic encoder already use this shape.
         let args = t.args.concat();
         let mut out = Vec::new();
-        if t.builtin.as_deref().map_or(false, |b| !b.is_empty()) {
+        if t.builtin.as_deref().is_some_and(|b| !b.is_empty()) {
             // Stream path has only the accumulated raw argument string.
             let item = builtin_call_item(
                 &self.hosted_item_id(n, &t.call_id, t.builtin.as_deref()),
@@ -1457,7 +1510,7 @@ impl ResponsesStreamEncoder {
     /// buffers an entry: the `encrypted_content` is what Codex must replay
     /// next turn (AUDIT #355), and the old `if not text: return` dropped it.
     pub fn defer(&mut self, kind: &'static str, text: &str, encrypted_content: Option<&str>) {
-        if text.is_empty() && encrypted_content.map_or(true, |b| b.is_empty()) {
+        if text.is_empty() && encrypted_content.is_none_or(|b| b.is_empty()) {
             return;
         }
         self.deferred.push(DeferredEntry {
@@ -1483,7 +1536,11 @@ impl ResponsesStreamEncoder {
                         .collect();
                     self.deferred.insert(
                         0,
-                        DeferredEntry { kind: entry.kind, text: trimmed, blob: entry.blob },
+                        DeferredEntry {
+                            kind: entry.kind,
+                            text: trimmed,
+                            blob: entry.blob,
+                        },
                     );
                     total += keep;
                 }
@@ -1508,7 +1565,7 @@ impl ResponsesStreamEncoder {
             match runs.last_mut() {
                 Some(last) if last.0 == entry.kind => {
                     last.1.push_str(&entry.text);
-                    if entry.blob.as_deref().map_or(false, |b| !b.is_empty()) {
+                    if entry.blob.as_deref().is_some_and(|b| !b.is_empty()) {
                         last.2 = entry.blob;
                     }
                 }
@@ -1563,7 +1620,11 @@ impl ResponsesStreamEncoder {
             ));
             out.extend_from_slice(&self.evt(
                 "response.reasoning_summary_text.done",
-                obj(vec![("item_id", s(item_id)), ("output_index", num(oi)), ("text", s(text))]),
+                obj(vec![
+                    ("item_id", s(item_id)),
+                    ("output_index", num(oi)),
+                    ("text", s(text)),
+                ]),
             ));
         }
         // item_done, not a bare event: it records the item so the terminal
@@ -1691,7 +1752,9 @@ impl ResponsesStreamEncoder {
                         ),
                     ]),
                 ));
-                out.extend_from_slice(&self.item_done(idx, message_item(&text, &self.req_id, Some(idx))));
+                out.extend_from_slice(
+                    &self.item_done(idx, message_item(&text, &self.req_id, Some(idx))),
+                );
                 out
             }
             "thinking" => {
@@ -1720,7 +1783,10 @@ impl ResponsesStreamEncoder {
             // recorded as open, so the tool's own ToolCallClose later
             // re-emits a second output_item.done at the same output_index —
             // Codex CLI then counts a phantom tool call.
-            _ => self.open_tool.map(|i| self.close_tool(i)).unwrap_or_default(),
+            _ => self
+                .open_tool
+                .map(|i| self.close_tool(i))
+                .unwrap_or_default(),
         }
     }
 
@@ -1822,7 +1888,7 @@ impl ResponsesStreamEncoder {
                 // the opaque encrypted_content the next turn must replay, so
                 // it must not be dropped (AUDIT #355). The blob alone is
                 // enough to open a reasoning item.
-                if t.text.is_empty() && t.encrypted_content.as_deref().map_or(true, |b| b.is_empty())
+                if t.text.is_empty() && t.encrypted_content.as_deref().is_none_or(|b| b.is_empty())
                 {
                     return Vec::new(); // signature-only delta: no Responses representation
                 }
@@ -1961,7 +2027,10 @@ impl ResponsesStreamEncoder {
                 };
                 out.extend_from_slice(&self.evt(
                     "response.output_item.added",
-                    obj(vec![("output_index", num(oi)), ("item", Value::Object(item))]),
+                    obj(vec![
+                        ("output_index", num(oi)),
+                        ("item", Value::Object(item)),
+                    ]),
                 ));
                 self.item_open = Some("tool");
                 out
@@ -1976,7 +2045,7 @@ impl ResponsesStreamEncoder {
                         // defensive drop).
                         return Vec::new();
                     }
-                    Some(t) => t.builtin.as_deref().map_or(false, |b| !b.is_empty()),
+                    Some(t) => t.builtin.as_deref().is_some_and(|b| !b.is_empty()),
                 };
                 // Accumulate even for builtins — the close-time
                 // builtin_query read needs the buffer — but emit no frame:
@@ -1990,7 +2059,11 @@ impl ResponsesStreamEncoder {
                     return Vec::new();
                 }
                 self.open_tool = Some(d.index);
-                let output_index = self.tools.get(&d.index).map(|t| t.output_index).unwrap_or(0);
+                let output_index = self
+                    .tools
+                    .get(&d.index)
+                    .map(|t| t.output_index)
+                    .unwrap_or(0);
                 self.evt(
                     "response.function_call_arguments.delta",
                     obj(vec![
@@ -2135,7 +2208,11 @@ impl ResponsesStreamEncoder {
             closing.extend_from_slice(&self.close_tool(idx));
         }
         let incomplete = incomplete_reason(self.stop.as_str()).is_some();
-        let etype = if incomplete { "response.incomplete" } else { "response.completed" };
+        let etype = if incomplete {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
         closing.extend_from_slice(&self.evt(
             etype,
             obj(vec![("response", Value::Object(self.terminal_response()))]),
@@ -2222,13 +2299,19 @@ mod tests {
     }
 
     fn start() -> IRStreamDelta {
-        IRStreamDelta::StreamStart(StreamStart { model: "m".into(), ..Default::default() })
+        IRStreamDelta::StreamStart(StreamStart {
+            model: "m".into(),
+            ..Default::default()
+        })
     }
     fn td(text: &str) -> IRStreamDelta {
         IRStreamDelta::TextDelta(TextDelta { text: text.into() })
     }
     fn th(text: &str) -> IRStreamDelta {
-        IRStreamDelta::ThinkingDelta(ThinkingDelta { text: text.into(), ..Default::default() })
+        IRStreamDelta::ThinkingDelta(ThinkingDelta {
+            text: text.into(),
+            ..Default::default()
+        })
     }
     fn th_blob(text: &str, blob: &str) -> IRStreamDelta {
         IRStreamDelta::ThinkingDelta(ThinkingDelta {
@@ -2265,7 +2348,10 @@ mod tests {
         IRStreamDelta::ToolCallClose(ToolCallClose { index })
     }
     fn finish(stop: ir::StopReason) -> IRStreamDelta {
-        IRStreamDelta::Finish(Finish { stop_reason: Some(stop), stop_sequence: None })
+        IRStreamDelta::Finish(Finish {
+            stop_reason: Some(stop),
+            stop_sequence: None,
+        })
     }
     fn text_part(p: &ir::Part) -> &str {
         match p {
@@ -2295,7 +2381,7 @@ mod tests {
         assert_eq!(req.messages[0].role, ir::Role::System);
         assert_eq!(text_part(&req.messages[1].parts[0]), "hi");
         assert_eq!(req.tools[0].name, "f");
-        assert!(req.stream == false);
+        assert!(!req.stream);
     }
 
     #[test]
@@ -2310,8 +2396,7 @@ mod tests {
     fn responses_malformed_input_is_rejected() {
         // AUDIT #352: the gateway must not bill for an empty prompt.
         for bad in [json!({"q": 1}), json!(123), json!(true)] {
-            let e = decode_request(&m(json!({"model": "m", "input": bad})), None)
-                .unwrap_err();
+            let e = decode_request(&m(json!({"model": "m", "input": bad})), None).unwrap_err();
             assert!(e.0.contains("input"), "{e:?}");
         }
     }
@@ -2332,8 +2417,11 @@ mod tests {
         .unwrap_err();
         assert!(e.0.contains("previous_response_id"));
         // A falsy id (empty string) is not a reference: no error.
-        decode_request(&m(json!({"model": "x", "previous_response_id": "", "input": "hi"})), None)
-            .unwrap();
+        decode_request(
+            &m(json!({"model": "x", "previous_response_id": "", "input": "hi"})),
+            None,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2407,7 +2495,11 @@ mod tests {
         // round 182 W7: the caller's turn must reach decode_request's own
         // rejection (AUDIT #352), not be silently replaced by the history.
         let prev = json!([{"type": "message", "role": "assistant", "content": "a"}]);
-        let body = with_history(&m(json!({"model": "x", "input": {"q": 1}})), prev.as_array().unwrap(), None);
+        let body = with_history(
+            &m(json!({"model": "x", "input": {"q": 1}})),
+            prev.as_array().unwrap(),
+            None,
+        );
         assert_eq!(body.get("input"), Some(&json!({"q": 1})));
     }
 
@@ -2452,12 +2544,12 @@ mod tests {
     fn function_call_output_images_ride_the_result() {
         let req = decode_request(
             &m(json!({"model": "m", "input": [{
-                "type": "function_call_output", "call_id": "c1",
-                "output": [
-                    {"type": "input_image", "image_url": "https://x/y.png"},
-                    {"type": "text", "text": "caption"},
-                    {"type": "computer_screenshot", "file_data": "data:image/png;base64,QQ=="},
-                ]}]})),
+            "type": "function_call_output", "call_id": "c1",
+            "output": [
+                {"type": "input_image", "image_url": "https://x/y.png"},
+                {"type": "text", "text": "caption"},
+                {"type": "computer_screenshot", "file_data": "data:image/png;base64,QQ=="},
+            ]}]})),
             None,
         )
         .unwrap();
@@ -2608,13 +2700,13 @@ mod tests {
     fn reasoning_summary_flattens_and_skips_junk() {
         let req = decode_request(
             &m(json!({"model": "m", "input": [{
-                "type": "reasoning",
-                "summary": [
-                    {"type": "summary_text", "text": "step one"},
-                    {"text": "step two"},       // type-less entry still has text
-                    {"type": "summary_text", "text": 7},  // non-string text: skipped
-                    "junk",                     // non-dict entry: skipped
-                ]}]})),
+            "type": "reasoning",
+            "summary": [
+                {"type": "summary_text", "text": "step one"},
+                {"text": "step two"},       // type-less entry still has text
+                {"type": "summary_text", "text": 7},  // non-string text: skipped
+                "junk",                     // non-dict entry: skipped
+            ]}]})),
             None,
         )
         .unwrap();
@@ -2695,10 +2787,10 @@ mod tests {
         // round 198 (AUDIT #583): file_id decodes, not disappears.
         let req = decode_request(
             &m(json!({"model": "gpt", "input": [{
-                "role": "user", "content": [
-                    {"type": "input_text", "text": "summarize this PDF"},
-                    {"type": "input_file", "file_id": "file-123", "filename": "spec.pdf"},
-                ]}]})),
+            "role": "user", "content": [
+                {"type": "input_text", "text": "summarize this PDF"},
+                {"type": "input_file", "file_id": "file-123", "filename": "spec.pdf"},
+            ]}]})),
             None,
         )
         .unwrap();
@@ -2715,11 +2807,11 @@ mod tests {
     fn input_file_data_url_decodes() {
         let req = decode_request(
             &m(json!({"model": "gpt", "input": [{
-                "role": "user", "content": [
-                    {"type": "input_file", "file_data": "data:application/pdf;base64,QQ==",
-                     "filename": "a.pdf"},
-                    {"type": "input_file", "file_url": "https://e.com/a.pdf", "filename": 5},
-                ]}]})),
+            "role": "user", "content": [
+                {"type": "input_file", "file_data": "data:application/pdf;base64,QQ==",
+                 "filename": "a.pdf"},
+                {"type": "input_file", "file_url": "https://e.com/a.pdf", "filename": 5},
+            ]}]})),
             None,
         )
         .unwrap();
@@ -2746,13 +2838,13 @@ mod tests {
     fn image_blocks_decode_data_url_remote_and_file_id() {
         let req = decode_request(
             &m(json!({"model": "m", "input": [{
-                "role": "user", "content": [
-                    {"type": "input_image", "image_url": "data:image/jpeg;base64,AA"},
-                    {"type": "input_image", "image_url": "https://x/y.png"},
-                    {"type": "input_image", "file_id": "file-img"},
-                    {"type": "input_image", "image_url": ""},
-                    {"type": "input_image", "image_url": {"url": "nope"}},
-                ]}]})),
+            "role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/jpeg;base64,AA"},
+                {"type": "input_image", "image_url": "https://x/y.png"},
+                {"type": "input_image", "file_id": "file-img"},
+                {"type": "input_image", "image_url": ""},
+                {"type": "input_image", "image_url": {"url": "nope"}},
+            ]}]})),
             None,
         )
         .unwrap();
@@ -2774,9 +2866,11 @@ mod tests {
         // round 206 (AUDIT #599): a truthy non-string format must not become
         // audio/5 on the IR.
         let req = decode_request(
-            &m(json!({"model": "gpt-4o", "input": [{"type": "message", "role": "user",
+            &m(
+                json!({"model": "gpt-4o", "input": [{"type": "message", "role": "user",
                 "content": [{"type": "input_audio",
-                             "input_audio": {"data": "AAAA", "format": 5}}]}]})),
+                             "input_audio": {"data": "AAAA", "format": 5}}]}]}),
+            ),
             None,
         )
         .unwrap();
@@ -2785,9 +2879,11 @@ mod tests {
             p => panic!("expected audio, got {p:?}"),
         }
         let req = decode_request(
-            &m(json!({"model": "gpt-4o", "input": [{"type": "message", "role": "user",
+            &m(
+                json!({"model": "gpt-4o", "input": [{"type": "message", "role": "user",
                 "content": [{"type": "input_audio",
-                             "input_audio": {"data": "AAAA", "format": "mp3"}}]}]})),
+                             "input_audio": {"data": "AAAA", "format": "mp3"}}]}]}),
+            ),
             None,
         )
         .unwrap();
@@ -2797,8 +2893,10 @@ mod tests {
         }
         // Empty/junk data: skipped with a debug log, not a 500.
         let req = decode_request(
-            &m(json!({"model": "gpt-4o", "input": [{"type": "message", "role": "user",
-                "content": [{"type": "input_audio", "input_audio": {"data": ""}}]}]})),
+            &m(
+                json!({"model": "gpt-4o", "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": ""}}]}]}),
+            ),
             None,
         )
         .unwrap();
@@ -2809,16 +2907,20 @@ mod tests {
     fn text_block_non_string_text_is_coerced() {
         // AUDIT #184: junk text becomes "", not a 500 on the estimator path.
         let req = decode_request(
-            &m(json!({"model": "m", "input": [{"type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": 5}]}]})),
+            &m(
+                json!({"model": "m", "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": 5}]}]}),
+            ),
             None,
         )
         .unwrap();
         assert_eq!(text_part(&req.messages[0].parts[0]), "");
         // An assistant output_text block defaults the type when missing.
         let req = decode_request(
-            &m(json!({"model": "m", "input": [{"type": "message", "role": "assistant",
-                "content": [{"text": "hello"}]}]})),
+            &m(
+                json!({"model": "m", "input": [{"type": "message", "role": "assistant",
+                "content": [{"text": "hello"}]}]}),
+            ),
             None,
         )
         .unwrap();
@@ -2908,20 +3010,32 @@ mod tests {
         assert_eq!(t.builtin.as_deref(), Some("file_search"));
         let cfg = t.builtin_config.as_ref().unwrap();
         assert_eq!(cfg.get(bt::WIRE_TYPE_KEY), Some(&json!("file_search")));
-        assert_eq!(cfg.get(bt::WIRE_SURFACE_KEY), Some(&json!("openai_responses")));
+        assert_eq!(
+            cfg.get(bt::WIRE_SURFACE_KEY),
+            Some(&json!("openai_responses"))
+        );
         // passthrough is surface-gated: only openai_responses re-emits it.
-        assert_eq!(bt::passthrough_wire_type("openai_responses", Some(cfg)), Some("file_search".to_string()));
+        assert_eq!(
+            bt::passthrough_wire_type("openai_responses", Some(cfg)),
+            Some("file_search".to_string())
+        );
         assert_eq!(bt::passthrough_wire_type("anthropic", Some(cfg)), None);
     }
 
     #[test]
     fn tools_must_be_a_list() {
-        let e = decode_request(&m(json!({"model": "m", "input": "hi", "tools": {"a": 1}})), None)
-            .unwrap_err();
+        let e = decode_request(
+            &m(json!({"model": "m", "input": "hi", "tools": {"a": 1}})),
+            None,
+        )
+        .unwrap_err();
         assert!(e.0.contains("tools"));
         // null tools means none; non-dict entries are skipped.
-        let req = decode_request(&m(json!({"model": "m", "input": "hi", "tools": null})), None)
-            .unwrap();
+        let req = decode_request(
+            &m(json!({"model": "m", "input": "hi", "tools": null})),
+            None,
+        )
+        .unwrap();
         assert!(req.tools.is_empty());
         let req = decode_request(
             &m(json!({"model": "m", "input": "hi", "tools": ["junk", {"type": "function", "name": "f"}]})),
@@ -2934,9 +3048,12 @@ mod tests {
     #[test]
     fn tool_choice_decode() {
         let dec = |v| {
-            decode_request(&m(json!({"model": "m", "input": "hi", "tool_choice": v})), None)
-                .unwrap()
-                .tool_choice
+            decode_request(
+                &m(json!({"model": "m", "input": "hi", "tool_choice": v})),
+                None,
+            )
+            .unwrap()
+            .tool_choice
         };
         assert_eq!(dec(json!("auto")), Some(ir::ToolChoice::Auto));
         assert_eq!(dec(json!("none")), Some(ir::ToolChoice::None));
@@ -2996,9 +3113,11 @@ mod tests {
         // (AUDIT #185); a non-int top_k / max_output_tokens is dropped
         // (AUDIT #187/#83).
         let req = decode_request(
-            &m(json!({"model": "m", "input": "hi", "stop": "END", "top_k": "40",
+            &m(
+                json!({"model": "m", "input": "hi", "stop": "END", "top_k": "40",
                        "max_output_tokens": "x", "seed": true, "temperature": "warm",
-                       "parallel_tool_calls": 0})),
+                       "parallel_tool_calls": 0}),
+            ),
             None,
         )
         .unwrap();
@@ -3035,7 +3154,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(req.extras.get("reasoning_summary"), Some(&json!("detailed")));
+        assert_eq!(
+            req.extras.get("reasoning_summary"),
+            Some(&json!("detailed"))
+        );
         // A junk verbosity/summary is dropped, not forwarded.
         let req = decode_request(
             &m(json!({"model": "m", "input": "hi",
@@ -3061,7 +3183,10 @@ mod tests {
         assert_eq!(req.extras.get("store"), Some(&json!(false)));
         assert_eq!(req.extras.get("metadata"), Some(&json!({"a": 1})));
         for known in ["model", "input", "tools", "text", "reasoning", "stream"] {
-            assert!(!req.extras.contains_key(known), "{known} must be denylisted");
+            assert!(
+                !req.extras.contains_key(known),
+                "{known} must be denylisted"
+            );
         }
     }
 
@@ -3090,7 +3215,8 @@ mod tests {
                 .response_format
         };
         match dec(json!({"format": {"type": "json_schema", "name": "s",
-                                      "schema": {"type": "object"}, "strict": true}})) {
+                                      "schema": {"type": "object"}, "strict": true}}))
+        {
             Some(ir::ResponseFormat::JsonSchema { name, strict, .. }) => {
                 assert_eq!(name.as_deref(), Some("s"));
                 assert_eq!(strict, Some(true));
@@ -3100,8 +3226,13 @@ mod tests {
         // A junk schema is coerced (AUDIT #359); junk name/strict dropped
         // (round 213 / AUDIT #184).
         match dec(json!({"format": {"type": "json_schema", "name": 5,
-                                     "schema": "oops", "strict": "yes"}})) {
-            Some(ir::ResponseFormat::JsonSchema { json_schema, name, strict }) => {
+                                     "schema": "oops", "strict": "yes"}}))
+        {
+            Some(ir::ResponseFormat::JsonSchema {
+                json_schema,
+                name,
+                strict,
+            }) => {
                 assert_eq!(json_schema.get("type"), Some(&json!("object")));
                 assert_eq!(name, None);
                 assert_eq!(strict, None);
@@ -3147,7 +3278,10 @@ mod tests {
     // -- encode_response --------------------------------------------------
 
     fn turn(text: &str) -> ir::AssistantTurn {
-        ir::AssistantTurn { text: text.into(), ..Default::default() }
+        ir::AssistantTurn {
+            text: text.into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -3158,7 +3292,10 @@ mod tests {
         let out = encode_response(&t, "gpt-4o", "r1");
         assert_eq!(out.get("id"), Some(&json!("resp_r1")));
         assert_eq!(out.get("object"), Some(&json!("response")));
-        assert!(out.get("created_at").is_some(), "sync path stamps created_at");
+        assert!(
+            out.get("created_at").is_some(),
+            "sync path stamps created_at"
+        );
         assert_eq!(out.get("status"), Some(&json!("completed")));
         assert_eq!(out.get("model"), Some(&json!("gpt-4o")));
         let output = out.get("output").unwrap().as_array().unwrap();
@@ -3183,7 +3320,10 @@ mod tests {
         // item id depends on how many items preceded it (AUDIT #356's sync
         // half is the reference shape).
         let mut t = turn("hello");
-        t.thinking = vec![ir::ThinkingPart { text: "plan".into(), ..Default::default() }];
+        t.thinking = vec![ir::ThinkingPart {
+            text: "plan".into(),
+            ..Default::default()
+        }];
         t.tool_calls = vec![ir::ToolUsePart::new("call_abc", "f", Map::new())];
         let out = encode_response(&t, "m", "r1");
         let output = out.get("output").unwrap().as_array().unwrap();
@@ -3201,29 +3341,59 @@ mod tests {
         // round 213 (AUDIT #611): a reasoning-only sync turn carries no
         // placeholder message.
         let mut t = turn("");
-        t.thinking = vec![ir::ThinkingPart { text: "plan".into(), ..Default::default() }];
+        t.thinking = vec![ir::ThinkingPart {
+            text: "plan".into(),
+            ..Default::default()
+        }];
         let out = encode_response(&t, "m", "r");
-        let types: Vec<&str> = out.get("output").unwrap().as_array().unwrap()
-            .iter().map(|i| i["type"].as_str().unwrap()).collect();
+        let types: Vec<&str> = out
+            .get("output")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect();
         assert_eq!(types, vec!["reasoning"]);
         // With text, the message rides along.
         let mut t = turn("answer");
-        t.thinking = vec![ir::ThinkingPart { text: "plan".into(), ..Default::default() }];
+        t.thinking = vec![ir::ThinkingPart {
+            text: "plan".into(),
+            ..Default::default()
+        }];
         let out = encode_response(&t, "m", "r");
-        let types: Vec<&str> = out.get("output").unwrap().as_array().unwrap()
-            .iter().map(|i| i["type"].as_str().unwrap()).collect();
+        let types: Vec<&str> = out
+            .get("output")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect();
         assert_eq!(types, vec!["reasoning", "message"]);
         // Empty turn: an (empty) message — the client needs output to read.
         let out = encode_response(&turn(""), "m", "r");
-        let types: Vec<&str> = out.get("output").unwrap().as_array().unwrap()
-            .iter().map(|i| i["type"].as_str().unwrap()).collect();
+        let types: Vec<&str> = out
+            .get("output")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect();
         assert_eq!(types, vec!["message"]);
         // Tool-only turn: the function_call item, no message.
         let mut t = turn("");
         t.tool_calls = vec![ir::ToolUsePart::new("c1", "f", Map::new())];
         let out = encode_response(&t, "m", "r");
-        let types: Vec<&str> = out.get("output").unwrap().as_array().unwrap()
-            .iter().map(|i| i["type"].as_str().unwrap()).collect();
+        let types: Vec<&str> = out
+            .get("output")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect();
         assert_eq!(types, vec!["function_call"]);
     }
 
@@ -3233,15 +3403,30 @@ mod tests {
         let mut t = turn("no");
         t.refusal = Some("no".into());
         let out = encode_response(&t, "m", "r");
-        let msg = out.get("output").unwrap().as_array().unwrap().iter()
-            .find(|i| i["type"] == "message").unwrap();
-        assert_eq!(msg.get("content"), Some(&json!([{"type": "refusal", "refusal": "no"}])));
+        let msg = out
+            .get("output")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "message")
+            .unwrap();
+        assert_eq!(
+            msg.get("content"),
+            Some(&json!([{"type": "refusal", "refusal": "no"}]))
+        );
         // When text and refusal differ, both ride.
         let mut t = turn("partial");
         t.refusal = Some("can't finish".into());
         let out = encode_response(&t, "m", "r");
-        let msg = out.get("output").unwrap().as_array().unwrap().iter()
-            .find(|i| i["type"] == "message").unwrap();
+        let msg = out
+            .get("output")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "message")
+            .unwrap();
         let content = msg.get("content").unwrap().as_array().unwrap();
         assert_eq!(content.len(), 2);
         assert_eq!(content[1].get("type"), Some(&json!("refusal")));
@@ -3262,7 +3447,10 @@ mod tests {
         let mut t = turn("a");
         t.logprobs = Some(m(json!({"content": [{"token": "a"}]})));
         let out = encode_response(&t, "m", "r");
-        assert_eq!(out.get("logprobs"), Some(&json!({"content": [{"token": "a"}]})));
+        assert_eq!(
+            out.get("logprobs"),
+            Some(&json!({"content": [{"token": "a"}]}))
+        );
         let out = encode_response(&turn("a"), "m", "r");
         assert!(!out.contains_key("logprobs"));
     }
@@ -3300,7 +3488,11 @@ mod tests {
         ] {
             let resp = response_obj("m", "r1", stop, Vec::new(), Value::Null, None);
             assert_eq!(resp.get("status"), Some(&json!("incomplete")), "{stop}");
-            assert_eq!(resp.get("incomplete_details"), Some(&json!({"reason": detail})), "{stop}");
+            assert_eq!(
+                resp.get("incomplete_details"),
+                Some(&json!({"reason": detail})),
+                "{stop}"
+            );
         }
         let resp = response_obj("m", "r1", "stop", Vec::new(), Value::Null, None);
         assert_eq!(resp.get("status"), Some(&json!("completed")));
@@ -3308,7 +3500,18 @@ mod tests {
         // Key order: id, object, [created_at], status, model, output, usage.
         let resp = response_obj("m", "r1", "stop", Vec::new(), empty_obj(), Some(5));
         let keys: Vec<&str> = resp.keys().map(|k| k.as_str()).collect();
-        assert_eq!(keys, vec!["id", "object", "created_at", "status", "model", "output", "usage"]);
+        assert_eq!(
+            keys,
+            vec![
+                "id",
+                "object",
+                "created_at",
+                "status",
+                "model",
+                "output",
+                "usage"
+            ]
+        );
     }
 
     #[test]
@@ -3376,7 +3579,14 @@ mod tests {
         // round 2 (M5): distinct output_index per item.
         let mut enc = ResponsesStreamEncoder::new("m", "abc");
         let mut raw = Vec::new();
-        for d in [start(), td("hi"), close(0), open(0, "c1", "f"), args(0, "{}"), close(0)] {
+        for d in [
+            start(),
+            td("hi"),
+            close(0),
+            open(0, "c1", "f"),
+            args(0, "{}"),
+            close(0),
+        ] {
             raw.extend_from_slice(&enc.feed(&d));
         }
         let added: Vec<i64> = events(&raw)
@@ -3391,7 +3601,13 @@ mod tests {
     fn message_stream_lifecycle() {
         let mut enc = ResponsesStreamEncoder::new("m", "r1");
         let mut raw = Vec::new();
-        for d in [start(), td("he"), td("llo"), finish(ir::StopReason::Stop), IRStreamDelta::StreamEnd] {
+        for d in [
+            start(),
+            td("he"),
+            td("llo"),
+            finish(ir::StopReason::Stop),
+            IRStreamDelta::StreamEnd,
+        ] {
             raw.extend_from_slice(&enc.feed(&d));
         }
         raw.extend_from_slice(&enc.completed());
@@ -3422,7 +3638,12 @@ mod tests {
         // round 162 (AUDIT #355): the blob rides on the emitted item.
         let mut enc = ResponsesStreamEncoder::new("m", "r1");
         let mut raw = Vec::new();
-        for d in [start(), th_blob("hmm", "BLOB"), finish(ir::StopReason::Stop), IRStreamDelta::StreamEnd] {
+        for d in [
+            start(),
+            th_blob("hmm", "BLOB"),
+            finish(ir::StopReason::Stop),
+            IRStreamDelta::StreamEnd,
+        ] {
             raw.extend_from_slice(&enc.feed(&d));
         }
         raw.extend_from_slice(&enc.completed());
@@ -3443,7 +3664,10 @@ mod tests {
         let mut raw = enc.feed(&start());
         raw.extend_from_slice(&enc.feed(&th_blob("", "ONLY")));
         let types = ev_types(&raw);
-        assert_eq!(types, vec!["response.created", "response.output_item.added"]);
+        assert_eq!(
+            types,
+            vec!["response.created", "response.output_item.added"]
+        );
         // A signature-only delta (no text, no blob) has no representation.
         let raw2 = enc.feed(&IRStreamDelta::ThinkingDelta(ThinkingDelta {
             text: String::new(),
@@ -3471,14 +3695,26 @@ mod tests {
         let text = String::from_utf8(raw.clone()).unwrap();
         assert!(text.contains("search:web"));
         let evs = events(&raw);
-        let added = evs.iter().find(|e| e["type"] == "response.output_item.added").unwrap();
+        let added = evs
+            .iter()
+            .find(|e| e["type"] == "response.output_item.added")
+            .unwrap();
         assert_eq!(added["item"]["type"], "function_call");
         assert_eq!(added["item"]["arguments"], "");
-        let argd = evs.iter().find(|e| e["type"] == "response.function_call_arguments.delta").unwrap();
+        let argd = evs
+            .iter()
+            .find(|e| e["type"] == "response.function_call_arguments.delta")
+            .unwrap();
         assert_eq!(argd["delta"], r#"{"q":"test"}"#);
-        let done = evs.iter().find(|e| e["type"] == "response.function_call_arguments.done").unwrap();
+        let done = evs
+            .iter()
+            .find(|e| e["type"] == "response.function_call_arguments.done")
+            .unwrap();
         assert_eq!(done["arguments"], r#"{"q":"test"}"#);
-        let item_done = evs.iter().find(|e| e["type"] == "response.output_item.done").unwrap();
+        let item_done = evs
+            .iter()
+            .find(|e| e["type"] == "response.output_item.done")
+            .unwrap();
         assert_eq!(item_done["item"]["name"], "search:web");
         assert_eq!(item_done["item"]["call_id"], "call_abc");
         // The streamed id keys on the OUTPUT INDEX (fc_<req>_<output_index>).
@@ -3641,7 +3877,13 @@ mod tests {
         // also waits (round 200).
         let mut enc = ResponsesStreamEncoder::new("m", "r200");
         let mut raw = Vec::new();
-        for d in [start(), open(0, "a", "alpha"), open(1, "b", "beta"), close(1), td("after")] {
+        for d in [
+            start(),
+            open(0, "a", "alpha"),
+            open(1, "b", "beta"),
+            close(1),
+            td("after"),
+        ] {
             raw.extend_from_slice(&enc.feed(&d));
         }
         assert!(!raw.windows(6).any(|w| w == b"after"));
@@ -3671,7 +3913,12 @@ mod tests {
             .map(|e| {
                 (
                     e.get("output_index").and_then(Value::as_i64).unwrap(),
-                    e.get("item").unwrap().get("type").and_then(Value::as_str).unwrap().to_string(),
+                    e.get("item")
+                        .unwrap()
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_string(),
                 )
             })
             .collect();
@@ -3684,20 +3931,19 @@ mod tests {
     #[test]
     fn deferred_text_coalesces_adjacent_chunks() {
         // round 154 (AUDIT #375): same-kind runs coalesce into ONE item.
-        let raw = run(&[
-            start(),
-            open(0, "c1", "fn"),
-            td("AAA"),
-            td("BBB"),
-            close(0),
-        ]);
+        let raw = run(&[start(), open(0, "c1", "fn"), td("AAA"), td("BBB"), close(0)]);
         let msgs: Vec<String> = events(&raw)
             .into_iter()
             .filter(|e| {
                 e.get("type").and_then(Value::as_str) == Some("response.output_item.done")
                     && e["item"]["type"] == "message"
             })
-            .map(|e| e["item"]["content"][0]["text"].as_str().unwrap().to_string())
+            .map(|e| {
+                e["item"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
             .collect();
         assert_eq!(msgs, vec!["AAABBB"]);
     }
@@ -3724,10 +3970,23 @@ mod tests {
             .map(|i| i["content"][0]["text"].as_str().unwrap())
             .collect();
         assert_eq!(msgs, vec!["AAA", "BBB"]);
-        assert_eq!(done_items.iter().filter(|i| i["type"] == "reasoning").count(), 1);
-        let ids: Vec<&str> = done_items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            done_items
+                .iter()
+                .filter(|i| i["type"] == "reasoning")
+                .count(),
+            1
+        );
+        let ids: Vec<&str> = done_items
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
         let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(ids.len(), unique.len(), "duplicate output item ids: {ids:?}");
+        assert_eq!(
+            ids.len(),
+            unique.len(),
+            "duplicate output item ids: {ids:?}"
+        );
         // The added and done ids agree (an item that never closes is a
         // truncated call from the client's point of view).
         let added: Vec<String> = events(&raw)
@@ -3790,10 +4049,17 @@ mod tests {
         let mut enc = ResponsesStreamEncoder::new("m", "R");
         enc.defer("text", "KEEP", None);
         enc.defer("text", &"Y".repeat(cap + 10), None);
-        assert!(!enc.deferred.is_empty(), "oversized chunk emptied the buffer");
+        assert!(
+            !enc.deferred.is_empty(),
+            "oversized chunk emptied the buffer"
+        );
         assert_eq!(enc.deferred_chars, cap);
         let joined: String = enc.deferred.iter().map(|e| e.text.clone()).collect();
-        assert_eq!(joined, "Y".repeat(cap), "newest content must win inside the cap");
+        assert_eq!(
+            joined,
+            "Y".repeat(cap),
+            "newest content must win inside the cap"
+        );
 
         // Normal eviction is from the head, and the boundary entry keeps its
         // tail.
@@ -3811,7 +4077,10 @@ mod tests {
             assert!(enc.deferred_chars <= cap, "cap exceeded at n={n}");
             assert_eq!(
                 enc.deferred_chars,
-                enc.deferred.iter().map(|e| e.text.chars().count()).sum::<usize>()
+                enc.deferred
+                    .iter()
+                    .map(|e| e.text.chars().count())
+                    .sum::<usize>()
             );
         }
     }
@@ -3830,14 +4099,22 @@ mod tests {
             close(0),
         ]);
         let text = String::from_utf8(raw.clone()).unwrap();
-        assert!(text.contains("SEARCHING"), "deferred text dropped on the builtin close path");
+        assert!(
+            text.contains("SEARCHING"),
+            "deferred text dropped on the builtin close path"
+        );
         let msgs: Vec<String> = events(&raw)
             .into_iter()
             .filter(|e| {
                 e.get("type").and_then(Value::as_str) == Some("response.output_item.done")
                     && e["item"]["type"] == "message"
             })
-            .map(|e| e["item"]["content"][0]["text"].as_str().unwrap().to_string())
+            .map(|e| {
+                e["item"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
             .collect();
         assert_eq!(msgs, vec!["SEARCHING"]);
     }
@@ -3856,9 +4133,15 @@ mod tests {
             out.extend_from_slice(&enc.feed(&d));
         }
         out.extend_from_slice(&enc.feed(&close(0)));
-        assert!(!out.windows(9).any(|w| w == b"NARRATIVE"), "flushed while a sibling was open");
+        assert!(
+            !out.windows(9).any(|w| w == b"NARRATIVE"),
+            "flushed while a sibling was open"
+        );
         out.extend_from_slice(&enc.feed(&close(1)));
-        assert!(out.windows(9).any(|w| w == b"NARRATIVE"), "never flushed after the last close");
+        assert!(
+            out.windows(9).any(|w| w == b"NARRATIVE"),
+            "never flushed after the last close"
+        );
     }
 
     #[test]
@@ -3876,8 +4159,14 @@ mod tests {
             raw.extend_from_slice(&enc.feed(&d));
         }
         let evs = events(&raw);
-        let added = evs.iter().find(|e| e["type"] == "response.output_item.added").unwrap();
-        let done = evs.iter().find(|e| e["type"] == "response.output_item.done").unwrap();
+        let added = evs
+            .iter()
+            .find(|e| e["type"] == "response.output_item.added")
+            .unwrap();
+        let done = evs
+            .iter()
+            .find(|e| e["type"] == "response.output_item.done")
+            .unwrap();
         assert_eq!(added["item"]["id"], "ts_req1_0");
         assert_eq!(done["item"]["id"], "ts_req1_0");
         assert_eq!(added["item"]["type"], "tool_search_call");
@@ -3896,7 +4185,11 @@ mod tests {
             open_builtin(0, "ws_1", "web_search", "web_search"),
             args(0, r#"{"query": "wiwi proxy"}"#),
             close(0),
-            IRStreamDelta::UsageFinal(UsageFinal { prompt: 1, output: 1, ..Default::default() }),
+            IRStreamDelta::UsageFinal(UsageFinal {
+                prompt: 1,
+                output: 1,
+                ..Default::default()
+            }),
             finish(ir::StopReason::ToolCall),
             IRStreamDelta::StreamEnd,
         ]);
@@ -3967,10 +4260,22 @@ mod tests {
         // round 158 (AUDIT #477): the event type and the payload's status are
         // the same fact — a content-filtered turn is response.incomplete.
         for (stop, event, status) in [
-            (ir::StopReason::ContentFilter, "response.incomplete", "incomplete"),
+            (
+                ir::StopReason::ContentFilter,
+                "response.incomplete",
+                "incomplete",
+            ),
             (ir::StopReason::Length, "response.incomplete", "incomplete"),
-            (ir::StopReason::PauseTurn, "response.incomplete", "incomplete"),
-            (ir::StopReason::ContextWindowExceeded, "response.incomplete", "incomplete"),
+            (
+                ir::StopReason::PauseTurn,
+                "response.incomplete",
+                "incomplete",
+            ),
+            (
+                ir::StopReason::ContextWindowExceeded,
+                "response.incomplete",
+                "incomplete",
+            ),
             (ir::StopReason::Stop, "response.completed", "completed"),
         ] {
             let mut enc = ResponsesStreamEncoder::new("gpt-4o", "r1");
@@ -3978,21 +4283,33 @@ mod tests {
             for d in [
                 start(),
                 td("part"),
-                IRStreamDelta::UsageFinal(UsageFinal { prompt: 1, output: 1, ..Default::default() }),
+                IRStreamDelta::UsageFinal(UsageFinal {
+                    prompt: 1,
+                    output: 1,
+                    ..Default::default()
+                }),
                 finish(stop),
             ] {
                 blob.extend_from_slice(&enc.feed(&d));
             }
             blob.extend_from_slice(&enc.completed());
             let text = String::from_utf8(blob).unwrap();
-            assert!(text.contains(event), "expected {event} for {stop:?}: {text}");
-            assert!(text.replace(' ', "").contains(&format!("\"status\":\"{status}\"")));
+            assert!(
+                text.contains(event),
+                "expected {event} for {stop:?}: {text}"
+            );
+            assert!(text
+                .replace(' ', "")
+                .contains(&format!("\"status\":\"{status}\"")));
             let other = if event == "response.incomplete" {
                 "response.completed"
             } else {
                 "response.incomplete"
             };
-            assert!(!text.contains(other), "{other} must not appear for {stop:?}");
+            assert!(
+                !text.contains(other),
+                "{other} must not appear for {stop:?}"
+            );
         }
     }
 
@@ -4004,7 +4321,11 @@ mod tests {
         for d in [
             start(),
             td("hi"),
-            IRStreamDelta::UsageFinal(UsageFinal { prompt: 3, output: 1, ..Default::default() }),
+            IRStreamDelta::UsageFinal(UsageFinal {
+                prompt: 3,
+                output: 1,
+                ..Default::default()
+            }),
             finish(ir::StopReason::Stop),
             IRStreamDelta::StreamEnd,
         ] {
@@ -4067,9 +4388,17 @@ mod tests {
         // last content delta — the terminal frame carries the last one.
         let raw = run(&[
             start(),
-            IRStreamDelta::UsageFinal(UsageFinal { prompt: 10, output: 2, ..Default::default() }),
+            IRStreamDelta::UsageFinal(UsageFinal {
+                prompt: 10,
+                output: 2,
+                ..Default::default()
+            }),
             td("x"),
-            IRStreamDelta::UsageFinal(UsageFinal { prompt: 12, output: 4, ..Default::default() }),
+            IRStreamDelta::UsageFinal(UsageFinal {
+                prompt: 12,
+                output: 4,
+                ..Default::default()
+            }),
             finish(ir::StopReason::Stop),
             IRStreamDelta::StreamEnd,
         ]);
@@ -4114,7 +4443,9 @@ mod tests {
                 logprobs: Some(m(json!({"content": [{"token": "hello", "logprob": -0.1}]}))),
             }),
             IRStreamDelta::LogprobsDelta(LogprobsDelta {
-                logprobs: Some(m(json!({"content": [{"token": " world", "logprob": -0.2}]}))),
+                logprobs: Some(m(
+                    json!({"content": [{"token": " world", "logprob": -0.2}]}),
+                )),
             }),
             finish(ir::StopReason::Stop),
             IRStreamDelta::StreamEnd,
@@ -4131,7 +4462,12 @@ mod tests {
             ]})
         );
         // Without any LogprobsDelta the terminal object grows no field.
-        let raw = run(&[start(), td("x"), finish(ir::StopReason::Stop), IRStreamDelta::StreamEnd]);
+        let raw = run(&[
+            start(),
+            td("x"),
+            finish(ir::StopReason::Stop),
+            IRStreamDelta::StreamEnd,
+        ]);
         let completed = events(&raw)
             .into_iter()
             .find(|e| e["type"] == "response.completed")
@@ -4201,7 +4537,10 @@ mod tests {
             .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
             .filter_map(|i| i.get("id").and_then(Value::as_str).map(String::from))
             .collect();
-        assert_eq!(stream_ids, sync_ids, "stream minted {stream_ids:?}, sync minted {sync_ids:?}");
+        assert_eq!(
+            stream_ids, sync_ids,
+            "stream minted {stream_ids:?}, sync minted {sync_ids:?}"
+        );
     }
 
     #[test]
@@ -4215,7 +4554,11 @@ mod tests {
             args(0, "{}"),
             close(0),
             td("after"),
-            IRStreamDelta::UsageFinal(UsageFinal { prompt: 1, output: 1, ..Default::default() }),
+            IRStreamDelta::UsageFinal(UsageFinal {
+                prompt: 1,
+                output: 1,
+                ..Default::default()
+            }),
             finish(ir::StopReason::Stop),
             IRStreamDelta::StreamEnd,
         ];
@@ -4234,8 +4577,12 @@ mod tests {
             .clone();
         let stored = ResponsesStreamEncoder::rebuild_stored_payload("m", "r195", &deltas);
         assert_eq!(Value::Object(stored.clone()), live);
-        let types: Vec<&str> = stored["output"].as_array().unwrap()
-            .iter().map(|i| i["type"].as_str().unwrap()).collect();
+        let types: Vec<&str> = stored["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect();
         assert_eq!(types, vec!["message", "function_call", "message"]);
         assert_eq!(stored["output"][0]["id"], "msg_r195_0");
         assert_eq!(stored["output"][2]["id"], "msg_r195_2");
@@ -4249,7 +4596,11 @@ mod tests {
             start(),
             th_blob("hmm", "blob1"),
             td("answer"),
-            IRStreamDelta::UsageFinal(UsageFinal { prompt: 1, output: 1, ..Default::default() }),
+            IRStreamDelta::UsageFinal(UsageFinal {
+                prompt: 1,
+                output: 1,
+                ..Default::default()
+            }),
             finish(ir::StopReason::Stop),
             IRStreamDelta::StreamEnd,
         ];
@@ -4311,7 +4662,12 @@ mod tests {
         assert!(out.contains("open=none"), "{out}");
         assert!(out.contains("usage=none"), "{out}");
         let mut enc = ResponsesStreamEncoder::new("m", "r");
-        for d in [start(), open(0, "a", "alpha"), open(1, "b", "beta"), td("held")] {
+        for d in [
+            start(),
+            open(0, "a", "alpha"),
+            open(1, "b", "beta"),
+            td("held"),
+        ] {
             enc.feed(&d);
         }
         let out = enc.explain();

@@ -126,7 +126,7 @@ impl ProviderAdapter for GeminiAdapter {
     fn encode_request(
         &mut self,
         req: &ir::Request,
-        model_id: &str,
+        _model_id: &str,
         deployment_params: &Map<String, Value>,
     ) -> Map<String, Value> {
         let g = &req.gen_params;
@@ -183,7 +183,11 @@ impl ProviderAdapter for GeminiAdapter {
                 continue;
             }
             seen_non_system = true;
-            let role = if m.role == ir::Role::Assistant { "model" } else { "user" };
+            let role = if m.role == ir::Role::Assistant {
+                "model"
+            } else {
+                "user"
+            };
             let mut parts: Vec<Value> = Vec::new();
             for p in &m.parts {
                 match p {
@@ -259,15 +263,12 @@ impl ProviderAdapter for GeminiAdapter {
                             Ok(v) => v,
                             Err(_) => json!({"result": r.content}),
                         };
-                        let fname = tool_names
-                            .get(&r.tool_use_id)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                r.tool_use_id
-                                    .strip_prefix("call_")
-                                    .unwrap_or(&r.tool_use_id)
-                                    .to_string()
-                            });
+                        let fname = tool_names.get(&r.tool_use_id).cloned().unwrap_or_else(|| {
+                            r.tool_use_id
+                                .strip_prefix("call_")
+                                .unwrap_or(&r.tool_use_id)
+                                .to_string()
+                        });
                         parts.push(json!({"functionResponse": {"name": fname, "response": resp}}));
                         if !r.images.is_empty() {
                             self.warn(
@@ -333,7 +334,9 @@ impl ProviderAdapter for GeminiAdapter {
             Some(ir::ResponseFormat::JsonObject) => {
                 gen.insert("responseMimeType".to_string(), json!("application/json"));
             }
-            Some(ir::ResponseFormat::JsonSchema { json_schema, name, .. }) => {
+            Some(ir::ResponseFormat::JsonSchema {
+                json_schema, name, ..
+            }) => {
                 gen.insert("responseMimeType".to_string(), json!("application/json"));
                 if !json_schema.is_empty() {
                     gen.insert(
@@ -357,7 +360,10 @@ impl ProviderAdapter for GeminiAdapter {
         if g.thinking_budget == Some(0) || g.reasoning_effort.as_deref() == Some("none") {
             gen.insert("thinkingConfig".to_string(), json!({"thinkingBudget": 0}));
         } else if let Some(budget) = thinking_budget {
-            gen.insert("thinkingConfig".to_string(), json!({"thinkingBudget": budget}));
+            gen.insert(
+                "thinkingConfig".to_string(),
+                json!({"thinkingBudget": budget}),
+            );
         }
         if !gen.is_empty() {
             body.insert("generationConfig".to_string(), Value::Object(gen));
@@ -383,7 +389,11 @@ impl ProviderAdapter for GeminiAdapter {
                     "parameters": t.parameters_json_schema,
                 }));
             }
-            if req.tools.iter().any(|t| t.builtin.is_none() && t.strict == Some(true)) {
+            if req
+                .tools
+                .iter()
+                .any(|t| t.builtin.is_none() && t.strict == Some(true))
+            {
                 self.warn(
                     "tool 'strict' mode has no Gemini equivalent; arguments are \
                      unconstrained",
@@ -394,7 +404,9 @@ impl ProviderAdapter for GeminiAdapter {
                 entries.push(json!({"functionDeclarations": decls}));
             }
             for t in &req.tools {
-                let Some(builtin) = t.builtin.as_ref() else { continue };
+                let Some(builtin) = t.builtin.as_ref() else {
+                    continue;
+                };
                 let Some(wt) = bt::wire_type_for("gemini", builtin) else {
                     self.warn(format!(
                         "provider-hosted tool '{}' ({}) is not supported by \
@@ -434,7 +446,9 @@ impl ProviderAdapter for GeminiAdapter {
         let content = as_dict(cand.get("content").unwrap_or(&Value::Null));
         let mut turn = ir::AssistantTurn::default();
         for part in as_list(content.get("parts").unwrap_or(&Value::Null)) {
-            let Some(part) = part.as_object() else { continue };
+            let Some(part) = part.as_object() else {
+                continue;
+            };
             let is_thought = part.get("thought").map(py_truthy).unwrap_or(false);
             if is_thought && part.contains_key("text") {
                 turn.thinking.push(ir::ThinkingPart {
@@ -446,7 +460,8 @@ impl ProviderAdapter for GeminiAdapter {
                     ..Default::default()
                 });
             } else if part.contains_key("text") {
-                turn.text.push_str(&text_of(part.get("text").unwrap_or(&Value::Null)));
+                turn.text
+                    .push_str(&text_of(part.get("text").unwrap_or(&Value::Null)));
             } else if part.contains_key("functionCall") {
                 let fc = as_dict(part.get("functionCall").unwrap_or(&Value::Null));
                 let fname = as_str(fc.get("name").unwrap_or(&Value::Null), "");
@@ -493,7 +508,10 @@ impl ProviderAdapter for GeminiAdapter {
         };
         if let Some(err) = payload.get("error").and_then(Value::as_object) {
             return vec![dl::IRStreamDelta::StreamError(dl::StreamError {
-                message: as_str(err.get("message").unwrap_or(&Value::Null), "unknown gemini error"),
+                message: as_str(
+                    err.get("message").unwrap_or(&Value::Null),
+                    "unknown gemini error",
+                ),
                 kind: "status".to_string(),
                 status: err.get("code").and_then(|c| c.as_u64()).map(|c| c as i64),
                 etype: None,
@@ -509,10 +527,7 @@ impl ProviderAdapter for GeminiAdapter {
             Some(Value::Array(a)) => a,
             _ => &[],
         };
-        if block_reason.is_none()
-            && !cand_list.is_empty()
-            && !cand_list[0].is_object()
-        {
+        if block_reason.is_none() && !cand_list.is_empty() && !cand_list[0].is_object() {
             return Vec::new();
         }
         if block_reason.is_none() && !cand_list.is_empty() {
@@ -542,7 +557,9 @@ impl ProviderAdapter for GeminiAdapter {
             _ => Vec::new(),
         };
         for part in &parts {
-            let Some(part) = part.as_object() else { continue };
+            let Some(part) = part.as_object() else {
+                continue;
+            };
             let is_thought = part.get("thought").map(py_truthy).unwrap_or(false);
             if is_thought && part.contains_key("text") {
                 out.push(dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
@@ -568,14 +585,16 @@ impl ProviderAdapter for GeminiAdapter {
                     builtin: None,
                     block_type: Default::default(),
                 }));
-                out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
+                out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+                    dl::ToolCallArgsDelta {
+                        index: n,
+                        args_fragment: serde_json::to_string(fc.get("args").unwrap_or(&json!({})))
+                            .unwrap_or_else(|_| "{}".to_string()),
+                    },
+                ));
+                out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
                     index: n,
-                    args_fragment: serde_json::to_string(
-                        fc.get("args").unwrap_or(&json!({})),
-                    )
-                    .unwrap_or_else(|_| "{}".to_string()),
                 }));
-                out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: n }));
             }
         }
         if block_reason.is_some() {
@@ -610,7 +629,7 @@ impl ProviderAdapter for GeminiAdapter {
         } else if let Some(u) = u {
             let has_parts = cand
                 .get("content")
-                .map(|c| as_dict(c))
+                .map(as_dict)
                 .and_then(|c| c.get("parts").cloned())
                 .map(|p| py_truthy(&p))
                 .unwrap_or(false);
@@ -649,11 +668,18 @@ mod tests {
     use super::*;
 
     fn text_part(s: &str) -> ir::Part {
-        ir::Part::Text(ir::TextPart { text: s.to_string(), cache_control: None })
+        ir::Part::Text(ir::TextPart {
+            text: s.to_string(),
+            cache_control: None,
+        })
     }
 
     fn req(messages: Vec<ir::Message>) -> ir::Request {
-        ir::Request { model: "m".into(), messages, ..Default::default() }
+        ir::Request {
+            model: "m".into(),
+            messages,
+            ..Default::default()
+        }
     }
 
     fn encode(a: &mut GeminiAdapter, r: &ir::Request) -> Map<String, Value> {
@@ -677,9 +703,18 @@ mod tests {
     fn encode_contents_and_system_instruction() {
         let mut a = GeminiAdapter::new();
         let r = req(vec![
-            ir::Message { role: ir::Role::System, parts: vec![text_part("sys")] },
-            ir::Message { role: ir::Role::User, parts: vec![text_part("hi")] },
-            ir::Message { role: ir::Role::Assistant, parts: vec![text_part("yo")] },
+            ir::Message {
+                role: ir::Role::System,
+                parts: vec![text_part("sys")],
+            },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            },
+            ir::Message {
+                role: ir::Role::Assistant,
+                parts: vec![text_part("yo")],
+            },
         ]);
         let body = encode(&mut a, &r);
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], json!("sys"));
@@ -693,11 +728,26 @@ mod tests {
     fn mid_conversation_system_is_folded_in_place() {
         let mut a = GeminiAdapter::new();
         let r = req(vec![
-            ir::Message { role: ir::Role::System, parts: vec![text_part("top")] },
-            ir::Message { role: ir::Role::User, parts: vec![text_part("hi")] },
-            ir::Message { role: ir::Role::Assistant, parts: vec![text_part("yo")] },
-            ir::Message { role: ir::Role::System, parts: vec![text_part("mid")] },
-            ir::Message { role: ir::Role::User, parts: vec![text_part("more")] },
+            ir::Message {
+                role: ir::Role::System,
+                parts: vec![text_part("top")],
+            },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            },
+            ir::Message {
+                role: ir::Role::Assistant,
+                parts: vec![text_part("yo")],
+            },
+            ir::Message {
+                role: ir::Role::System,
+                parts: vec![text_part("mid")],
+            },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("more")],
+            },
         ]);
         let body = encode(&mut a, &r);
         let contents = body["contents"].as_array().unwrap();
@@ -731,36 +781,68 @@ mod tests {
         ]);
         let body = encode(&mut a, &r);
         let contents = body["contents"].as_array().unwrap();
-        assert_eq!(contents[0]["parts"][0]["functionCall"]["name"], json!("lookup"));
-        assert_eq!(contents[1]["parts"][0]["functionResponse"]["name"], json!("lookup"));
-        assert_eq!(contents[1]["parts"][0]["functionResponse"]["response"], json!({"ok": true}));
+        assert_eq!(
+            contents[0]["parts"][0]["functionCall"]["name"],
+            json!("lookup")
+        );
+        assert_eq!(
+            contents[1]["parts"][0]["functionResponse"]["name"],
+            json!("lookup")
+        );
+        assert_eq!(
+            contents[1]["parts"][0]["functionResponse"]["response"],
+            json!({"ok": true})
+        );
     }
 
     #[test]
     fn json_schema_becomes_response_schema() {
         let mut a = GeminiAdapter::new();
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.gen_params.response_format = Some(ir::ResponseFormat::JsonSchema {
-            json_schema: [("type".to_string(), json!("object"))].into_iter().collect(),
+            json_schema: [("type".to_string(), json!("object"))]
+                .into_iter()
+                .collect(),
             name: Some("S".into()),
             strict: None,
         });
         let body = encode(&mut a, &r);
-        assert_eq!(body["generationConfig"]["responseMimeType"], json!("application/json"));
-        assert_eq!(body["generationConfig"]["responseSchema"]["title"], json!("S"));
-        assert_eq!(body["generationConfig"]["responseSchema"]["type"], json!("object"));
+        assert_eq!(
+            body["generationConfig"]["responseMimeType"],
+            json!("application/json")
+        );
+        assert_eq!(
+            body["generationConfig"]["responseSchema"]["title"],
+            json!("S")
+        );
+        assert_eq!(
+            body["generationConfig"]["responseSchema"]["type"],
+            json!("object")
+        );
     }
 
     #[test]
     fn thinking_budget_zero_disables() {
         let mut a = GeminiAdapter::new();
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.gen_params.thinking_budget = Some(0);
         let body = encode(&mut a, &r);
-        assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], json!(0));
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
         r.gen_params.thinking_budget = Some(2048);
         let body = encode(&mut a, &r);
-        assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], json!(2048));
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(2048)
+        );
     }
 
     #[test]
@@ -823,8 +905,12 @@ mod tests {
             "",
             r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{"a":1}}}]}}]}"#,
         );
-        assert!(matches!(&out[1], dl::IRStreamDelta::ToolCallOpen(o) if o.name == "f" && o.index == 0));
-        assert!(matches!(&out[2], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == r#"{"a":1}"#));
+        assert!(
+            matches!(&out[1], dl::IRStreamDelta::ToolCallOpen(o) if o.name == "f" && o.index == 0)
+        );
+        assert!(
+            matches!(&out[2], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == r#"{"a":1}"#)
+        );
         assert!(matches!(&out[3], dl::IRStreamDelta::ToolCallClose(c) if c.index == 0));
     }
 
@@ -837,7 +923,9 @@ mod tests {
                 "candidates":[{"content":{"parts":[{"text":"partial"}]}}],
                 "usageMetadata":{"promptTokenCount":1}}"#,
         );
-        assert!(out.iter().any(|d| matches!(d, dl::IRStreamDelta::TextDelta(t) if t.text == "partial")));
+        assert!(out
+            .iter()
+            .any(|d| matches!(d, dl::IRStreamDelta::TextDelta(t) if t.text == "partial")));
         assert!(matches!(out.last(), Some(dl::IRStreamDelta::StreamEnd)));
         assert!(out.iter().any(|d| matches!(d, dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::ContentFilter))));
     }
@@ -859,7 +947,9 @@ mod tests {
     fn corrupt_frames_are_dropped_whole() {
         let mut a = GeminiAdapter::new();
         assert!(a.decode_stream_event("", "5").is_empty());
-        assert!(a.decode_stream_event("", r#"{"candidates":[5]}"#).is_empty());
+        assert!(a
+            .decode_stream_event("", r#"{"candidates":[5]}"#)
+            .is_empty());
         assert!(a
             .decode_stream_event("", r#"{"candidates":[{"content":5}]}"#)
             .is_empty());

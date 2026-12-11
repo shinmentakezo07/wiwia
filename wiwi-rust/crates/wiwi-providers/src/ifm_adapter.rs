@@ -26,7 +26,10 @@ pub struct IFMAdapter {
 
 impl IFMAdapter {
     pub fn new() -> Self {
-        Self { inner: OpenAIAdapter::new(), session_id: None }
+        Self {
+            inner: OpenAIAdapter::new(),
+            session_id: None,
+        }
     }
 
     /// Port of `_apply_reasoning_effort` — move the resolved effort into
@@ -35,7 +38,11 @@ impl IFMAdapter {
         body.remove("reasoning_effort");
         let raw = req.gen_params.effective_reasoning_effort();
         if let Some(effort) = normalize_reasoning_effort(raw.as_deref()) {
-            if !body.get("chat_template_kwargs").map(Value::is_object).unwrap_or(false) {
+            if !body
+                .get("chat_template_kwargs")
+                .map(Value::is_object)
+                .unwrap_or(false)
+            {
                 body.insert("chat_template_kwargs".to_string(), json!({}));
             }
             if let Some(chat) = body
@@ -103,7 +110,8 @@ impl ProviderAdapter for IFMAdapter {
         self.apply_reasoning_effort(req, &mut body);
         for key in unsupported_platform_params() {
             if body.contains_key(*key) {
-                self.inner.warn(format!("'{key}' is not supported by IFM and was dropped"));
+                self.inner
+                    .warn(format!("'{key}' is not supported by IFM and was dropped"));
                 body.remove(*key);
             }
         }
@@ -156,15 +164,24 @@ mod tests {
     use super::*;
 
     fn text_part(s: &str) -> ir::Part {
-        ir::Part::Text(ir::TextPart { text: s.to_string(), cache_control: None })
+        ir::Part::Text(ir::TextPart {
+            text: s.to_string(),
+            cache_control: None,
+        })
     }
 
     fn req() -> ir::Request {
         ir::Request {
             model: "m".into(),
             messages: vec![
-                ir::Message { role: ir::Role::System, parts: vec![text_part("sys")] },
-                ir::Message { role: ir::Role::User, parts: vec![text_part("hi")] },
+                ir::Message {
+                    role: ir::Role::System,
+                    parts: vec![text_part("sys")],
+                },
+                ir::Message {
+                    role: ir::Role::User,
+                    parts: vec![text_part("hi")],
+                },
                 ir::Message {
                     role: ir::Role::Assistant,
                     parts: vec![
@@ -205,12 +222,15 @@ mod tests {
         let mut r = req();
         r.gen_params.reasoning_effort = Some("xhigh".into());
         let body = encode(&mut a, &r);
-        assert!(body.get("reasoning_effort").is_none());
-        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], json!("high"));
+        assert!(!body.contains_key("reasoning_effort"));
+        assert_eq!(
+            body["chat_template_kwargs"]["reasoning_effort"],
+            json!("high")
+        );
         // "none" is reported, not invented as a template key.
         r.gen_params.reasoning_effort = Some("none".into());
         let body = encode(&mut a, &r);
-        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(!body.contains_key("chat_template_kwargs"));
         assert!(a.inner.warnings.iter().any(|w| w.contains("'none'")));
     }
 
@@ -222,14 +242,14 @@ mod tests {
         r.extras.insert("logit_bias".to_string(), json!({}));
         let body = encode(&mut a, &r);
         assert_eq!(body["stop"], json!(["a", "b", "c", "d"]));
-        assert!(body.get("logit_bias").is_none());
+        assert!(!body.contains_key("logit_bias"));
     }
 
     #[test]
     fn session_id_reaches_the_headers() {
         let mut a = IFMAdapter::new();
         let body = encode(&mut a, &req());
-        assert!(body.get("session_id").is_none());
+        assert!(!body.contains_key("session_id"));
         let h = a.headers(&ProviderKeyRef::new("k", "tok"));
         assert!(h["X-Session-ID"].starts_with("conv_"));
         // A client-supplied session wins.

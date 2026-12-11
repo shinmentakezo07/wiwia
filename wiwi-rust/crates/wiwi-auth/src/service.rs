@@ -5,9 +5,10 @@
 //! stored hashed, plaintext shown once at creation. Cache TTL 60s; admin
 //! mutations evict actively.
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use rand::RngCore;
@@ -114,7 +115,9 @@ pub fn coerce_lane(value: Option<&Value>) -> Result<Option<String>, AuthError> {
 /// "no restriction" and normalizes to the empty list (the Python stored
 /// ``models or []``).
 pub fn coerce_models(value: Option<&Value>) -> Result<Vec<String>, AuthError> {
-    let Some(value) = value else { return Ok(Vec::new()) };
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -468,10 +471,10 @@ impl AuthService {
                 )
                 .await?;
             let mut out = HashSet::new();
-                for r in rows {
-                    out.insert(r.text(0)?);
-                }
-                out
+            for r in rows {
+                out.insert(r.text(0)?);
+            }
+            out
         } else {
             let rows = self.db.fetch_all("PRAGMA table_info(vkeys)", &[]).await?;
             let mut out = HashSet::new();
@@ -609,7 +612,7 @@ impl AuthService {
         // that lands after this point is detectable at the store below.
         let mut gen = self.evict_gen.load(Ordering::Relaxed);
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock();
             if let Some((info, ts, _)) = cache.get(&h) {
                 if now - ts < self.ttl {
                     // Budget-bound keys must always reflect the latest spend
@@ -660,7 +663,7 @@ impl AuthService {
             }
         }
         {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock();
             if cache.len() >= self.max_cache_entries {
                 self.sweep_locked(&mut cache, now);
             }
@@ -727,7 +730,7 @@ impl AuthService {
     /// restored key 401s for up to the TTL (60s) on the stale negative entry
     /// an earlier failed lookup left behind.
     pub fn invalidate_cache(&self) {
-        self.cache.lock().unwrap().clear();
+        self.cache.lock().clear();
         self.evict_gen.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -736,7 +739,7 @@ impl AuthService {
     /// an absent entry is exactly the state an in-flight lookup leaves
     /// behind.
     fn drop_cached(&self, h: &str) {
-        self.cache.lock().unwrap().remove(h);
+        self.cache.lock().remove(h);
         self.evict_gen.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -745,7 +748,6 @@ impl AuthService {
     fn evict_cached_key(&self, key_id: &str) {
         self.cache
             .lock()
-            .unwrap()
             .retain(|_, (info, _, _)| !matches!(info, Some(i) if i.key_id == key_id));
     }
 
@@ -856,8 +858,7 @@ impl AuthService {
         now: f64,
         priority: Option<&str>,
     ) -> Result<(), AuthError> {
-        let models_json =
-            serde_json::to_string(models).unwrap_or_else(|_| "[]".to_string());
+        let models_json = serde_json::to_string(models).unwrap_or_else(|_| "[]".to_string());
         let res = self
             .db
             .execute(
@@ -881,9 +882,9 @@ impl AuthService {
             )
             .await;
         match res {
-            Err(e) if is_unique_violation(&e) => Err(AuthError::Invalid(
-                "custom key already exists".to_string(),
-            )),
+            Err(e) if is_unique_violation(&e) => {
+                Err(AuthError::Invalid("custom key already exists".to_string()))
+            }
             Err(e) => Err(e.into()),
             Ok(_) => Ok(()),
         }
@@ -896,7 +897,7 @@ impl AuthService {
     /// caller, because an entry is only dropped when its lock is held by
     /// nobody.
     fn owner_lock(&self, owner_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.owner_locks.lock().unwrap();
+        let mut map = self.owner_locks.lock();
         map.retain(|_, arc| Arc::strong_count(arc) > 1);
         map.entry(owner_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -916,7 +917,10 @@ impl AuthService {
             .await?;
         let n = self
             .db
-            .execute("DELETE FROM vkeys WHERE id = :id", &[("id", SqlVal::text(key_id))])
+            .execute(
+                "DELETE FROM vkeys WHERE id = :id",
+                &[("id", SqlVal::text(key_id))],
+            )
             .await?;
         if let Some(row) = row {
             self.drop_cached(&row.text(0)?);
@@ -956,10 +960,7 @@ impl AuthService {
         allow: Option<&[&str]>,
     ) -> Result<Option<KeyRecord>, AuthError> {
         if let Some(allow) = allow {
-            if let Some(name) = fields
-                .keys()
-                .find(|k| !allow.contains(&k.as_str()))
-            {
+            if let Some(name) = fields.keys().find(|k| !allow.contains(&k.as_str())) {
                 return Err(AuthError::Invalid(format!(
                     "field '{name}' may not be set by this actor"
                 )));
@@ -970,12 +971,13 @@ impl AuthService {
         // earlier expires_at and each column appears once in SET.
         let mut sets: Vec<(&'static str, SqlVal)> = Vec::new();
         for &name in UPDATABLE_FIELDS {
-            let Some(val) = fields.get(name) else { continue };
+            let Some(val) = fields.get(name) else {
+                continue;
+            };
             match name {
                 "models" => {
-                    let json =
-                        serde_json::to_string(&coerce_models(Some(val))?)
-                            .unwrap_or_else(|_| "[]".to_string());
+                    let json = serde_json::to_string(&coerce_models(Some(val))?)
+                        .unwrap_or_else(|_| "[]".to_string());
                     upsert_set(&mut sets, "models", SqlVal::text(json));
                 }
                 "ttl_seconds" => {
@@ -1051,8 +1053,7 @@ impl AuthService {
             .map(|(k, _)| format!("{k}=:{k}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut params: Vec<(&str, SqlVal)> =
-            sets.iter().map(|(k, v)| (*k, v.clone())).collect();
+        let mut params: Vec<(&str, SqlVal)> = sets.iter().map(|(k, v)| (*k, v.clone())).collect();
         params.push(("now", SqlVal::real(epoch_now())));
         params.push(("id", SqlVal::text(key_id)));
         self.db
@@ -1062,7 +1063,7 @@ impl AuthService {
             )
             .await?;
         self.drop_cached(&row.text(0)?);
-        Ok(self.get_key(key_id).await?)
+        self.get_key(key_id).await
     }
 
     /// Port of `set_disabled` — disable/enable a key and evict its cached
@@ -1124,7 +1125,7 @@ impl AuthService {
         // keep cached budget state fresh so budget limits are enforced
         // promptly; adjust the cached AuthInfo in place instead of a full
         // re-lookup
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock();
         for (info, _, _) in cache.values_mut() {
             if let Some(i) = info {
                 if i.key_id == key_id {
@@ -1181,7 +1182,7 @@ impl AuthService {
             self.evict_cached_key(key_id);
             return Ok(false);
         }
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock();
         for (info, _, _) in cache.values_mut() {
             if let Some(i) = info {
                 if i.key_id == key_id {
@@ -1221,7 +1222,7 @@ impl AuthService {
                 ],
             )
             .await?;
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock();
         for (info, _, _) in cache.values_mut() {
             if let Some(i) = info {
                 if i.key_id == key_id {
@@ -1301,7 +1302,7 @@ impl AuthService {
                 ],
             )
             .await?;
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock();
         for (info, _, _) in cache.values_mut() {
             if let Some(i) = info {
                 if i.key_id == key_id {
@@ -1345,7 +1346,10 @@ impl AuthService {
     }
 
     /// Port of `list_keys_for_owner`.
-    pub async fn list_keys_for_owner(&self, owner_id: &str) -> Result<Vec<OwnerKeyRecord>, AuthError> {
+    pub async fn list_keys_for_owner(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<OwnerKeyRecord>, AuthError> {
         self.flush_spend_before_read().await;
         let rows = self
             .db
@@ -1494,12 +1498,12 @@ impl AuthService {
     /// becomes the concrete `Arc<SpendBuffer>` — the modules live in the
     /// same crate, so no type looseness is needed.
     pub fn set_spend_buffer(&self, buf: Option<Arc<SpendBuffer>>) {
-        *self.spend_buffer.lock().unwrap() = buf;
+        *self.spend_buffer.lock() = buf;
     }
 
     /// The spend buffer, if spend batching is enabled.
     pub fn spend_buffer(&self) -> Option<Arc<SpendBuffer>> {
-        self.spend_buffer.lock().unwrap().clone()
+        self.spend_buffer.lock().clone()
     }
 }
 
@@ -1566,8 +1570,9 @@ mod tests {
             "wiwi-auth-{tag}-{}.db",
             uuid::Uuid::new_v4().simple()
         ));
-        let opts =
-            sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(opts)
@@ -1733,7 +1738,11 @@ mod tests {
         // unowned (NULL) keys still authenticate, but a key whose owner row
         // is MISSING does not.
         let (_admin_p, _k) = svc.create_key(params("admin")).await.unwrap();
-        assert!(svc.authenticate("sk-wiwi-unrelated").await.unwrap().is_none());
+        assert!(svc
+            .authenticate("sk-wiwi-unrelated")
+            .await
+            .unwrap()
+            .is_none());
         assert!(
             svc.authenticate(&plaintext).await.unwrap().is_none(),
             "a dangling owner must not authenticate"
@@ -1816,7 +1825,10 @@ mod tests {
         assert!(!info.over_budget());
         assert!(svc.update_spend(&kid, 5.0).await.unwrap());
         let again = svc.authenticate(&plaintext).await.unwrap().unwrap();
-        assert_eq!(again.spend_to_date, 5.0, "budget keys must not serve stale cache");
+        assert_eq!(
+            again.spend_to_date, 5.0,
+            "budget keys must not serve stale cache"
+        );
         assert!(svc.update_spend(&kid, 5.0).await.unwrap());
         let over = svc.authenticate(&plaintext).await.unwrap().unwrap();
         assert!(over.over_budget(), "spend == budget flips the gate");
@@ -1950,7 +1962,12 @@ mod tests {
         let err = svc.update_key(&kid, &fields, None).await.unwrap_err();
         assert_eq!(err.to_string(), create_msg);
         assert!(
-            svc.get_key(&kid).await.unwrap().unwrap().expires_at.is_none(),
+            svc.get_key(&kid)
+                .await
+                .unwrap()
+                .unwrap()
+                .expires_at
+                .is_none(),
             "the rejected patch set an expiry anyway"
         );
     }
@@ -1967,8 +1984,20 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(svc.get_key(&omitted).await.unwrap().unwrap().expires_at.is_none());
-        assert!(svc.get_key(&explicit_none).await.unwrap().unwrap().expires_at.is_none());
+        assert!(svc
+            .get_key(&omitted)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .is_none());
+        assert!(svc
+            .get_key(&explicit_none)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .is_none());
 
         let (_p, timed) = svc
             .create_key(CreateKeyParams {
@@ -1978,17 +2007,24 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(svc.get_key(&timed).await.unwrap().unwrap().expires_at.unwrap() > epoch_now());
-        let mut fields = Map::new();
-        fields.insert("ttl_seconds".to_string(), Value::Null);
         assert!(
-            svc.update_key(&timed, &fields, None)
+            svc.get_key(&timed)
                 .await
                 .unwrap()
                 .unwrap()
                 .expires_at
-                .is_none()
+                .unwrap()
+                > epoch_now()
         );
+        let mut fields = Map::new();
+        fields.insert("ttl_seconds".to_string(), Value::Null);
+        assert!(svc
+            .update_key(&timed, &fields, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .is_none());
     }
 
     #[tokio::test]
@@ -2044,8 +2080,14 @@ mod tests {
         assert_eq!(mid2.spend_to_date, 0.7);
         assert_eq!(mid2.budget_reserved, 0.0);
         assert!(!mid2.over_budget());
-        assert!(!svc.reserve_budget(&kid, 0.4).await.unwrap(), "0.7+0.4 > 1.0");
-        assert!(svc.reserve_budget(&kid, 0.3).await.unwrap(), "0.7+0.3 <= 1.0");
+        assert!(
+            !svc.reserve_budget(&kid, 0.4).await.unwrap(),
+            "0.7+0.4 > 1.0"
+        );
+        assert!(
+            svc.reserve_budget(&kid, 0.3).await.unwrap(),
+            "0.7+0.3 <= 1.0"
+        );
         let mid3 = svc.authenticate(&plaintext).await.unwrap().unwrap();
         assert!(mid3.over_budget(), "headroom now fully committed");
 
@@ -2131,7 +2173,10 @@ mod tests {
             .into_iter()
             .find(|k| k.id == kid)
             .unwrap();
-        assert_eq!(row.spend_to_date, 0.1, "spend must not report the reservation");
+        assert_eq!(
+            row.spend_to_date, 0.1,
+            "spend must not report the reservation"
+        );
         assert_eq!(row.budget_reserved, 0.0);
     }
 
@@ -2218,8 +2263,16 @@ mod tests {
 
         let restarted = AuthService::with_defaults(db.clone(), MASTER);
         restarted.startup().await.unwrap();
-        assert_eq!(spend(&db, &kid).await, 3.0, "reconciliation erased real spend");
-        assert_eq!(reserved(&db, &kid).await, 0.0, "the stranded reservation was not cleared");
+        assert_eq!(
+            spend(&db, &kid).await,
+            3.0,
+            "reconciliation erased real spend"
+        );
+        assert_eq!(
+            reserved(&db, &kid).await,
+            0.0,
+            "the stranded reservation was not cleared"
+        );
         cleanup(&path);
     }
 
@@ -2341,7 +2394,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(svc.count_keys(None, Some("playground")).await.unwrap(), 2);
-        assert_eq!(svc.count_keys(Some("u1"), Some("playground")).await.unwrap(), 1);
+        assert_eq!(
+            svc.count_keys(Some("u1"), Some("playground"))
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(svc.count_keys(None, None).await.unwrap(), 2);
         // the alias filter combines with the IS NULL owner clause
         svc.create_key(params("production")).await.unwrap();
@@ -2496,7 +2554,10 @@ mod tests {
         }
         for (i, j) in joins.into_iter().enumerate() {
             j.await.unwrap();
-            assert_eq!(svc.count_keys(Some(&format!("u{i}")), None).await.unwrap(), 1);
+            assert_eq!(
+                svc.count_keys(Some(&format!("u{i}")), None).await.unwrap(),
+                1
+            );
         }
         // admin (unowned) keys are exempt from the cap
         svc.create_key(params("admin-1")).await.unwrap();
@@ -2563,9 +2624,17 @@ mod tests {
         let row = svc.update_key(&kid, &fields, None).await.unwrap().unwrap();
         assert_eq!(row.rpm, None);
         // unknown id
-        assert!(svc.update_key("k-missing", &fields, None).await.unwrap().is_none());
+        assert!(svc
+            .update_key("k-missing", &fields, None)
+            .await
+            .unwrap()
+            .is_none());
         // empty patch returns the row unchanged
-        let row = svc.update_key(&kid, &Map::new(), None).await.unwrap().unwrap();
+        let row = svc
+            .update_key(&kid, &Map::new(), None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row.id, kid);
     }
 
@@ -2704,12 +2773,21 @@ mod tests {
         assert!(svc.authenticate(&p2).await.unwrap().is_some());
         assert!(svc.set_disabled(&k1, true).await.unwrap());
         let info = svc.authenticate(&p1).await.unwrap().unwrap();
-        assert!(info.disabled, "the request path reads disabled from AuthInfo");
-        assert!(svc.set_disabled(&k1, false).await.unwrap(), "re-enable touches a live row");
-        assert!(svc.authenticate(&p1).await.unwrap().unwrap().disabled == false);
+        assert!(
+            info.disabled,
+            "the request path reads disabled from AuthInfo"
+        );
+        assert!(
+            svc.set_disabled(&k1, false).await.unwrap(),
+            "re-enable touches a live row"
+        );
+        assert!(!svc.authenticate(&p1).await.unwrap().unwrap().disabled);
         assert!(svc.delete_key(&k2).await.unwrap());
         assert!(svc.authenticate(&p2).await.unwrap().is_none());
-        assert!(!svc.delete_key(&k2).await.unwrap(), "second delete: no row touched");
+        assert!(
+            !svc.delete_key(&k2).await.unwrap(),
+            "second delete: no row touched"
+        );
         assert!(!svc.set_disabled("k-missing", true).await.unwrap());
         // evict() drops a plaintext's entry (the admin PATCH path)
         assert!(svc.authenticate(&p1).await.unwrap().is_some());

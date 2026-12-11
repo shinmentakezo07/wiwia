@@ -2,12 +2,13 @@
 //! `_DepWindow`, `Deployment` (per-deployment rpm/tpm sliding windows,
 //! cooldown/failure streak, concurrency accounting, latency window).
 
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use wiwi_config::models::{RouterSettings, StringMap};
 use serde_json::{Map, Value};
+use wiwi_config::models::{RouterSettings, StringMap};
 
 use crate::clock::monotonic;
 use crate::key::ProviderAccount;
@@ -203,7 +204,7 @@ impl Deployment {
     }
 
     fn with_window<R>(&self, is_token: bool, f: impl FnOnce(&mut DepWindow) -> R) -> R {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         if is_token {
             let w = st.tpm_window.get_or_insert_with(DepWindow::default);
             f(w)
@@ -289,9 +290,7 @@ impl Deployment {
                 let pos = if request_id.is_empty() {
                     None
                 } else {
-                    w.events
-                        .iter()
-                        .rposition(|e| e.request_id == request_id)
+                    w.events.iter().rposition(|e| e.request_id == request_id)
                 };
                 match pos {
                     Some(pos) => {
@@ -350,7 +349,7 @@ impl Deployment {
     /// saturated windows' clears (AUDIT #303).
     pub fn retry_after_s(&self, now: Option<f64>) -> i64 {
         let now = now.unwrap_or_else(monotonic);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         let mut horizon = 0.0f64;
         let mut saturated = false;
         for (is_token, limit) in [(true, self.tpm), (false, self.rpm)] {
@@ -384,14 +383,14 @@ impl Deployment {
         if !self.provider.healthy() {
             return false;
         }
-        let cooldown = self.state.lock().unwrap().cooldown_until;
+        let cooldown = self.state.lock().cooldown_until;
         monotonic() >= cooldown
     }
 
     /// Port of `record_fail`.
     pub fn record_fail(&self, allowed_fails: i64, cooldown_time: f64) {
         let now = monotonic();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.probation = false; // demoted: the cooldown path re-arms from here
         st.fails.push(now);
         // The window must outlast the interval at which a chronically failing
@@ -407,7 +406,7 @@ impl Deployment {
 
     /// Decay the failure streak after a clean completion (AUDIT #93).
     pub fn record_success(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         if !st.fails.is_empty() {
             st.fails.remove(0);
         }
@@ -415,7 +414,7 @@ impl Deployment {
 
     /// Nearest-rank p95 of the latency window; 0.0 while cold.
     pub fn p95_latency(&self) -> f64 {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock();
         if st.latencies.is_empty() {
             return 0.0;
         }
@@ -426,7 +425,7 @@ impl Deployment {
 
     /// Record one latency sample (stored in a 50-entry deque).
     pub fn record_latency(&self, seconds: f64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.latencies.push_back(seconds);
         while st.latencies.len() > 50 {
             st.latencies.pop_front();
@@ -435,42 +434,42 @@ impl Deployment {
 
     /// Healer restore: clear the cooldown and enter probation.
     pub fn mark_recovered(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.probation = true;
         st.cooldown_until = 0.0;
         st.fails.clear();
     }
 
     pub fn probation(&self) -> bool {
-        self.state.lock().unwrap().probation
+        self.state.lock().probation
     }
 
     pub fn set_probation(&self, value: bool) {
-        self.state.lock().unwrap().probation = value;
+        self.state.lock().probation = value;
     }
 
     pub fn inflight(&self) -> i64 {
-        self.state.lock().unwrap().inflight
+        self.state.lock().inflight
     }
 
     pub fn increment_inflight(&self) -> i64 {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.inflight += 1;
         st.inflight
     }
 
     pub fn decrement_inflight(&self) -> i64 {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.inflight = (st.inflight - 1).max(0);
         st.inflight
     }
 
     pub fn cooldown_until(&self) -> f64 {
-        self.state.lock().unwrap().cooldown_until
+        self.state.lock().cooldown_until
     }
 
     pub fn fail_count(&self) -> usize {
-        self.state.lock().unwrap().fails.len()
+        self.state.lock().fails.len()
     }
 }
 
@@ -488,7 +487,7 @@ pub fn percentile_sorted(sorted_vals: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::key::{ProviderKey, ProviderAccount};
+    use crate::key::{ProviderAccount, ProviderKey};
 
     fn account() -> Arc<ProviderAccount> {
         Arc::new(ProviderAccount::new(

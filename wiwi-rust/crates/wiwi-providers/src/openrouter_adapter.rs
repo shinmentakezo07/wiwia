@@ -12,8 +12,7 @@ use wiwi_ir::translation as tr;
 use wiwi_streaming::deltas as dl;
 
 use crate::base::{
-    as_dict, as_list, as_str, coerce_args_fragment, ProviderAdapter, ProviderKeyRef,
-    WarningChannel,
+    as_dict, as_list, as_str, coerce_args_fragment, ProviderAdapter, ProviderKeyRef, WarningChannel,
 };
 use crate::openai_adapter::OpenAIAdapter;
 
@@ -40,7 +39,9 @@ pub struct OpenRouterAdapter {
 
 impl OpenRouterAdapter {
     pub fn new() -> Self {
-        Self { inner: OpenAIAdapter::new() }
+        Self {
+            inner: OpenAIAdapter::new(),
+        }
     }
 
     fn warn(&mut self, message: impl Into<String>) {
@@ -70,7 +71,12 @@ impl OpenRouterAdapter {
                 let empty = Map::new();
                 let cfg = t.builtin_config.as_ref().unwrap_or(&empty);
                 let mut params = Map::new();
-                for k in ["max_uses", "allowed_domains", "user_location", "search_context_size"] {
+                for k in [
+                    "max_uses",
+                    "allowed_domains",
+                    "user_location",
+                    "search_context_size",
+                ] {
                     if let Some(v) = cfg.get(k) {
                         params.insert(k.to_string(), v.clone());
                     }
@@ -124,7 +130,10 @@ impl ProviderAdapter for OpenRouterAdapter {
 
     fn headers(&self, key: &ProviderKeyRef) -> HashMap<String, String> {
         let mut h = HashMap::new();
-        h.insert("Authorization".to_string(), format!("Bearer {}", key.secret));
+        h.insert(
+            "Authorization".to_string(),
+            format!("Bearer {}", key.secret),
+        );
         h
     }
 
@@ -172,7 +181,11 @@ impl ProviderAdapter for OpenRouterAdapter {
         }
         body.remove("reasoning_effort");
         if let Some(ir::ToolChoice::Named(name)) = req.tool_choice.as_ref() {
-            if req.tools.iter().any(|t| t.builtin.as_deref() == Some(name.as_str())) {
+            if req
+                .tools
+                .iter()
+                .any(|t| t.builtin.as_deref() == Some(name.as_str()))
+            {
                 if let Some(wire_type) = bt::wire_type_for("openrouter", name) {
                     body.insert("tool_choice".to_string(), json!({"type": wire_type}));
                 }
@@ -200,14 +213,17 @@ impl ProviderAdapter for OpenRouterAdapter {
         if g.thinking_budget == Some(0) {
             reasoning_obj = Some(json!({"enabled": false}).as_object().unwrap().clone());
         } else if let Some(budget) = direct_budget {
-            reasoning_obj =
-                Some(json!({"max_tokens": budget.max(1024)}).as_object().unwrap().clone());
+            reasoning_obj = Some(
+                json!({"max_tokens": budget.max(1024)})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
         } else if effort.as_deref() == Some("none") {
             reasoning_obj = Some(json!({"enabled": false}).as_object().unwrap().clone());
         } else if let Some(effort) = effort.as_deref() {
             if ["max", "xhigh", "high", "medium", "low", "minimal"].contains(&effort) {
-                reasoning_obj =
-                    Some(json!({"effort": effort}).as_object().unwrap().clone());
+                reasoning_obj = Some(json!({"effort": effort}).as_object().unwrap().clone());
             }
         }
         if let Some(obj) = reasoning_obj.as_ref() {
@@ -225,9 +241,7 @@ impl ProviderAdapter for OpenRouterAdapter {
                 }
             }
         }
-        if body.get("stream").map(py_truthy).unwrap_or(false)
-            && !req.stream_options_include_usage
-        {
+        if body.get("stream").map(py_truthy).unwrap_or(false) && !req.stream_options_include_usage {
             body.remove("stream_options");
         }
         if req.gen_params.top_k.is_some() {
@@ -264,7 +278,10 @@ impl ProviderAdapter for OpenRouterAdapter {
         if content.is_empty() {
             content = String::new();
         }
-        let mut turn = ir::AssistantTurn { text: content, ..Default::default() };
+        let mut turn = ir::AssistantTurn {
+            text: content,
+            ..Default::default()
+        };
         let reasoning_str = message
             .get("reasoning")
             .and_then(Value::as_str)
@@ -276,22 +293,40 @@ impl ProviderAdapter for OpenRouterAdapter {
                     .filter(|s| !s.is_empty())
             });
         if let Some(r) = reasoning_str {
-            turn.thinking.push(ir::ThinkingPart { text: r.to_string(), ..Default::default() });
+            turn.thinking.push(ir::ThinkingPart {
+                text: r.to_string(),
+                ..Default::default()
+            });
         }
         for rd in as_list(message.get("reasoning_details").unwrap_or(&Value::Null)) {
             let Some(rd) = rd.as_object() else { continue };
             match rd.get("type").and_then(Value::as_str).unwrap_or("") {
                 "reasoning.text" => turn.thinking.push(ir::ThinkingPart {
-                    text: rd.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
-                    signature: rd.get("signature").and_then(Value::as_str).map(String::from),
+                    text: rd
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    signature: rd
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .map(String::from),
                     ..Default::default()
                 }),
                 "reasoning.summary" => turn.thinking.push(ir::ThinkingPart {
-                    text: rd.get("summary").and_then(Value::as_str).unwrap_or("").to_string(),
+                    text: rd
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                     ..Default::default()
                 }),
                 "reasoning.encrypted" => turn.thinking.push(ir::ThinkingPart {
-                    text: rd.get("data").and_then(Value::as_str).unwrap_or("").to_string(),
+                    text: rd
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                     signature: rd.get("id").and_then(Value::as_str).map(String::from),
                     ..Default::default()
                 }),
@@ -307,14 +342,17 @@ impl ProviderAdapter for OpenRouterAdapter {
                     serde_json::to_string(&Value::Object(o.clone())).unwrap_or_default(),
                 ),
                 Some(Value::String(s)) => {
-                    let raw = if s.is_empty() { "{}".to_string() } else { s.clone() };
+                    let raw = if s.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        s.clone()
+                    };
                     let parsed = match serde_json::from_str::<Value>(&raw) {
                         Ok(Value::Object(o)) => o,
                         Ok(_) => Map::new(),
                         Err(_) => {
-                            let repaired = wiwi_streaming::partial_json::repair_truncated_json(
-                                &raw, None,
-                            );
+                            let repaired =
+                                wiwi_streaming::partial_json::repair_truncated_json(&raw, None);
                             match serde_json::from_str::<Value>(&repaired) {
                                 Ok(Value::Object(o)) => o,
                                 _ => Map::new(),
@@ -493,10 +531,12 @@ impl ProviderAdapter for OpenRouterAdapter {
                     self.inner.tool_names.insert(idx, name_fragment.clone());
                     self.inner.open_tool_ids.insert(idx, json!(call_id));
                     if let Some(args) = fn_.get("arguments").filter(|v| py_truthy(v)) {
-                        out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                            index: idx,
-                            args_fragment: coerce_args_fragment(args),
-                        }));
+                        out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+                            dl::ToolCallArgsDelta {
+                                index: idx,
+                                args_fragment: coerce_args_fragment(args),
+                            },
+                        ));
                     }
                     continue;
                 }
@@ -515,21 +555,20 @@ impl ProviderAdapter for OpenRouterAdapter {
                                 block_type: Default::default(),
                             }));
                         }
-                        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: idx }));
+                        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                            index: idx,
+                        }));
                     }
                     self.inner.open_tool_indices.insert(idx);
                     self.inner.open_tool_ids.insert(idx, json!(call_id));
                     self.inner.tool_names.insert(idx, name_fragment.clone());
-                    self.inner.pending_opens.insert(idx, (call_id, name_fragment.clone()));
+                    self.inner
+                        .pending_opens
+                        .insert(idx, (call_id, name_fragment.clone()));
                 }
             } else if !name_fragment.is_empty() && self.inner.open_tool_indices.contains(&idx) {
-                let accumulated = self
-                    .inner
-                    .tool_names
-                    .get(&idx)
-                    .cloned()
-                    .unwrap_or_default()
-                    + &name_fragment;
+                let accumulated =
+                    self.inner.tool_names.get(&idx).cloned().unwrap_or_default() + &name_fragment;
                 self.inner.tool_names.insert(idx, accumulated.clone());
                 if let Some(slot) = self.inner.pending_opens.get_mut(&idx) {
                     slot.1 = accumulated;
@@ -557,10 +596,12 @@ impl ProviderAdapter for OpenRouterAdapter {
                         block_type: Default::default(),
                     }));
                 }
-                out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                    index: idx,
-                    args_fragment: coerce_args_fragment(args),
-                }));
+                out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+                    dl::ToolCallArgsDelta {
+                        index: idx,
+                        args_fragment: coerce_args_fragment(args),
+                    },
+                ));
             }
         }
         if let Some(fr) = c.get("finish_reason").filter(|v| py_truthy(v)) {
@@ -576,7 +617,9 @@ impl ProviderAdapter for OpenRouterAdapter {
                         block_type: Default::default(),
                     }));
                 }
-                out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: open_idx }));
+                out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                    index: open_idx,
+                }));
             }
             self.inner.open_tool_indices.clear();
             self.inner.tool_names.clear();
@@ -605,11 +648,18 @@ mod tests {
     use super::*;
 
     fn text_part(s: &str) -> ir::Part {
-        ir::Part::Text(ir::TextPart { text: s.to_string(), cache_control: None })
+        ir::Part::Text(ir::TextPart {
+            text: s.to_string(),
+            cache_control: None,
+        })
     }
 
     fn req(messages: Vec<ir::Message>) -> ir::Request {
-        ir::Request { model: "m".into(), messages, ..Default::default() }
+        ir::Request {
+            model: "m".into(),
+            messages,
+            ..Default::default()
+        }
     }
 
     fn encode(a: &mut OpenRouterAdapter, r: &ir::Request) -> Map<String, Value> {
@@ -619,11 +669,14 @@ mod tests {
     #[test]
     fn reasoning_budget_wins_and_renames_max_tokens() {
         let mut a = OpenRouterAdapter::new();
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.gen_params.max_tokens = Some(200);
         r.gen_params.thinking_budget = Some(500);
         let body = encode(&mut a, &r);
-        assert!(body.get("max_tokens").is_none());
+        assert!(!body.contains_key("max_tokens"));
         assert_eq!(body["max_completion_tokens"], json!(2048));
         assert_eq!(body["reasoning"], json!({"max_tokens": 1024}));
     }
@@ -631,11 +684,14 @@ mod tests {
     #[test]
     fn effort_maps_to_reasoning_effort_object() {
         let mut a = OpenRouterAdapter::new();
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.gen_params.reasoning_effort = Some("high".into());
         let body = encode(&mut a, &r);
         assert_eq!(body["reasoning"], json!({"effort": "high"}));
-        assert!(body.get("reasoning_effort").is_none());
+        assert!(!body.contains_key("reasoning_effort"));
         // Zero budget disables.
         r.gen_params.reasoning_effort = None;
         r.gen_params.thinking_budget = Some(0);
@@ -645,13 +701,16 @@ mod tests {
         r.gen_params.thinking_budget = None;
         r.gen_params.reasoning_effort = Some("turbo".into());
         let body = encode(&mut a, &r);
-        assert!(body.get("reasoning").is_none());
+        assert!(!body.contains_key("reasoning"));
     }
 
     #[test]
     fn hosted_web_search_is_renderable() {
         let mut a = OpenRouterAdapter::new();
-        let mut r = req(vec![ir::Message { role: ir::Role::User, parts: vec![text_part("x")] }]);
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("x")],
+        }]);
         r.tools = vec![ir::Tool {
             name: "web_search".into(),
             builtin: Some("web_search".into()),
@@ -675,7 +734,10 @@ mod tests {
         let r = req(vec![ir::Message {
             role: ir::Role::Assistant,
             parts: vec![
-                ir::Part::Thinking(ir::ThinkingPart { text: "why".into(), ..Default::default() }),
+                ir::Part::Thinking(ir::ThinkingPart {
+                    text: "why".into(),
+                    ..Default::default()
+                }),
                 text_part("answer"),
             ],
         }]);
@@ -721,7 +783,9 @@ mod tests {
         let out = ev(&mut a, json!({"error":{"message":"upstream failed"}}));
         assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallOpen(_)));
         assert!(matches!(&out[1], dl::IRStreamDelta::ToolCallClose(_)));
-        assert!(matches!(&out[2], dl::IRStreamDelta::StreamError(e) if e.message == "upstream failed"));
+        assert!(
+            matches!(&out[2], dl::IRStreamDelta::StreamError(e) if e.message == "upstream failed")
+        );
     }
 
     #[test]
@@ -734,7 +798,9 @@ mod tests {
                 {"type":"reasoning.summary","summary":"s"}]}}]}),
         );
         assert_eq!(out.len(), 2);
-        assert!(matches!(&out[0], dl::IRStreamDelta::ThinkingDelta(t) if t.signature.as_deref() == Some("S")));
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::ThinkingDelta(t) if t.signature.as_deref() == Some("S"))
+        );
         assert!(matches!(&out[1], dl::IRStreamDelta::ThinkingDelta(t) if t.text == "s"));
     }
 
@@ -746,8 +812,13 @@ mod tests {
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",
                 "function":{"name":"f","arguments":"{}"}}]}}]}),
         );
-        let out = ev(&mut a, json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}));
+        let out = ev(
+            &mut a,
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        );
         assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallClose(c) if c.index == 0));
-        assert!(matches!(&out[1], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::ToolCall)));
+        assert!(
+            matches!(&out[1], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::ToolCall))
+        );
     }
 }

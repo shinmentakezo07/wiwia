@@ -7,8 +7,9 @@
 //! shape: every method here is synchronous, and its locks are `std::sync`
 //! guards held only for the duration of the decision.
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use rand::Rng;
@@ -219,7 +220,10 @@ fn alias_target(value: Option<&AliasValue>) -> Option<String> {
 /// Port of `_min_with_tiebreak` — a tie is broken at random, because equal
 /// metrics are the normal state (an idle gateway has `inflight == 0`
 /// everywhere) and a bare `min` starved every sibling after the first.
-fn min_with_tiebreak(cands: &[Arc<Deployment>], key: impl Fn(&Deployment) -> f64) -> Arc<Deployment> {
+fn min_with_tiebreak(
+    cands: &[Arc<Deployment>],
+    key: impl Fn(&Deployment) -> f64,
+) -> Arc<Deployment> {
     let mut best = f64::INFINITY;
     for d in cands {
         let v = key(d);
@@ -236,11 +240,7 @@ fn min_with_tiebreak(cands: &[Arc<Deployment>], key: impl Fn(&Deployment) -> f64
 }
 
 /// Concurrency a request authenticated as *auth* may hold on *d*.
-fn lane_ceiling(
-    d: &Deployment,
-    settings: &RouterSettings,
-    auth: Option<&AuthInfo>,
-) -> Option<i64> {
+fn lane_ceiling(d: &Deployment, settings: &RouterSettings, auth: Option<&AuthInfo>) -> Option<i64> {
     let cap = d.effective_max_inflight(settings)?;
     let lanes = &settings.priority_lanes;
     let Some(auth) = auth else {
@@ -290,9 +290,12 @@ impl CrossProviderWRR {
         if let Some(group_deps) = group_deps {
             let live_ids: HashSet<u64> = group_deps.iter().map(|d| d.id).collect();
             self.dep_cursors.retain(|k, _| live_ids.contains(k));
-            let live_providers: HashSet<&str> =
-                group_deps.iter().map(|d| d.provider.name.as_str()).collect();
-            self.state.retain(|k, _| live_providers.contains(k.as_str()));
+            let live_providers: HashSet<&str> = group_deps
+                .iter()
+                .map(|d| d.provider.name.as_str())
+                .collect();
+            self.state
+                .retain(|k, _| live_providers.contains(k.as_str()));
         }
         // Only consider providers with at least one available deployment.
         let mut avail_providers: IndexMap<String, i64> = IndexMap::new();
@@ -341,6 +344,9 @@ impl CrossProviderWRR {
     }
 }
 
+/// Gateway-op proxy-log emitter: `(level, event, request_id)`.
+pub type LogProxy = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
 /// Port of `Router`.
 pub struct Router {
     pub settings: RouterSettings,
@@ -349,7 +355,7 @@ pub struct Router {
     providers: Mutex<IndexMap<String, Arc<ProviderAccount>>>,
     groups: Mutex<IndexMap<String, Vec<Arc<Deployment>>>>,
     /// Proxy-log emitter for gateway-op events. No-op by default.
-    log_proxy: Mutex<Option<Arc<dyn Fn(&str, &str, &str) + Send + Sync>>>,
+    log_proxy: Mutex<Option<LogProxy>>,
     /// alias_id -> provider_name (per-provider alias registry).
     alias_to_provider: Mutex<IndexMap<String, String>>,
     /// group_name -> per-provider WRR cursor for cross-provider rotation.
@@ -399,12 +405,12 @@ impl Router {
     }
 
     /// Install the gateway-op proxy-log emitter (wired by the app at startup).
-    pub fn set_log_proxy(&self, f: Arc<dyn Fn(&str, &str, &str) + Send + Sync>) {
-        *self.log_proxy.lock().unwrap() = Some(f);
+    pub fn set_log_proxy(&self, f: LogProxy) {
+        *self.log_proxy.lock() = Some(f);
     }
 
     fn proxy_log(&self, level: &str, message: &str, request_id: &str) {
-        if let Some(f) = self.log_proxy.lock().unwrap().as_ref() {
+        if let Some(f) = self.log_proxy.lock().as_ref() {
             f(level, message, request_id);
         }
     }
@@ -412,11 +418,11 @@ impl Router {
     /// Port of `_build`.
     fn build(&self, config: &WiwiConfig) -> Result<(), String> {
         {
-            let mut providers = self.providers.lock().unwrap();
-            let mut aliases = self.alias_to_provider.lock().unwrap();
+            let mut providers = self.providers.lock();
+            let mut aliases = self.alias_to_provider.lock();
             for p in &config.providers {
                 let acct = provider_account_from_def(p, config.router_settings.timeout);
-                if let Some(alias) = acct.alias_id.lock().unwrap().clone() {
+                if let Some(alias) = acct.alias_id.lock().clone() {
                     // Pre-existing alias_id wins; config validation already
                     // rejects duplicates so this assignment is unambiguous.
                     aliases.entry(alias).or_insert_with(|| p.name.clone());
@@ -425,8 +431,8 @@ impl Router {
             }
         }
         {
-            let providers = self.providers.lock().unwrap();
-            let mut groups = self.groups.lock().unwrap();
+            let providers = self.providers.lock();
+            let mut groups = self.groups.lock();
             for entry in &config.model_list {
                 let wp = &entry.wiwi_params;
                 let Some(acct) = providers.get(&wp.provider).cloned() else {
@@ -436,7 +442,10 @@ impl Router {
                     ));
                 };
                 let dep = deployment_from_params(&entry.model_name, acct, wp);
-                groups.entry(entry.model_name.clone()).or_default().push(Arc::new(dep));
+                groups
+                    .entry(entry.model_name.clone())
+                    .or_default()
+                    .push(Arc::new(dep));
             }
         }
         self.rebuild_cross_provider_pools();
@@ -445,7 +454,7 @@ impl Router {
 
     /// The live provider-alias registry (`alias_id -> provider_name`).
     pub fn alias_map(&self) -> IndexMap<String, String> {
-        self.alias_to_provider.lock().unwrap().clone()
+        self.alias_to_provider.lock().clone()
     }
 
     /// The *effective* model-group alias table: the live admin overlay when one
@@ -455,7 +464,7 @@ impl Router {
     /// by the backup export's alias-overlay diff (`_export_aliases` in
     /// `wiwi/server/backup.py`).
     pub fn aliases_snapshot(&self) -> IndexMap<String, wiwi_config::models::AliasValue> {
-        match self.alias_override.lock().unwrap().clone() {
+        match self.alias_override.lock().clone() {
             Some(live) => live,
             None => self.settings.model_group_alias.clone(),
         }
@@ -463,7 +472,7 @@ impl Router {
 
     /// Replace the live model-group alias table (the admin PATCH path).
     pub fn set_aliases(&self, live: IndexMap<String, wiwi_config::models::AliasValue>) {
-        let mut guard = self.alias_override.lock().unwrap();
+        let mut guard = self.alias_override.lock();
         // Materialise the effective table as the source of truth for later
         // delta persistence.
         *guard = Some(live);
@@ -471,29 +480,28 @@ impl Router {
 
     /// Apply a live routing-strategy change.
     pub fn set_strategy(&self, strategy: wiwi_config::models::RoutingStrategy) {
-        *self.strategy_override.lock().unwrap() = Some(strategy);
+        *self.strategy_override.lock() = Some(strategy);
     }
 
     pub fn provider_names(&self) -> Vec<String> {
-        self.providers.lock().unwrap().keys().cloned().collect()
+        self.providers.lock().keys().cloned().collect()
     }
 
     pub fn group_names(&self) -> Vec<String> {
-        self.groups.lock().unwrap().keys().cloned().collect()
+        self.groups.lock().keys().cloned().collect()
     }
 
     pub fn provider(&self, name: &str) -> Option<Arc<ProviderAccount>> {
-        self.providers.lock().unwrap().get(name).cloned()
+        self.providers.lock().get(name).cloned()
     }
 
     pub fn providers_snapshot(&self) -> Vec<Arc<ProviderAccount>> {
-        self.providers.lock().unwrap().values().cloned().collect()
+        self.providers.lock().values().cloned().collect()
     }
 
     pub fn groups_snapshot(&self) -> Vec<(String, Vec<Arc<Deployment>>)> {
         self.groups
             .lock()
-            .unwrap()
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
@@ -501,20 +509,18 @@ impl Router {
 
     /// Deployments registered under a group name (not alias-resolved).
     pub fn group(&self, name: &str) -> Vec<Arc<Deployment>> {
-        self.groups.lock().unwrap().get(name).cloned().unwrap_or_default()
+        self.groups.lock().get(name).cloned().unwrap_or_default()
     }
 
     /// Insert or replace a provider account (admin writes).
     pub fn upsert_provider(&self, acct: Arc<ProviderAccount>) {
-        let alias = acct.alias_id.lock().unwrap().clone();
+        let alias = acct.alias_id.lock().clone();
         self.providers
             .lock()
-            .unwrap()
             .insert(acct.name.clone(), acct.clone());
         if let Some(alias) = alias {
             self.alias_to_provider
                 .lock()
-                .unwrap()
                 .entry(alias)
                 .or_insert_with(|| acct.name.clone());
         }
@@ -523,9 +529,9 @@ impl Router {
 
     /// Remove a provider (admin delete). Detached deployments go with it.
     pub fn remove_provider(&self, name: &str) -> bool {
-        let removed = self.providers.lock().unwrap().shift_remove(name).is_some();
+        let removed = self.providers.lock().shift_remove(name).is_some();
         if removed {
-            let mut groups = self.groups.lock().unwrap();
+            let mut groups = self.groups.lock();
             for deps in groups.values_mut() {
                 deps.retain(|d| d.provider.name != name);
             }
@@ -533,7 +539,6 @@ impl Router {
             drop(groups);
             self.alias_to_provider
                 .lock()
-                .unwrap()
                 .retain(|_, provider| provider != name);
             self.rebuild_cross_provider_pools();
         }
@@ -544,7 +549,6 @@ impl Router {
     pub fn add_deployment(&self, dep: Arc<Deployment>) {
         self.groups
             .lock()
-            .unwrap()
             .entry(dep.group.clone())
             .or_default()
             .push(dep);
@@ -557,7 +561,7 @@ impl Router {
         group: &str,
         mut predicate: impl FnMut(&Deployment) -> bool,
     ) -> usize {
-        let mut groups = self.groups.lock().unwrap();
+        let mut groups = self.groups.lock();
         let Some(deps) = groups.get_mut(group) else {
             return 0;
         };
@@ -574,7 +578,7 @@ impl Router {
 
     /// Replace a group's deployment list wholesale.
     pub fn set_group(&self, group: &str, deps: Vec<Arc<Deployment>>) {
-        let mut groups = self.groups.lock().unwrap();
+        let mut groups = self.groups.lock();
         if deps.is_empty() {
             groups.shift_remove(group);
         } else {
@@ -593,7 +597,7 @@ impl Router {
         let mut seen: HashSet<String> = HashSet::new();
         seen.insert(name.clone());
         loop {
-            let aliases = self.alias_override.lock().unwrap().clone();
+            let aliases = self.alias_override.lock().clone();
             let entry = match &aliases {
                 Some(m) => m.get(&name).cloned(),
                 None => self.settings.model_group_alias.get(&name).cloned(),
@@ -623,14 +627,9 @@ impl Router {
         // Last resort: `requested` may be a provider alias_id. Runs *after* the
         // group and model_group_alias lookups so it cannot capture a real group
         // (AUDIT #293).
-        let pname = self
-            .alias_to_provider
-            .lock()
-            .unwrap()
-            .get(requested)
-            .map(|s| s.clone());
+        let pname = self.alias_to_provider.lock().get(requested).cloned();
         if let Some(pname) = pname {
-            let groups = self.groups.lock().unwrap();
+            let groups = self.groups.lock();
             let deps: Vec<Arc<Deployment>> = groups
                 .values()
                 .flat_map(|deps| deps.iter().cloned())
@@ -716,7 +715,8 @@ impl Router {
         }
         // Prefer fully-healthy deployments; probation ones only serve when no
         // fresh sibling exists (the healer restored them on a trial basis).
-        let fresh: Vec<Arc<Deployment>> = avail.iter().filter(|d| !d.probation()).cloned().collect();
+        let fresh: Vec<Arc<Deployment>> =
+            avail.iter().filter(|d| !d.probation()).cloned().collect();
         if !fresh.is_empty() {
             avail = fresh;
         }
@@ -739,11 +739,11 @@ impl Router {
             return None;
         }
         let session = ctx.session_id.as_ref().filter(|s| !s.is_empty())?;
-        let entry = self.affinity.lock().unwrap().get(session).copied();
+        let entry = self.affinity.lock().get(session).copied();
         let (dep_id, expiry) = entry?;
         if expiry <= monotonic() {
             // Drop on read, so a map nobody touches again cannot grow forever.
-            self.affinity.lock().unwrap().remove(session);
+            self.affinity.lock().remove(session);
             return None;
         }
         for d in avail {
@@ -766,7 +766,7 @@ impl Router {
         let Some(session) = ctx.session_id.as_ref().filter(|s| !s.is_empty()) else {
             return;
         };
-        self.affinity.lock().unwrap().insert(
+        self.affinity.lock().insert(
             session.clone(),
             (
                 chosen.id,
@@ -838,10 +838,10 @@ impl Router {
         if key.is_empty() {
             return None;
         }
-        let entry = self.prefix_affinity.lock().unwrap().get(&key).copied();
+        let entry = self.prefix_affinity.lock().get(&key).copied();
         let (dep_id, expiry) = entry?;
         if expiry <= monotonic() {
-            self.prefix_affinity.lock().unwrap().shift_remove(&key);
+            self.prefix_affinity.lock().shift_remove(&key);
             return None;
         }
         for d in avail {
@@ -864,7 +864,7 @@ impl Router {
         if key.is_empty() {
             return;
         }
-        let mut pins = self.prefix_affinity.lock().unwrap();
+        let mut pins = self.prefix_affinity.lock();
         if pins.len() >= 4096 {
             // Bounded: insertion-ordered map, drop the oldest pin.
             if let Some(oldest) = pins.keys().next().cloned() {
@@ -890,7 +890,6 @@ impl Router {
         let strategy = self
             .strategy_override
             .lock()
-            .unwrap()
             .unwrap_or(self.settings.routing_strategy);
         match strategy {
             RoutingStrategy::LeastBusy => {
@@ -913,9 +912,8 @@ impl Router {
         // Cross-provider weighted round-robin when the group spans 2+ providers
         // among the available candidates.
         if let Some(group) = deps.first().map(|d| d.group.clone()) {
-            let providers: HashSet<&str> =
-                avail.iter().map(|d| d.provider.name.as_str()).collect();
-            let mut pools = self.group_provider_rr.lock().unwrap();
+            let providers: HashSet<&str> = avail.iter().map(|d| d.provider.name.as_str()).collect();
+            let mut pools = self.group_provider_rr.lock();
             if let Some(rr) = pools.get_mut(&group) {
                 if providers.len() >= 2 {
                     if let Some(picked) = rr.pick(avail, Some(deps)) {
@@ -950,7 +948,7 @@ impl Router {
         let acct = self
             .provider(name)
             .ok_or_else(|| format!("unknown provider {name:?}"))?;
-        let mut aliases = self.alias_to_provider.lock().unwrap();
+        let mut aliases = self.alias_to_provider.lock();
         // Remove any prior mapping pointing at this provider so a rename of
         // just the alias is a clean swap.
         aliases.retain(|_, v| v != name);
@@ -963,35 +961,34 @@ impl Router {
                 }
             }
             aliases.insert(alias_id.to_string(), name.to_string());
-            *acct.alias_id.lock().unwrap() = Some(alias_id.to_string());
+            *acct.alias_id.lock() = Some(alias_id.to_string());
         } else {
-            *acct.alias_id.lock().unwrap() = None;
+            *acct.alias_id.lock() = None;
         }
         Ok(())
     }
 
     /// Port of `rebuild_cross_provider_pools`.
     pub fn rebuild_cross_provider_pools(&self) {
-        let groups = self.groups.lock().unwrap();
+        let groups = self.groups.lock();
         let mut pools: HashMap<String, CrossProviderWRR> = HashMap::new();
         for (gname, deps) in groups.iter() {
-            let providers: HashSet<&str> =
-                deps.iter().map(|d| d.provider.name.as_str()).collect();
+            let providers: HashSet<&str> = deps.iter().map(|d| d.provider.name.as_str()).collect();
             if providers.len() >= 2 {
                 pools.insert(gname.clone(), CrossProviderWRR::default());
             }
         }
         drop(groups);
-        *self.group_provider_rr.lock().unwrap() = pools;
+        *self.group_provider_rr.lock() = pools;
     }
 
     /// Cycle counters, read by the retry loop.
-    pub fn provider_consec(&self) -> std::sync::MutexGuard<'_, HashMap<String, i64>> {
-        self.provider_consec.lock().unwrap()
+    pub fn provider_consec(&self) -> parking_lot::MutexGuard<'_, HashMap<String, i64>> {
+        self.provider_consec.lock()
     }
 
-    pub fn key_consec(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), i64>> {
-        self.key_consec.lock().unwrap()
+    pub fn key_consec(&self) -> parking_lot::MutexGuard<'_, HashMap<(String, String), i64>> {
+        self.key_consec.lock()
     }
 
     /// Proxy-log shim exposed for the retry loop.
@@ -1017,7 +1014,10 @@ pub fn provider_account_from_def(p: &ProviderDef, default_timeout: f64) -> Provi
         p.provider.as_str(),
         base,
         p.timeout_s.unwrap_or(default_timeout),
-        p.extra_headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        p.extra_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         p.round_robin,
         p.enabled,
         keys,
@@ -1075,7 +1075,12 @@ mod tests {
         }
     }
 
-    fn provider(name: &str, ptype: &str, base: &str, keys: Vec<wiwi_config::models::KeyDef>) -> ProviderDef {
+    fn provider(
+        name: &str,
+        ptype: &str,
+        base: &str,
+        keys: Vec<wiwi_config::models::KeyDef>,
+    ) -> ProviderDef {
         ProviderDef {
             name: name.to_string(),
             provider: wiwi_config::models::ProviderType::parse(ptype).unwrap(),
@@ -1124,7 +1129,10 @@ mod tests {
     fn ctx(model: &str) -> RequestContext {
         RequestContext::new(
             wiwi_context::Surface::Chat,
-            wiwi_ir::Request { model: model.to_string(), ..Default::default() },
+            wiwi_ir::Request {
+                model: model.to_string(),
+                ..Default::default()
+            },
         )
     }
 
@@ -1139,14 +1147,22 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(catalog, types);
-        assert_eq!(default_base_url("opencode"), "https://opencode.ai/inference/openai/v1");
+        assert_eq!(
+            default_base_url("opencode"),
+            "https://opencode.ai/inference/openai/v1"
+        );
         assert_eq!(default_base_url("openai-compatible"), "");
     }
 
     #[test]
     fn build_registers_groups_and_aliases() {
         let cfg = config(
-            vec![provider("p1", "openai", "https://a/v1", vec![key_def("k", 1)])],
+            vec![provider(
+                "p1",
+                "openai",
+                "https://a/v1",
+                vec![key_def("k", 1)],
+            )],
             vec![("gpt", "p1", "gpt-4")],
         );
         let router = Router::new(&cfg).unwrap();
@@ -1160,7 +1176,12 @@ mod tests {
     #[test]
     fn unknown_provider_is_a_build_error() {
         let cfg = config(
-            vec![provider("p1", "openai", "https://a/v1", vec![key_def("k", 1)])],
+            vec![provider(
+                "p1",
+                "openai",
+                "https://a/v1",
+                vec![key_def("k", 1)],
+            )],
             vec![("gpt", "missing", "gpt-4")],
         );
         assert!(Router::new(&cfg).is_err());
@@ -1226,13 +1247,19 @@ mod tests {
         let router = Router::new(&cfg).unwrap();
         let (_, deps) = router.resolve_group("g");
         let mut c = ctx("g");
-        assert!(router.pick_deployment(&deps, &mut c, &HashSet::new()).is_some());
+        assert!(router
+            .pick_deployment(&deps, &mut c, &HashSet::new())
+            .is_some());
         // The reservation now saturates the rpm cap.
         let mut c2 = ctx("g");
-        assert!(router.pick_deployment(&deps, &mut c2, &HashSet::new()).is_none());
+        assert!(router
+            .pick_deployment(&deps, &mut c2, &HashSet::new())
+            .is_none());
         // Refunding reopens it.
         deps[0].release_slot(&c.request_id);
-        assert!(router.pick_deployment(&deps, &mut c2, &HashSet::new()).is_some());
+        assert!(router
+            .pick_deployment(&deps, &mut c2, &HashSet::new())
+            .is_some());
     }
 
     #[test]
@@ -1250,7 +1277,9 @@ mod tests {
         let (_, deps) = router.resolve_group("g");
         deps[0].increment_inflight();
         let mut c = ctx("g");
-        assert!(router.pick_deployment(&deps, &mut c, &HashSet::new()).is_none());
+        assert!(router
+            .pick_deployment(&deps, &mut c, &HashSet::new())
+            .is_none());
         assert_eq!(c.metadata["shed_reason"], json!("inflight"));
     }
 
@@ -1266,7 +1295,9 @@ mod tests {
         deps[0].increment_inflight();
         for _ in 0..20 {
             let mut c = ctx("g");
-            let picked = router.pick_deployment(&deps, &mut c, &HashSet::new()).unwrap();
+            let picked = router
+                .pick_deployment(&deps, &mut c, &HashSet::new())
+                .unwrap();
             assert_eq!(picked.model_id, "m2");
             picked.decrement_inflight();
         }
@@ -1283,11 +1314,15 @@ mod tests {
         let (_, deps) = router.resolve_group("g");
         let mut c = ctx("g");
         c.session_id = Some("s1".into());
-        let first = router.pick_deployment(&deps, &mut c, &HashSet::new()).unwrap();
+        let first = router
+            .pick_deployment(&deps, &mut c, &HashSet::new())
+            .unwrap();
         for _ in 0..20 {
             let mut c2 = ctx("g");
             c2.session_id = Some("s1".into());
-            let again = router.pick_deployment(&deps, &mut c2, &HashSet::new()).unwrap();
+            let again = router
+                .pick_deployment(&deps, &mut c2, &HashSet::new())
+                .unwrap();
             assert_eq!(again.id, first.id);
             again.decrement_inflight();
         }
@@ -1324,7 +1359,9 @@ mod tests {
         let mut seen: HashSet<String> = HashSet::new();
         for _ in 0..6 {
             let mut c = ctx("g");
-            let picked = router.pick_deployment(&deps, &mut c, &HashSet::new()).unwrap();
+            let picked = router
+                .pick_deployment(&deps, &mut c, &HashSet::new())
+                .unwrap();
             seen.insert(picked.provider.name.clone());
             picked.release_slot(&c.request_id);
         }

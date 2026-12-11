@@ -1,8 +1,9 @@
 //! Port of `wiwi/providers/nim_tool_schema.py` — NVIDIA NIM tool schema
 //! sanitization: boolean subschemas stripped, unsafe parameter names aliased.
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
@@ -26,12 +27,6 @@ const SCHEMA_MAP_KEYS: &[&str] = &[
 ];
 const UNSAFE_PARAM_NAMES: &[&str] = &["type"];
 const ALIAS_PREFIX: &str = "_nim_arg_";
-
-fn is_schema_walk_key(key: &str) -> bool {
-    SCHEMA_VALUE_KEYS.contains(&key)
-        || SCHEMA_LIST_KEYS.contains(&key)
-        || SCHEMA_MAP_KEYS.contains(&key)
-}
 
 /// Port of `_declared_prop_names`.
 fn declared_prop_names(value: &Value, out: &mut HashSet<String>) {
@@ -62,11 +57,17 @@ fn declared_prop_names(value: &Value, out: &mut HashSet<String>) {
 pub fn declared_props(tools: &[Value]) -> HashMap<String, HashSet<String>> {
     let mut result = HashMap::new();
     for tool in tools {
-        let Some(tool) = tool.as_object() else { continue };
+        let Some(tool) = tool.as_object() else {
+            continue;
+        };
         let Some(fn_) = tool.get("function").and_then(Value::as_object) else {
             continue;
         };
-        let Some(name) = fn_.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+        let Some(name) = fn_
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        else {
             continue;
         };
         let Some(params) = fn_.get("parameters").and_then(Value::as_object) else {
@@ -94,8 +95,8 @@ fn cache_max() -> &'static Mutex<usize> {
 /// Port of `configure_schema_cache` — bound the memo to the operator's size;
 /// 0 disables it.
 pub fn configure_schema_cache(max_entries: usize) {
-    *cache_max().lock().unwrap() = max_entries;
-    let mut cache = sanitize_cache().lock().unwrap();
+    *cache_max().lock() = max_entries;
+    let mut cache = sanitize_cache().lock();
     while cache.len() > max_entries {
         cache.remove(0);
     }
@@ -131,7 +132,6 @@ pub fn sanitize_and_declare(tools: &[Value]) -> (Vec<Value>, HashMap<String, Has
     let key = cache_key(tools);
     if let Some(hit) = sanitize_cache()
         .lock()
-        .unwrap()
         .iter()
         .find(|(k, _)| *k == key)
         .map(|(_, v)| v.clone())
@@ -140,10 +140,10 @@ pub fn sanitize_and_declare(tools: &[Value]) -> (Vec<Value>, HashMap<String, Has
     }
     let declared = declared_props(tools);
     let clean = sanitize_nim_tool_schemas(tools);
-    if *cache_max().lock().unwrap() > 0 {
-        let mut cache = sanitize_cache().lock().unwrap();
+    if *cache_max().lock() > 0 {
+        let mut cache = sanitize_cache().lock();
         cache.push((key, (clean.clone(), declared.clone())));
-        let max = *cache_max().lock().unwrap();
+        let max = *cache_max().lock();
         while cache.len() > max {
             cache.remove(0);
         }
@@ -321,7 +321,10 @@ fn alias_in_node(value: &Value) -> Value {
                             .iter()
                             .map(|r| match r.as_str() {
                                 Some(s) => json_string(
-                                    local_aliases.get(s).cloned().unwrap_or_else(|| s.to_string()),
+                                    local_aliases
+                                        .get(s)
+                                        .cloned()
+                                        .unwrap_or_else(|| s.to_string()),
                                 ),
                                 None => r.clone(),
                             })
@@ -350,11 +353,17 @@ pub fn collect_nim_tool_aliases(
     let mut result = HashMap::new();
     let empty = HashSet::new();
     for tool in tools {
-        let Some(tool) = tool.as_object() else { continue };
+        let Some(tool) = tool.as_object() else {
+            continue;
+        };
         let Some(fn_) = tool.get("function").and_then(Value::as_object) else {
             continue;
         };
-        let Some(name) = fn_.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+        let Some(name) = fn_
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        else {
             continue;
         };
         let Some(params) = fn_.get("parameters").and_then(Value::as_object) else {
@@ -362,11 +371,7 @@ pub fn collect_nim_tool_aliases(
         };
         let mut aliases: HashMap<String, String> = HashMap::new();
         let declared_names = declared.and_then(|d| d.get(name)).unwrap_or(&empty);
-        collect_aliases_in_node(
-            &Value::Object(params.clone()),
-            &mut aliases,
-            declared_names,
-        );
+        collect_aliases_in_node(&Value::Object(params.clone()), &mut aliases, declared_names);
         if !aliases.is_empty() {
             result.insert(name.to_string(), aliases);
         }
@@ -436,7 +441,10 @@ mod tests {
         assert!(clean.get("additionalProperties").is_none());
         assert!(clean["properties"].get("b").is_none());
         assert!(clean["items"].get("additionalProperties").is_none());
-        assert_eq!(clean["properties"]["a"]["type"], serde_json::json!("string"));
+        assert_eq!(
+            clean["properties"]["a"]["type"],
+            serde_json::json!("string")
+        );
     }
 
     #[test]
@@ -449,7 +457,10 @@ mod tests {
         let out = alias_in_node(&Value::Object(v));
         assert!(out["properties"].get("_nim_arg_type").is_some());
         assert!(out["properties"].get("type").is_none());
-        assert_eq!(out["required"], serde_json::json!(["_nim_arg_type", "path"]));
+        assert_eq!(
+            out["required"],
+            serde_json::json!(["_nim_arg_type", "path"])
+        );
     }
 
     #[test]
@@ -488,8 +499,9 @@ mod tests {
 
     #[test]
     fn unalias_is_recursive() {
-        let aliases: HashMap<String, String> =
-            [("_nim_arg_type".to_string(), "type".to_string())].into_iter().collect();
+        let aliases: HashMap<String, String> = [("_nim_arg_type".to_string(), "type".to_string())]
+            .into_iter()
+            .collect();
         let args = obj(serde_json::json!({
             "_nim_arg_type": "x",
             "nested": {"_nim_arg_type": "y"},
@@ -511,6 +523,6 @@ mod tests {
         )];
         let (clean, declared) = sanitize_and_declare(&tools);
         let aliases = collect_nim_tool_aliases(&clean, Some(&declared));
-        assert!(aliases.get("f").is_none(), "{aliases:?}");
+        assert!(!aliases.contains_key("f"), "{aliases:?}");
     }
 }

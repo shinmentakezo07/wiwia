@@ -19,8 +19,8 @@
 //!   frame is built fresh and serialized once, which is already allocation
 //!   -minimal for serde_json, so the skeleton fields are not ported.
 
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::Mutex;
 
 use serde_json::{json, Map, Value};
 
@@ -119,16 +119,6 @@ fn tail_bytes(s: &str, keep: usize) -> String {
     s[start..].to_string()
 }
 
-/// An `Option<String>` as a JSON value: `Some` → string, `None` → null.
-/// (Inside `json!` a bare `self.stop_seq` would move out of the `&mut self`
-/// borrow.)
-fn opt_str(v: &Option<String>) -> Value {
-    match v {
-        Some(s) => Value::String(s.clone()),
-        None => Value::Null,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // decode_request
 // ---------------------------------------------------------------------------
@@ -168,12 +158,19 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 }
                 parts.push(ir::Part::Text(ir::TextPart {
                     // An explicit null/junk text is "", not an error.
-                    text: b.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    text: b
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                     cache_control: cache_control_of(b.get("cache_control")),
                 }));
             }
             if !parts.is_empty() {
-                messages.push(ir::Message { role: ir::Role::System, parts });
+                messages.push(ir::Message {
+                    role: ir::Role::System,
+                    parts,
+                });
             }
         }
         _ => {}
@@ -198,7 +195,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         let mut parts: Vec<ir::Part> = Vec::new();
         match content {
             Some(Value::String(s)) => {
-                parts.push(ir::Part::Text(ir::TextPart { text: s.clone(), cache_control: None }));
+                parts.push(ir::Part::Text(ir::TextPart {
+                    text: s.clone(),
+                    cache_control: None,
+                }));
             }
             Some(Value::Array(blocks)) => {
                 for b in blocks {
@@ -232,7 +232,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 "system" => ir::Role::System,
                 _ => ir::Role::User,
             };
-            messages.push(ir::Message { role: normalized, parts });
+            messages.push(ir::Message {
+                role: normalized,
+                parts,
+            });
         } else if role == "assistant" {
             // `content: null` is legal Anthropic input — it is what the API
             // itself emits for a tool-use-only turn, and Claude Code replays
@@ -240,7 +243,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // turns into one, corrupting turn alternation on replayed history
             // (AUDIT #167). Append an empty-parts assistant message, exactly
             // as the Chat codec does.
-            messages.push(ir::Message { role: ir::Role::Assistant, parts: Vec::new() });
+            messages.push(ir::Message {
+                role: ir::Role::Assistant,
+                parts: Vec::new(),
+            });
         }
     }
 
@@ -286,9 +292,16 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 // returned the null and it reached the upstream verbatim, so
                 // the model saw a nameless tool (AUDIT #186). Coerce like the
                 // text fields.
-                let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let description =
-                    t.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = t
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let description = t
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 tools.push(ir::Tool {
                     name,
                     description,
@@ -299,13 +312,18 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                     // junk members are dropped rather than carried raw.
                     input_examples: match t.get("input_examples") {
                         Some(Value::Array(items)) => Some(
-                            items.iter().filter_map(|v| v.as_object().cloned()).collect(),
+                            items
+                                .iter()
+                                .filter_map(|v| v.as_object().cloned())
+                                .collect(),
                         ),
                         _ => None,
                     },
                     // Same narrow-type coercion as input_examples: strict
                     // bools (and 0/1) pass, junk degrades to None.
-                    defer_loading: tr::wire_bool_opt(t.get("defer_loading").unwrap_or(&Value::Null)),
+                    defer_loading: tr::wire_bool_opt(
+                        t.get("defer_loading").unwrap_or(&Value::Null),
+                    ),
                     cache_control: cache_control_of(t.get("cache_control")),
                     ..ir::Tool::default()
                 });
@@ -323,7 +341,11 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                     }
                     let name = {
                         let n = str_or_empty(t.get("name").unwrap_or(&Value::Null));
-                        if n.is_empty() { canonical.to_string() } else { n }
+                        if n.is_empty() {
+                            canonical.to_string()
+                        } else {
+                            n
+                        }
                     };
                     tools.push(ir::Tool {
                         name,
@@ -345,7 +367,11 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                     config.insert(bt::WIRE_SURFACE_KEY.to_string(), json!("anthropic"));
                     let name = {
                         let n = str_or_empty(t.get("name").unwrap_or(&Value::Null));
-                        if n.is_empty() { ttype.to_string() } else { n }
+                        if n.is_empty() {
+                            ttype.to_string()
+                        } else {
+                            n
+                        }
                     };
                     tools.push(ir::Tool {
                         name,
@@ -377,7 +403,11 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 // defaults only a missing key, so `"name": null` reached
                 // the upstream as null (AUDIT #186).
                 tool_choice = Some(ir::ToolChoice::Named(
-                    tc_raw.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    tc_raw
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 ));
             }
             Some("auto") => tool_choice = Some(ir::ToolChoice::Auto),
@@ -401,8 +431,11 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         .and_then(|v| v.as_str())
         .filter(|t| matches!(*t, "enabled" | "adaptive" | "disabled"))
         .map(String::from);
-    let reasoning_effort =
-        if thinking_type.as_deref() == Some("disabled") { Some("none".to_string()) } else { None };
+    let reasoning_effort = if thinking_type.as_deref() == Some("disabled") {
+        Some("none".to_string())
+    } else {
+        None
+    };
 
     // Structured outputs GA: output_config.format is the native json_schema
     // carrier (analogous to OpenAI's response_format.json_schema).
@@ -429,7 +462,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             };
             response_format = Some(ir::ResponseFormat::JsonSchema {
                 json_schema,
-                name: oc_fmt.get("name").and_then(|v| v.as_str()).map(String::from),
+                name: oc_fmt
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
                 strict: tr::wire_bool_opt(oc_fmt.get("strict").unwrap_or(&Value::Null)),
             });
         }
@@ -459,20 +495,26 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     // default budget when no budget was given, so a junk value would be
     // silently replaced by a real one. Drop the mode with the budget — the
     // knob the caller sent was the budget, and it was unusable.
-    if thinking_type.as_deref() == Some("enabled") && budget_raw.is_some() && thinking_budget.is_none()
+    if thinking_type.as_deref() == Some("enabled")
+        && budget_raw.is_some()
+        && thinking_budget.is_none()
     {
         thinking_type = None;
     }
 
-    let max_tokens = body.get("max_tokens").filter(|v| !v.is_null()).and_then(coerce_int_ladder);
+    let max_tokens = body
+        .get("max_tokens")
+        .filter(|v| !v.is_null())
+        .and_then(coerce_int_ladder);
 
     // stop_sequences: the spec says list[str], but a bare string is a common
     // client mistake — treat it as ONE sequence, not one per character.
     let stop_seqs: Vec<String> = match body.get("stop_sequences") {
         Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => {
-            items.iter().filter_map(|v| v.as_str().map(String::from)).collect()
-        }
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
         _ => Vec::new(),
     };
 
@@ -534,7 +576,11 @@ fn decode_content_block(
     match btype {
         "text" => {
             parts.push(ir::Part::Text(ir::TextPart {
-                text: b.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                text: b
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 cache_control: cache_control_of(b.get("cache_control")),
             }));
         }
@@ -578,7 +624,10 @@ fn decode_content_block(
             let context = b.get("context").and_then(|v| v.as_str()).map(String::from);
             match src.get("type").and_then(|v| v.as_str()) {
                 Some("base64") => {
-                    let Some(raw_b64) = src.get("data").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                    let Some(raw_b64) = src
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
                     else {
                         return Ok(()); // no payload: same junk as the image arm
                     };
@@ -597,7 +646,10 @@ fn decode_content_block(
                     }));
                 }
                 Some("url") => {
-                    let Some(raw_url) = src.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                    let Some(raw_url) = src
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
                     else {
                         return Ok(());
                     };
@@ -620,8 +672,10 @@ fn decode_content_block(
                     // (`DocumentPart.file_id`) and the adapter's native
                     // re-emit already existed; only this decode was missing
                     // (round 198 did the same for the Responses surface).
-                    let Some(raw_fid) =
-                        src.get("file_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                    let Some(raw_fid) = src
+                        .get("file_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
                     else {
                         // No id means no source at all: the adapter would
                         // re-render it as a base64 document with
@@ -643,7 +697,10 @@ fn decode_content_block(
             }
         }
         "tool_use" => {
-            let raw_id = b.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let raw_id = b
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
             let raw_id = match raw_id {
                 // Mirror the tool_result guard (AUDIT #331): an empty id can
                 // never be answered, and Anthropic rejects an unpaired
@@ -657,7 +714,11 @@ fn decode_content_block(
                 // explicit JSON null passed straight through and was
                 // re-emitted upstream as `"name": null` (AUDIT #186). Coerce
                 // like the text fields above.
-                name: b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                name: b
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 // Anthropic's `tool_use.input` is an OBJECT. `or {}` only
                 // caught falsy values, so every truthy non-dict ("raw
                 // string", [1, 2], 5) was forwarded verbatim and rejected
@@ -681,7 +742,11 @@ fn decode_content_block(
             // paired with an `mcp_tool_result` must go back as
             // `mcp_tool_use` or the result is unpaired and Anthropic rejects
             // the history (AUDIT #156).
-            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = b
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             // `b.get("id", "")` defaults only a MISSING key: an explicit
             // JSON null came back as `None` (and any non-string passed
             // through untouched), so the IR carried an id that is not a str
@@ -689,7 +754,11 @@ fn decode_content_block(
             // `*_tool_result` pair that names nothing — a 400 blamed on a
             // field the caller never wrote and could not see. Guard it like
             // `name` one line up (AUDIT #479).
-            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let id = b
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             parts.push(ir::Part::ToolUse(ir::ToolUsePart {
                 id,
                 name: name.clone(),
@@ -699,7 +768,11 @@ fn decode_content_block(
                 },
                 // `name or "server_tool"`: an empty name still tags the call
                 // as hosted so the encoders suppress it.
-                builtin: Some(if name.is_empty() { "server_tool".to_string() } else { name }),
+                builtin: Some(if name.is_empty() {
+                    "server_tool".to_string()
+                } else {
+                    name
+                }),
                 block_type: ir::ToolUseBlockType::parse_or_default(btype),
                 cache_control: cache_control_of(b.get("cache_control")),
                 raw_args: None,
@@ -740,8 +813,12 @@ fn decode_content_block(
                         })
                         .filter_map(|blk| blk.get("text").and_then(|v| v.as_str()))
                         .collect();
-                    let joined: String =
-                        texts.iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" ");
+                    let joined: String = texts
+                        .iter()
+                        .filter(|t| !t.is_empty())
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     if !joined.is_empty() {
                         joined
                     } else {
@@ -769,8 +846,10 @@ fn decode_content_block(
                         if others.is_empty() {
                             String::new()
                         } else {
-                            serde_json::to_string(&Value::Array(others.into_iter().cloned().collect()))
-                                .unwrap_or_default()
+                            serde_json::to_string(&Value::Array(
+                                others.into_iter().cloned().collect(),
+                            ))
+                            .unwrap_or_default()
                         }
                     }
                     // images/extra collected below (the Python's second
@@ -890,8 +969,15 @@ fn decode_content_block(
             // None crash the adapters (TypeError) or leak "thinking": null
             // back upstream.
             parts.push(ir::Part::Thinking(ir::ThinkingPart {
-                text: b.get("thinking").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                signature: b.get("signature").and_then(|v| v.as_str()).map(String::from),
+                text: b
+                    .get("thinking")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                signature: b
+                    .get("signature")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
                 ..Default::default()
             }));
         }
@@ -905,7 +991,10 @@ fn decode_content_block(
                 text: String::new(),
                 block_type: ir::ThinkingBlockType::RedactedThinking,
                 data: Some(
-                    b.get("data").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    b.get("data")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 ),
                 ..Default::default()
             }));
@@ -920,7 +1009,10 @@ fn decode_content_block(
 fn decode_image_block(b: &Map<String, Value>, src: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
     match src.get("type").and_then(|v| v.as_str()) {
         Some("base64") => {
-            let Some(raw_b64) = src.get("data").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            let Some(raw_b64) = src
+                .get("data")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
             else {
                 // A base64 source with no payload is junk, not an image: it
                 // used to be re-emitted upstream as `"data": null` — a 400
@@ -941,7 +1033,10 @@ fn decode_image_block(b: &Map<String, Value>, src: &Map<String, Value>, parts: &
             }));
         }
         Some("url") => {
-            let Some(raw_url) = src.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            let Some(raw_url) = src
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
             else {
                 return; // no URL to fetch: same junk as above
             };
@@ -952,8 +1047,10 @@ fn decode_image_block(b: &Map<String, Value>, src: &Map<String, Value>, parts: &
             }));
         }
         Some("file") => {
-            let Some(raw_fid) =
-                src.get("file_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            let Some(raw_fid) = src
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
             else {
                 // With no file_id the part has no source at all and the
                 // adapters re-render it as a base64 image with
@@ -1033,14 +1130,14 @@ fn note_unmodelled_params(body: &Map<String, Value>, extras: &Map<String, Value>
     if new.is_empty() {
         return;
     }
-    let mut guard = UNMODELLED_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = UNMODELLED_LOGGED.lock();
     let set = guard.get_or_insert_with(HashSet::new);
     new.retain(|k| !set.contains(k));
     if new.is_empty() {
         return;
     }
     if set.len() < UNMODELLED_LOGGED_CAP {
-        let _ = std::mem::replace(&mut new, Vec::new());
+        let _ = std::mem::take(&mut new);
         // (retain already filtered; insert the survivors)
     }
     // Insert first, then log — the Python logs even past the cap (only the
@@ -1093,11 +1190,7 @@ pub fn stop_reason_out(stop_reason: &str) -> &'static str {
 ///
 /// The Python takes a `RequestContext` first argument that this function
 /// never reads (its own tests pass `None`), so the Rust port drops it.
-pub fn encode_response(
-    turn: &ir::AssistantTurn,
-    model: &str,
-    req_id: &str,
-) -> Map<String, Value> {
+pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> Map<String, Value> {
     let mut content: Vec<Value> = Vec::new();
     // Provider-executed result blocks, grouped by the call they answer so
     // each one lands directly after its `server_tool_use` (the order the API
@@ -1106,7 +1199,10 @@ pub fn encode_response(
     // first-seen order is what the leftover pass must preserve.
     let mut blocks_by_call: Vec<(String, Vec<Value>)> = Vec::new();
     for blk in &turn.server_blocks {
-        let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let tid = blk
+            .get("tool_use_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
         let Some(tid) = tid else { continue };
         match blocks_by_call.iter_mut().find(|(k, _)| k == tid) {
             Some(slot) => slot.1.push(blk.clone()),
@@ -1212,8 +1308,14 @@ pub fn encode_response(
     let mut usage = Map::new();
     usage.insert("input_tokens".to_string(), json!(input_excl));
     usage.insert("output_tokens".to_string(), json!(u.completion_tokens));
-    usage.insert("cache_read_input_tokens".to_string(), json!(u.cached_tokens));
-    usage.insert("cache_creation_input_tokens".to_string(), json!(u.cache_creation_tokens));
+    usage.insert(
+        "cache_read_input_tokens".to_string(),
+        json!(u.cached_tokens),
+    );
+    usage.insert(
+        "cache_creation_input_tokens".to_string(),
+        json!(u.cache_creation_tokens),
+    );
     usage.insert(
         "output_tokens_details".to_string(),
         if u.reasoning_tokens != 0 {
@@ -1374,17 +1476,27 @@ impl AnthropicStreamEncoder {
     }
 
     fn evt(&self, event: &str, payload: Value) -> Vec<u8> {
-        sse_frame(event, &serde_json::to_vec(&payload).unwrap_or_default(), None)
+        sse_frame(
+            event,
+            &serde_json::to_vec(&payload).unwrap_or_default(),
+            None,
+        )
     }
 
     /// Close the currently open block (the Python's no-argument
     /// `_close_block`).
     fn close_block(&mut self) -> Vec<u8> {
-        let Some(kind) = self.open_block else { return Vec::new() };
+        let Some(kind) = self.open_block else {
+            return Vec::new();
+        };
         let mut idx = self.block_idx - 1;
         if kind == "tool" {
             if let Some(ot) = self.open_tool {
-                idx = self.tool_blocks.get(&ot).copied().unwrap_or(self.block_idx - 1);
+                idx = self
+                    .tool_blocks
+                    .get(&ot)
+                    .copied()
+                    .unwrap_or(self.block_idx - 1);
                 self.tool_blocks.remove(&ot);
                 self.open_tool = None;
             }
@@ -1422,10 +1534,17 @@ impl AnthropicStreamEncoder {
             // mode so text/thinking defers until the LAST tool closes
             // (AUDIT #589). The remaining index identifies the tool whose
             // block the no-argument close must close next.
-            self.open_block = if self.tool_blocks.is_empty() { None } else { Some("tool") };
+            self.open_block = if self.tool_blocks.is_empty() {
+                None
+            } else {
+                Some("tool")
+            };
             self.open_tool = self.tool_blocks.keys().next().copied();
         }
-        self.evt("content_block_stop", json!({"type": "content_block_stop", "index": idx}))
+        self.evt(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": idx}),
+        )
     }
 
     /// Emit buffered interleaved text/thinking as their own blocks.
@@ -1521,10 +1640,16 @@ impl AnthropicStreamEncoder {
     /// adapter never saw — an upstream that omitted the call's id still gets
     /// its result emitted rather than dropped.
     fn take_server_call(&mut self, block: &Map<String, Value>) -> Option<ServerCall> {
-        let tid = block.get("tool_use_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let tid = block
+            .get("tool_use_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
         if let Some(tid) = tid {
-            if let Some(k) =
-                self.server_calls.iter().find(|(_, c)| c.id == tid).map(|(k, _)| *k)
+            if let Some(k) = self
+                .server_calls
+                .iter()
+                .find(|(_, c)| c.id == tid)
+                .map(|(k, _)| *k)
             {
                 return self.server_calls.remove(&k);
             }
@@ -1555,7 +1680,9 @@ impl AnthropicStreamEncoder {
         self.deferred.push_back(DeferredEntry { kind, text, sig });
         let mut total = self.deferred_chars + text_len;
         while total > MAX_DEFERRED_CHARS && !self.deferred.is_empty() {
-            let Some(popped) = self.deferred.pop_front() else { break };
+            let Some(popped) = self.deferred.pop_front() else {
+                break;
+            };
             total -= popped.text.len();
             if total < MAX_DEFERRED_CHARS {
                 // This pop overshot the cap: put back the entry's TAIL (the
@@ -1580,8 +1707,15 @@ impl AnthropicStreamEncoder {
         // run — so it survives. Eviction cannot create an empty entry, so
         // testing the incoming entry is equivalent to re-scanning the whole
         // buffer on every append (which was quadratic, AUDIT #335).
-        if text_len == 0 && self.deferred.back().map(|e| e.sig.is_none()).unwrap_or(false) {
-            self.deferred.retain(|e| !e.text.is_empty() || e.sig.is_some());
+        if text_len == 0
+            && self
+                .deferred
+                .back()
+                .map(|e| e.sig.is_none())
+                .unwrap_or(false)
+        {
+            self.deferred
+                .retain(|e| !e.text.is_empty() || e.sig.is_some());
         }
         self.deferred_chars = total;
     }
@@ -2408,7 +2542,10 @@ mod tests {
     }
 
     fn start() -> dl::IRStreamDelta {
-        dl::IRStreamDelta::StreamStart(dl::StreamStart { model: "m".into(), ..Default::default() })
+        dl::IRStreamDelta::StreamStart(dl::StreamStart {
+            model: "m".into(),
+            ..Default::default()
+        })
     }
 
     fn open(index: i64, id: &str, name: &str) -> dl::IRStreamDelta {
@@ -2474,7 +2611,10 @@ mod tests {
         }
         match &req.messages[1].parts[0] {
             ir::Part::Text(t) => {
-                assert_eq!(t.cache_control.as_ref().unwrap().get("type"), Some(&json!("ephemeral")))
+                assert_eq!(
+                    t.cache_control.as_ref().unwrap().get("type"),
+                    Some(&json!("ephemeral"))
+                )
             }
             other => panic!("user not text: {other:?}"),
         }
@@ -2648,7 +2788,10 @@ mod tests {
         match &req.messages[0].parts[0] {
             ir::Part::Image(i) => {
                 assert_eq!(i.file_id.as_deref(), Some("file-1"));
-                assert_eq!(i.cache_control.as_ref().unwrap().get("type"), Some(&json!("ephemeral")));
+                assert_eq!(
+                    i.cache_control.as_ref().unwrap().get("type"),
+                    Some(&json!("ephemeral"))
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -2712,7 +2855,10 @@ mod tests {
                 assert_eq!(d.file_id.as_deref(), Some("file-abc"));
                 assert_eq!(d.name.as_deref(), Some("spec.pdf"));
                 assert!(d.context.is_none());
-                assert_eq!(d.cache_control.as_ref().unwrap().get("type"), Some(&json!("ephemeral")));
+                assert_eq!(
+                    d.cache_control.as_ref().unwrap().get("type"),
+                    Some(&json!("ephemeral"))
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -2720,12 +2866,12 @@ mod tests {
 
     #[test]
     fn decode_document_file_source_without_an_id_is_dropped() {
-        for source in (
-            [json!({"type": "file"}),
-             json!({"type": "file", "file_id": null}),
-             json!({"type": "file", "file_id": ""}),
-             json!({"type": "file", "file_id": 7})]
-        ) {
+        for source in [
+            json!({"type": "file"}),
+            json!({"type": "file", "file_id": null}),
+            json!({"type": "file", "file_id": ""}),
+            json!({"type": "file", "file_id": 7}),
+        ] {
             let req = decode(json!({
                 "model": "claude-x", "max_tokens": 10,
                 "messages": [{"role": "user", "content": [
@@ -2786,7 +2932,10 @@ mod tests {
         .unwrap();
         match &req.messages[0].parts[0] {
             ir::Part::ToolUse(t) => {
-                assert_eq!(t.cache_control.as_ref().unwrap().get("type"), Some(&json!("ephemeral")))
+                assert_eq!(
+                    t.cache_control.as_ref().unwrap().get("type"),
+                    Some(&json!("ephemeral"))
+                )
             }
             other => panic!("{other:?}"),
         }
@@ -2795,9 +2944,7 @@ mod tests {
     #[test]
     fn decode_server_tool_use_id_guarded_but_type_kept() {
         // AUDIT #479: a non-str id normalizes to "" — never "None" on replay.
-        for (btype, raw_id) in
-            [("server_tool_use", json!(null)), ("mcp_tool_use", json!(5))]
-        {
+        for (btype, raw_id) in [("server_tool_use", json!(null)), ("mcp_tool_use", json!(5))] {
             let req = decode(json!({
                 "model": "claude-x", "max_tokens": 16,
                 "messages": [{"role": "assistant", "content": [
@@ -2868,15 +3015,15 @@ mod tests {
     #[test]
     fn decode_tool_result_multimodal_content() {
         let req = decode(json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "tu_1", "is_error": "yes",
-                 "content": [
-                    {"type": "text", "text": "Found 1 tool."},
-                    {"type": "image", "source": {"type": "base64", "data": "QQ=="}},
-                    {"type": "tool_reference", "tool_name": "mcp__x"},
-                    "junk",
-                 ]}]}]}))
+        "model": "m",
+        "messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "is_error": "yes",
+             "content": [
+                {"type": "text", "text": "Found 1 tool."},
+                {"type": "image", "source": {"type": "base64", "data": "QQ=="}},
+                {"type": "tool_reference", "tool_name": "mcp__x"},
+                "junk",
+             ]}]}]}))
         .unwrap();
         match &req.messages[0].parts[0] {
             ir::Part::ToolResult(t) => {
@@ -3002,38 +3149,44 @@ mod tests {
     #[test]
     fn decode_function_tools_with_type_omitted_and_junk_schema() {
         let req = decode(json!({
-            "model": "m",
-            "messages": [],
-            "tools": [
-                {"name": "f1", "description": "d", "input_schema": {"type": "object"}},
-                {"type": "custom", "name": "f2", "input_schema": "oops", "strict": true},
-                {"type": "function", "name": null, "input_examples": [{"a": 1}]},
-                {"type": ["list"]},
-                "junk",
-            ]}))
+        "model": "m",
+        "messages": [],
+        "tools": [
+            {"name": "f1", "description": "d", "input_schema": {"type": "object"}},
+            {"type": "custom", "name": "f2", "input_schema": "oops", "strict": true},
+            {"type": "function", "name": null, "input_examples": [{"a": 1}]},
+            {"type": ["list"]},
+            "junk",
+        ]}))
         .unwrap();
         assert_eq!(req.tools.len(), 3);
         assert_eq!(req.tools[0].name, "f1");
         // A non-dict schema is coerced to {"type": "object"}.
-        assert_eq!(req.tools[1].parameters_json_schema.get("type"), Some(&json!("object")));
+        assert_eq!(
+            req.tools[1].parameters_json_schema.get("type"),
+            Some(&json!("object"))
+        );
         assert_eq!(req.tools[1].strict, Some(true));
         // AUDIT #186: explicit null name → "".
         assert_eq!(req.tools[2].name, "");
-        assert_eq!(req.tools[2].input_examples.as_ref().map(|v| v.len()), Some(1));
+        assert_eq!(
+            req.tools[2].input_examples.as_ref().map(|v| v.len()),
+            Some(1)
+        );
     }
 
     #[test]
     fn decode_builtin_server_tools() {
         let req = decode(json!({
-            "model": "m",
-            "messages": [],
-            "tools": [
-                {"type": "web_search_20250305", "name": "web_search",
-                 "max_uses": 3, "allowed_domains": ["a.com"],
-                 "unknown_key": "dropped"},
-                {"type": "tool_search_tool_regex_20251119", "name": "ts"},
-                {"type": "web_search_20999999"},   // future versioned family
-            ]}))
+        "model": "m",
+        "messages": [],
+        "tools": [
+            {"type": "web_search_20250305", "name": "web_search",
+             "max_uses": 3, "allowed_domains": ["a.com"],
+             "unknown_key": "dropped"},
+            {"type": "tool_search_tool_regex_20251119", "name": "ts"},
+            {"type": "web_search_20999999"},   // future versioned family
+        ]}))
         .unwrap();
         assert_eq!(req.tools.len(), 3);
         assert_eq!(req.tools[0].builtin.as_deref(), Some("web_search"));
@@ -3045,7 +3198,10 @@ mod tests {
         assert_eq!(req.tools[1].builtin.as_deref(), Some("tool_search_regex"));
         assert_eq!(req.tools[2].builtin.as_deref(), Some("web_search"));
         // Never emitted as a function tool.
-        assert_eq!(req.tools[0].parameters_json_schema.get("type"), Some(&json!("object")));
+        assert_eq!(
+            req.tools[0].parameters_json_schema.get("type"),
+            Some(&json!("object"))
+        );
     }
 
     #[test]
@@ -3061,13 +3217,19 @@ mod tests {
         assert_eq!(t.builtin.as_deref(), Some("code_execution_20250522"));
         assert_eq!(t.name, "code_execution_20250522");
         let cfg = t.builtin_config.as_ref().unwrap();
-        assert_eq!(cfg.get(bt::WIRE_TYPE_KEY), Some(&json!("code_execution_20250522")));
+        assert_eq!(
+            cfg.get(bt::WIRE_TYPE_KEY),
+            Some(&json!("code_execution_20250522"))
+        );
         assert_eq!(cfg.get(bt::WIRE_SURFACE_KEY), Some(&json!("anthropic")));
         assert_eq!(
             bt::passthrough_wire_type("anthropic", t.builtin_config.as_ref()),
             Some("code_execution_20250522".to_string())
         );
-        assert_eq!(bt::passthrough_wire_type("gemini", t.builtin_config.as_ref()), None);
+        assert_eq!(
+            bt::passthrough_wire_type("gemini", t.builtin_config.as_ref()),
+            None
+        );
     }
 
     #[test]
@@ -3083,7 +3245,10 @@ mod tests {
             "model": "m", "messages": [],
             "tool_choice": {"type": "tool", "name": "get_weather"}}))
         .unwrap();
-        assert_eq!(req.tool_choice, Some(ir::ToolChoice::Named("get_weather".into())));
+        assert_eq!(
+            req.tool_choice,
+            Some(ir::ToolChoice::Named("get_weather".into()))
+        );
 
         let req = decode(json!({
             "model": "m", "messages": [], "tool_choice": {"type": "auto"}}))
@@ -3189,7 +3354,11 @@ mod tests {
                                           "strict": true}}}))
         .unwrap();
         match &req.gen_params.response_format {
-            Some(ir::ResponseFormat::JsonSchema { json_schema, name, strict }) => {
+            Some(ir::ResponseFormat::JsonSchema {
+                json_schema,
+                name,
+                strict,
+            }) => {
                 assert_eq!(json_schema.get("type"), Some(&json!("object")));
                 assert_eq!(name.as_deref(), Some("out"));
                 assert_eq!(*strict, Some(true));
@@ -3246,7 +3415,10 @@ mod tests {
             "model": "m", "messages": [], "top_k": true, "stream": "true"}))
         .unwrap();
         assert_eq!(req.gen_params.top_k, None, "bool top_k must be rejected");
-        assert!(!req.stream, "a string is a client bug, not a request to stream");
+        assert!(
+            !req.stream,
+            "a string is a client bug, not a request to stream"
+        );
     }
 
     #[test]
@@ -3354,7 +3526,10 @@ mod tests {
                 ..Default::default()
             }))
             .unwrap();
-        assert_eq!(events(&raw)[0].1["message"]["usage"]["input_tokens"], json!(120));
+        assert_eq!(
+            events(&raw)[0].1["message"]["usage"]["input_tokens"],
+            json!(120)
+        );
     }
 
     #[test]
@@ -3362,10 +3537,13 @@ mod tests {
         // A UsageFinal records the convention; a LATER StreamStart (a
         // resumed/replayed attempt) re-bases.
         let mut enc = AnthropicStreamEncoder::new("m", "r");
-        assert_eq!(enc.feed(&dl::IRStreamDelta::UsageFinal(dl::UsageFinal {
-            cached_in_prompt: Some(true),
-            ..Default::default()
-        })), None);
+        assert_eq!(
+            enc.feed(&dl::IRStreamDelta::UsageFinal(dl::UsageFinal {
+                cached_in_prompt: Some(true),
+                ..Default::default()
+            })),
+            None
+        );
         let raw = enc
             .feed(&dl::IRStreamDelta::StreamStart(dl::StreamStart {
                 model: "m".into(),
@@ -3374,7 +3552,10 @@ mod tests {
                 ..Default::default()
             }))
             .unwrap();
-        assert_eq!(events(&raw)[0].1["message"]["usage"]["input_tokens"], json!(20));
+        assert_eq!(
+            events(&raw)[0].1["message"]["usage"]["input_tokens"],
+            json!(20)
+        );
     }
 
     #[test]
@@ -3498,16 +3679,17 @@ mod tests {
             }
         }
         let frames = events(&raw2);
-        assert_eq!(enc2.open_block.as_deref(), Some("tool"));
+        assert_eq!(enc2.open_block, Some("tool"));
         assert_eq!(enc2.open_tool, Some(0));
         let text_deltas: Vec<&Value> = frames
             .iter()
-            .filter(|(e, d)| {
-                e == "content_block_delta" && d["delta"]["type"] == "text_delta"
-            })
+            .filter(|(e, d)| e == "content_block_delta" && d["delta"]["type"] == "text_delta")
             .map(|(_, d)| d)
             .collect();
-        assert!(text_deltas.is_empty(), "text emitted before the last sibling closed");
+        assert!(
+            text_deltas.is_empty(),
+            "text emitted before the last sibling closed"
+        );
     }
 
     #[test]
@@ -3575,7 +3757,9 @@ mod tests {
         ]);
         let trace = block_trace(&frames);
         assert_eq!(trace, vec!["OPEN 0 text", "DELTA 0 text_delta", "CLOSE 0"]);
-        assert!(frames.iter().all(|(_, d)| d["delta"]["type"] != "input_json_delta"));
+        assert!(frames
+            .iter()
+            .all(|(_, d)| d["delta"]["type"] != "input_json_delta"));
     }
 
     #[test]
@@ -3585,7 +3769,11 @@ mod tests {
         enc.feed(&open(0, "t", "f")).unwrap();
         let big = "x".repeat(MAX_DEFERRED_CHARS + 100);
         // Deferred behind the open tool block: feed yields nothing.
-        assert!(enc.feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta { text: big.clone() })).is_none());
+        assert!(enc
+            .feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: big.clone()
+            }))
+            .is_none());
         // A single delta larger than the cap is trimmed to the cap.
         assert!(enc.deferred_chars <= MAX_DEFERRED_CHARS);
         assert_eq!(enc.deferred.len(), 1);
@@ -3605,12 +3793,20 @@ mod tests {
             let _ = i;
             assert!(enc2.feed(&d).is_none());
         }
-        assert!(enc2.deferred_chars <= MAX_DEFERRED_CHARS, "{}", enc2.deferred_chars);
+        assert!(
+            enc2.deferred_chars <= MAX_DEFERRED_CHARS,
+            "{}",
+            enc2.deferred_chars
+        );
         // An empty text+no-sig entry is dropped outright.
         let mut enc3 = AnthropicStreamEncoder::new("m", "r");
         enc3.feed(&start()).unwrap();
         enc3.feed(&open(0, "t", "f")).unwrap();
-        assert!(enc3.feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "".into() })).is_none());
+        assert!(enc3
+            .feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "".into()
+            }))
+            .is_none());
         assert!(enc3.deferred.is_empty());
         // A signature-only entry survives (it ends a buffered thinking run).
         assert!(enc3
@@ -3630,19 +3826,27 @@ mod tests {
         // Round 213: two signed blocks stay two blocks.
         let frames = run_stream(&[
             start(),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "th".into(), ..Default::default() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "th".into(),
+                ..Default::default()
+            }),
             dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                 text: "".into(),
                 signature: Some("SIG1".into()),
                 ..Default::default()
             }),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "th2".into(), ..Default::default() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "th2".into(),
+                ..Default::default()
+            }),
             dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                 text: "".into(),
                 signature: Some("SIG2".into()),
                 ..Default::default()
             }),
-            dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "answer".into() }),
+            dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "answer".into(),
+            }),
             dl::IRStreamDelta::Finish(dl::Finish {
                 stop_reason: Some(ir::StopReason::Stop),
                 stop_sequence: None,
@@ -3687,14 +3891,23 @@ mod tests {
         // seen yet) still coalesces.
         let frames = run_stream(&[
             start(),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "al".into(), ..Default::default() }),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "pha".into(), ..Default::default() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "al".into(),
+                ..Default::default()
+            }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "pha".into(),
+                ..Default::default()
+            }),
             dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                 text: "".into(),
                 signature: Some("S".into()),
                 ..Default::default()
             }),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "beta".into(), ..Default::default() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "beta".into(),
+                ..Default::default()
+            }),
             dl::IRStreamDelta::Finish(dl::Finish::default()),
             dl::IRStreamDelta::StreamEnd,
         ]);
@@ -3718,8 +3931,13 @@ mod tests {
         // Round 24: a late signature must not be dropped.
         let frames = run_stream(&[
             start(),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "thinking hard".into(), ..Default::default() }),
-            dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "answer".into() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "thinking hard".into(),
+                ..Default::default()
+            }),
+            dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "answer".into(),
+            }),
             dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                 text: "".into(),
                 signature: Some("sig-abc".into()),
@@ -3739,7 +3957,12 @@ mod tests {
         let sigs: Vec<(i64, String)> = frames
             .iter()
             .filter(|(e, d)| e == "content_block_delta" && d["delta"]["type"] == "signature_delta")
-            .map(|(_, d)| (d["index"].as_i64().unwrap(), d["delta"]["signature"].as_str().unwrap().into()))
+            .map(|(_, d)| {
+                (
+                    d["index"].as_i64().unwrap(),
+                    d["delta"]["signature"].as_str().unwrap().into(),
+                )
+            })
             .collect();
         assert!(
             sigs.iter().any(|(_, s)| s == "sig-abc"),
@@ -3752,15 +3975,25 @@ mod tests {
         // Round 24: the signature for block N flushes to block N, not N+1.
         let frames = run_stream(&[
             start(),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "first".into(), ..Default::default() }),
-            dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "text".into() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "first".into(),
+                ..Default::default()
+            }),
+            dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "text".into(),
+            }),
             dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                 text: "".into(),
                 signature: Some("sig-old".into()),
                 ..Default::default()
             }),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "second".into(), ..Default::default() }),
-            dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "more".into() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "second".into(),
+                ..Default::default()
+            }),
+            dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "more".into(),
+            }),
             dl::IRStreamDelta::Finish(dl::Finish {
                 stop_reason: Some(ir::StopReason::Stop),
                 stop_sequence: None,
@@ -3770,7 +4003,12 @@ mod tests {
         let sigs: Vec<(i64, String)> = frames
             .iter()
             .filter(|(e, d)| e == "content_block_delta" && d["delta"]["type"] == "signature_delta")
-            .map(|(_, d)| (d["index"].as_i64().unwrap(), d["delta"]["signature"].as_str().unwrap().into()))
+            .map(|(_, d)| {
+                (
+                    d["index"].as_i64().unwrap(),
+                    d["delta"]["signature"].as_str().unwrap().into(),
+                )
+            })
             .collect();
         assert!(
             sigs.iter().any(|(i, s)| *i == 0 && s == "sig-old"),
@@ -3785,14 +4023,20 @@ mod tests {
         let frames = run_stream(&[
             start(),
             open(0, "a", "f"),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "th".into(), ..Default::default() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "th".into(),
+                ..Default::default()
+            }),
             dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                 text: "".into(),
                 signature: Some("SIG1".into()),
                 ..Default::default()
             }),
             dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: 0 }),
-            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta { text: "th2".into(), ..Default::default() }),
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "th2".into(),
+                ..Default::default()
+            }),
             dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                 text: "".into(),
                 signature: Some("SIG2".into()),
@@ -3814,7 +4058,10 @@ mod tests {
                         f["index"].as_i64().unwrap(),
                         (
                             cb["type"].as_str().unwrap().to_string(),
-                            cb.get("thinking").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            cb.get("thinking")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
                             None,
                         ),
                     );
@@ -3823,19 +4070,25 @@ mod tests {
                     let d = &f["delta"];
                     match d["type"].as_str().unwrap_or("") {
                         "thinking_delta" => {
-                            blocks.get_mut(&f["index"].as_i64().unwrap()).unwrap().1.push_str(
-                                d["thinking"].as_str().unwrap_or(""),
-                            );
+                            blocks
+                                .get_mut(&f["index"].as_i64().unwrap())
+                                .unwrap()
+                                .1
+                                .push_str(d["thinking"].as_str().unwrap_or(""));
                         }
                         "text_delta" => {
-                            blocks.get_mut(&f["index"].as_i64().unwrap()).unwrap().1.push_str(
-                                d["text"].as_str().unwrap_or(""),
-                            );
+                            blocks
+                                .get_mut(&f["index"].as_i64().unwrap())
+                                .unwrap()
+                                .1
+                                .push_str(d["text"].as_str().unwrap_or(""));
                         }
                         "input_json_delta" => {
-                            blocks.get_mut(&f["index"].as_i64().unwrap()).unwrap().1.push_str(
-                                d["partial_json"].as_str().unwrap_or(""),
-                            );
+                            blocks
+                                .get_mut(&f["index"].as_i64().unwrap())
+                                .unwrap()
+                                .1
+                                .push_str(d["partial_json"].as_str().unwrap_or(""));
                         }
                         "signature_delta" => {
                             let slot = blocks.get_mut(&f["index"].as_i64().unwrap()).unwrap();
@@ -3849,8 +4102,14 @@ mod tests {
             }
         }
         assert_eq!(blocks[&0].0, "tool_use");
-        assert_eq!((blocks[&1].1.as_str(), blocks[&1].2.as_deref()), ("th", Some("SIG1")));
-        assert_eq!((blocks[&2].1.as_str(), blocks[&2].2.as_deref()), ("th2", Some("SIG2")));
+        assert_eq!(
+            (blocks[&1].1.as_str(), blocks[&1].2.as_deref()),
+            ("th", Some("SIG1"))
+        );
+        assert_eq!(
+            (blocks[&2].1.as_str(), blocks[&2].2.as_deref()),
+            ("th2", Some("SIG2"))
+        );
     }
 
     // -- encoder: redacted thinking --------------------------------------------------
@@ -3859,7 +4118,9 @@ mod tests {
     fn redacted_thinking_is_emitted_verbatim_as_its_own_block() {
         let frames = run_stream(&[
             start(),
-            dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "prose".into() }),
+            dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "prose".into(),
+            }),
             dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                 text: "".into(),
                 block_type: Some("redacted_thinking".into()),
@@ -3878,16 +4139,17 @@ mod tests {
                 "CLOSE 1"
             ]
         );
-        let start_frame = frames.iter().find(|(e, _)| e == "content_block_start" && {
-            // the redacted one (index 1)
-            true
+        let start_frame = frames.iter().find(|(e, _)| {
+            e == "content_block_start" && {
+                // the redacted one (index 1)
+                true
+            }
         });
         let _ = start_frame;
         let redacted = frames
             .iter()
             .find(|(e, d)| {
-                e == "content_block_start"
-                    && d["content_block"]["type"] == "redacted_thinking"
+                e == "content_block_start" && d["content_block"]["type"] == "redacted_thinking"
             })
             .unwrap();
         assert_eq!(redacted.1["content_block"]["data"], "BLOB");
@@ -3966,7 +4228,9 @@ mod tests {
                 data: Some("BLOB".into()),
                 ..Default::default()
             }),
-            dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "prose".into() }),
+            dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "prose".into(),
+            }),
             dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: 0 }),
             dl::IRStreamDelta::Finish(dl::Finish {
                 stop_reason: Some(ir::StopReason::Stop),
@@ -4001,40 +4265,47 @@ mod tests {
             "a hosted call is buffered until its result arrives"
         );
         assert_eq!(
-            enc.feed(&dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                index: 0,
-                args_fragment: "{\"query\":".into(),
-            })),
+            enc.feed(&dl::IRStreamDelta::ToolCallArgsDelta(
+                dl::ToolCallArgsDelta {
+                    index: 0,
+                    args_fragment: "{\"query\":".into(),
+                }
+            )),
             None
         );
         assert_eq!(
-            enc.feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: 0 })),
+            enc.feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                index: 0
+            })),
             None,
             "the buffered call survives its Close"
         );
         let out = enc
-            .feed(&dl::IRStreamDelta::ServerToolResultDelta(dl::ServerToolResultDelta {
-                index: 1,
-                block: map(json!({
-                    "type": "web_search_tool_result",
-                    "tool_use_id": "srvtoolu_1",
-                    "content": [{"type": "web_search_result", "url": "https://x"}]
-                })),
-                builtin: Some("web_search".into()),
-            }))
+            .feed(&dl::IRStreamDelta::ServerToolResultDelta(
+                dl::ServerToolResultDelta {
+                    index: 1,
+                    block: map(json!({
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srvtoolu_1",
+                        "content": [{"type": "web_search_result", "url": "https://x"}]
+                    })),
+                    builtin: Some("web_search".into()),
+                },
+            ))
             .unwrap();
         let blob = String::from_utf8(out.clone()).unwrap();
         // The call: server_tool_use + its raw args; then the result block.
-        assert!(blob.contains("\"type\":\"server_tool_use\"") || blob.contains("\"type\": \"server_tool_use\""));
+        assert!(
+            blob.contains("\"type\":\"server_tool_use\"")
+                || blob.contains("\"type\": \"server_tool_use\"")
+        );
         assert!(blob.contains("srvtoolu_1"));
         assert!(blob.contains("web_search_tool_result"));
         // The buffered args ride as the block's single input_json_delta.
         let evs = events(&out);
         let arg_deltas: Vec<&Value> = evs
             .iter()
-            .filter(|(e, d)| {
-                e == "content_block_delta" && d["delta"]["type"] == "input_json_delta"
-            })
+            .filter(|(e, d)| e == "content_block_delta" && d["delta"]["type"] == "input_json_delta")
             .map(|(_, d)| d)
             .collect();
         assert_eq!(arg_deltas.len(), 1, "args concatenated once: {blob}");
@@ -4051,24 +4322,34 @@ mod tests {
         let mut enc = AnthropicStreamEncoder::new("claude-x", "r1");
         enc.feed(&start()).unwrap();
         // A hosted call is BUFFERED until its result arrives (feed -> None).
-        assert!(enc.feed(&builtin_open(0, "srvtoolu_real", "web_search")).is_none());
+        assert!(enc
+            .feed(&builtin_open(0, "srvtoolu_real", "web_search"))
+            .is_none());
         // Args and Close for a buffered call are accumulated, not emitted.
         assert!(enc
-            .feed(&dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                index: 0,
-                args_fragment: "{\"query\": \"cats\"}".into(),
+            .feed(&dl::IRStreamDelta::ToolCallArgsDelta(
+                dl::ToolCallArgsDelta {
+                    index: 0,
+                    args_fragment: "{\"query\": \"cats\"}".into(),
+                }
+            ))
+            .is_none());
+        assert!(enc
+            .feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                index: 0
             }))
             .is_none());
-        assert!(enc.feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: 0 })).is_none());
         let out = enc
-            .feed(&dl::IRStreamDelta::ServerToolResultDelta(dl::ServerToolResultDelta {
-                index: 1,
-                block: map(json!({
+            .feed(&dl::IRStreamDelta::ServerToolResultDelta(
+                dl::ServerToolResultDelta {
+                    index: 1,
+                    block: map(json!({
                     "type": "web_search_tool_result",
                     "tool_use_id": "upstream_rewrote_this",
                     "content": []})),
-                builtin: Some("web_search".into()),
-            }))
+                    builtin: Some("web_search".into()),
+                },
+            ))
             .unwrap();
         let blob = String::from_utf8(out).unwrap();
         assert!(blob.matches("srvtoolu_real").count() >= 2, "{blob}");
@@ -4084,16 +4365,22 @@ mod tests {
         let mut enc = AnthropicStreamEncoder::new("claude-x", "r1");
         enc.feed(&start()).unwrap();
         assert!(enc.feed(&builtin_open(0, "srv_1", "web_search")).is_none());
-        assert!(enc.feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: 0 })).is_none());
+        assert!(enc
+            .feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                index: 0
+            }))
+            .is_none());
         let out = enc
-            .feed(&dl::IRStreamDelta::ServerToolResultDelta(dl::ServerToolResultDelta {
-                index: 1,
-                block: map(json!({
+            .feed(&dl::IRStreamDelta::ServerToolResultDelta(
+                dl::ServerToolResultDelta {
+                    index: 1,
+                    block: map(json!({
                     "type": "web_search_tool_result",
                     "tool_use_id": "srv_1",
                     "content": []})),
-                builtin: Some("web_search".into()),
-            }))
+                    builtin: Some("web_search".into()),
+                },
+            ))
             .unwrap();
         assert!(String::from_utf8(out).unwrap().contains("srv_1"));
     }
@@ -4104,32 +4391,43 @@ mod tests {
         let mut enc = AnthropicStreamEncoder::new("m", "r");
         enc.feed(&start()).unwrap();
         assert!(enc.feed(&builtin_open(0, "srv_a", "web_search")).is_none());
-        assert!(enc.feed(&builtin_open(1, "srv_b", "code_execution")).is_none());
+        assert!(enc
+            .feed(&builtin_open(1, "srv_b", "code_execution"))
+            .is_none());
         let out = enc
-            .feed(&dl::IRStreamDelta::ServerToolResultDelta(dl::ServerToolResultDelta {
-                index: 5,
-                block: map(json!({
+            .feed(&dl::IRStreamDelta::ServerToolResultDelta(
+                dl::ServerToolResultDelta {
+                    index: 5,
+                    block: map(json!({
                     "type": "web_search_tool_result",
                     "tool_use_id": "names_nothing",
                     "content": []})),
-                builtin: Some("web_search".into()),
-            }))
+                    builtin: Some("web_search".into()),
+                },
+            ))
             .unwrap();
         let blob = String::from_utf8(out).unwrap();
-        assert!(!blob.contains("web_search_tool_result"), "unpaired result emitted: {blob}");
+        assert!(
+            !blob.contains("web_search_tool_result"),
+            "unpaired result emitted: {blob}"
+        );
         // Both buffered calls stay pending for their own results.
         assert_eq!(enc.server_calls.len(), 2);
         // A result with no buffered call at all is dropped too.
         let mut enc2 = AnthropicStreamEncoder::new("m", "r");
         enc2.feed(&start()).unwrap();
         let out = enc2
-            .feed(&dl::IRStreamDelta::ServerToolResultDelta(dl::ServerToolResultDelta {
-                index: 0,
-                block: map(json!({"type": "web_search_tool_result", "content": []})),
-                builtin: Some("web_search".into()),
-            }))
+            .feed(&dl::IRStreamDelta::ServerToolResultDelta(
+                dl::ServerToolResultDelta {
+                    index: 0,
+                    block: map(json!({"type": "web_search_tool_result", "content": []})),
+                    builtin: Some("web_search".into()),
+                },
+            ))
             .unwrap();
-        assert!(!String::from_utf8(out).unwrap().contains("web_search_tool_result"));
+        assert!(!String::from_utf8(out)
+            .unwrap()
+            .contains("web_search_tool_result"));
     }
 
     #[test]
@@ -4151,7 +4449,7 @@ mod tests {
             dl::IRStreamDelta::StreamEnd,
         ]);
         assert!(
-            !frames.iter().any(|(e, d)| e == "content_block_start"),
+            !frames.iter().any(|(e, _d)| e == "content_block_start"),
             "unpaired server_tool_use emitted: {frames:?}"
         );
     }
@@ -4210,7 +4508,10 @@ mod tests {
         let md = frames.iter().find(|(e, _)| e == "message_delta").unwrap();
         assert_eq!(md.1["usage"]["input_tokens"], json!(10));
         assert_eq!(md.1["usage"]["output_tokens"], json!(20));
-        assert_eq!(md.1["usage"]["output_tokens_details"]["thinking_tokens"], json!(15));
+        assert_eq!(
+            md.1["usage"]["output_tokens_details"]["thinking_tokens"],
+            json!(15)
+        );
         assert_eq!(md.1["usage"]["cache_creation_input_tokens"], json!(0));
     }
 
@@ -4266,9 +4567,12 @@ mod tests {
             ..Default::default()
         };
         let sync = encode_response(&turn, "claude", "R");
-        for field in (
-            ["input_tokens", "output_tokens", "cache_read_input_tokens", "output_tokens_details"]
-        ) {
+        for field in [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "output_tokens_details",
+        ] {
             assert_eq!(
                 md.1["usage"][field], sync["usage"][field],
                 "{field}: stream and sync disagree"
@@ -4341,8 +4645,10 @@ mod tests {
         raw.extend(enc.feed(&open(0, "t", "f")).unwrap_or_default());
         // Text buffered behind the tool + a redacted blob.
         raw.extend(
-            enc.feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "MID".into() }))
-                .unwrap_or_default(),
+            enc.feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "MID".into(),
+            }))
+            .unwrap_or_default(),
         );
         raw.extend(
             enc.feed(&dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
@@ -4367,7 +4673,9 @@ mod tests {
         let error_at = frames.iter().position(|(e, _)| e == "error").unwrap();
         // The tool block closed BEFORE the error.
         assert!(
-            frames[..error_at].iter().any(|(e, d)| e == "content_block_stop" && d["index"] == 0),
+            frames[..error_at]
+                .iter()
+                .any(|(e, d)| e == "content_block_stop" && d["index"] == 0),
             "open tool block not closed before the error"
         );
         // Nothing content-bearing after.
@@ -4392,9 +4700,18 @@ mod tests {
             status,
             kind: kind.into(),
         };
-        assert_eq!(stream_error_type(&mk(None, None, "timeout")), "timeout_error");
-        assert_eq!(stream_error_type(&mk(None, Some(529), "unknown")), "overloaded_error");
-        assert_eq!(stream_error_type(&mk(None, Some(429), "unknown")), "rate_limit_error");
+        assert_eq!(
+            stream_error_type(&mk(None, None, "timeout")),
+            "timeout_error"
+        );
+        assert_eq!(
+            stream_error_type(&mk(None, Some(529), "unknown")),
+            "overloaded_error"
+        );
+        assert_eq!(
+            stream_error_type(&mk(None, Some(429), "unknown")),
+            "rate_limit_error"
+        );
         assert_eq!(
             stream_error_type(&mk(None, Some(504), "unknown")),
             "timeout_error"
@@ -4408,7 +4725,10 @@ mod tests {
             stream_error_type(&mk(Some("service_unavailable"), None, "unknown")),
             "overloaded_error"
         );
-        assert_eq!(stream_error_type(&mk(Some("FreeTierError"), None, "unknown")), "FreeTierError");
+        assert_eq!(
+            stream_error_type(&mk(Some("FreeTierError"), None, "unknown")),
+            "FreeTierError"
+        );
     }
 
     #[test]
@@ -4423,8 +4743,14 @@ mod tests {
         assert!(e.contains("usage=none"), "{e}");
         // Text defers behind the open tool block and usage is held for the
         // terminal delta — neither yields bytes from feed.
-        assert!(enc.feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "d".into() })).is_none());
-        assert!(enc.feed(&dl::IRStreamDelta::UsageFinal(dl::UsageFinal::default())).is_none());
+        assert!(enc
+            .feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "d".into()
+            }))
+            .is_none());
+        assert!(enc
+            .feed(&dl::IRStreamDelta::UsageFinal(dl::UsageFinal::default()))
+            .is_none());
         let e = enc.explain();
         assert!(e.contains("deferred=1item/1ch"), "{e}");
         assert!(e.contains("usage=buffered"), "{e}");
@@ -4451,7 +4777,16 @@ mod tests {
         let body = encode_response(&turn, "claude-x", "req1");
         assert_eq!(
             body.keys().collect::<Vec<_>>(),
-            vec!["id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage"]
+            vec![
+                "id",
+                "type",
+                "role",
+                "model",
+                "content",
+                "stop_reason",
+                "stop_sequence",
+                "usage"
+            ]
         );
         assert_eq!(body["id"], "msg_req1");
         assert_eq!(body["type"], "message");
@@ -4493,7 +4828,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(encode_response(&mk(ir::StopReason::Length), "m", "r")["stop_reason"], "max_tokens");
+        assert_eq!(
+            encode_response(&mk(ir::StopReason::Length), "m", "r")["stop_reason"],
+            "max_tokens"
+        );
         assert_eq!(
             encode_response(&with_call(ir::StopReason::ToolCall), "m", "r")["stop_reason"],
             "tool_use"
@@ -4555,7 +4893,10 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(encode_response(&turn, "m", "r")["usage"]["input_tokens"], json!(100));
+        assert_eq!(
+            encode_response(&turn, "m", "r")["usage"]["input_tokens"],
+            json!(100)
+        );
     }
 
     #[test]
@@ -4574,7 +4915,10 @@ mod tests {
                     data: Some("BLOB".into()),
                     ..Default::default()
                 },
-                ir::ThinkingPart { text: "unsigned".into(), ..Default::default() },
+                ir::ThinkingPart {
+                    text: "unsigned".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
@@ -4628,7 +4972,10 @@ mod tests {
             ..Default::default()
         };
         let body = encode_response(&turn, "m", "r");
-        assert_eq!(body["content"], json!([{"type": "text", "text": "I cannot search"}]));
+        assert_eq!(
+            body["content"],
+            json!([{"type": "text", "text": "I cannot search"}])
+        );
         assert_eq!(body["stop_reason"], "end_turn", "no tool block → downgrade");
     }
 
@@ -4691,7 +5038,10 @@ mod tests {
     #[test]
     fn encode_response_reasoning_tokens_surface_in_details() {
         let turn = ir::AssistantTurn {
-            usage: ir::Usage { reasoning_tokens: 15, ..Default::default() },
+            usage: ir::Usage {
+                reasoning_tokens: 15,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let body = encode_response(&turn, "m", "r");
@@ -4739,20 +5089,49 @@ mod tests {
     #[test]
     fn error_body_status_fallback_for_unknown_etypes() {
         // AUDIT #476/#484: 529 is the overload signal; 504 is a timeout.
-        assert_eq!(error_body(529, "NeverSeenBefore", "x", "")["error"]["type"], "overloaded_error");
-        assert_eq!(error_body(504, "NeverSeenBefore", "x", "")["error"]["type"], "timeout_error");
-        assert_eq!(error_body(404, "junk", "x", "")["error"]["type"], "not_found_error");
-        assert_eq!(error_body(413, "junk", "x", "")["error"]["type"], "request_too_large");
-        assert_eq!(error_body(429, "junk", "x", "")["error"]["type"], "rate_limit_error");
-        assert_eq!(error_body(400, "junk", "x", "")["error"]["type"], "invalid_request_error");
-        assert_eq!(error_body(401, "junk", "x", "")["error"]["type"], "authentication_error");
-        assert_eq!(error_body(403, "junk", "x", "")["error"]["type"], "permission_error");
-        assert_eq!(error_body(500, "junk", "x", "")["error"]["type"], "api_error");
+        assert_eq!(
+            error_body(529, "NeverSeenBefore", "x", "")["error"]["type"],
+            "overloaded_error"
+        );
+        assert_eq!(
+            error_body(504, "NeverSeenBefore", "x", "")["error"]["type"],
+            "timeout_error"
+        );
+        assert_eq!(
+            error_body(404, "junk", "x", "")["error"]["type"],
+            "not_found_error"
+        );
+        assert_eq!(
+            error_body(413, "junk", "x", "")["error"]["type"],
+            "request_too_large"
+        );
+        assert_eq!(
+            error_body(429, "junk", "x", "")["error"]["type"],
+            "rate_limit_error"
+        );
+        assert_eq!(
+            error_body(400, "junk", "x", "")["error"]["type"],
+            "invalid_request_error"
+        );
+        assert_eq!(
+            error_body(401, "junk", "x", "")["error"]["type"],
+            "authentication_error"
+        );
+        assert_eq!(
+            error_body(403, "junk", "x", "")["error"]["type"],
+            "permission_error"
+        );
+        assert_eq!(
+            error_body(500, "junk", "x", "")["error"]["type"],
+            "api_error"
+        );
     }
 
     #[test]
     fn error_body_echoes_the_request_id_when_given() {
-        assert!(error_body(500, "api_error", "x", "").get("request_id").is_none());
+        assert!(error_body(500, "api_error", "x", "")
+            .get("request_id")
+            .is_none());
         let body = error_body(500, "api_error", "x", "req_abc");
         assert_eq!(body["request_id"], "req_abc");
         // Key order: type, error, request_id.
@@ -4794,7 +5173,11 @@ mod tests {
         assert_eq!(coerce_int_ladder(&json!(2048.5)), None);
         assert_eq!(coerce_int_ladder(&json!(true)), None);
         assert_eq!(coerce_int_ladder(&json!("abc")), None);
-        assert_eq!(coerce_int_ladder(&json!("-5")), None, "a minus sign is not a digit string");
+        assert_eq!(
+            coerce_int_ladder(&json!("-5")),
+            None,
+            "a minus sign is not a digit string"
+        );
         assert_eq!(coerce_int_ladder(&json!(null)), None);
     }
 }

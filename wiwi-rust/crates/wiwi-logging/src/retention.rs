@@ -28,7 +28,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::db_sink::{DBSink, STALE_LOCK_S};
+use crate::db_sink::STALE_LOCK_S;
 use crate::subsystem::LoggingSubsystem;
 
 /// The first sweep waits a little so startup is not competing with the DB
@@ -60,7 +60,7 @@ pub type SettingsFn = Arc<dyn Fn() -> RetentionSettings + Send + Sync>;
 /// incrementing it, so the very first pass is forced (a restart may inherit
 /// rows an out-of-band writer left behind — AUDIT #604).
 fn force_for_tick(tick: u64) -> bool {
-    tick % FORCE_EVERY_N_TICKS == 0
+    tick.is_multiple_of(FORCE_EVERY_N_TICKS)
 }
 
 /// Port of `LogRetention` — periodic rollup+prune of `request_logs`.
@@ -133,10 +133,9 @@ impl LogRetention {
                 tracing::warn!(error = %e, "log_retention_sweep_failed");
             }
             let interval = (self.settings)().log_prune_interval_s;
-            // `!(x > 0.0)` rather than `x <= 0.0`: identical on every real
-            // value, and a NaN (which pydantic rejects upstream anyway)
-            // stops the sweeper instead of panicking `from_secs_f64`.
-            if !(interval > 0.0) {
+            // A NaN (which pydantic rejects upstream anyway) stops the
+            // sweeper instead of panicking `from_secs_f64`.
+            if interval.is_nan() || interval <= 0.0 {
                 return;
             }
             tokio::time::sleep(Duration::from_secs_f64(interval)).await;
@@ -235,7 +234,7 @@ impl LogRetention {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db_sink::LogDb;
+    use crate::db_sink::{DBSink, LogDb};
     use crate::events::{now_epoch_s, LogEvent, LogStream};
     use serde_json::json;
     use sqlx::Row;
@@ -301,7 +300,10 @@ mod tests {
     #[tokio::test]
     async fn first_pass_after_startup_always_sweeps_and_clears_dirty() {
         let f = fixture().await;
-        let ret = Arc::new(LogRetention::new(Arc::clone(&f.logs), settings(30, 10, 0.0)));
+        let ret = Arc::new(LogRetention::new(
+            Arc::clone(&f.logs),
+            settings(30, 10, 0.0),
+        ));
         let sink = f.logs.db_sink().expect("sink");
         assert!(sink.dirty(), "startup leaves the sink dirty");
         ret.sweep(false).await.expect("sweep");
@@ -314,7 +316,10 @@ mod tests {
     #[tokio::test]
     async fn idle_sweep_skips_a_forced_pass_picks_up_out_of_band_writes() {
         let f = fixture().await;
-        let ret = Arc::new(LogRetention::new(Arc::clone(&f.logs), settings(30, 10, 0.0)));
+        let ret = Arc::new(LogRetention::new(
+            Arc::clone(&f.logs),
+            settings(30, 10, 0.0),
+        ));
         let sink = f.logs.db_sink().expect("sink");
         ret.sweep(false).await.expect("startup pass"); // the sink is now idle
 
@@ -391,7 +396,10 @@ mod tests {
     #[tokio::test]
     async fn a_sibling_holding_the_lock_skips_the_pass_and_keeps_dirty() {
         let f = fixture().await;
-        let ret = Arc::new(LogRetention::new(Arc::clone(&f.logs), settings(30, 10, 0.0)));
+        let ret = Arc::new(LogRetention::new(
+            Arc::clone(&f.logs),
+            settings(30, 10, 0.0),
+        ));
         let sink = f.logs.db_sink().expect("sink");
 
         let old = now_epoch_s() - 100.0 * 86400.0;
@@ -407,7 +415,11 @@ mod tests {
 
         ret.sweep(false).await.expect("skipped sweep");
         assert!(sink.dirty(), "a skipped pass keeps dirty for the next tick");
-        assert_eq!(count(&f.pool, "request_logs").await, 1, "nothing was pruned");
+        assert_eq!(
+            count(&f.pool, "request_logs").await,
+            1,
+            "nothing was pruned"
+        );
         assert_eq!(
             count(&f.pool, "sweep_locks").await,
             1,
@@ -456,7 +468,10 @@ mod tests {
     #[tokio::test]
     async fn start_is_idempotent_while_running() {
         let f = fixture().await;
-        let ret = Arc::new(LogRetention::new(Arc::clone(&f.logs), settings(30, 10, 1.0)));
+        let ret = Arc::new(LogRetention::new(
+            Arc::clone(&f.logs),
+            settings(30, 10, 1.0),
+        ));
         ret.start();
         ret.start(); // a live task is left alone
         ret.stop().await;

@@ -12,11 +12,9 @@ license.workspace = true
   wiwi-context = { workspace = true }
   wiwi-recovery = { workspace = true }
   wiwi-auth = { workspace = true }
-  wiwi-cache = { workspace = true }
   wiwi-cost = { workspace = true }
   wiwi-config = { workspace = true }
   wiwi-logging = { workspace = true }
-  wiwi-ratelimit = { workspace = true }
   serde = { workspace = true }
   serde_json = { workspace = true }
   tokio = { workspace = true }
@@ -27,4 +25,3 @@ license.workspace = true
   parking_lot = { workspace = true }
   uuid = { workspace = true }
   futures = { workspace = true }
-  async-trait = { workspace = true }

@@ -49,6 +49,7 @@ fn ident_key(provider: &str, label: &str) -> String {
 /// Everything the worker needs from the app without depending on
 /// `wiwi-server` (crate-graph: this crate feeds `wiwi-core`, which
 /// `wiwi-server` depends on -- the reverse edge would cycle).
+#[allow(clippy::type_complexity)]
 pub struct HermesRefreshDeps {
     /// `(provider_name, provider_type)` for every configured provider.
     pub provider_types: Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>,
@@ -56,7 +57,9 @@ pub struct HermesRefreshDeps {
     pub provider_keys: Arc<dyn Fn(String) -> Vec<(String, String)> + Send + Sync>,
     /// Write a fresh credential value onto one named pool key, in-memory +
     /// DB. Also resets the key's health (mirrors `k.recover(force=True)`).
-    pub update_key_credential: Arc<dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    pub update_key_credential: Arc<
+        dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+    >,
 }
 
 struct AccountState {
@@ -137,7 +140,9 @@ impl HermesAutoRefresh {
                 continue;
             }
             for (label, credential_value) in (self.deps.provider_keys)(name.clone()) {
-                let Some(cred) = hermes_oauth::decode_credential(&credential_value) else { continue };
+                let Some(cred) = hermes_oauth::decode_credential(&credential_value) else {
+                    continue;
+                };
                 let has_refresh = cred
                     .get("refresh_token")
                     .and_then(Value::as_str)
@@ -161,8 +166,11 @@ impl HermesAutoRefresh {
         cred: &serde_json::Map<String, Value>,
     ) -> Result<(), String> {
         let expires_at = cred.get("expires_at").and_then(Value::as_f64);
-        if !hermes_oauth::expires_within_lead(expires_at, wiwi_recovery::wall_clock(), hermes_oauth::REFRESH_LEAD_S)
-        {
+        if !hermes_oauth::expires_within_lead(
+            expires_at,
+            wiwi_recovery::wall_clock(),
+            hermes_oauth::REFRESH_LEAD_S,
+        ) {
             return Ok(()); // not due for refresh
         }
         self.refresh_locked(name, label, true, false).await;
@@ -179,7 +187,13 @@ impl HermesAutoRefresh {
         self.refresh_locked(name, label, false, true).await
     }
 
-    async fn refresh_locked(&self, name: &str, label: &str, require_due: bool, force: bool) -> bool {
+    async fn refresh_locked(
+        &self,
+        name: &str,
+        label: &str,
+        require_due: bool,
+        force: bool,
+    ) -> bool {
         let ident = ident_key(name, label);
         let state = self.state_for(&ident).await;
         let generation = state.generation.load(Ordering::SeqCst);
@@ -195,7 +209,9 @@ impl HermesAutoRefresh {
             // consumed by that rotation.
             return true;
         }
-        let Some(cred) = self.live_credential(name, label).await else { return false };
+        let Some(cred) = self.live_credential(name, label).await else {
+            return false;
+        };
         let has_refresh = cred
             .get("refresh_token")
             .and_then(Value::as_str)
@@ -205,8 +221,11 @@ impl HermesAutoRefresh {
         }
         if require_due {
             let expires_at = cred.get("expires_at").and_then(Value::as_f64);
-            if !hermes_oauth::expires_within_lead(expires_at, wiwi_recovery::wall_clock(), hermes_oauth::REFRESH_LEAD_S)
-            {
+            if !hermes_oauth::expires_within_lead(
+                expires_at,
+                wiwi_recovery::wall_clock(),
+                hermes_oauth::REFRESH_LEAD_S,
+            ) {
                 return false;
             }
         }
@@ -216,7 +235,11 @@ impl HermesAutoRefresh {
     /// The current credential blob for one pool key, read from the live
     /// router rather than a cached record, so a rotation by another caller
     /// (or a manual admin refresh) is seen immediately.
-    async fn live_credential(&self, provider: &str, label: &str) -> Option<serde_json::Map<String, Value>> {
+    async fn live_credential(
+        &self,
+        provider: &str,
+        label: &str,
+    ) -> Option<serde_json::Map<String, Value>> {
         let keys = (self.deps.provider_keys)(provider.to_string());
         let (_, credential_value) = keys.into_iter().find(|(l, _)| l == label)?;
         hermes_oauth::decode_credential(&credential_value)
@@ -224,7 +247,12 @@ impl HermesAutoRefresh {
 
     /// Exchange one account's refresh token and persist the result. Caller
     /// must hold the account's lock.
-    async fn do_refresh(&self, name: &str, label: &str, cred: &serde_json::Map<String, Value>) -> bool {
+    async fn do_refresh(
+        &self,
+        name: &str,
+        label: &str,
+        cred: &serde_json::Map<String, Value>,
+    ) -> bool {
         let ident = ident_key(name, label);
         let refresh_token_value = cred
             .get("refresh_token")
@@ -263,11 +291,13 @@ impl HermesAutoRefresh {
             Some(wiwi_recovery::wall_clock()),
         );
         let label_field = cred.get("label").and_then(Value::as_str);
-        let new_credential_value = hermes_oauth::encode_credential(access, new_refresh, Some(expires_at), label_field);
+        let new_credential_value =
+            hermes_oauth::encode_credential(access, new_refresh, Some(expires_at), label_field);
         // Persist the new credential to the pool key BEFORE anything that
         // can fail for a YAML-defined provider, so a crash leaves the fresh
         // token on the key rather than the reverse.
-        self.update_key_credential(name, label, &new_credential_value).await;
+        self.update_key_credential(name, label, &new_credential_value)
+            .await;
         state_bump(&self.states, &ident).await;
         self.circuit.lock().await.clear(&ident);
         tracing::info!(provider = %name, key = %label, "hermes_auto_refreshed");
@@ -278,7 +308,12 @@ impl HermesAutoRefresh {
     /// account's key is touched -- a rotation must never clobber a sibling
     /// account's credential (AUDIT #427).
     async fn update_key_credential(&self, provider: &str, label: &str, new_credential_value: &str) {
-        (self.deps.update_key_credential)(provider.to_string(), label.to_string(), new_credential_value.to_string()).await;
+        (self.deps.update_key_credential)(
+            provider.to_string(),
+            label.to_string(),
+            new_credential_value.to_string(),
+        )
+        .await;
     }
 
     /// Drop all per-account state for one `(provider, key_label)`. A
@@ -302,7 +337,10 @@ impl HermesAutoRefresh {
         states
             .entry(ident.to_string())
             .or_insert_with(|| {
-                Arc::new(AccountState { lock: AsyncMutex::new(()), generation: AtomicI64::new(0) })
+                Arc::new(AccountState {
+                    lock: AsyncMutex::new(()),
+                    generation: AtomicI64::new(0),
+                })
             })
             .clone()
     }
@@ -310,15 +348,19 @@ impl HermesAutoRefresh {
 
 async fn state_bump(states: &AsyncMutex<HashMap<String, Arc<AccountState>>>, ident: &str) {
     let mut guard = states.lock().await;
-    let state = guard
-        .entry(ident.to_string())
-        .or_insert_with(|| Arc::new(AccountState { lock: AsyncMutex::new(()), generation: AtomicI64::new(0) }));
+    let state = guard.entry(ident.to_string()).or_insert_with(|| {
+        Arc::new(AccountState {
+            lock: AsyncMutex::new(()),
+            generation: AtomicI64::new(0),
+        })
+    });
     state.generation.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Build the async hook the gateway calls when a Hermes request 401s.
 /// Returns `hook(provider_name, key_label) -> bool`: true when that
 /// account's access token was rotated and the caller should retry.
+#[allow(clippy::type_complexity)]
 pub fn refresh_for_provider(
     worker: Arc<HermesAutoRefresh>,
 ) -> Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync> {

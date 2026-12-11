@@ -60,18 +60,23 @@ struct Pending {
 /// `wiwi-server` (which would be a crate-graph cycle: this crate is a
 /// dependency of `wiwi-core`, which `wiwi-server` depends on). The caller
 /// (wired in `main.rs`/`app.rs`) supplies small closures instead.
+#[allow(clippy::type_complexity)]
 pub struct ClineRefreshDeps {
     /// Read the `cline_oauth:<name>` settings record, if any.
-    pub get_setting: Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> + Send + Sync>,
+    pub get_setting:
+        Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> + Send + Sync>,
     /// Write the `cline_oauth:<name>` settings record.
-    pub set_setting: Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    pub set_setting:
+        Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
     /// `(provider_name, provider_type)` for every configured provider.
     pub provider_types: Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>,
     /// Pool-key credentials for a provider, as `(label, credential_value)`.
     pub provider_keys: Arc<dyn Fn(String) -> Vec<(String, String)> + Send + Sync>,
     /// Write a fresh credential value onto the named pool key, in-memory +
     /// DB. Also resets the key's health (mirrors `k.recover(force=True)`).
-    pub store_key_credential: Arc<dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    pub store_key_credential: Arc<
+        dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+    >,
 }
 
 struct ProviderState {
@@ -182,7 +187,8 @@ impl ClineAutoRefresh {
             self.flush_pending(name).await;
             return Ok(());
         }
-        let expires_epoch = cline_oauth::parse_expires_at(record.get("expires_at").and_then(Value::as_str));
+        let expires_epoch =
+            cline_oauth::parse_expires_at(record.get("expires_at").and_then(Value::as_str));
         let due = expires_epoch.is_some_and(|e| cline_oauth::expires_within_lead(e, None));
         if expires_epoch.is_none() || !due {
             return Ok(()); // not due for refresh
@@ -209,7 +215,8 @@ impl ClineAutoRefresh {
         // Durable now: drop the pending entry before the pool-key write,
         // which a later refresh can redo from the record.
         self.pending.lock().await.remove(name);
-        self.store_access_token(name, &pending.access_token, pending.owned.as_deref()).await;
+        self.store_access_token(name, &pending.access_token, pending.owned.as_deref())
+            .await;
         self.bump_generation(name).await;
         self.circuit.lock().await.clear(name);
         tracing::info!(provider = %name, "cline_auto_refresh_pending_persisted");
@@ -247,7 +254,9 @@ impl ClineAutoRefresh {
             return true;
         }
         let record = (self.deps.get_setting)(cline_setting_key(name)).await;
-        let Some(mut record) = record else { return false };
+        let Some(mut record) = record else {
+            return false;
+        };
         let has_refresh = record
             .get("refresh_token")
             .and_then(Value::as_str)
@@ -260,7 +269,9 @@ impl ClineAutoRefresh {
             // the stored record still holds the *consumed* grant, so any
             // refresh attempted against it would be rejected as
             // `invalid_grant` and retire the provider (AUDIT #462).
-            let Some(flushed) = self.persist_pending(name).await else { return false };
+            let Some(flushed) = self.persist_pending(name).await else {
+                return false;
+            };
             let expires_epoch =
                 cline_oauth::parse_expires_at(flushed.get("expires_at").and_then(Value::as_str));
             if let Some(e) = expires_epoch {
@@ -301,11 +312,19 @@ impl ClineAutoRefresh {
                 // Stop refreshing -- the user must re-login. The code is
                 // kept so the admin surface can say *why*.
                 self.circuit.lock().await.mark_dead(name);
-                self.dead_codes.lock().await.insert(name.to_string(), code.clone());
+                self.dead_codes
+                    .lock()
+                    .await
+                    .insert(name.to_string(), code.clone());
                 tracing::error!(provider = %name, code = %code, "cline_auto_refresh_unrecoverable");
                 false
             }
-            RefreshOutcome::Ok { access_token, refresh_token, expires_in, expires_at } => {
+            RefreshOutcome::Ok {
+                access_token,
+                refresh_token,
+                expires_in,
+                expires_at,
+            } => {
                 // Success -- the grant is consumed and the replacement lives
                 // only in memory now, so the two writes below are ordered
                 // deliberately:
@@ -319,7 +338,10 @@ impl ClineAutoRefresh {
                 // `owned` is captured BEFORE the mutation: it fingerprints the
                 // token this record issued *previously*, which is what tells
                 // us which pool keys the rotation is allowed to overwrite.
-                let owned = record.get("access_fingerprint").and_then(Value::as_str).map(str::to_string);
+                let owned = record
+                    .get("access_fingerprint")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let obj = record.as_object_mut().unwrap();
                 obj.insert("refresh_token".to_string(), json!(refresh_token));
                 let resolved_expires_at = if let Some(at) = expires_at {
@@ -347,9 +369,14 @@ impl ClineAutoRefresh {
                 // (no in-memory copy) risks presenting the dead grant again.
                 self.pending.lock().await.insert(
                     name.to_string(),
-                    Pending { record: record.clone(), access_token: access_token.clone(), owned: owned.clone() },
+                    Pending {
+                        record: record.clone(),
+                        access_token: access_token.clone(),
+                        owned: owned.clone(),
+                    },
                 );
-                self.store_access_token(name, &access_token, owned.as_deref()).await;
+                self.store_access_token(name, &access_token, owned.as_deref())
+                    .await;
                 self.pending.lock().await.remove(name);
                 self.bump_generation(name).await;
                 self.circuit.lock().await.clear(name);
@@ -400,10 +427,20 @@ impl ClineAutoRefresh {
     /// 401-refresh retries to pick a still-stale sibling key from the
     /// round-robin cursor, while updating *all* keys destroyed raw
     /// non-OAuth credentials.
-    pub async fn store_access_token(&self, provider: &str, access_token_value: &str, owned: Option<&str>) -> usize {
+    pub async fn store_access_token(
+        &self,
+        provider: &str,
+        access_token_value: &str,
+        owned: Option<&str>,
+    ) -> usize {
         let targets = self.owned_keys(provider, owned).await;
         for label in &targets {
-            (self.deps.store_key_credential)(provider.to_string(), label.clone(), access_token_value.to_string()).await;
+            (self.deps.store_key_credential)(
+                provider.to_string(),
+                label.clone(),
+                access_token_value.to_string(),
+            )
+            .await;
         }
         targets.len()
     }
@@ -454,6 +491,7 @@ impl ClineAutoRefresh {
 /// Build the async hook the gateway calls when a Cline request 401s.
 /// Returns `hook(provider_name, _key_label) -> bool`: true when the
 /// provider's access token was rotated and the caller should retry.
+#[allow(clippy::type_complexity)]
 pub fn refresh_for_provider(
     worker: Arc<ClineAutoRefresh>,
 ) -> Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync> {

@@ -67,7 +67,11 @@ impl ProviderAdapter for BAIAdapter {
         let mut params = deployment_params.clone();
         params.insert(
             "provider_type".to_string(),
-            json!(if deepseek_roundtrip { "openai" } else { "openai-compatible" }),
+            json!(if deepseek_roundtrip {
+                "openai"
+            } else {
+                "openai-compatible"
+            }),
         );
         let mut body = self.inner.encode_request(req, model_id, &params);
         // "none" is not a valid reasoning_effort value on an
@@ -146,7 +150,7 @@ mod tests {
         let mut r = req();
         r.gen_params.reasoning_effort = Some("none".into());
         let body = encode(&mut a, &r, "gpt-x");
-        assert!(body.get("reasoning_effort").is_none());
+        assert!(!body.contains_key("reasoning_effort"));
         assert_eq!(body["thinking"], json!({"type": "disabled"}));
     }
 
@@ -165,7 +169,10 @@ mod tests {
     fn deepseek_with_tools_replays_reasoning() {
         let mut a = BAIAdapter::new();
         let mut r = req();
-        r.tools = vec![ir::Tool { name: "f".into(), ..Default::default() }];
+        r.tools = vec![ir::Tool {
+            name: "f".into(),
+            ..Default::default()
+        }];
         r.gen_params.reasoning_effort = Some("high".into());
         let body = encode(&mut a, &r, "deepseek-v4-pro");
         assert_eq!(body["reasoning_effort"], json!("high"));

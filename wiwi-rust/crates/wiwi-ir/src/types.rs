@@ -160,7 +160,10 @@ pub struct ImagePart {
 
 impl ImagePart {
     pub fn new() -> Self {
-        ImagePart { mime: "image/png".to_string(), ..Default::default() }
+        ImagePart {
+            mime: "image/png".to_string(),
+            ..Default::default()
+        }
     }
 }
 
@@ -245,8 +248,7 @@ impl ToolResultPart {
     /// `*_tool_result` family has no legal wire spelling and would be
     /// replayed verbatim into a 400 (AUDIT #619).
     pub fn normalize_block_type(&mut self) {
-        let ok = self.block_type == "tool_result"
-            || self.block_type.ends_with("_tool_result");
+        let ok = self.block_type == "tool_result" || self.block_type.ends_with("_tool_result");
         if !ok {
             self.block_type = "tool_result".to_string();
         }
@@ -276,7 +278,10 @@ pub struct AudioPart {
 
 impl AudioPart {
     pub fn new() -> Self {
-        AudioPart { b64: None, mime: "audio/wav".to_string() }
+        AudioPart {
+            b64: None,
+            mime: "audio/wav".to_string(),
+        }
     }
 }
 
@@ -297,7 +302,10 @@ pub struct DocumentPart {
 
 impl DocumentPart {
     pub fn new() -> Self {
-        DocumentPart { mime: "application/pdf".to_string(), ..Default::default() }
+        DocumentPart {
+            mime: "application/pdf".to_string(),
+            ..Default::default()
+        }
     }
 }
 
@@ -335,7 +343,10 @@ pub struct Message {
 
 impl Message {
     pub fn new(role: Role) -> Self {
-        Message { role, parts: Vec::new() }
+        Message {
+            role,
+            parts: Vec::new(),
+        }
     }
 }
 
@@ -385,8 +396,9 @@ pub enum ToolChoice {
 }
 
 /// Port of `ResponseFormat`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum ResponseFormat {
+    #[default]
     Text,
     JsonObject,
     JsonSchema {
@@ -395,12 +407,6 @@ pub enum ResponseFormat {
         name: Option<String>,
         strict: Option<bool>,
     },
-}
-
-impl Default for ResponseFormat {
-    fn default() -> Self {
-        ResponseFormat::Text
-    }
 }
 
 /// Port of `GenParams`.
@@ -432,6 +438,7 @@ pub struct GenParams {
 
 impl GenParams {
     /// Python's default (`n: int = 1`); the derive would give 0.
+    #[cfg(test)]
     fn new() -> Self {
         GenParams::default()
     }
@@ -608,7 +615,10 @@ pub struct Request {
 
 impl Request {
     pub fn new(model: impl Into<String>) -> Self {
-        Request { model: model.into(), ..Default::default() }
+        Request {
+            model: model.into(),
+            ..Default::default()
+        }
     }
 }
 

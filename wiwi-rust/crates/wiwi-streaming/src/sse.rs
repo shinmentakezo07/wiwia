@@ -4,7 +4,6 @@
 use async_stream::stream;
 use futures::{Stream, StreamExt};
 
-
 /// Port of `SSEEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SSEEvent {
@@ -123,11 +122,11 @@ impl IncrementalUtf8 {
             let b = bytes[i];
             let need = if b < 0x80 {
                 1
-            } else if b >= 0xC2 && b <= 0xDF {
+            } else if (0xC2..=0xDF).contains(&b) {
                 2
-            } else if b >= 0xE0 && b <= 0xEF {
+            } else if (0xE0..=0xEF).contains(&b) {
                 3
-            } else if b >= 0xF0 && b <= 0xF4 {
+            } else if (0xF0..=0xF4).contains(&b) {
                 4
             } else {
                 // Continuation byte or invalid lead byte: U+FFFD.
@@ -257,7 +256,8 @@ impl LineSSEParser {
         if let Some(rest) = line.strip_prefix("event:") {
             self.event = rest.strip_prefix(' ').unwrap_or(rest).to_string();
         } else if let Some(rest) = line.strip_prefix("data:") {
-            self.data.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            self.data
+                .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
         } else if line.starts_with("id:") || line.starts_with("retry:") {
             // A FIELD of the frame, not a payload (AUDIT #502). The upstream
             // id is its own frame cursor, not wiwi's: wiwi re-numbers every
@@ -269,10 +269,16 @@ impl LineSSEParser {
             // itself, so emit immediately rather than buffering for a blank
             // line that an envelope body never sends.
             if !self.data.is_empty() {
-                self.pending = Some(SSEEvent { event: String::new(), data: line.to_string() });
+                self.pending = Some(SSEEvent {
+                    event: String::new(),
+                    data: line.to_string(),
+                });
                 return self.flush();
             }
-            return Some(SSEEvent { event: String::new(), data: line.to_string() });
+            return Some(SSEEvent {
+                event: String::new(),
+                data: line.to_string(),
+            });
         }
         None
     }
@@ -324,7 +330,7 @@ pub fn split_frames(chunk: &[u8]) -> Vec<&[u8]> {
 /// Strip CR/LF so a caller-controlled value cannot inject extra SSE lines
 /// (or a full forged frame) into the output stream.
 fn sse_sanitize(value: &str) -> String {
-    value.replace('\r', "").replace('\n', "")
+    value.replace(['\r', '\n'], "")
 }
 
 /// Port of `sse_frame` — build a single SSE frame. When `event_id` is
@@ -352,9 +358,7 @@ pub fn sse_frame_str(event: &str, payload: &str, event_id: Option<&str>) -> Vec<
 /// Port of `iter_sse_events` — convenience: wrap a line stream into
 /// (event, data) tuples. Yields the ("done", "[DONE]") sentinels too. The
 /// parser is flushed once the line feed ends (AUDIT #565).
-pub fn iter_sse_events<S, E>(
-    lines: S,
-) -> impl Stream<Item = Result<(String, String), E>> + Send
+pub fn iter_sse_events<S, E>(lines: S) -> impl Stream<Item = Result<(String, String), E>> + Send
 where
     S: Stream<Item = Result<String, E>> + Send + 'static,
     E: Send + 'static,
@@ -429,7 +433,13 @@ mod tests {
         let mut p = LineSSEParser::new(false);
         assert_eq!(p.feed_line("event: message"), None);
         assert_eq!(p.feed_line("data: hello"), None);
-        assert_eq!(p.feed_line(""), Some(SSEEvent { event: "message".into(), data: "hello".into() }));
+        assert_eq!(
+            p.feed_line(""),
+            Some(SSEEvent {
+                event: "message".into(),
+                data: "hello".into()
+            })
+        );
         // DeepSeek-style body ending on the last data line: flush recovers it.
         let mut p2 = LineSSEParser::new(false);
         p2.feed_line("data: [DONE]");
@@ -441,7 +451,13 @@ mod tests {
     fn parser_unframed_mode() {
         let mut p = LineSSEParser::new(true);
         let evt = p.feed_line(r#"{"delta":"x"}"#);
-        assert_eq!(evt, Some(SSEEvent { event: String::new(), data: r#"{"delta":"x"}"#.into() }));
+        assert_eq!(
+            evt,
+            Some(SSEEvent {
+                event: String::new(),
+                data: r#"{"delta":"x"}"#.into()
+            })
+        );
         // Field lines are NOT payloads even in unframed mode (AUDIT #502).
         let mut p2 = LineSSEParser::new(true);
         assert_eq!(p2.feed_line("id: 42"), None);
@@ -452,7 +468,10 @@ mod tests {
     fn frames_split_on_blank_lines() {
         let chunk = b"data: a\n\ndata: b\n\ndata: [DONE]\n\n";
         let frames = split_frames(chunk);
-        assert_eq!(frames, vec![&b"data: a"[..], &b"data: b"[..], &b"data: [DONE]"[..]]);
+        assert_eq!(
+            frames,
+            vec![&b"data: a"[..], &b"data: b"[..], &b"data: [DONE]"[..]]
+        );
     }
 
     #[test]

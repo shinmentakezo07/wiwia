@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
@@ -197,7 +197,8 @@ async fn count_tokens(
     let ir_req = match wiwi_wire::anthropic_messages::decode_request(&body) {
         Ok(r) => r,
         Err(e) => {
-            return APIError::new(400, "invalid_request_error", e.0, Surface::Messages).into_response()
+            return APIError::new(400, "invalid_request_error", e.0, Surface::Messages)
+                .into_response()
         }
     };
     if let Err(e) = authenticate(&state, &headers, &ir_req.model, Surface::Messages, None).await {

@@ -7,8 +7,8 @@
 //! is held across an await) and cannot deadlock: the shard-then-global
 //! acquisition order the Python documents exists only to order two locks.
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 
 use crate::clock::monotonic;
 
@@ -55,17 +55,6 @@ impl Window {
                 break;
             }
         }
-    }
-
-    fn find_event(&mut self, request_id: &str) -> Option<&mut Event> {
-        self.events
-            .iter_mut()
-            .rev()
-            .find(|e| e.request_id == request_id)
-    }
-
-    fn newest_estimated(&mut self) -> Option<&mut Event> {
-        self.events.iter_mut().rev().find(|e| e.estimated)
     }
 
     fn find_refund(&mut self, request_id: &str) -> Option<usize> {
@@ -155,7 +144,7 @@ impl RateLimiter {
         request_id: &str,
     ) -> (bool, i64) {
         let now = monotonic();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         Self::sweep(&mut inner, now);
         // (scope, limit, is_token)
         let mut checks: Vec<(String, i64, bool)> = Vec::new();
@@ -212,7 +201,7 @@ impl RateLimiter {
     pub fn record_tokens(&self, key_id: &str, tokens: i64, request_id: &str) {
         let now = monotonic();
         let actual = tokens.max(0);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         for scope in ["global:tpm", &format!("{key_id}:tpm")] {
             let Some(w) = inner.windows.get_mut(scope) else {
                 continue;
@@ -251,7 +240,7 @@ impl RateLimiter {
     /// Refund a reservation whose upstream call never consumed tokens.
     pub fn release(&self, key_id: &str, request_id: &str) {
         let now = monotonic();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let key_tpm = if key_id.is_empty() {
             None
         } else {
@@ -262,7 +251,10 @@ impl RateLimiter {
         } else {
             Some(format!("{key_id}:rpm"))
         };
-        for scope in [Some("global:tpm".to_string()), key_tpm].into_iter().flatten() {
+        for scope in [Some("global:tpm".to_string()), key_tpm]
+            .into_iter()
+            .flatten()
+        {
             if let Some(w) = inner.windows.get_mut(&scope) {
                 if !w.is_token {
                     continue;
@@ -290,7 +282,6 @@ impl RateLimiter {
     pub fn scope_total(&self, scope: &str) -> i64 {
         self.inner
             .lock()
-            .unwrap()
             .windows
             .get(scope)
             .map(|w| w.total)
@@ -298,7 +289,7 @@ impl RateLimiter {
     }
 
     pub fn window_count(&self) -> usize {
-        self.inner.lock().unwrap().windows.len()
+        self.inner.lock().windows.len()
     }
 }
 
@@ -321,10 +312,10 @@ pub struct RedisRateLimiter {
 
 impl RedisRateLimiter {
     pub fn new(_redis_url: &str, global_rpm: Option<i64>, global_tpm: Option<i64>) -> Self {
-        tracing::warn!(
-            "redis rate limiting is not wired in this build; using per-process windows"
-        );
-        RedisRateLimiter { local: RateLimiter::new(global_rpm, global_tpm) }
+        tracing::warn!("redis rate limiting is not wired in this build; using per-process windows");
+        RedisRateLimiter {
+            local: RateLimiter::new(global_rpm, global_tpm),
+        }
     }
 
     pub fn check(
@@ -335,7 +326,8 @@ impl RedisRateLimiter {
         est_tokens: i64,
         request_id: &str,
     ) -> (bool, i64) {
-        self.local.check(key_id, key_rpm, key_tpm, est_tokens, request_id)
+        self.local
+            .check(key_id, key_rpm, key_tpm, est_tokens, request_id)
     }
 
     pub fn record_tokens(&self, key_id: &str, tokens: i64, request_id: &str) {

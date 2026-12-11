@@ -42,8 +42,18 @@ impl std::fmt::Display for APIError {
 impl std::error::Error for APIError {}
 
 impl APIError {
-    pub fn new(status: u16, etype: impl Into<String>, message: impl Into<String>, surface: Surface) -> Self {
-        APIError { status, etype: etype.into(), message: message.into(), surface }
+    pub fn new(
+        status: u16,
+        etype: impl Into<String>,
+        message: impl Into<String>,
+        surface: Surface,
+    ) -> Self {
+        APIError {
+            status,
+            etype: etype.into(),
+            message: message.into(),
+            surface,
+        }
     }
 }
 
@@ -53,7 +63,12 @@ impl APIError {
 /// shapes) is what keeps `/v1/messages` and `/v1/chat/completions` from
 /// drifting apart. `"messages"` is Anthropic; everything else is
 /// OpenAI-shaped (the Responses dialect shares the OpenAI envelope).
-pub fn error_body_for(surface: Surface, status: u16, etype: &str, message: &str) -> Map<String, Value> {
+pub fn error_body_for(
+    surface: Surface,
+    status: u16,
+    etype: &str,
+    message: &str,
+) -> Map<String, Value> {
     match surface {
         Surface::Messages => anthropic_messages::error_body(status as i64, etype, message, ""),
         Surface::Responses => openai_responses::error_body(status, etype, message),
@@ -90,7 +105,11 @@ pub fn validation_message(details: &[ValidationDetail]) -> String {
         .cloned()
         .collect();
     let field = parts.join(".");
-    let mut msg = if first.msg.is_empty() { "invalid value".to_string() } else { first.msg.clone() };
+    let mut msg = if first.msg.is_empty() {
+        "invalid value".to_string()
+    } else {
+        first.msg.clone()
+    };
     // The validator prefix comes off, so a custom validator's complete,
     // user-facing message survives verbatim.
     if let Some(stripped) = msg.strip_prefix("Value error, ") {
@@ -119,6 +138,22 @@ pub struct ValidationDetail {
     pub is_custom_validator: bool,
 }
 
+/// axum rendering of [`APIError`]: the dialect body plus the request-id
+/// header the Python exception handler adds.
+impl axum::response::IntoResponse for APIError {
+    fn into_response(self) -> axum::response::Response {
+        let rid = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+        let body = render(&self, &rid);
+        let bytes = serde_json::to_vec(&serde_json::Value::Object(body)).unwrap_or_default();
+        axum::response::Response::builder()
+            .status(self.status)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header("x-wiwi-request-id", rid)
+            .body(axum::body::Body::from(bytes))
+            .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,14 +177,20 @@ mod tests {
             msg: "'models' must be a list of strings".into(),
             is_custom_validator: true,
         };
-        assert_eq!(validation_message(&[d]), "'models' must be a list of strings");
+        assert_eq!(
+            validation_message(&[d]),
+            "'models' must be a list of strings"
+        );
         // Framework error gets the field name.
         let d = ValidationDetail {
             loc: vec!["body".into(), "max_tokens".into()],
             msg: "Input should be a valid integer".into(),
             is_custom_validator: false,
         };
-        assert_eq!(validation_message(&[d]), "max_tokens: Input should be a valid integer");
+        assert_eq!(
+            validation_message(&[d]),
+            "max_tokens: Input should be a valid integer"
+        );
         // Empty → generic.
         assert_eq!(validation_message(&[]), "request validation failed");
         // "Value error, " prefix stripped.
@@ -159,23 +200,5 @@ mod tests {
             is_custom_validator: true,
         };
         assert_eq!(validation_message(&[d]), "bad thing");
-    }
-}
-
-/// axum rendering of [`APIError`]: the dialect body plus the request-id
-/// header the Python exception handler adds.
-impl axum::response::IntoResponse for APIError {
-    fn into_response(self) -> axum::response::Response {
-        let rid = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
-        let body = render(&self, &rid);
-        let bytes = serde_json::to_vec(&serde_json::Value::Object(body)).unwrap_or_default();
-        axum::response::Response::builder()
-            .status(self.status)
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .header("x-wiwi-request-id", rid)
-            .body(axum::body::Body::from(bytes))
-            .unwrap_or_else(|_| {
-                axum::response::Response::new(axum::body::Body::empty())
-            })
     }
 }

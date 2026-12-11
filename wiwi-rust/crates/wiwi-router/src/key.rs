@@ -2,15 +2,14 @@
 //! `ProviderKey` (lifecycle state machine) and `ProviderAccount` (smooth WRR,
 //! sequential mode, health accounting).
 
+use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::Mutex;
 
 use crate::clock::{monotonic, sleep_ms};
 use serde_json::json;
 
 /// Port of `KEY_STATUSES`.
-pub const KEY_STATUSES: &[&str] =
-    &["active", "cooling", "invalid", "disabled", "probation"];
+pub const KEY_STATUSES: &[&str] = &["active", "cooling", "invalid", "disabled", "probation"];
 
 /// Port of `ProviderKey`.
 #[derive(Debug, Clone)]
@@ -30,7 +29,12 @@ pub struct ProviderKey {
 }
 
 impl ProviderKey {
-    pub fn new(label: impl Into<String>, secret: impl Into<String>, weight: i64, enabled: bool) -> Self {
+    pub fn new(
+        label: impl Into<String>,
+        secret: impl Into<String>,
+        weight: i64,
+        enabled: bool,
+    ) -> Self {
         ProviderKey {
             label: label.into(),
             secret: secret.into(),
@@ -109,8 +113,8 @@ impl ProviderKey {
             return;
         }
         let expired = monotonic() >= self.cooldown_until;
-        let timed = self.status == "cooling"
-            || (self.status == "invalid" && self.cooldown_until > 0.0);
+        let timed =
+            self.status == "cooling" || (self.status == "invalid" && self.cooldown_until > 0.0);
         if !(timed && expired) {
             return;
         }
@@ -155,7 +159,10 @@ impl ProviderKey {
             );
         }
         if self.status == "probation" {
-            return format!("{}: probation (reduced weight until it graduates)", self.label);
+            return format!(
+                "{}: probation (reduced weight until it graduates)",
+                self.label
+            );
         }
         format!("{}: active", self.label)
     }
@@ -208,6 +215,7 @@ pub struct ProviderAccount {
 }
 
 impl ProviderAccount {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: impl Into<String>,
         provider_type: impl Into<String>,
@@ -237,14 +245,13 @@ impl ProviderAccount {
         if !self.enabled {
             return false;
         }
-        self.pool.lock().unwrap().keys.iter().any(|k| k.available())
+        self.pool.lock().keys.iter().any(|k| k.available())
     }
 
     /// Port of `get_key` — resolve the live pool entry (by label).
     pub fn get_key(&self, label: &str) -> Option<ProviderKey> {
         self.pool
             .lock()
-            .unwrap()
             .keys
             .iter()
             .find(|k| k.label == label)
@@ -253,19 +260,19 @@ impl ProviderAccount {
 
     /// All keys, snapshotted for admin output.
     pub fn keys(&self) -> Vec<ProviderKey> {
-        self.pool.lock().unwrap().keys.clone()
+        self.pool.lock().keys.clone()
     }
 
     /// Replace the pool (admin edits).
     pub fn set_keys(&self, keys: Vec<ProviderKey>) {
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.pool.lock();
         pool.keys = keys;
         pool.seq_idx = 0;
     }
 
     /// Mutate one live key in place; returns false when the label is unknown.
     pub fn update_key(&self, label: &str, f: impl FnOnce(&mut ProviderKey)) -> bool {
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.pool.lock();
         match pool.keys.iter_mut().find(|k| k.label == label) {
             Some(k) => {
                 f(k);
@@ -292,7 +299,7 @@ impl ProviderAccount {
         if !self.enabled {
             return (None, 0.0);
         }
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.pool.lock();
         for k in pool.keys.iter_mut() {
             k.recover(false);
         }
@@ -313,8 +320,7 @@ impl ProviderAccount {
                     .keys
                     .iter()
                     .filter(|k| {
-                        (k.status == "cooling" || k.status == "invalid")
-                            && k.cooldown_until > now
+                        (k.status == "cooling" || k.status == "invalid") && k.cooldown_until > now
                     })
                     .map(|k| k.cooldown_until)
                     .fold(None::<f64>, |acc, c| Some(acc.map_or(c, |a| a.min(c))));
@@ -366,7 +372,11 @@ impl ProviderAccount {
             .map(|&i| {
                 let k = &pool.keys[i];
                 k.weight as f64
-                    * if k.status == "probation" { probation_weight } else { 1.0 }
+                    * if k.status == "probation" {
+                        probation_weight
+                    } else {
+                        1.0
+                    }
             })
             .collect();
         let total: f64 = weights.iter().sum();
@@ -406,7 +416,7 @@ impl ProviderAccount {
         let (Some(label), Some(status)) = (label, status) else {
             return;
         };
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.pool.lock();
         let Some(key) = pool.keys.iter_mut().find(|k| k.label == label) else {
             return;
         };
@@ -437,8 +447,12 @@ impl ProviderAccount {
                 // Retire for a bounded window rather than forever (AUDIT #69).
                 // Auth errors keep a longer window because a bad credential is
                 // less likely to self-heal, but still recover.
-                let window: f64 =
-                    60.0 * if status == 401 || status == 403 { 2.0 } else { 1.0 };
+                let window: f64 = 60.0
+                    * if status == 401 || status == 403 {
+                        2.0
+                    } else {
+                        1.0
+                    };
                 key.mark_invalid(Some(window.min(600.0)));
             } else {
                 // short cooldown so the next request rotates to a different key
@@ -483,7 +497,7 @@ impl ProviderAccount {
 
     /// JSON view used by the admin API, mirroring the Python field names.
     pub fn to_json(&self) -> serde_json::Value {
-        let alias = self.alias_id.lock().unwrap().clone();
+        let alias = self.alias_id.lock().clone();
         let keys: Vec<serde_json::Value> = self
             .keys()
             .iter()
@@ -660,7 +674,11 @@ mod tests {
         let acc = account(vec![key("a", 1)], true);
         assert_eq!(acc.get_key("a").unwrap().explain(), "a: active");
         acc.update_key("a", |k| k.mark_invalid(None));
-        assert!(acc.get_key("a").unwrap().explain().contains("retired until"));
+        assert!(acc
+            .get_key("a")
+            .unwrap()
+            .explain()
+            .contains("retired until"));
         let mut k = ProviderKey::new("z", "s", 1, false);
         k.status = "disabled".into();
         assert!(k.explain().contains("disabled"));

@@ -23,9 +23,8 @@ use wiwi_auth::mask_key;
 use wiwi_providers::{cline_oauth, hermes_oauth};
 use wiwi_router::{Deployment, ProviderAccount, ProviderKey};
 
-use crate::app::{json_body, json_response, request_is_https, require_admin, SharedState};
+use crate::app::{json_body, json_response, require_admin, SharedState};
 use crate::errors::APIError;
-
 
 fn err(status: u16, etype: &str, msg: impl Into<String>) -> Response {
     APIError::new(status, etype, msg, wiwi_context::Surface::Chat).into_response()
@@ -53,33 +52,18 @@ async fn cline_record(state: &SharedState, provider: &str) -> Option<Map<String,
 }
 
 /// Absolute base URL (scheme + host) for building the browser-callback URL
-/// Cline redirects back to. Port of `_request_base` in the Python module:
-/// `wiwi_settings.public_url` wins when configured (trusted operator
-/// config); otherwise the request's own `Host` header is used, with the
-/// scheme resolved through `request_is_https` so a deployment behind an
-/// external TLS terminator does not downgrade the callback to plaintext.
-/// `X-Forwarded-Host` is deliberately not honoured — it is client
-/// controlled and trusting it would let an attacker redirect the
-/// authorization code to their own origin.
-async fn request_base(state: &SharedState, headers: &HeaderMap) -> String {
-    let cfg = state.config.read().await;
-    let cfg_url = cfg.wiwi_settings.public_url.trim().trim_end_matches('/').to_string();
-    if !cfg_url.is_empty() {
-        return cfg_url;
-    }
-    let trusted = cfg.general_settings.trusted_proxies.clone();
-    drop(cfg);
-    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("localhost");
-    let scheme = if request_is_https(headers, &trusted) { "https" } else { "http" };
-    format!("{scheme}://{host}")
-}
-
 /// Port of `_cline_callback_redirect`: redirect the browser back to the
 /// SPA's `return_path` with query params signalling success/failure. This
 /// is a browser-navigation endpoint, not an API call, so every outcome —
 /// including failure — is a redirect, never a bare JSON error body.
-fn cline_callback_redirect(return_path: &str, provider: &str, email: Option<&str>, error: Option<&str>) -> Response {
-    let mut params: Vec<(String, String)> = vec![("cline_provider".to_string(), provider.to_string())];
+fn cline_callback_redirect(
+    return_path: &str,
+    provider: &str,
+    email: Option<&str>,
+    error: Option<&str>,
+) -> Response {
+    let mut params: Vec<(String, String)> =
+        vec![("cline_provider".to_string(), provider.to_string())];
     if let Some(email) = email {
         params.push(("cline_connected".to_string(), "1".to_string()));
         params.push(("cline_email".to_string(), email.to_string()));
@@ -103,13 +87,21 @@ fn cline_callback_error(message: impl Into<String>) -> Response {
     err(400, "invalid_request_error", message)
 }
 
-pub async fn cline_status(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+pub async fn cline_status(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
     let provider = q.get("provider").cloned().unwrap_or_default();
     let Some(acct) = state.router.provider(&provider) else {
-        return err(404, "not_found_error", format!("unknown provider '{provider}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
     };
     let record = cline_record(&state, &provider).await;
     let connected = record
@@ -137,7 +129,11 @@ pub async fn cline_status(State(state): State<SharedState>, headers: HeaderMap, 
     )
 }
 
-pub async fn cline_connect(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn cline_connect(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -155,7 +151,11 @@ pub async fn cline_connect(State(state): State<SharedState>, headers: HeaderMap,
     if provider.is_empty() {
         return err(400, "invalid_request_error", "provider is required");
     }
-    let access = body.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
+    let access = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if access.trim().is_empty() {
         return err(
             400,
@@ -163,7 +163,10 @@ pub async fn cline_connect(State(state): State<SharedState>, headers: HeaderMap,
             "access_token is required (complete the Cline sign-in and paste the token)",
         );
     }
-    let refresh = body.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+    let refresh = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let expires_at = body.get("expires_at").and_then(Value::as_f64);
     // Bootstrap the provider account when this is the first connect.
     let acct = match state.router.provider(&provider) {
@@ -199,10 +202,29 @@ pub async fn cline_connect(State(state): State<SharedState>, headers: HeaderMap,
         }
     };
     if acct.provider_type != "cline" {
-        return err(400, "invalid_request_error", format!("provider '{provider}' is not a Cline account"));
+        return err(
+            400,
+            "invalid_request_error",
+            format!("provider '{provider}' is not a Cline account"),
+        );
     }
-    let label = cline_store_token(&state, &acct, &provider, &access, refresh.as_deref(), expires_at).await;
-    audit(&state, &actor.username, "cline_oauth.connect", &provider, Value::Null).await;
+    let label = cline_store_token(
+        &state,
+        &acct,
+        &provider,
+        &access,
+        refresh.as_deref(),
+        expires_at,
+    )
+    .await;
+    audit(
+        &state,
+        &actor.username,
+        "cline_oauth.connect",
+        &provider,
+        Value::Null,
+    )
+    .await;
     json_response(
         200,
         json!({
@@ -243,7 +265,9 @@ async fn cline_store_token(
     }
     acct.set_keys(keys);
     if let Some(store) = state.config_store().await {
-        let _ = store.update_key(provider, &label, Some(access), None, Some(true)).await;
+        let _ = store
+            .update_key(provider, &label, Some(access), None, Some(true))
+            .await;
         let record = json!({
             "access_token": access,
             "refresh_token": refresh,
@@ -251,7 +275,9 @@ async fn cline_store_token(
             "connected_at": wiwi_recovery::wall_clock(),
             "label": label,
         });
-        let _ = store.set_setting(&cline_setting_key(provider), &record).await;
+        let _ = store
+            .set_setting(&cline_setting_key(provider), &record)
+            .await;
     }
     label
 }
@@ -271,7 +297,12 @@ pub async fn cline_auto_connect(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if provider.is_empty() {
         return err(400, "invalid_request_error", "provider is required");
     }
@@ -282,14 +313,29 @@ pub async fn cline_auto_connect(
             format!("provider '{provider}' has no stored Cline tokens; connect first"),
         );
     };
-    let access = record.get("access_token").and_then(Value::as_str).unwrap_or("");
+    let access = record
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if access.is_empty() {
-        return err(400, "invalid_request_error", "stored Cline record has no access token");
+        return err(
+            400,
+            "invalid_request_error",
+            "stored Cline record has no access token",
+        );
     }
     let Some(acct) = state.router.provider(&provider) else {
-        return err(404, "not_found_error", format!("unknown provider '{provider}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
     };
-    let label = record.get("label").and_then(Value::as_str).unwrap_or("default").to_string();
+    let label = record
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_string();
     let mut keys = acct.keys();
     match keys.iter_mut().find(|k| k.label == label) {
         Some(k) => {
@@ -299,8 +345,19 @@ pub async fn cline_auto_connect(
         None => keys.push(ProviderKey::new(&label, access, 1, true)),
     }
     acct.set_keys(keys);
-    audit(&state, &actor.username, "cline_oauth.auto_connect", &provider, Value::Null).await;
-    json_response(200, json!({"provider": provider, "connected": true, "key_label": label}), &[])
+    audit(
+        &state,
+        &actor.username,
+        "cline_oauth.auto_connect",
+        &provider,
+        Value::Null,
+    )
+    .await;
+    json_response(
+        200,
+        json!({"provider": provider, "connected": true, "key_label": label}),
+        &[],
+    )
 }
 
 pub async fn cline_login_url(State(state): State<SharedState>, headers: HeaderMap) -> Response {
@@ -338,8 +395,14 @@ pub async fn cline_oauth_callback(
     State(state): State<SharedState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let code = q.get("code").map(|s| s.trim().to_string()).unwrap_or_default();
-    let state_token = q.get("state").map(|s| s.trim().to_string()).unwrap_or_default();
+    let code = q
+        .get("code")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let state_token = q
+        .get("state")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
     if code.is_empty() || state_token.is_empty() {
         return cline_callback_error("missing code or state");
     }
@@ -353,24 +416,50 @@ pub async fn cline_oauth_callback(
     // `hermes_poll`'s handling of its own `oauth_pending` entries): expiry
     // must not depend solely on a sweep that runs when some *other* flow
     // starts, or a leaked/unused token never ages out.
-    let created_at = sess.get("created_at").and_then(Value::as_f64).unwrap_or(0.0);
+    let created_at = sess
+        .get("created_at")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
     let ttl_s = sess.get("ttl_s").and_then(Value::as_f64).unwrap_or(600.0);
     if wiwi_recovery::wall_clock() - created_at > ttl_s {
         return cline_callback_error("invalid or expired session");
     }
-    let provider = sess.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
-    let return_path = sess.get("return_path").and_then(Value::as_str).unwrap_or("/console/oauth").to_string();
+    let provider = sess
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let return_path = sess
+        .get("return_path")
+        .and_then(Value::as_str)
+        .unwrap_or("/console/oauth")
+        .to_string();
     let Some(acct) = state.router.provider(&provider) else {
-        return cline_callback_redirect(&return_path, &provider, None, Some("provider no longer exists"));
+        return cline_callback_redirect(
+            &return_path,
+            &provider,
+            None,
+            Some("provider no longer exists"),
+        );
     };
     let tokens = match cline_oauth::exchange_code(&code) {
         Ok(t) => t,
         Err(e) => {
-            return cline_callback_redirect(&return_path, &provider, None, Some(&format!("invalid code: {e}")));
+            return cline_callback_redirect(
+                &return_path,
+                &provider,
+                None,
+                Some(&format!("invalid code: {e}")),
+            );
         }
     };
     if acct.keys().is_empty() {
-        return cline_callback_redirect(&return_path, &provider, None, Some("provider has no pool keys"));
+        return cline_callback_redirect(
+            &return_path,
+            &provider,
+            None,
+            Some("provider has no pool keys"),
+        );
     }
     cline_store_token(
         &state,
@@ -405,9 +494,18 @@ pub async fn cline_disconnect(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let Some(acct) = state.router.provider(&provider) else {
-        return err(404, "not_found_error", format!("unknown provider '{provider}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
     };
     let target = body.get("key_label").and_then(Value::as_str);
     let mut removed = Vec::new();
@@ -433,11 +531,26 @@ pub async fn cline_disconnect(
             .set_setting(&cline_setting_key(&provider), &Value::Null)
             .await;
     }
-    audit(&state, &actor.username, "cline_oauth.disconnect", &provider, Value::Null).await;
-    json_response(200, json!({"provider": provider, "disconnected": removed.len()}), &[])
+    audit(
+        &state,
+        &actor.username,
+        "cline_oauth.disconnect",
+        &provider,
+        Value::Null,
+    )
+    .await;
+    json_response(
+        200,
+        json!({"provider": provider, "disconnected": removed.len()}),
+        &[],
+    )
 }
 
-pub async fn cline_refresh(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn cline_refresh(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -446,7 +559,12 @@ pub async fn cline_refresh(State(state): State<SharedState>, headers: HeaderMap,
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let Some(record) = cline_record(&state, &provider).await else {
         return err(
             400,
@@ -454,11 +572,25 @@ pub async fn cline_refresh(State(state): State<SharedState>, headers: HeaderMap,
             format!("provider '{provider}' has no stored Cline tokens; connect first"),
         );
     };
-    let access = record.get("access_token").and_then(Value::as_str).unwrap_or("");
+    let access = record
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if access.is_empty() {
-        return err(400, "invalid_request_error", "stored Cline record has no access token");
+        return err(
+            400,
+            "invalid_request_error",
+            "stored Cline record has no access token",
+        );
     }
-    audit(&state, &actor.username, "cline_oauth.refresh", &provider, Value::Null).await;
+    audit(
+        &state,
+        &actor.username,
+        "cline_oauth.refresh",
+        &provider,
+        Value::Null,
+    )
+    .await;
     json_response(
         200,
         json!({
@@ -477,7 +609,7 @@ fn hermes_account_label(access: &str) -> String {
     let parts: Vec<&str> = access.split('.').collect();
     if parts.len() > 1 {
         let mut payload = parts[1].to_string();
-        while payload.len() % 4 != 0 {
+        while !payload.len().is_multiple_of(4) {
             payload.push('=');
         }
         if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE.decode(payload) {
@@ -494,7 +626,8 @@ fn hermes_account_label(access: &str) -> String {
 }
 
 fn unique_hermes_label(acct: &ProviderAccount, base: &str) -> String {
-    let taken: std::collections::HashSet<String> = acct.keys().into_iter().map(|k| k.label).collect();
+    let taken: std::collections::HashSet<String> =
+        acct.keys().into_iter().map(|k| k.label).collect();
     if !taken.contains(base) {
         return base.to_string();
     }
@@ -505,13 +638,21 @@ fn unique_hermes_label(acct: &ProviderAccount, base: &str) -> String {
     format!("{base}-{n}")
 }
 
-pub async fn hermes_status(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+pub async fn hermes_status(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
     let provider = q.get("provider").cloned().unwrap_or_default();
     let Some(acct) = state.router.provider(&provider) else {
-        return err(404, "not_found_error", format!("unknown provider '{provider}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
     };
     let now = wiwi_recovery::wall_clock();
     let mut accounts = Vec::new();
@@ -534,7 +675,11 @@ pub async fn hermes_status(State(state): State<SharedState>, headers: HeaderMap,
     let connected = accounts
         .iter()
         .any(|a| a.get("managed").and_then(Value::as_bool) == Some(true));
-    json_response(200, json!({"connected": connected, "accounts": accounts}), &[])
+    json_response(
+        200,
+        json!({"connected": connected, "accounts": accounts}),
+        &[],
+    )
 }
 
 pub async fn hermes_device_code(
@@ -545,7 +690,12 @@ pub async fn hermes_device_code(
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
-    let provider = q.get("provider").cloned().unwrap_or_default().trim().to_string();
+    let provider = q
+        .get("provider")
+        .cloned()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if provider.is_empty() {
         return err(400, "invalid_request_error", "provider is required");
     }
@@ -560,7 +710,12 @@ pub async fn hermes_device_code(
                 Default::default(),
                 true,
                 true,
-                vec![ProviderKey::new("default", hermes_oauth::HERMES_PLACEHOLDER_SECRET, 1, true)],
+                vec![ProviderKey::new(
+                    "default",
+                    hermes_oauth::HERMES_PLACEHOLDER_SECRET,
+                    1,
+                    true,
+                )],
                 None,
             ));
             state.router.upsert_provider(acct.clone());
@@ -578,14 +733,24 @@ pub async fn hermes_device_code(
                     )
                     .await;
                 let _ = store
-                    .add_key(&provider, "default", hermes_oauth::HERMES_PLACEHOLDER_SECRET, 1, true)
+                    .add_key(
+                        &provider,
+                        "default",
+                        hermes_oauth::HERMES_PLACEHOLDER_SECRET,
+                        1,
+                        true,
+                    )
                     .await;
             }
             acct
         }
     };
     if acct.provider_type != "hermes" {
-        return err(400, "invalid_request_error", format!("provider '{provider}' is not a Hermes account"));
+        return err(
+            400,
+            "invalid_request_error",
+            format!("provider '{provider}' is not a Hermes account"),
+        );
     }
     if acct.keys().is_empty() {
         return err(
@@ -596,7 +761,13 @@ pub async fn hermes_device_code(
     }
     let device = match hermes_oauth::request_device_code(None, None).await {
         Ok(d) => d,
-        Err(e) => return err(502, "upstream_error", format!("Nous Portal device-code request failed: {e}")),
+        Err(e) => {
+            return err(
+                502,
+                "upstream_error",
+                format!("Nous Portal device-code request failed: {e}"),
+            )
+        }
     };
     let token = uuid::Uuid::new_v4().simple().to_string();
     state.oauth_pending.write().await.insert(
@@ -625,7 +796,11 @@ pub async fn hermes_device_code(
     )
 }
 
-pub async fn hermes_poll(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn hermes_poll(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
@@ -633,22 +808,46 @@ pub async fn hermes_poll(State(state): State<SharedState>, headers: HeaderMap, b
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let token = body.get("state").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let token = body
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let sess = state.oauth_pending.read().await.get(&token).cloned();
     let Some(sess) = sess else {
         return err(404, "not_found_error", "unknown or expired session");
     };
-    let provider = sess.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
+    let provider = sess
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let Some(acct) = state.router.provider(&provider) else {
         state.oauth_pending.write().await.remove(&token);
-        return err(404, "not_found_error", format!("unknown provider '{provider}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
     };
-    let created_at = sess.get("created_at").and_then(Value::as_f64).unwrap_or(0.0);
+    let created_at = sess
+        .get("created_at")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
     if wiwi_recovery::wall_clock() - created_at > 600.0 {
         state.oauth_pending.write().await.remove(&token);
-        return err(410, "invalid_request_error", "device-code session expired; start a new one");
+        return err(
+            410,
+            "invalid_request_error",
+            "device-code session expired; start a new one",
+        );
     }
-    let device_code = sess.get("device_code").and_then(Value::as_str).unwrap_or("").to_string();
+    let device_code = sess
+        .get("device_code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let interval = sess.get("interval").and_then(Value::as_i64).unwrap_or(5);
     let tokens = match hermes_oauth::poll_token(&device_code, None, interval, 0, true).await {
         Ok(t) => t,
@@ -664,7 +863,11 @@ pub async fn hermes_poll(State(state): State<SharedState>, headers: HeaderMap, b
         return json_response(200, json!({"pending": true}), &[]);
     };
     state.oauth_pending.write().await.remove(&token);
-    let access = tokens.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
+    let access = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let expires_at = hermes_oauth::compute_expires_at(
         tokens.get("expires_in").unwrap_or(&Value::Null),
         Some(wiwi_recovery::wall_clock()),
@@ -677,7 +880,12 @@ pub async fn hermes_poll(State(state): State<SharedState>, headers: HeaderMap, b
         .map(|k| k.label)
         .collect();
     if !gone.is_empty() {
-        acct.set_keys(acct.keys().into_iter().filter(|k| !gone.contains(&k.label)).collect());
+        acct.set_keys(
+            acct.keys()
+                .into_iter()
+                .filter(|k| !gone.contains(&k.label))
+                .collect(),
+        );
         if let Some(store) = state.config_store().await {
             for label in &gone {
                 let _ = store.delete_key(&provider, label).await;
@@ -686,7 +894,8 @@ pub async fn hermes_poll(State(state): State<SharedState>, headers: HeaderMap, b
     }
     let account_label = hermes_account_label(&access);
     let refresh = tokens.get("refresh_token").and_then(Value::as_str);
-    let secret = hermes_oauth::encode_credential(&access, refresh, Some(expires_at), Some(&account_label));
+    let secret =
+        hermes_oauth::encode_credential(&access, refresh, Some(expires_at), Some(&account_label));
     let existing = acct.keys().into_iter().find(|k| {
         hermes_oauth::decode_credential(&k.secret)
             .and_then(|c| c.get("label").and_then(Value::as_str).map(str::to_string))
@@ -700,7 +909,9 @@ pub async fn hermes_poll(State(state): State<SharedState>, headers: HeaderMap, b
                 k.recover(true);
             });
             if let Some(store) = state.config_store().await {
-                let _ = store.update_key(&provider, &label, Some(&secret), None, None).await;
+                let _ = store
+                    .update_key(&provider, &label, Some(&secret), None, None)
+                    .await;
             }
             label
         }
@@ -715,8 +926,18 @@ pub async fn hermes_poll(State(state): State<SharedState>, headers: HeaderMap, b
             label
         }
     };
-    let actor = require_admin(&state, &headers).await.map(|a| a.username).unwrap_or_default();
-    audit(&state, &actor, "hermes_oauth.connect", &provider, Value::Null).await;
+    let actor = require_admin(&state, &headers)
+        .await
+        .map(|a| a.username)
+        .unwrap_or_default();
+    audit(
+        &state,
+        &actor,
+        "hermes_oauth.connect",
+        &provider,
+        Value::Null,
+    )
+    .await;
     json_response(
         200,
         json!({
@@ -730,7 +951,11 @@ pub async fn hermes_poll(State(state): State<SharedState>, headers: HeaderMap, b
     )
 }
 
-pub async fn hermes_refresh(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn hermes_refresh(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -739,18 +964,35 @@ pub async fn hermes_refresh(State(state): State<SharedState>, headers: HeaderMap
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let Some(acct) = state.router.provider(&provider) else {
-        return err(404, "not_found_error", format!("unknown provider '{provider}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
     };
-    let wanted = body.get("key_label").and_then(Value::as_str).unwrap_or("").to_string();
+    let wanted = body
+        .get("key_label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let mut chosen = None;
     for k in acct.keys() {
         if !wanted.is_empty() && k.label != wanted {
             continue;
         }
         if let Some(cred) = hermes_oauth::decode_credential(&k.secret) {
-            if cred.get("refresh_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            if cred
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
                 chosen = Some((k.label.clone(), cred));
                 break;
             }
@@ -763,31 +1005,60 @@ pub async fn hermes_refresh(State(state): State<SharedState>, headers: HeaderMap
             format!("provider '{provider}' has no stored Hermes tokens; connect first"),
         );
     };
-    let refresh_token = cred.get("refresh_token").and_then(Value::as_str).unwrap_or("").to_string();
+    let refresh_token = cred
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let tokens = match hermes_oauth::refresh_access_token(&refresh_token, None).await {
         Ok(t) => t,
         Err(e) => {
             if e.relogin_required {
-                return err(401, "authentication_error", "Nous refresh token rejected — re-login required");
+                return err(
+                    401,
+                    "authentication_error",
+                    "Nous refresh token rejected — re-login required",
+                );
             }
             return err(502, "upstream_error", e.message);
         }
     };
-    let access = tokens.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
+    let access = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let expires_at = hermes_oauth::compute_expires_at(
         tokens.get("expires_in").unwrap_or(&Value::Null),
         Some(wiwi_recovery::wall_clock()),
     );
-    let account_label = cred.get("label").and_then(Value::as_str).map(str::to_string);
-    let new_secret = hermes_oauth::encode_credential(&access, Some(&refresh_token), Some(expires_at), account_label.as_deref());
+    let account_label = cred
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let new_secret = hermes_oauth::encode_credential(
+        &access,
+        Some(&refresh_token),
+        Some(expires_at),
+        account_label.as_deref(),
+    );
     acct.update_key(&label, |k| {
         k.secret = new_secret.clone();
         k.recover(true);
     });
     if let Some(store) = state.config_store().await {
-        let _ = store.update_key(&provider, &label, Some(&new_secret), None, None).await;
+        let _ = store
+            .update_key(&provider, &label, Some(&new_secret), None, None)
+            .await;
     }
-    audit(&state, &actor.username, "hermes_oauth.refresh", &provider, Value::Null).await;
+    audit(
+        &state,
+        &actor.username,
+        "hermes_oauth.refresh",
+        &provider,
+        Value::Null,
+    )
+    .await;
     json_response(
         200,
         json!({
@@ -813,11 +1084,24 @@ pub async fn hermes_disconnect(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let Some(acct) = state.router.provider(&provider) else {
-        return err(404, "not_found_error", format!("unknown provider '{provider}'"));
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
     };
-    let wanted = body.get("key_label").and_then(Value::as_str).unwrap_or("").to_string();
+    let wanted = body
+        .get("key_label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let mut removed = Vec::new();
     let keys: Vec<ProviderKey> = acct
         .keys()
@@ -840,8 +1124,19 @@ pub async fn hermes_disconnect(
             let _ = store.delete_key(&provider, label).await;
         }
     }
-    audit(&state, &actor.username, "hermes_oauth.disconnect", &provider, Value::Null).await;
-    json_response(200, json!({"provider": provider, "disconnected": removed.len()}), &[])
+    audit(
+        &state,
+        &actor.username,
+        "hermes_oauth.disconnect",
+        &provider,
+        Value::Null,
+    )
+    .await;
+    json_response(
+        200,
+        json!({"provider": provider, "disconnected": removed.len()}),
+        &[],
+    )
 }
 
 // Keeps the deployment type in scope for the account bootstrap above.
@@ -856,5 +1151,8 @@ fn _dep(_: &Deployment) {}
 /// login. `create_app` must merge this router (see `app.rs`) or the redirect
 /// flow 404s even though the paste-code flow still works.
 pub fn router() -> Router<SharedState> {
-    Router::new().route("/cline/oauth/callback", axum::routing::get(cline_oauth_callback))
+    Router::new().route(
+        "/cline/oauth/callback",
+        axum::routing::get(cline_oauth_callback),
+    )
 }

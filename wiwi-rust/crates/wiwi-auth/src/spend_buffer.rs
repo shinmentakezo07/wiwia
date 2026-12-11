@@ -27,9 +27,10 @@
 //! residual window is `interval * aggregate spend rate`. Keys close to their
 //! cap are flushed synchronously to keep that window small.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -150,8 +151,10 @@ impl SpendBuffer {
         if reserved > 0.0 {
             info.budget_reserved = (info.budget_reserved - reserved).max(0.0);
         }
-        let mut pending = self.pending.lock().unwrap();
-        let p = pending.entry(info.key_id.clone()).or_insert_with(Pending::new);
+        let mut pending = self.pending.lock();
+        let p = pending
+            .entry(info.key_id.clone())
+            .or_insert_with(Pending::new);
         p.cost += cost;
         p.reserved += reserved.max(0.0);
         p.requests += 1;
@@ -169,8 +172,8 @@ impl SpendBuffer {
     pub fn should_flush_now(&self, info: &AuthInfo, cost: f64) -> bool {
         // Near the cap: bound the cross-replica blind spot for a key that is
         // about to be refused anyway.
-        if self.sync_near_cap && info.max_budget.is_some() {
-            let remaining = info.max_budget.unwrap() - info.spend_to_date;
+        if let Some(max_budget) = info.max_budget.filter(|_| self.sync_near_cap) {
+            let remaining = max_budget - info.spend_to_date;
             if remaining <= cost.max(0.0) * 2.0 {
                 return true;
             }
@@ -178,7 +181,7 @@ impl SpendBuffer {
         // Memory/staleness safety valves: a single key's batch or the total
         // number of buffered charges must not grow without bound.
         if self.max_dollars_per_key > 0.0 {
-            let pending = self.pending.lock().unwrap();
+            let pending = self.pending.lock();
             if let Some(p) = pending.get(&info.key_id) {
                 if p.cost >= self.max_dollars_per_key {
                     return true;
@@ -193,7 +196,7 @@ impl SpendBuffer {
     pub async fn flush(&self, key_id: Option<&str>) {
         let _guard = self.flush_lock.lock().await;
         let batch: Vec<(String, Pending)> = {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock();
             match key_id {
                 Some(k) => pending
                     .remove(k)
@@ -226,7 +229,7 @@ impl SpendBuffer {
             }
         }
         {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock();
             if failed.is_empty() {
                 self.flushes.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -261,14 +264,14 @@ impl SpendBuffer {
 
     /// Port of the `pending_dollars` property.
     pub fn pending_dollars(&self) -> f64 {
-        self.pending.lock().unwrap().values().map(|p| p.cost).sum()
+        self.pending.lock().values().map(|p| p.cost).sum()
     }
 
     // -- lifecycle -----------------------------------------------------------
 
     /// Port of `start` — spawn the background flush task (no-op if running).
     pub fn start(self: &Arc<Self>) {
-        let mut task = self.task.lock().unwrap();
+        let mut task = self.task.lock();
         if task.is_some() {
             return;
         }
@@ -303,7 +306,7 @@ impl SpendBuffer {
     pub async fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.stop.notify_waiters();
-        let task = self.task.lock().unwrap().take();
+        let task = self.task.lock().take();
         if let Some(handle) = task {
             let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
         }
@@ -344,7 +347,10 @@ mod tests {
             spend_to_date: 0.9,
             ..Default::default()
         };
-        assert!(!buf.charge(&mut info, 0.2, 0.0), "0.9 + 0.2 crosses the cap");
+        assert!(
+            !buf.charge(&mut info, 0.2, 0.0),
+            "0.9 + 0.2 crosses the cap"
+        );
         assert_eq!(info.spend_to_date, 1.1, "the money is recorded either way");
         assert_eq!(buf.pending_dollars(), 0.2);
     }
@@ -377,7 +383,7 @@ mod tests {
         assert_eq!(info.budget_reserved, 0.0);
         assert_eq!(buf.pending_dollars(), 0.0);
         let (cost, reserved) = {
-            let pending = buf.pending.lock().unwrap();
+            let pending = buf.pending.lock();
             let p = pending.get("k").unwrap();
             (p.cost, p.reserved)
         };
@@ -433,12 +439,13 @@ mod tests {
     #[tokio::test]
     async fn flushes_at_the_pending_limit() {
         let auth = svc().await;
-        let (plaintext, kid) = auth.create_key(CreateKeyParams {
-            alias: "k".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        let (plaintext, kid) = auth
+            .create_key(CreateKeyParams {
+                alias: "k".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let buf = SpendBuffer::new(auth.clone(), 60.0, 2, 100.0, true);
         let mut info = auth.authenticate(&plaintext).await.unwrap().unwrap();
         buf.charge(&mut info, 0.01, 0.0);
@@ -460,12 +467,13 @@ mod tests {
     #[tokio::test]
     async fn flushes_at_the_dollar_limit() {
         let auth = svc().await;
-        let (plaintext, kid) = auth.create_key(CreateKeyParams {
-            alias: "k".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        let (plaintext, kid) = auth
+            .create_key(CreateKeyParams {
+                alias: "k".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let buf = SpendBuffer::new(auth.clone(), 60.0, 1000, 1.0, true);
         let mut info = auth.authenticate(&plaintext).await.unwrap().unwrap();
         buf.charge(&mut info, 0.6, 0.0);
@@ -513,8 +521,9 @@ mod tests {
             "wiwi-auth-buff-{}.db",
             uuid::Uuid::new_v4().simple()
         ));
-        let opts =
-            sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(opts)
@@ -525,7 +534,7 @@ mod tests {
         let auth_svc = AuthService::with_defaults(crate::Db::Sqlite(pool), MASTER);
         auth_svc.startup().await.unwrap();
         let auth = Arc::new(auth_svc);
-        let (_plaintext, kid) = auth
+        let (_plaintext, _kid) = auth
             .create_key(CreateKeyParams {
                 alias: "k".into(),
                 max_budget: Some(json!(10.0)),
@@ -583,7 +592,13 @@ mod tests {
             })
             .await
             .unwrap();
-        let buf = Arc::new(SpendBuffer::new(auth.clone(), 0.05, 1000, 1_000_000.0, false));
+        let buf = Arc::new(SpendBuffer::new(
+            auth.clone(),
+            0.05,
+            1000,
+            1_000_000.0,
+            false,
+        ));
         let mut info = auth.authenticate(&plaintext).await.unwrap().unwrap();
         assert!(buf.charge(&mut info, 0.7, 0.0));
         buf.start();

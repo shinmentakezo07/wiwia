@@ -73,7 +73,9 @@ fn record_translation_warnings(ctx: &mut RequestContext, adapter: &mut dyn Provi
 /// Port of `_error_message_for_log`.
 pub fn error_message_for_log(err: Option<&WiwiError>) -> String {
     match err {
-        Some(e) if !e.message.is_empty() => scrub_credentials(&e.message).chars().take(2000).collect(),
+        Some(e) if !e.message.is_empty() => {
+            scrub_credentials(&e.message).chars().take(2000).collect()
+        }
         _ => String::new(),
     }
 }
@@ -133,15 +135,9 @@ pub fn transport_message(e: &reqwest::Error) -> String {
     }
 }
 
-/// Port of `_is_terminal_delta`.
-fn is_terminal_delta(d: &dl::IRStreamDelta) -> bool {
-    matches!(
-        d,
-        dl::IRStreamDelta::Finish(_)
-            | dl::IRStreamDelta::StreamEnd
-            | dl::IRStreamDelta::StreamError(_)
-    )
-}
+/// The failure a pump records before it returns: (message, kind, status,
+/// etype, note, price).
+type PumpFailure = (String, String, Option<i64>, Option<String>, bool, bool);
 
 /// Port of `pump_cancel_grace`.
 pub fn pump_cancel_grace(grace_drain_s: f64) -> f64 {
@@ -417,9 +413,11 @@ pub fn build_log_event(ctx: &RequestContext) -> LogEvent {
             tps = u.completion_tokens as f64 / stream_secs;
         }
     }
-    let (key_alias, key_id) = match ctx.auth.as_ref().and_then(|a| {
-        a.downcast_ref::<wiwi_auth::AuthInfo>()
-    }) {
+    let (key_alias, key_id) = match ctx
+        .auth
+        .as_ref()
+        .and_then(|a| a.downcast_ref::<wiwi_auth::AuthInfo>())
+    {
         Some(auth) => (auth.alias.clone(), auth.key_id.clone()),
         None => (String::new(), String::new()),
     };
@@ -427,11 +425,12 @@ pub fn build_log_event(ctx: &RequestContext) -> LogEvent {
     // `_call_once` stores the picked pool member as its key reference (the
     // Python keeps the `ProviderKey` object); read the label off whichever
     // shape the call site put there.
-    let provider_key = wiwi_context::downcast::<wiwi_providers::base::ProviderKeyRef>(&ctx.provider_key)
-        .map(|k| k.label.clone())
-        .or_else(|| {
-            wiwi_context::downcast::<ProviderKey>(&ctx.provider_key).map(|k| k.label.clone())
-        });
+    let provider_key =
+        wiwi_context::downcast::<wiwi_providers::base::ProviderKeyRef>(&ctx.provider_key)
+            .map(|k| k.label.clone())
+            .or_else(|| {
+                wiwi_context::downcast::<ProviderKey>(&ctx.provider_key).map(|k| k.label.clone())
+            });
     let error = wiwi_context::downcast::<WiwiError>(&ctx.error);
     let attempts: Vec<Map<String, Value>> = ctx
         .attempts
@@ -454,7 +453,10 @@ pub fn build_log_event(ctx: &RequestContext) -> LogEvent {
         key_alias,
         key_id,
         model_group: ctx.group.clone().unwrap_or_default(),
-        provider: deployment.as_ref().map(|d| d.provider.name.clone()).unwrap_or_default(),
+        provider: deployment
+            .as_ref()
+            .map(|d| d.provider.name.clone())
+            .unwrap_or_default(),
         provider_key_label: provider_key.unwrap_or_default(),
         status: ctx.status as i64,
         error_code: error.as_ref().map(|e| e.etype.clone()).unwrap_or_default(),
@@ -727,15 +729,16 @@ impl Gateway {
             WiwiError::new(
                 400,
                 "invalid_request_error",
-                format!("no adapter for provider type '{}'", dep.provider.provider_type),
+                format!(
+                    "no adapter for provider type '{}'",
+                    dep.provider.provider_type
+                ),
             )
         })?;
         // Streaming-only upstream: use the streaming pump and reassemble the
         // SSE deltas into an AssistantTurn for the non-streaming caller.
         if adapter.force_stream() {
-            return self
-                .complete_via_stream(dep, key, ctx)
-                .await;
+            return self.complete_via_stream(dep, key, ctx).await;
         }
         ctx.deployment = Some(dep.clone());
         ctx.provider_key = Some(Arc::new(key.clone()));
@@ -766,7 +769,11 @@ impl Gateway {
             Ok(r) => r,
             Err(e) => {
                 let latency = t0.elapsed().as_millis() as i64;
-                let name = if e.is_timeout() { "TimeoutException" } else { "ConnectError" };
+                let name = if e.is_timeout() {
+                    "TimeoutException"
+                } else {
+                    "ConnectError"
+                };
                 Self::note_attempt(ctx, &dep, &key, name, latency);
                 self.log_attempt(ctx, &dep, &key, name, latency);
                 return Err(transport_error(&e));
@@ -790,8 +797,7 @@ impl Gateway {
                         .as_ref()
                         .map(|k| ProviderKeyRef::new(key.label.clone(), k.secret.clone()))
                         .unwrap_or_else(|| key.clone());
-                    let retry_headers =
-                        self.headers(adapter.as_ref(), &retry_key, &dep, Some(ctx));
+                    let retry_headers = self.headers(adapter.as_ref(), &retry_key, &dep, Some(ctx));
                     let t0 = std::time::Instant::now();
                     match self
                         .client
@@ -864,8 +870,11 @@ impl Gateway {
                         }
                         Err(e) => {
                             let retry_latency = t0.elapsed().as_millis() as i64;
-                            let name =
-                                if e.is_timeout() { "TimeoutException" } else { "ConnectError" };
+                            let name = if e.is_timeout() {
+                                "TimeoutException"
+                            } else {
+                                "ConnectError"
+                            };
                             Self::note_attempt(ctx, &dep, &key, name, retry_latency);
                             self.log_attempt(ctx, &dep, &key, name, retry_latency);
                             return Err(transport_error(&e));
@@ -898,13 +907,7 @@ impl Gateway {
         let pending: Arc<StdMutex<Vec<RequestContext>>> = Arc::new(StdMutex::new(Vec::new()));
         let pump_ctx = ctx.fork();
         let handle = Arc::clone(self)
-            .spawn_pump(
-                dep.clone(),
-                key.clone(),
-                pump_ctx,
-                q_tx,
-                pending.clone(),
-            )
+            .spawn_pump(dep.clone(), key.clone(), pump_ctx, q_tx, pending.clone())
             .await?;
         // The pump owns the frames; wait for it to finish, then reassemble.
         let _ = handle.task.await;
@@ -953,10 +956,15 @@ impl Gateway {
                     }
                 }
                 dl::IRStreamDelta::ToolCallClose(c) => {
-                    let raw = arg_bufs.remove(&c.index).map(|b| b.concat()).unwrap_or_default();
+                    let raw = arg_bufs
+                        .remove(&c.index)
+                        .map(|b| b.concat())
+                        .unwrap_or_default();
                     if let Some(mut tc) = open_calls.remove(&c.index) {
                         if !raw.is_empty() {
-                            match serde_json::from_str::<Value>(&wiwi_streaming::partial_json::repair_truncated_json(&raw, None)) {
+                            match serde_json::from_str::<Value>(
+                                &wiwi_streaming::partial_json::repair_truncated_json(&raw, None),
+                            ) {
                                 Ok(Value::Object(o)) => tc.args = o,
                                 _ => tc.raw_args = Some(raw.clone()),
                             }
@@ -1271,16 +1279,11 @@ impl Gateway {
             // Mid-stream failover.
             if matches!(d, dl::IRStreamDelta::StreamError(_))
                 && resume_mode != wiwi_config::models::StreamResume::Off
-                && (content_flowed
-                    || resume_mode == wiwi_config::models::StreamResume::Enabled)
+                && (content_flowed || resume_mode == wiwi_config::models::StreamResume::Enabled)
                 && max_resumes > 0
             {
                 if let Some(failed) = pump.take() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs_f64(1.0),
-                        failed.task,
-                    )
-                    .await;
+                    let _ = tokio::time::timeout(Duration::from_secs_f64(1.0), failed.task).await;
                 }
                 if let Some(new_pump) = self
                     .attempt_resume(ctx, &tape, q_tx.clone(), pending.clone())
@@ -1294,12 +1297,8 @@ impl Gateway {
             // A mid-stream failover means this UsageFinal covers one attempt:
             // tell the client the running total instead (AUDIT_REPORT M5).
             let d = if matches!(d, dl::IRStreamDelta::UsageFinal(_)) {
-                let snapshot: Vec<RequestContext> = pending
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(snapshot_ctx)
-                    .collect();
+                let snapshot: Vec<RequestContext> =
+                    pending.lock().unwrap().iter().map(snapshot_ctx).collect();
                 if snapshot.is_empty() {
                     d
                 } else {
@@ -1433,8 +1432,7 @@ impl Gateway {
         }
         let text = tape.replay_text();
         if text.is_empty()
-            && self.router.settings.stream_resume
-                == wiwi_config::models::StreamResume::ContentOnly
+            && self.router.settings.stream_resume == wiwi_config::models::StreamResume::ContentOnly
         {
             return None;
         }
@@ -1477,7 +1475,9 @@ impl Gateway {
             if dep.rate_limited(None, ctx.est_tokens) {
                 continue;
             }
-            let (key, _) = dep.provider.pick_key(&HashSet::new(), self.router.probation_weight);
+            let (key, _) = dep
+                .provider
+                .pick_key(&HashSet::new(), self.router.probation_weight);
             let Some(key) = key else { continue };
             // A fresh context: the client's forwardable headers and session
             // ride along so beta-gated body fields keep their authorizing
@@ -1559,8 +1559,8 @@ impl Gateway {
         pending: &StdMutex<Vec<RequestContext>>,
     ) {
         let mut ready = Some(ready);
-        let mut notify = |ready: &mut Option<oneshot::Sender<Option<WiwiError>>>,
-                          err: Option<WiwiError>| {
+        let notify = |ready: &mut Option<oneshot::Sender<Option<WiwiError>>>,
+                      err: Option<WiwiError>| {
             if let Some(tx) = ready.take() {
                 let _ = tx.send(err);
             }
@@ -1574,7 +1574,10 @@ impl Gateway {
                     Some(WiwiError::new(
                         400,
                         "invalid_request_error",
-                        format!("no adapter for provider type '{}'", dep.provider.provider_type),
+                        format!(
+                            "no adapter for provider type '{}'",
+                            dep.provider.provider_type
+                        ),
                     )),
                 );
                 return;
@@ -1622,7 +1625,11 @@ impl Gateway {
             Ok(r) => r,
             Err(e) => {
                 let latency = t0.elapsed().as_millis() as i64;
-                let name = if e.is_timeout() { "ConnectTimeout" } else { "ConnectError" };
+                let name = if e.is_timeout() {
+                    "ConnectTimeout"
+                } else {
+                    "ConnectError"
+                };
                 Self::note_attempt(ctx, &dep, &key, name, latency);
                 self.log_attempt(ctx, &dep, &key, name, latency);
                 notify(&mut ready, Some(transport_error(&e)));
@@ -1655,7 +1662,6 @@ impl Gateway {
         let mut started = false;
         let mut saw_content = false;
         let mut saw_terminal = false;
-        let mut terminal_sent = false;
         let mut pushed = false;
         let tool_schemas = tool_schemas(ctx);
         let mut open_tools: HashMap<i64, String> = HashMap::new();
@@ -1680,14 +1686,12 @@ impl Gateway {
 
         // Drive the frame loop. A single loop with explicit failure handling,
         // mirroring `_pump_once`.
-        let mut failure: Option<(String, String, Option<i64>, Option<String>, bool, bool)> = None;
+        let mut failure: Option<PumpFailure> = None;
         loop {
             let budget = if saw_content { idle_s } else { first_chunk_s };
-            let next = tokio::time::timeout(
-                Duration::from_secs_f64(budget.max(0.001)),
-                lines.next(),
-            )
-            .await;
+            let next =
+                tokio::time::timeout(Duration::from_secs_f64(budget.max(0.001)), lines.next())
+                    .await;
             let line = match next {
                 Err(_) => {
                     if !started {
@@ -1696,7 +1700,13 @@ impl Gateway {
                             "timeout",
                             format!("upstream produced no output within {}s", fmt_secs(budget)),
                         );
-                        Self::note_attempt(ctx, &dep, &key, "idle_timeout", t0.elapsed().as_millis() as i64);
+                        Self::note_attempt(
+                            ctx,
+                            &dep,
+                            &key,
+                            "idle_timeout",
+                            t0.elapsed().as_millis() as i64,
+                        );
                         notify(&mut ready, Some(err));
                         return;
                     }
@@ -1746,8 +1756,7 @@ impl Gateway {
                     client_gone = true;
                     if grace_drain_s > 0.0 {
                         grace_deadline = Some(
-                            std::time::Instant::now()
-                                + Duration::from_secs_f64(grace_drain_s),
+                            std::time::Instant::now() + Duration::from_secs_f64(grace_drain_s),
                         );
                         continue;
                     }
@@ -1782,10 +1791,7 @@ impl Gateway {
                     }
                     dl::IRStreamDelta::StreamError(e) => {
                         failure = Some((
-                            e.message,
-                            e.kind,
-                            e.status,
-                            e.etype,
+                            e.message, e.kind, e.status, e.etype,
                             false, // the adapter already classified this failure
                             true,
                         ));
@@ -1868,29 +1874,26 @@ impl Gateway {
         }
 
         if let Some((message, kind, status, etype, note, price)) = failure.take() {
-            if !terminal_sent {
-                if note {
-                    self.note_stream_failure(&dep, Some(&key), ctx, status, etype.as_deref());
-                }
-                if price {
-                    let base = usage_final.clone().unwrap_or_default();
-                    let u = if base.prompt == 0 {
-                        usage_fallback(ctx, &dep, &base, text_len).await
-                    } else {
-                        base
-                    };
-                    self.price_stream(ctx, &dep, &u);
-                }
-                let _ = q
-                    .send(dl::IRStreamDelta::StreamError(dl::StreamError {
-                        message,
-                        kind,
-                        status,
-                        etype,
-                    }))
-                    .await;
-                terminal_sent = true;
+            if note {
+                self.note_stream_failure(&dep, Some(&key), ctx, status, etype.as_deref());
             }
+            if price {
+                let base = usage_final.clone().unwrap_or_default();
+                let u = if base.prompt == 0 {
+                    usage_fallback(ctx, &dep, &base, text_len).await
+                } else {
+                    base
+                };
+                self.price_stream(ctx, &dep, &u);
+            }
+            let _ = q
+                .send(dl::IRStreamDelta::StreamError(dl::StreamError {
+                    message,
+                    kind,
+                    status,
+                    etype,
+                }))
+                .await;
             self.push_pending(ctx, pending, &mut pushed);
             return;
         }
@@ -1916,29 +1919,28 @@ impl Gateway {
                     }
                 }
             }
+            // A StreamError surfaced by the final buffered frame.
             if let Some((message, kind, status, etype, note, price)) = failure.take() {
-                if !terminal_sent {
-                    if note {
-                        self.note_stream_failure(&dep, Some(&key), ctx, status, etype.as_deref());
-                    }
-                    if price {
-                        let base = usage_final.clone().unwrap_or_default();
-                        let u = if base.prompt == 0 {
-                            usage_fallback(ctx, &dep, &base, text_len).await
-                        } else {
-                            base
-                        };
-                        self.price_stream(ctx, &dep, &u);
-                    }
-                    let _ = q
-                        .send(dl::IRStreamDelta::StreamError(dl::StreamError {
-                            message,
-                            kind,
-                            status,
-                            etype,
-                        }))
-                        .await;
+                if note {
+                    self.note_stream_failure(&dep, Some(&key), ctx, status, etype.as_deref());
                 }
+                if price {
+                    let base = usage_final.clone().unwrap_or_default();
+                    let u = if base.prompt == 0 {
+                        usage_fallback(ctx, &dep, &base, text_len).await
+                    } else {
+                        base
+                    };
+                    self.price_stream(ctx, &dep, &u);
+                }
+                let _ = q
+                    .send(dl::IRStreamDelta::StreamError(dl::StreamError {
+                        message,
+                        kind,
+                        status,
+                        etype,
+                    }))
+                    .await;
                 self.push_pending(ctx, pending, &mut pushed);
                 return;
             }
@@ -1984,19 +1986,15 @@ impl Gateway {
                         ..Default::default()
                     }))
                     .await;
-                terminal_sent = true;
                 return;
             }
-            let _ = q
-                .send(dl::IRStreamDelta::UsageFinal(est_usage))
-                .await;
+            let _ = q.send(dl::IRStreamDelta::UsageFinal(est_usage)).await;
             let finish = finish.unwrap_or(dl::Finish {
                 stop_reason: Some(ir::StopReason::Stop),
                 stop_sequence: None,
             });
             let _ = q.send(dl::IRStreamDelta::Finish(finish)).await;
             let _ = q.send(dl::IRStreamDelta::StreamEnd).await;
-            terminal_sent = true;
             // AUDIT #6: credit the key only now that the stream completed.
             dep.provider.on_result_locked(
                 Some(&key.label),
@@ -2039,7 +2037,8 @@ impl Gateway {
         let health_status: u16 = match status {
             Some(s) if (400..=599).contains(&s) => s as u16,
             _ => match etype.unwrap_or("") {
-                "invalid_request_error" | "context_window_exceeded"
+                "invalid_request_error"
+                | "context_window_exceeded"
                 | "content_policy_violation" => 400,
                 "authentication_error" => 401,
                 "permission_error" => 403,
@@ -2051,7 +2050,11 @@ impl Gateway {
                 _ => 502,
             },
         };
-        let probe = WiwiError::new(health_status, etype.unwrap_or("api_error"), "stream failure");
+        let probe = WiwiError::new(
+            health_status,
+            etype.unwrap_or("api_error"),
+            "stream failure",
+        );
         let pool_status = status_for_key_pool(&probe);
         if deployment_scoped_failure(Some(health_status), None) {
             dep.record_fail(
@@ -2099,7 +2102,10 @@ impl Gateway {
         index: i64,
     ) {
         let name = open_tools.remove(&index);
-        let raw = arg_bufs.remove(&index).map(|b| b.concat()).unwrap_or_default();
+        let raw = arg_bufs
+            .remove(&index)
+            .map(|b| b.concat())
+            .unwrap_or_default();
         let Some(name) = name else { return };
         self.check_tool_args(ctx, &name, &raw, tool_schemas.get(&name));
     }
@@ -2111,7 +2117,7 @@ impl Gateway {
         raw: &str,
         schema: Option<&Map<String, Value>>,
     ) {
-        if schema.map_or(true, |s| s.is_empty()) {
+        if schema.is_none_or(|s| s.is_empty()) {
             return;
         }
         let (valid, msg) = validate_tool_args(name, raw, schema);
@@ -2387,7 +2393,12 @@ async fn sleep_opt(seconds: Option<f64>) {
 
 /// Port of `_retry_failure_error` (shared by the non-streaming arms).
 #[allow(dead_code)]
-fn retry_failure_error(status: u16, body: &str, retry_after: Option<f64>, dep: &Deployment) -> WiwiError {
+fn retry_failure_error(
+    status: u16,
+    body: &str,
+    retry_after: Option<f64>,
+    dep: &Deployment,
+) -> WiwiError {
     let mut err = error_from_provider_status(status, body, &dep.provider.name);
     if retry_after.is_some() {
         err.retry_after = retry_after;
@@ -2404,7 +2415,6 @@ mod tests {
         WiwiSettings,
     };
     use wiwi_ir::{Message, Part, Role, TextPart};
-    use wiwi_router::{provider_account_from_def, deployment_from_params};
 
     fn key_def(label: &str) -> wiwi_config::models::KeyDef {
         wiwi_config::models::KeyDef {
@@ -2470,16 +2480,16 @@ mod tests {
             model: "g".to_string(),
             messages: vec![Message {
                 role: Role::User,
-                parts: vec![Part::Text(TextPart { text: "hello".into(), cache_control: None })],
+                parts: vec![Part::Text(TextPart {
+                    text: "hello".into(),
+                    cache_control: None,
+                })],
             }],
             stream,
             tools: vec![ir::Tool {
                 name: "lookup".into(),
                 description: "find".into(),
-                parameters_json_schema: json!({"type": "object"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
+                parameters_json_schema: json!({"type": "object"}).as_object().unwrap().clone(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -2512,7 +2522,11 @@ mod tests {
                 resp.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
             }
             resp.extend_from_slice(
-                format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
+                format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
             );
             resp.extend_from_slice(&body);
             let _ = sock.write_all(&resp).await;
@@ -2558,11 +2572,13 @@ mod tests {
         assert!(text.contains("parameters") || text.contains("object"));
         assert_eq!(media_tokens(&base_ctx), 0);
         let mut with_image = ctx(false);
-        with_image.ir_req.messages[0].parts.push(Part::Image(ir::ImagePart {
-            b64: Some("A".repeat(400)),
-            mime: "image/png".into(),
-            ..Default::default()
-        }));
+        with_image.ir_req.messages[0]
+            .parts
+            .push(Part::Image(ir::ImagePart {
+                b64: Some("A".repeat(400)),
+                mime: "image/png".into(),
+                ..Default::default()
+            }));
         assert!(media_tokens(&with_image) > 0);
     }
 
@@ -2578,7 +2594,11 @@ mod tests {
     #[test]
     fn merge_sums_usage_and_dedupes_warnings() {
         let mut origin = ctx(false);
-        origin.usage = Some(ir::Usage { prompt_tokens: 5, completion_tokens: 2, ..Default::default() });
+        origin.usage = Some(ir::Usage {
+            prompt_tokens: 5,
+            completion_tokens: 2,
+            ..Default::default()
+        });
         origin.cost = 0.01;
         origin
             .metadata
@@ -2599,7 +2619,10 @@ mod tests {
         merged_stream_usage(&mut resumed, 0.5);
         merge_resume_context(&mut origin, Some(&resumed));
         let u = origin.usage.unwrap();
-        assert_eq!((u.prompt_tokens, u.completion_tokens, u.cached_tokens), (12, 5, 2));
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.cached_tokens),
+            (12, 5, 2)
+        );
         assert!(u.estimated);
         assert!((origin.cost - 0.03).abs() < 1e-12);
         assert!(origin.cache_hit);
@@ -2622,10 +2645,18 @@ mod tests {
     #[test]
     fn accumulated_usage_sums_the_attempt_frames() {
         let mut origin = ctx(false);
-        origin.usage = Some(ir::Usage { prompt_tokens: 4, completion_tokens: 1, ..Default::default() });
+        origin.usage = Some(ir::Usage {
+            prompt_tokens: 4,
+            completion_tokens: 1,
+            ..Default::default()
+        });
         origin.cost = 0.1;
         let mut resumed = ctx(false);
-        resumed.usage = Some(ir::Usage { prompt_tokens: 6, completion_tokens: 2, ..Default::default() });
+        resumed.usage = Some(ir::Usage {
+            prompt_tokens: 6,
+            completion_tokens: 2,
+            ..Default::default()
+        });
         resumed.cost = 0.2;
         let total = accumulated_stream_usage(&origin, &[resumed]).unwrap();
         assert_eq!((total.prompt, total.output), (10, 3));
@@ -2659,7 +2690,12 @@ mod tests {
 
     #[tokio::test]
     async fn complete_decodes_prices_and_logs_the_attempt() {
-        let base = serve_once(200, vec![("content-type", "application/json".into())], completion_body()).await;
+        let base = serve_once(
+            200,
+            vec![("content-type", "application/json".into())],
+            completion_body(),
+        )
+        .await;
         let gw = gateway_for(&base, 1);
         let mut ctx = ctx(false);
         let turn = gw.complete(&mut ctx).await.unwrap();
@@ -2695,7 +2731,12 @@ mod tests {
         // One server answers 500, a second answers 200. The router picks
         // providers by cross-provider WRR, so both are candidates.
         let bad = serve_once(500, vec![], br#"{"error":{"message":"boom"}}"#.to_vec()).await;
-        let good = serve_once(200, vec![("content-type", "application/json".into())], completion_body()).await;
+        let good = serve_once(
+            200,
+            vec![("content-type", "application/json".into())],
+            completion_body(),
+        )
+        .await;
         let mut providers = Vec::new();
         let mut model_list = Vec::new();
         for (i, base) in [bad.as_str(), good.as_str()].iter().enumerate() {
@@ -2711,7 +2752,8 @@ mod tests {
                 alias_id: None,
             });
             let params: wiwi_config::models::DeploymentParams =
-                serde_json::from_value(json!({"provider": format!("p{i}"), "model": "gpt-test"})).unwrap();
+                serde_json::from_value(json!({"provider": format!("p{i}"), "model": "gpt-test"}))
+                    .unwrap();
             model_list.push(wiwi_config::models::ModelEntry {
                 model_name: "g".to_string(),
                 wiwi_params: params,
@@ -2769,8 +2811,12 @@ mod tests {
             })
             .collect();
         assert_eq!(text, "hi");
-        assert!(deltas.iter().any(|d| matches!(d, dl::IRStreamDelta::UsageFinal(_))));
-        assert!(deltas.iter().any(|d| matches!(d, dl::IRStreamDelta::Finish(_))));
+        assert!(deltas
+            .iter()
+            .any(|d| matches!(d, dl::IRStreamDelta::UsageFinal(_))));
+        assert!(deltas
+            .iter()
+            .any(|d| matches!(d, dl::IRStreamDelta::Finish(_))));
         assert!(matches!(deltas.last(), Some(dl::IRStreamDelta::StreamEnd)));
         let usage = ctx.usage.expect("priced");
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 2));
@@ -2788,7 +2834,12 @@ mod tests {
         ]
         .join("\n")
         .into_bytes();
-        let base = serve_once(200, vec![("content-type", "text/event-stream".into())], body).await;
+        let base = serve_once(
+            200,
+            vec![("content-type", "text/event-stream".into())],
+            body,
+        )
+        .await;
         let gw = gateway_for(&base, 1);
         let out = gw.stream(ctx(true));
         let mut rx = out.rx;

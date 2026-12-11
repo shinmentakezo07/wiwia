@@ -60,13 +60,15 @@ fn p95(values: &[f64]) -> f64 {
 
 /// Port of `window_events`: `minutes == 0` is all-time (no cutoff).
 pub fn window_events(events: &[LogEvent], minutes: i64, now: f64) -> Vec<&LogEvent> {
-    let cutoff = if minutes > 0 { Some(now - minutes as f64 * 60.0) } else { None };
+    let cutoff = if minutes > 0 {
+        Some(now - minutes as f64 * 60.0)
+    } else {
+        None
+    };
     events
         .iter()
         .filter(|e| {
-            e.stream == LogStream::Request
-                && e.ts <= now
-                && cutoff.is_none_or(|c| e.ts >= c)
+            e.stream == LogStream::Request && e.ts <= now && cutoff.is_none_or(|c| e.ts >= c)
         })
         .collect()
 }
@@ -75,11 +77,25 @@ pub fn window_events(events: &[LogEvent], minutes: i64, now: f64) -> Vec<&LogEve
 pub fn overview(events: &[LogEvent], minutes: i64, now: f64) -> Value {
     let win = window_events(events, minutes, now);
     let requests = win.len() as i64;
-    let errors = win.iter().filter(|e| e.status >= 400 || !e.error_code.is_empty()).count() as i64;
-    let cache_hits = win.iter().filter(|e| e.cache_hit || e.tok_cached > 0).count() as i64;
+    let errors = win
+        .iter()
+        .filter(|e| e.status >= 400 || !e.error_code.is_empty())
+        .count() as i64;
+    let cache_hits = win
+        .iter()
+        .filter(|e| e.cache_hit || e.tok_cached > 0)
+        .count() as i64;
     let tps_values: Vec<f64> = win.iter().filter(|e| e.tps > 0.0).map(|e| e.tps).collect();
-    let ttft_values: Vec<f64> = win.iter().filter(|e| e.ttft_ms > 0.0).map(|e| e.ttft_ms).collect();
-    let latency: Vec<f64> = win.iter().filter(|e| e.latency_ms > 0.0).map(|e| e.latency_ms).collect();
+    let ttft_values: Vec<f64> = win
+        .iter()
+        .filter(|e| e.ttft_ms > 0.0)
+        .map(|e| e.ttft_ms)
+        .collect();
+    let latency: Vec<f64> = win
+        .iter()
+        .filter(|e| e.latency_ms > 0.0)
+        .map(|e| e.latency_ms)
+        .collect();
     json!({
         "window_minutes": minutes,
         "generated_at": now,
@@ -137,7 +153,7 @@ pub fn timeseries(
     let mut tps_buckets: Vec<Vec<f64>> = vec![Vec::new(); n_buckets];
     let mut req_buckets = vec![0i64; n_buckets];
     for e in &win {
-        let mut idx = ((e.ts as i64 - first_t) / size) as i64;
+        let mut idx = (e.ts as i64 - first_t) / size;
         if n_buckets == 0 {
             continue;
         }

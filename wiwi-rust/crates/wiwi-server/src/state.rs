@@ -19,11 +19,11 @@ use wiwi_auth::{AuthService, UserService};
 use wiwi_auth::{Db, SqlVal};
 use wiwi_config::models::WiwiConfig;
 use wiwi_core::gateway::{Gateway, SharedCostEngine};
-use wiwi_logging::db_sink::{LogDb, DBSink};
+use wiwi_logging::db_sink::{DBSink, LogDb};
 use wiwi_logging::subsystem::LoggingSubsystem;
 use wiwi_ratelimit::Limiter;
-use wiwi_router::key::{ProviderKey, ProviderAccount};
-use wiwi_router::{Deployment, Router};
+use wiwi_router::key::{ProviderAccount, ProviderKey};
+use wiwi_router::Router;
 
 /// Port of `ConfigStore` — the admin-managed overlay on the YAML config.
 pub struct ConfigStore {
@@ -113,6 +113,7 @@ impl ConfigStore {
     }
 
     /// Port of `add_provider`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_provider(
         &self,
         name: &str,
@@ -134,13 +135,13 @@ impl ConfigStore {
                     ("ptype", SqlVal::text(provider_type)),
                     ("base", SqlVal::text(base_url)),
                     ("timeout", SqlVal::Real(Some(timeout_s))),
-                    ("headers", SqlVal::text(Value::Object(extra_headers.clone()).to_string())),
+                    (
+                        "headers",
+                        SqlVal::text(Value::Object(extra_headers.clone()).to_string()),
+                    ),
                     ("rr", SqlVal::Int(Some(if round_robin { 1 } else { 0 }))),
                     ("enabled", SqlVal::Int(Some(if enabled { 1 } else { 0 }))),
-                    (
-                        "alias",
-                        SqlVal::Text(alias_id.map(str::to_string)),
-                    ),
+                    ("alias", SqlVal::Text(alias_id.map(str::to_string))),
                 ],
             )
             .await?;
@@ -169,7 +170,10 @@ impl ConfigStore {
         }
         if let Some(v) = fields.get("extra_headers").and_then(Value::as_object) {
             sets.push("extra_headers = :headers".into());
-            params.push(("headers", SqlVal::text(Value::Object(v.clone()).to_string())));
+            params.push((
+                "headers",
+                SqlVal::text(Value::Object(v.clone()).to_string()),
+            ));
         }
         if let Some(v) = fields.get("round_robin").and_then(Value::as_bool) {
             sets.push("round_robin = :rr".into());
@@ -183,13 +187,21 @@ impl ConfigStore {
             sets.push("alias_id = :alias".into());
             params.push((
                 "alias",
-                SqlVal::Text(fields.get("alias_id").and_then(Value::as_str).map(str::to_string)),
+                SqlVal::Text(
+                    fields
+                        .get("alias_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                ),
             ));
         }
         if sets.is_empty() {
             return Ok(false);
         }
-        let sql = format!("UPDATE providers SET {} WHERE name = :name", sets.join(", "));
+        let sql = format!(
+            "UPDATE providers SET {} WHERE name = :name",
+            sets.join(", ")
+        );
         let affected = self.db.execute(&sql, &params).await?;
         Ok(affected > 0)
     }
@@ -198,7 +210,10 @@ impl ConfigStore {
     pub async fn delete_provider(&self, name: &str) -> Result<bool, sqlx::Error> {
         let affected = self
             .db
-            .execute("DELETE FROM providers WHERE name = :name", &[("name", SqlVal::text(name))])
+            .execute(
+                "DELETE FROM providers WHERE name = :name",
+                &[("name", SqlVal::text(name))],
+            )
             .await?;
         self.db
             .execute(
@@ -266,10 +281,8 @@ impl ConfigStore {
         enabled: Option<bool>,
     ) -> Result<bool, sqlx::Error> {
         let mut sets: Vec<String> = Vec::new();
-        let mut params: Vec<(&str, SqlVal)> = vec![
-            ("p", SqlVal::text(provider)),
-            ("l", SqlVal::text(label)),
-        ];
+        let mut params: Vec<(&str, SqlVal)> =
+            vec![("p", SqlVal::text(provider)), ("l", SqlVal::text(label))];
         if let Some(s) = secret {
             sets.push("secret = :s".into());
             params.push(("s", SqlVal::text(s)));
@@ -302,7 +315,8 @@ impl ConfigStore {
         let existing = self.get_key_secret(provider, label).await?;
         if existing.is_some() {
             if let Some(secret) = secret {
-                self.update_key(provider, label, Some(secret), None, None).await?;
+                self.update_key(provider, label, Some(secret), None, None)
+                    .await?;
             }
             return Ok(());
         }
@@ -325,6 +339,7 @@ impl ConfigStore {
     }
 
     /// Port of `add_deployment`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_deployment(
         &self,
         group: &str,
@@ -544,11 +559,20 @@ impl ConfigStore {
         scope: &str,
         rates: &Map<String, Value>,
     ) -> Result<(), sqlx::Error> {
-        let input = rates.get("input_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0);
-        let output = rates.get("output_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0);
-        let cache_read = rates.get("cache_read_input_cost_per_token").and_then(Value::as_f64);
-        let cache_create =
-            rates.get("cache_creation_input_cost_per_token").and_then(Value::as_f64);
+        let input = rates
+            .get("input_cost_per_token")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let output = rates
+            .get("output_cost_per_token")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let cache_read = rates
+            .get("cache_read_input_cost_per_token")
+            .and_then(Value::as_f64);
+        let cache_create = rates
+            .get("cache_creation_input_cost_per_token")
+            .and_then(Value::as_f64);
         self.db
             .execute(
                 "INSERT INTO model_price_scopes (model_id, scope, input_cost_per_token, \
@@ -578,7 +602,10 @@ impl ConfigStore {
             .execute(
                 "INSERT INTO settings (key, value) VALUES (:k, :v) \
                  ON CONFLICT (key) DO UPDATE SET value = :v",
-                &[("k", SqlVal::text(key)), ("v", SqlVal::text(value.to_string()))],
+                &[
+                    ("k", SqlVal::text(key)),
+                    ("v", SqlVal::text(value.to_string())),
+                ],
             )
             .await?;
         Ok(())
@@ -701,7 +728,10 @@ pub struct ResponseStore {
 
 impl ResponseStore {
     pub fn new(db: Db, ttl_s: f64) -> Self {
-        ResponseStore { db, ttl_s: ttl_s.max(1.0) }
+        ResponseStore {
+            db,
+            ttl_s: ttl_s.max(1.0),
+        }
     }
 
     pub async fn startup(&self) -> Result<(), sqlx::Error> {
@@ -730,7 +760,10 @@ impl ResponseStore {
                     ("ts", SqlVal::Real(Some(ts))),
                     ("key", SqlVal::text(key_id)),
                     ("grp", SqlVal::text(model_group)),
-                    ("inp", SqlVal::text(Value::Array(input.to_vec()).to_string())),
+                    (
+                        "inp",
+                        SqlVal::text(Value::Array(input.to_vec()).to_string()),
+                    ),
                     ("out", SqlVal::text(output.to_string())),
                 ],
             )
@@ -793,17 +826,21 @@ impl ResponseStore {
 pub struct AttemptThrottle {
     limit: i64,
     window_s: f64,
-    hits: std::sync::Mutex<HashMap<String, Vec<f64>>>,
+    hits: parking_lot::Mutex<HashMap<String, Vec<f64>>>,
 }
 
 impl AttemptThrottle {
     pub fn new(limit: i64, window_s: f64) -> Self {
-        AttemptThrottle { limit, window_s, hits: std::sync::Mutex::new(HashMap::new()) }
+        AttemptThrottle {
+            limit,
+            window_s,
+            hits: parking_lot::Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn check(&self, scope: &str) -> (bool, i64) {
         let now = wiwi_recovery::wall_clock();
-        let mut hits = self.hits.lock().unwrap();
+        let mut hits = self.hits.lock();
         let entry = hits.entry(scope.to_string()).or_default();
         entry.retain(|t| now - t < self.window_s);
         if entry.len() as i64 >= self.limit {
@@ -817,7 +854,6 @@ impl AttemptThrottle {
         let now = wiwi_recovery::wall_clock();
         self.hits
             .lock()
-            .unwrap()
             .entry(scope.to_string())
             .or_default()
             .push(now);
@@ -827,7 +863,7 @@ impl AttemptThrottle {
     /// record under one lock), returning `(allowed, retry_after_seconds)`.
     pub fn try_consume(&self, scope: &str) -> (bool, i64) {
         let now = wiwi_recovery::wall_clock();
-        let mut hits = self.hits.lock().unwrap();
+        let mut hits = self.hits.lock();
         let entry = hits.entry(scope.to_string()).or_default();
         entry.retain(|t| now - t < self.window_s);
         if entry.len() as i64 >= self.limit {
@@ -839,7 +875,7 @@ impl AttemptThrottle {
     }
 
     pub fn reset(&self, scope: &str) {
-        self.hits.lock().unwrap().remove(scope);
+        self.hits.lock().remove(scope);
     }
 }
 
@@ -903,7 +939,10 @@ impl AppState {
             }));
         }
         let rs = &config.router_settings;
-        let limiter = Limiter::Memory(wiwi_ratelimit::RateLimiter::new(rs.global_rpm, rs.global_tpm));
+        let limiter = Limiter::Memory(wiwi_ratelimit::RateLimiter::new(
+            rs.global_rpm,
+            rs.global_tpm,
+        ));
         let journal_dir = std::env::var("WIWI_STREAM_JOURNAL_DIR")
             .ok()
             .filter(|s| !s.is_empty())
@@ -961,10 +1000,7 @@ impl AppState {
             .or_else(|| Some(gs.database_url.clone()).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "sqlite:wiwi.db".to_string());
         let db = open_db(&url).await?;
-        let auth = Arc::new(AuthService::with_defaults(
-            db.clone(),
-            &gs.master_key,
-        ));
+        let auth = Arc::new(AuthService::with_defaults(db.clone(), &gs.master_key));
         auth.startup().await.map_err(|e| e.to_string())?;
         let session_secret = std::env::var("WIWI_SESSION_SECRET")
             .ok()
@@ -997,8 +1033,12 @@ impl AppState {
                 if let Some(obj) = entry.as_object() {
                     cost.register(
                         &model,
-                        obj.get("input_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0),
-                        obj.get("output_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0),
+                        obj.get("input_cost_per_token")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                        obj.get("output_cost_per_token")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
                     );
                 }
             }
@@ -1025,10 +1065,7 @@ impl AppState {
                     continue;
                 }
                 let mut config = self.config.write().await;
-                let def = config
-                    .providers
-                    .iter_mut()
-                    .find(|p| p.name == name);
+                let def = config.providers.iter_mut().find(|p| p.name == name);
                 let ptype = match wiwi_config::models::ProviderType::parse(
                     row["provider_type"].as_str().unwrap_or("openai"),
                 ) {
@@ -1147,7 +1184,8 @@ impl AppState {
     }
 
     pub async fn shutdown(&self) {
-        self.shutdown.store(true, std::sync::atomic::Ordering::Release);
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(w) = self.hermes_refresh.write().await.take() {
             w.stop().await;
         }
@@ -1178,7 +1216,8 @@ impl AppState {
                         Some(store) => store.get_setting(&key).await.ok().flatten(),
                         None => None,
                     }
-                }) as std::pin::Pin<Box<dyn Future<Output = Option<serde_json::Value>> + Send>>
+                })
+                    as std::pin::Pin<Box<dyn Future<Output = Option<serde_json::Value>> + Send>>
             }),
             set_setting: std::sync::Arc::new(move |key: String, value: serde_json::Value| {
                 let this = this2.clone();
@@ -1199,31 +1238,41 @@ impl AppState {
                 let this = self.clone();
                 std::sync::Arc::new(move |provider: String| this.provider_keys_snapshot(&provider))
             },
-            store_key_credential: std::sync::Arc::new(move |provider: String, label: String, access_token_value: String| {
-                let this = this3.clone();
-                Box::pin(async move {
-                    // In-memory pool first: a rotated single-use token must land
-                    // on the live key before the DB write below, and the key's
-                    // health resets (mirrors k.recover(force=True)).
-                    if let Some(acct) = this.router.provider(&provider) {
-                        acct.update_key(&label, |k| {
-                            k.secret = access_token_value.clone();
-                            k.enabled = true;
-                            k.recover(true);
-                        });
-                    }
-                    if let Some(store) = this.config_store().await {
-                        let _ = store
-                            .update_key(&provider, &label, Some(&access_token_value), None, Some(true))
-                            .await;
-                    }
-                }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
-            }),
+            store_key_credential: std::sync::Arc::new(
+                move |provider: String, label: String, access_token_value: String| {
+                    let this = this3.clone();
+                    Box::pin(async move {
+                        // In-memory pool first: a rotated single-use token must land
+                        // on the live key before the DB write below, and the key's
+                        // health resets (mirrors k.recover(force=True)).
+                        if let Some(acct) = this.router.provider(&provider) {
+                            acct.update_key(&label, |k| {
+                                k.secret = access_token_value.clone();
+                                k.enabled = true;
+                                k.recover(true);
+                            });
+                        }
+                        if let Some(store) = this.config_store().await {
+                            let _ = store
+                                .update_key(
+                                    &provider,
+                                    &label,
+                                    Some(&access_token_value),
+                                    None,
+                                    Some(true),
+                                )
+                                .await;
+                        }
+                    }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+                },
+            ),
         };
         let worker = wiwi_providers::cline_auto_refresh::ClineAutoRefresh::new(deps);
         worker.start();
         let gw = self.gateway.read().await.clone();
-        gw.set_cline_refresh(wiwi_providers::cline_auto_refresh::refresh_for_provider(worker.clone()));
+        gw.set_cline_refresh(wiwi_providers::cline_auto_refresh::refresh_for_provider(
+            worker.clone(),
+        ));
         *self.cline_refresh.write().await = Some(worker);
     }
     /// Hermes mirrors the Cline wiring above, with two deltas: there is no
@@ -1245,27 +1294,29 @@ impl AppState {
                 let this = self.clone();
                 std::sync::Arc::new(move |provider: String| this.provider_keys_snapshot(&provider))
             },
-            update_key_credential: std::sync::Arc::new(move |provider: String, label: String, credential_value: String| {
-                let this = this1.clone();
-                Box::pin(async move {
-                    // Only the named account's key is touched — a rotation must
-                    // never clobber a sibling account's credential (AUDIT
-                    // #427). In-memory pool first; the DB write is the durable
-                    // copy. `enabled` is deliberately not forced: a token
-                    // rotation is not an operator enable/disable action.
-                    if let Some(acct) = this.router.provider(&provider) {
-                        acct.update_key(&label, |k| {
-                            k.secret = credential_value.clone();
-                            k.recover(true);
-                        });
-                    }
-                    if let Some(store) = this.config_store().await {
-                        let _ = store
-                            .update_key(&provider, &label, Some(&credential_value), None, None)
-                            .await;
-                    }
-                }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
-            }),
+            update_key_credential: std::sync::Arc::new(
+                move |provider: String, label: String, credential_value: String| {
+                    let this = this1.clone();
+                    Box::pin(async move {
+                        // Only the named account's key is touched — a rotation must
+                        // never clobber a sibling account's credential (AUDIT
+                        // #427). In-memory pool first; the DB write is the durable
+                        // copy. `enabled` is deliberately not forced: a token
+                        // rotation is not an operator enable/disable action.
+                        if let Some(acct) = this.router.provider(&provider) {
+                            acct.update_key(&label, |k| {
+                                k.secret = credential_value.clone();
+                                k.recover(true);
+                            });
+                        }
+                        if let Some(store) = this.config_store().await {
+                            let _ = store
+                                .update_key(&provider, &label, Some(&credential_value), None, None)
+                                .await;
+                        }
+                    }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+                },
+            ),
         };
         let worker = wiwi_providers::hermes_auto_refresh::HermesAutoRefresh::new(deps);
         worker.start();
@@ -1435,8 +1486,8 @@ fn _row_trait_in_scope(rows: &[sqlx::sqlite::SqliteRow]) -> Option<i64> {
     rows.first().and_then(|r| r.try_get::<i64, _>(0).ok())
 }
 
-    #[cfg(test)]
-    mod tests {
+#[cfg(test)]
+mod tests {
     use super::{normalize_db_url, pg_options, pooled_endpoint};
 
     /// The endpoint classification, asserted directly — sqlx 0.8 has no getter
@@ -1445,18 +1496,22 @@ fn _row_trait_in_scope(rows: &[sqlx::sqlite::SqliteRow]) -> Option<i64> {
     #[test]
     fn pooler_endpoints_are_recognized_by_host_or_flag() {
         for (host, url, pooled) in [
-            ("ep-x-pooler.us-east-2.aws.neon.tech", "postgres://h/db", true),
+            (
+                "ep-x-pooler.us-east-2.aws.neon.tech",
+                "postgres://h/db",
+                true,
+            ),
             ("ep-x.us-east-2.aws.neon.tech", "postgres://h/db", false),
-            ("aws-0-eu-central-1.pooler.supabase.com", "postgres://h/db", true),
+            (
+                "aws-0-eu-central-1.pooler.supabase.com",
+                "postgres://h/db",
+                true,
+            ),
             ("db.example.com", "postgres://h/db?pgbouncer=true", true),
             ("db.example.com", "postgres://h/db?sslmode=require", false),
             ("127.0.0.1", "postgres://h/db", false),
         ] {
-            assert_eq!(
-                pooled_endpoint(url, host),
-                pooled,
-                "host={host} url={url}"
-            );
+            assert_eq!(pooled_endpoint(url, host), pooled, "host={host} url={url}");
         }
     }
 

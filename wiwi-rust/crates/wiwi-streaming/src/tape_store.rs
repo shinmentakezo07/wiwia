@@ -36,11 +36,12 @@
 //! the #66 replay gate that `read_after` + `is_complete` cannot see: an
 //! active-but-empty journal).
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -87,9 +88,8 @@ fn is_conforming_id(request_id: &str) -> bool {
 
 /// Directory-fsync support, probed once rather than catching per write, so
 /// the durable path stays a straight line (the Python's `_DIR_FSYNC`).
-static DIR_FSYNC: LazyLock<bool> = LazyLock::new(|| {
-    std::fs::File::open(".").and_then(|f| f.sync_all()).is_ok()
-});
+static DIR_FSYNC: LazyLock<bool> =
+    LazyLock::new(|| std::fs::File::open(".").and_then(|f| f.sync_all()).is_ok());
 
 /// Port of `_frames_after` — the frames of `chunk` whose sequence number is
 /// greater than `cursor`.
@@ -156,7 +156,11 @@ pub struct JournalTail {
 
 impl JournalTail {
     pub fn new(path: PathBuf, last_seq: i64) -> Self {
-        JournalTail { path, offset: 0, last_seq }
+        JournalTail {
+            path,
+            offset: 0,
+            last_seq,
+        }
     }
 
     /// The highest seq consumed so far.
@@ -194,11 +198,10 @@ impl JournalTail {
         let path = self.path.clone();
         let mut offset = self.offset;
         let mut last_seq = self.last_seq;
-        let out = tokio::task::spawn_blocking(move || {
-            tail_read_next(&path, &mut offset, &mut last_seq)
-        })
-        .await
-        .unwrap_or_default();
+        let out =
+            tokio::task::spawn_blocking(move || tail_read_next(&path, &mut offset, &mut last_seq))
+                .await
+                .unwrap_or_default();
         self.offset = offset;
         self.last_seq = last_seq;
         out
@@ -340,7 +343,13 @@ fn parse_records(raw: &[u8], last_seq: i64) -> Vec<ParsedRecord> {
             None => Vec::new(),
         };
         let done = rec.get("done").map(json_truthy).unwrap_or(false);
-        out.push(ParsedRecord { seq, chunk, done, first, owner });
+        out.push(ParsedRecord {
+            seq,
+            chunk,
+            done,
+            first,
+            owner,
+        });
     }
     out
 }
@@ -442,7 +451,10 @@ impl StreamJournal {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut fh = std::fs::OpenOptions::new().append(true).create(true).open(&path)?;
+            let mut fh = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)?;
             fh.write_all(&record)?;
             fh.flush()?;
             fh.sync_all()?;
@@ -567,7 +579,9 @@ impl StreamJournal {
             Some(s) => s,
             // None means "stat the file on the first write" — the owner line
             // may predate us. A stat failure reads as 0, like the Python.
-            None => std::fs::metadata(&self.path).map(|m| m.len() as i64).unwrap_or(0),
+            None => std::fs::metadata(&self.path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0),
         };
         if size + payload.len() as i64 > self.max_bytes {
             // The Python writes each record as it arrives, so records before
@@ -703,7 +717,7 @@ impl JournalStore {
     /// journal means the original stream is still running here, so a
     /// reconnect must tail it, never re-dispatch (double billing).
     pub fn is_active(&self, request_id: &str) -> bool {
-        self.inner.lock().unwrap().active.contains_key(request_id)
+        self.inner.lock().active.contains_key(request_id)
     }
 
     /// Push an active journal's buffered records before a replay read.
@@ -712,7 +726,7 @@ impl JournalStore {
     /// arrived while the original stream was mid-buffer must still see every
     /// emitted frame. A no-op for journals this process does not hold.
     async fn flush_active(&self, request_id: &str) {
-        let j = self.inner.lock().unwrap().active.get(request_id).cloned();
+        let j = self.inner.lock().active.get(request_id).cloned();
         if let Some(j) = j {
             let _ = j.flush().await;
         }
@@ -734,10 +748,13 @@ impl JournalStore {
     /// lost write denies replay instead of granting it.
     pub async fn open(&self, request_id: &str, key_id: Option<&str>) -> Arc<StreamJournal> {
         let _guard = self.open_lock.lock().await;
-        if let Some(j) = self.inner.lock().unwrap().active.get(request_id) {
+        if let Some(j) = self.inner.lock().active.get(request_id) {
             return Arc::clone(j);
         }
-        let j = Arc::new(StreamJournal::new(self.path_for(request_id), self.max_bytes));
+        let j = Arc::new(StreamJournal::new(
+            self.path_for(request_id),
+            self.max_bytes,
+        ));
         // Touch eagerly: a reconnect arriving before the first chunk must
         // find the file rather than fall through to a duplicate upstream
         // dispatch. Off-loop (AUDIT #237): mkdir/touch are
@@ -748,7 +765,10 @@ impl JournalStore {
             if let Some(parent) = touch_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::OpenOptions::new().append(true).create(true).open(&touch_path)?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&touch_path)?;
             Ok(())
         })
         .await
@@ -762,7 +782,6 @@ impl JournalStore {
             // write distinguishable from a legacy journal.
             self.inner
                 .lock()
-                .unwrap()
                 .owner_intent
                 .insert(request_id.to_string(), (key_id.to_string(), j.path.clone()));
             // Ownership record: seq=0 keeps it out of every data replay
@@ -771,8 +790,10 @@ impl JournalStore {
             let rec = StreamJournal::owner_record(key_id);
             let owner_path = j.path.clone();
             let owner_write: std::io::Result<()> = tokio::task::spawn_blocking(move || {
-                let mut fh =
-                    std::fs::OpenOptions::new().append(true).create(true).open(&owner_path)?;
+                let mut fh = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(&owner_path)?;
                 fh.write_all(&rec)?;
                 Ok(())
             })
@@ -795,7 +816,6 @@ impl JournalStore {
         }
         self.inner
             .lock()
-            .unwrap()
             .active
             .insert(request_id.to_string(), Arc::clone(&j));
         j
@@ -805,13 +825,16 @@ impl JournalStore {
     /// accepted by the OS. Callers use this to skip a redundant durable
     /// re-persist.
     pub fn owner_intent_durable(&self, request_id: &str) -> bool {
-        self.inner.lock().unwrap().durable_intent.contains(request_id)
+        self.inner.lock().durable_intent.contains(request_id)
     }
 
     /// Record that the owner line for `request_id` was made durable by an
     /// explicit fsync (see `StreamJournal::persist_owner`).
     pub fn note_owner_durable(&self, request_id: &str) {
-        self.inner.lock().unwrap().durable_intent.insert(request_id.to_string());
+        self.inner
+            .lock()
+            .durable_intent
+            .insert(request_id.to_string());
     }
 
     /// True when THIS process recorded ownership work for `request_id`.
@@ -823,7 +846,7 @@ impl JournalStore {
     /// carries data always carries its owner, so `owner_of` scopes it and
     /// the gate never has to guess.
     pub fn has_owner_intent(&self, request_id: &str) -> bool {
-        self.inner.lock().unwrap().owner_intent.contains_key(request_id)
+        self.inner.lock().owner_intent.contains_key(request_id)
     }
 
     /// The originating key id recorded at `open()`, or None.
@@ -844,7 +867,7 @@ impl JournalStore {
                 return rec.owner;
             }
         }
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         inner.owner_intent.get(request_id).map(|(k, _)| k.clone())
     }
 
@@ -860,7 +883,7 @@ impl JournalStore {
                 return rec.owner;
             }
         }
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         inner.owner_intent.get(request_id).map(|(k, _)| k.clone())
     }
 
@@ -877,7 +900,7 @@ impl JournalStore {
     /// removes it exactly when the file it describes is unlinked, so the map
     /// is bounded by the journals on disk.
     pub fn release(&self, request_id: &str) {
-        self.inner.lock().unwrap().active.remove(request_id);
+        self.inner.lock().active.remove(request_id);
     }
 
     /// Drop `request_id`'s ownership bookkeeping entirely.
@@ -899,7 +922,7 @@ impl JournalStore {
     /// Safe to call for a request with no intent: the removals are no-ops.
     /// Does not touch the filesystem.
     pub fn forget_owner(&self, request_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         inner.owner_intent.remove(request_id);
         inner.durable_intent.remove(request_id);
     }
@@ -945,10 +968,9 @@ impl JournalStore {
             }
         }
         let path = self.path_for(request_id);
-        let frame_records =
-            tokio::task::spawn_blocking(move || read_records_file(&path, last_seq))
-                .await
-                .unwrap_or_default();
+        let frame_records = tokio::task::spawn_blocking(move || read_records_file(&path, last_seq))
+            .await
+            .unwrap_or_default();
         let mut frames: Vec<(i64, Vec<u8>)> = Vec::new();
         for rec in frame_records {
             if !rec.done {
@@ -956,7 +978,7 @@ impl JournalStore {
             }
         }
         if owner.is_none() {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock();
             owner = inner.owner_intent.get(request_id).map(|(k, _)| k.clone());
         }
         ReplayState {
@@ -968,17 +990,12 @@ impl JournalStore {
     }
 
     /// `read_after` off the event loop (AUDIT #237) — see the sync method.
-    pub async fn read_after_async(
-        &self,
-        request_id: &str,
-        last_seq: i64,
-    ) -> Vec<(i64, Vec<u8>)> {
+    pub async fn read_after_async(&self, request_id: &str, last_seq: i64) -> Vec<(i64, Vec<u8>)> {
         self.flush_active(request_id).await;
         let path = self.path_for(request_id);
-        let records =
-            tokio::task::spawn_blocking(move || read_records_file(&path, last_seq))
-                .await
-                .unwrap_or_default();
+        let records = tokio::task::spawn_blocking(move || read_records_file(&path, last_seq))
+            .await
+            .unwrap_or_default();
         let mut out = Vec::new();
         for rec in records {
             if !rec.done {
@@ -1025,7 +1042,7 @@ impl JournalStore {
         // file. (The Python reads `_buf` directly off its single-threaded
         // loop; Rust takes the journal lock non-blockingly, so a write in
         // flight postpones those records to the next read.)
-        let j = self.inner.lock().unwrap().active.get(request_id).cloned();
+        let j = self.inner.lock().active.get(request_id).cloned();
         if let Some(j) = j {
             if let Ok(st) = j.state.try_lock() {
                 if !st.buf.is_empty() {
@@ -1063,7 +1080,9 @@ impl JournalStore {
     /// Reads from cursor `-1` so the done record of a zero-frame stream
     /// (written at seq 0) counts — see `is_complete_async`.
     pub fn is_complete(&self, request_id: &str) -> bool {
-        read_records_file(&self.path_for(request_id), -1).iter().any(|r| r.done)
+        read_records_file(&self.path_for(request_id), -1)
+            .iter()
+            .any(|r| r.done)
     }
 
     /// True when the journal file is older than the TTL (or missing).
@@ -1091,8 +1110,10 @@ impl JournalStore {
         if unlinked.is_empty() {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
-        inner.owner_intent.retain(|_rid, (_k, p)| !unlinked.contains(p));
+        let mut inner = self.inner.lock();
+        inner
+            .owner_intent
+            .retain(|_rid, (_k, p)| !unlinked.contains(p));
         inner
             .durable_intent
             .retain(|rid| !unlinked.contains(&self.path_for(rid)));
@@ -1134,8 +1155,8 @@ impl JournalStore {
     /// Same start/stop worker convention as the auto-refresh workers in the
     /// server port; driven by the server's lifespan.
     pub fn start(self: &Arc<Self>, interval_s: f64) {
-        let mut guard = self.sweeper.lock().unwrap();
-        let should_start = guard.as_ref().map_or(true, |h| h.is_finished());
+        let mut guard = self.sweeper.lock();
+        let should_start = guard.as_ref().is_none_or(|h| h.is_finished());
         if should_start {
             let store = Arc::clone(self);
             *guard = Some(tokio::spawn(async move {
@@ -1146,7 +1167,7 @@ impl JournalStore {
 
     /// Cancel the background sweeper started by `start`.
     pub async fn stop(&self) {
-        let task = self.sweeper.lock().unwrap().take();
+        let task = self.sweeper.lock().take();
         if let Some(handle) = task {
             handle.abort();
             let _ = handle.await; // CancelledError suppressed
@@ -1187,7 +1208,7 @@ fn unlink_expired(dir: &Path, ttl_s: f64, now: Option<f64>) -> HashSet<PathBuf> 
         let p = entry.path();
         let is_journal = p
             .file_name()
-            .map_or(false, |n| n.to_string_lossy().ends_with(".jsonl"));
+            .is_some_and(|n| n.to_string_lossy().ends_with(".jsonl"));
         if !is_journal {
             continue;
         }
@@ -1249,8 +1270,12 @@ mod tests {
         let tmp = TempDir::new();
         let s = store(&tmp);
         let j = s.open("req1", None).await;
-        j.append(1, b"id: 1\ndata: a\n\n", false, None).await.unwrap();
-        j.append(2, b"id: 2\ndata: b\n\n", false, None).await.unwrap();
+        j.append(1, b"id: 1\ndata: a\n\n", false, None)
+            .await
+            .unwrap();
+        j.append(2, b"id: 2\ndata: b\n\n", false, None)
+            .await
+            .unwrap();
         assert_eq!(j.last_seq(), 2);
         assert!(!s.is_complete("req1"));
         j.finish(2).await.unwrap();
@@ -1275,7 +1300,10 @@ mod tests {
         // Simulate a torn write from a crash mid-record.
         {
             use std::io::Write;
-            let mut fh = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut fh = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             fh.write_all(br#"{"seq":2,"ts":"#).unwrap();
         }
         let recs = s.read_after("req2", 0);
@@ -1293,10 +1321,8 @@ mod tests {
         // Age the file past the 600 s TTL.
         let t = SystemTime::now() - Duration::from_secs(7200);
         let fh = std::fs::File::open(&old_path).unwrap();
-        fh.set_times(
-            std::fs::FileTimes::new().set_accessed(t).set_modified(t),
-        )
-        .unwrap();
+        fh.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))
+            .unwrap();
         drop(fh);
 
         s.open("fresh", None).await;
@@ -1479,7 +1505,9 @@ mod tests {
         let s = store(&tmp);
         let j = s.open("s1", Some("kid-A")).await;
         // One chunk carrying two frames, numbered 1..2 (first_seq=1).
-        j.append(2, b"data: a\n\ndata: b\n\n", false, Some(1)).await.unwrap();
+        j.append(2, b"data: a\n\ndata: b\n\n", false, Some(1))
+            .await
+            .unwrap();
         j.finish(2).await.unwrap();
         s.release("s1");
 
@@ -1513,7 +1541,9 @@ mod tests {
         let tmp = TempDir::new();
         let s = store(&tmp);
         let j = s.open("b", None).await;
-        j.append(1, b"data: buffered\n\n", false, None).await.unwrap();
+        j.append(1, b"data: buffered\n\n", false, None)
+            .await
+            .unwrap();
         let recs = s.read_after("b", 0);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].1, b"data: buffered\n\n".to_vec());
@@ -1545,10 +1575,7 @@ mod tests {
         let mut tail = s.tail_reader("t", 0);
         assert_eq!(tail.last_seq(), 0);
         let got = tail.read_next();
-        assert_eq!(
-            got,
-            vec![(1, b"data: a\n\n".to_vec(), false)]
-        );
+        assert_eq!(got, vec![(1, b"data: a\n\n".to_vec(), false)]);
         assert_eq!(tail.last_seq(), 1);
         // Nothing new: an idle poll reads nothing.
         assert!(tail.read_next().is_empty());
@@ -1591,17 +1618,24 @@ mod tests {
         let path = s.path_for("t3");
         {
             use std::io::Write;
-            let mut fh = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut fh = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             // Torn mid-record: no newline, so the tail must leave it pending.
-            fh.write_all(br#"{"seq":2,"done":false,"data":"ZGF0YTogYgoK""#).unwrap();
+            fh.write_all(br#"{"seq":2,"done":false,"data":"ZGF0YTogYgoK""#)
+                .unwrap();
         }
         let mut tail = s.tail_reader("t3", 0);
         let got = tail.read_next();
         assert_eq!(got.len(), 1); // only the whole record
-        // The torn line is still pending: complete it and read it next poll.
+                                  // The torn line is still pending: complete it and read it next poll.
         {
             use std::io::Write;
-            let mut fh = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut fh = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             fh.write_all(b"}\n").unwrap();
         }
         let got2 = tail.read_next();
@@ -1692,7 +1726,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         s.stop().await;
         // Stopped: the handle is gone and stop is a no-op.
-        assert!(s.sweeper.lock().unwrap().is_none());
+        assert!(s.sweeper.lock().is_none());
         s.stop().await;
     }
 
@@ -1710,7 +1744,8 @@ mod tests {
         let path = s.path_for(rid);
         let t = SystemTime::now() - Duration::from_secs(7200);
         let fh = std::fs::File::open(&path).unwrap();
-        fh.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t)).unwrap();
+        fh.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))
+            .unwrap();
         drop(fh);
         assert_eq!(s.sweep_async(None).await, 1);
         assert!(!s.has_owner_intent(rid));

@@ -6,8 +6,8 @@
 //! `wiwi-ir` is the one crate both layers may import from, so the shared
 //! vocabulary lives here and the two sides cannot drift apart.
 
+use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
@@ -235,7 +235,7 @@ pub fn exclusive_prompt(prompt: i64, cached: i64, cached_in_prompt: Option<bool>
 /// Port of `_log_unmapped` — log an unmapped finish reason once per distinct
 /// value, up to the cap.
 fn log_unmapped(raw: &str) {
-    let mut guard = UNMAPPED_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = UNMAPPED_LOGGED.lock();
     let set = guard.get_or_insert_with(HashSet::new);
     if set.contains(raw) {
         return;
@@ -254,15 +254,33 @@ mod tests {
     #[test]
     fn normalize_finish_totality() {
         assert_eq!(normalize_finish_reason(&json!("stop")), StopReason::Stop);
-        assert_eq!(normalize_finish_reason(&json!("tool_calls")), StopReason::ToolCall);
-        assert_eq!(normalize_finish_reason(&json!("tool_use")), StopReason::ToolCall);
-        assert_eq!(normalize_finish_reason(&json!("max_tokens")), StopReason::Length);
-        assert_eq!(normalize_finish_reason(&json!("end_turn")), StopReason::Stop);
-        assert_eq!(normalize_finish_reason(&json!("stop_sequence")), StopReason::StopSequence);
+        assert_eq!(
+            normalize_finish_reason(&json!("tool_calls")),
+            StopReason::ToolCall
+        );
+        assert_eq!(
+            normalize_finish_reason(&json!("tool_use")),
+            StopReason::ToolCall
+        );
+        assert_eq!(
+            normalize_finish_reason(&json!("max_tokens")),
+            StopReason::Length
+        );
+        assert_eq!(
+            normalize_finish_reason(&json!("end_turn")),
+            StopReason::Stop
+        );
+        assert_eq!(
+            normalize_finish_reason(&json!("stop_sequence")),
+            StopReason::StopSequence
+        );
         // Non-string and unknown both degrade to Stop without raising.
         assert_eq!(normalize_finish_reason(&json!(42)), StopReason::Stop);
         assert_eq!(normalize_finish_reason(&json!(null)), StopReason::Stop);
-        assert_eq!(normalize_finish_reason(&json!("weird_new_reason")), StopReason::Stop);
+        assert_eq!(
+            normalize_finish_reason(&json!("weird_new_reason")),
+            StopReason::Stop
+        );
     }
 
     #[test]

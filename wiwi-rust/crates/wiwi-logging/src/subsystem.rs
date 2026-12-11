@@ -35,8 +35,6 @@ pub const PROXY_QUEUE_SIZE: usize = 10_000;
 /// 500 full LLM responses held in the ring), while still being persisted
 /// to the DB by the DBSink which receives the original unstripped event
 /// from the batch.
-const HEAVY_FIELDS: [&str; 2] = ["request_body", "response_body"];
-
 /// Port of _lightweight_copy — a copy with heavy prompt/response bodies
 /// set to None. The DB write path receives the ORIGINAL event from the
 /// batch, so prompt logging still works when enabled; this copy is only
@@ -154,7 +152,11 @@ impl SSEBroadcastSink {
         };
         let frame = Arc::new(encode_sse(seq, &ring_evt));
         for (id, tx) in subs {
-            let _ = tx.try_send(BroadcastItem { seq, stream, frame: Arc::clone(&frame) });
+            let _ = tx.try_send(BroadcastItem {
+                seq,
+                stream,
+                frame: Arc::clone(&frame),
+            });
             let _ = id;
         }
     }
@@ -288,7 +290,12 @@ impl LoggingSubsystem {
 
     /// Port of log_proxy — enqueue a proxy event, then emit to the logger
     /// at the event's own level (structlog's getattr dispatch).
-    pub fn log_proxy(&self, level: ProxyLevel, message: impl Into<String>, request_id: impl Into<String>) {
+    pub fn log_proxy(
+        &self,
+        level: ProxyLevel,
+        message: impl Into<String>,
+        request_id: impl Into<String>,
+    ) {
         let message = message.into();
         let request_id = request_id.into();
         let mut evt = LogEvent::new(LogStream::Proxy, now_epoch_s());
@@ -338,7 +345,12 @@ impl LoggingSubsystem {
                 }
             }
         }
-        tracing::warn!(actor = actor, action = action, target = target, "audit_no_db_sink");
+        tracing::warn!(
+            actor = actor,
+            action = action,
+            target = target,
+            "audit_no_db_sink"
+        );
     }
 
     /// Port of read_audit — the newest-first audit rows from the in-memory
@@ -392,7 +404,10 @@ impl LoggingSubsystem {
         let tasks: Vec<JoinHandle<()>> = self.tasks.lock().drain(..).collect();
         for t in tasks {
             tokio::pin!(t);
-            if tokio::time::timeout(Duration::from_secs(5), &mut t).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(5), &mut t)
+                .await
+                .is_err()
+            {
                 t.abort();
             }
         }
@@ -442,7 +457,8 @@ impl LoggingSubsystem {
             if let Some(sink) = self.db_sink() {
                 if let Err(e) = sink.write_requests(&batch).await {
                     let count = batch.len() as i64;
-                    self.failed_request_log_writes.fetch_add(count, Ordering::Relaxed);
+                    self.failed_request_log_writes
+                        .fetch_add(count, Ordering::Relaxed);
                     tracing::error!(error = %e, count = count, "request_log_db_write_failed");
                 }
             }
@@ -453,7 +469,10 @@ impl LoggingSubsystem {
 /// Port of public_dict — asdict(evt) minus diff.
 pub fn public_dict(evt: &LogEvent) -> Map<String, Value> {
     let v = serde_json::to_value(evt).expect("LogEvent serializes");
-    let mut m = v.as_object().expect("LogEvent serializes to an object").clone();
+    let mut m = v
+        .as_object()
+        .expect("LogEvent serializes to an object")
+        .clone();
     m.remove("diff");
     m
 }
@@ -462,7 +481,11 @@ pub fn public_dict(evt: &LogEvent) -> Map<String, Value> {
 /// (log.created for the request stream, proxy.log for everything else,
 /// audit included — the Python's else branch), and the public_dict JSON.
 pub fn encode_sse(seq: u64, evt: &LogEvent) -> Vec<u8> {
-    let name = if evt.stream == LogStream::Request { "log.created" } else { "proxy.log" };
+    let name = if evt.stream == LogStream::Request {
+        "log.created"
+    } else {
+        "proxy.log"
+    };
     let payload = serde_json::to_vec(&public_dict(evt)).expect("LogEvent serializes");
     let mut out = Vec::with_capacity(payload.len() + 32);
     out.extend_from_slice(format!("id: {seq}\nevent: {name}\ndata: ").as_bytes());
@@ -544,14 +567,19 @@ mod tests {
         heavy.request_id = "r1".into();
         heavy.request_body = Some(json!({"prompt": "x"}));
         sse.publish(LogStream::Request, &heavy).await;
-        sse.publish(LogStream::Request, &LogEvent::new(LogStream::Request, 2.0)).await;
-        sse.publish(LogStream::Proxy, &LogEvent::new(LogStream::Proxy, 3.0)).await;
+        sse.publish(LogStream::Request, &LogEvent::new(LogStream::Request, 2.0))
+            .await;
+        sse.publish(LogStream::Proxy, &LogEvent::new(LogStream::Proxy, 3.0))
+            .await;
         // ring replay is filtered by last-event-id and per-stream
         let req = sse.replay(LogStream::Request, 0).await;
         assert_eq!(req.len(), 2);
         assert_eq!(sse.replay(LogStream::Request, 1).await.len(), 1);
         assert_eq!(sse.replay(LogStream::Proxy, 0).await.len(), 1);
-        assert!(req[0].1.request_body.is_none(), "the ring copy is lightweight");
+        assert!(
+            req[0].1.request_body.is_none(),
+            "the ring copy is lightweight"
+        );
         // the broadcast frame matches encode_sse for the ring event
         let item = tokio::time::timeout(Duration::from_millis(500), sub.rx.recv())
             .await
@@ -560,8 +588,10 @@ mod tests {
         assert_eq!(item.seq, 1);
         assert_eq!(item.frame.as_slice(), encode_sse(1, &req[0].1));
         // the ring evicts past ring_size
-        sse.publish(LogStream::Request, &LogEvent::new(LogStream::Request, 4.0)).await;
-        sse.publish(LogStream::Request, &LogEvent::new(LogStream::Request, 5.0)).await;
+        sse.publish(LogStream::Request, &LogEvent::new(LogStream::Request, 4.0))
+            .await;
+        sse.publish(LogStream::Request, &LogEvent::new(LogStream::Request, 5.0))
+            .await;
         assert_eq!(sse.replay(LogStream::Request, 0).await.len(), 3);
         sse.unsubscribe(LogStream::Request, sub.id).await;
     }

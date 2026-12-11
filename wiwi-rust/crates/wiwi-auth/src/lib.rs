@@ -230,11 +230,7 @@ fn pg_int(r: &PgRow, i: usize) -> Result<Option<i64>, sqlx::Error> {
     // Nothing matched: report the column's real type, not the one we asked for.
     Err(sqlx::Error::ColumnDecode {
         index: i.to_string(),
-        source: format!(
-            "expected an integer, found SQL type {}",
-            pg_type_name(r, i)
-        )
-        .into(),
+        source: format!("expected an integer, found SQL type {}", pg_type_name(r, i)).into(),
     })
 }
 
@@ -374,12 +370,20 @@ impl Db {
             Db::Sqlite(pool) => {
                 let (sql, names) = translate_named(sql, false);
                 let q = bind_named!(sqlx::query::<sqlx::Sqlite>(&sql), names, params);
-                Ok(q.fetch_all(pool).await?.into_iter().map(DbRow::Sqlite).collect())
+                Ok(q.fetch_all(pool)
+                    .await?
+                    .into_iter()
+                    .map(DbRow::Sqlite)
+                    .collect())
             }
             Db::Postgres(pool) => {
                 let (sql, names) = translate_named(sql, true);
                 let q = bind_named!(sqlx::query::<sqlx::Postgres>(&sql), names, params);
-                Ok(q.fetch_all(pool).await?.into_iter().map(DbRow::Postgres).collect())
+                Ok(q.fetch_all(pool)
+                    .await?
+                    .into_iter()
+                    .map(DbRow::Postgres)
+                    .collect())
             }
         }
     }
@@ -418,7 +422,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 /// Python catches in `verify_password`.
 pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.as_bytes();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -452,7 +456,10 @@ mod tests {
             "UPDATE vkeys SET spend_to_date = spend_to_date + :c WHERE id = :id AND a <= :c",
             false,
         );
-        assert_eq!(sql, "UPDATE vkeys SET spend_to_date = spend_to_date + ? WHERE id = ? AND a <= ?");
+        assert_eq!(
+            sql,
+            "UPDATE vkeys SET spend_to_date = spend_to_date + ? WHERE id = ? AND a <= ?"
+        );
         assert_eq!(names, ["c", "id", "c"]);
     }
 
@@ -462,7 +469,10 @@ mod tests {
             "UPDATE vkeys SET spend_to_date = spend_to_date + :c WHERE id = :id AND a <= :c",
             true,
         );
-        assert_eq!(sql, "UPDATE vkeys SET spend_to_date = spend_to_date + $1 WHERE id = $2 AND a <= $1");
+        assert_eq!(
+            sql,
+            "UPDATE vkeys SET spend_to_date = spend_to_date + $1 WHERE id = $2 AND a <= $1"
+        );
         assert_eq!(names, ["c", "id"]);
     }
 

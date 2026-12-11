@@ -405,9 +405,9 @@ pub enum AliasValue {
 pub fn coerce_alias_value(v: &JsonValue) -> Option<AliasValue> {
     match v {
         JsonValue::String(s) => Some(AliasValue::Str(s.clone())),
-        JsonValue::Object(_) => {
-            serde_json::from_value::<ModelAliasEntry>(v.clone()).ok().map(AliasValue::Entry)
-        }
+        JsonValue::Object(_) => serde_json::from_value::<ModelAliasEntry>(v.clone())
+            .ok()
+            .map(AliasValue::Entry),
         _ => None,
     }
 }
@@ -689,7 +689,11 @@ impl RouterSettings {
                 if name.is_empty() || !(*share > 0.0 && *share <= 1.0) {
                     return Err(at(
                         "router_settings.priority_lanes",
-                        format!("priority_lanes[{}]{}: share must be in (0, 1]", py_repr(name), share),
+                        format!(
+                            "priority_lanes[{}]{}: share must be in (0, 1]",
+                            py_repr(name),
+                            share
+                        ),
                     ));
                 }
             }
@@ -725,7 +729,9 @@ impl RouterSettings {
             if v < 0 {
                 return Err(at(
                     &format!("router_settings.{field}"),
-                    format!("{field} must not be negative (got {v}); 0 is a valid value for this knob"),
+                    format!(
+                        "{field} must not be negative (got {v}); 0 is a valid value for this knob"
+                    ),
                 ));
             }
         }
@@ -885,8 +891,12 @@ impl HealerSettings {
         // completion as fast as the loop runs, starting the instant the
         // process boots. A non-positive `probe_timeout_s` makes every probe
         // time out, which reads as "still sick" forever.
-        for (field, v) in [("tick_s", self.tick_s), ("probe_timeout_s", self.probe_timeout_s)] {
-            if !(v > 0.0) {
+        for (field, v) in [
+            ("tick_s", self.tick_s),
+            ("probe_timeout_s", self.probe_timeout_s),
+        ] {
+            // `is_nan() || <= 0.0`, not `<= 0.0`: a NaN is refused too.
+            if v.is_nan() || v <= 0.0 {
                 return Err(at(
                     &format!("healer.{field}"),
                     format!(
@@ -904,9 +914,10 @@ impl HealerSettings {
         // key that intermittently 401s returns to rotation on one lucky
         // probe — the premature restore the streak exists to prevent
         // (AUDIT #383).
-        for (field, v) in
-            [("max_probes_per_sweep", self.max_probes_per_sweep), ("probes_to_restore", self.probes_to_restore)]
-        {
+        for (field, v) in [
+            ("max_probes_per_sweep", self.max_probes_per_sweep),
+            ("probes_to_restore", self.probes_to_restore),
+        ] {
             if v < 1 {
                 return Err(at(
                     &format!("healer.{field}"),
@@ -931,7 +942,7 @@ impl HealerSettings {
                 ));
             }
         }
-        if !(self.probation_weight > 0.0) {
+        if self.probation_weight.is_nan() || self.probation_weight <= 0.0 {
             self.probation_weight = 0.01;
         } else if self.probation_weight > 1.0 {
             self.probation_weight = 1.0;
@@ -1283,7 +1294,9 @@ impl WiwiConfig {
         // resolution is unambiguous.
         let mut seen_alias: HashMap<&str, &str> = HashMap::new();
         for p in &self.providers {
-            let Some(alias) = p.alias_id.as_deref() else { continue };
+            let Some(alias) = p.alias_id.as_deref() else {
+                continue;
+            };
             if let Some(prior) = seen_alias.get(alias) {
                 return Err(at_root(format!(
                     "alias_id {} is used by both provider {} and {}",
@@ -1337,7 +1350,10 @@ mod tests {
     }
 
     fn err_of(yaml: &str) -> String {
-        load(yaml).err().expect("expected a config error").message().to_string()
+        load(yaml)
+            .expect_err("expected a config error")
+            .message()
+            .to_string()
     }
 
     /// A minimal valid config: one provider `p1` (key `k1`) serving one model
@@ -1384,7 +1400,7 @@ mod tests {
         let t: ProviderType = serde_yaml::from_str("\"openai-compatible\"").unwrap();
         assert_eq!(t, ProviderType::OpenaiCompatible);
         assert_eq!(
-            serde_yaml::to_value(&t).unwrap(),
+            serde_yaml::to_value(t).unwrap(),
             serde_yaml::Value::String("openai-compatible".to_string())
         );
     }
@@ -1448,9 +1464,7 @@ mod tests {
         // `rpm: 0` reads "no requests allowed" but the enforcement check
         // treats a falsy limit as "no cap" (AUDIT #101).
         for field in ["rpm", "tpm", "max_inflight"] {
-            let msg = err_of(&deployment_with(&format!(
-                "      {field}: 0\n"
-            )));
+            let msg = err_of(&deployment_with(&format!("      {field}: 0\n")));
             assert!(
                 msg.contains(&format!("{field} must be a positive integer")),
                 "{msg}"
@@ -1503,7 +1517,10 @@ mod tests {
              model_list: []\n",
         );
         assert!(msg.contains("alias_id"), "{msg}");
-        assert!(msg.contains("is used by both provider 'p1' and 'p2'"), "{msg}");
+        assert!(
+            msg.contains("is used by both provider 'p1' and 'p2'"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -1515,10 +1532,7 @@ mod tests {
              - {name: p2, provider: anthropic, keys: [{label: b, key: k2}]}\n\
              model_list: []\n",
         );
-        assert!(
-            msg.contains("equals the name of another provider"),
-            "{msg}"
-        );
+        assert!(msg.contains("equals the name of another provider"), "{msg}");
     }
 
     #[test]
@@ -1546,10 +1560,16 @@ mod tests {
     #[test]
     fn provider_requires_keys() {
         let msg = err_of("providers:\n  - {name: x, provider: openai, keys: []}\n");
-        assert!(msg.contains("provider needs at least one key entry"), "{msg}");
+        assert!(
+            msg.contains("provider needs at least one key entry"),
+            "{msg}"
+        );
         // Missing `keys:` entirely is the same error.
         let msg = err_of("providers:\n  - {name: x, provider: openai}\n");
-        assert!(msg.contains("provider needs at least one key entry"), "{msg}");
+        assert!(
+            msg.contains("provider needs at least one key entry"),
+            "{msg}"
+        );
     }
 
     // -- _fill_provider_timeouts ----------------------------------------------
@@ -1581,23 +1601,21 @@ mod tests {
             ));
             assert!(msg.contains("share must be in (0, 1]"), "{msg}");
         }
-        let msg = err_of(
-            "router_settings:\n  priority_lanes:\n    a: 0.7\n    b: 0.7\n",
-        );
+        let msg = err_of("router_settings:\n  priority_lanes:\n    a: 0.7\n    b: 0.7\n");
         assert!(
             msg.contains("shares sum to 1.400 > 1.0: lanes partition concurrency"),
             "{msg}"
         );
         // Empty lane map is legal; under-subscription is legitimate.
         assert!(load(&one_provider("")).is_ok());
-        assert!(load(
-            &one_provider("router_settings:\n  priority_lanes:\n    a: 0.5\n")
-        )
+        assert!(load(&one_provider(
+            "router_settings:\n  priority_lanes:\n    a: 0.5\n"
+        ))
         .is_ok());
         // Exactly 1.0 partitions cleanly.
-        assert!(load(
-            &one_provider("router_settings:\n  priority_lanes:\n    a: 0.5\n    b: 0.5\n")
-        )
+        assert!(load(&one_provider(
+            "router_settings:\n  priority_lanes:\n    a: 0.5\n    b: 0.5\n"
+        ))
         .is_ok());
     }
 
@@ -1610,9 +1628,7 @@ mod tests {
             "stream_resume_max_retries",
             "stream_loop_limit",
         ] {
-            let msg = err_of(&one_provider(&format!(
-                "router_settings:\n  {field}: -1\n"
-            )));
+            let msg = err_of(&one_provider(&format!("router_settings:\n  {field}: -1\n")));
             assert!(
                 msg.contains(&format!("{field} must not be negative")),
                 "{msg}"
@@ -1633,7 +1649,9 @@ mod tests {
         // A non-literal or leading-slash-less path either fails route
         // registration — the whole gateway fails to boot on a config typo
         // — or silently serves something other than /metrics (AUDIT #172).
-        let msg = err_of(&one_provider("router_settings:\n  prometheus_path: metrics\n"));
+        let msg = err_of(&one_provider(
+            "router_settings:\n  prometheus_path: metrics\n",
+        ));
         assert!(msg.contains("must start with '/'"), "{msg}");
         let msg = err_of(&one_provider(
             "router_settings:\n  prometheus_path: /metrics/{job}\n",
@@ -1655,7 +1673,10 @@ mod tests {
     #[test]
     fn empty_database_url_falls_back_to_sqlite() {
         let cfg = load(&one_provider("general_settings:\n  database_url: ''\n")).unwrap();
-        assert_eq!(cfg.general_settings.database_url, "sqlite+aiosqlite:///wiwi.db");
+        assert_eq!(
+            cfg.general_settings.database_url,
+            "sqlite+aiosqlite:///wiwi.db"
+        );
         // Unset keeps the default too.
         assert_eq!(
             GeneralSettings::default().database_url,
@@ -1694,10 +1715,10 @@ mod tests {
             "wiwi_settings:\n  response_store_sweep_interval_s: -1\n",
         ));
         assert!(msg.contains("must not be negative"), "{msg}");
-        assert!(
-            load(&one_provider("wiwi_settings:\n  response_store_sweep_interval_s: 0\n"))
-                .is_ok()
-        );
+        assert!(load(&one_provider(
+            "wiwi_settings:\n  response_store_sweep_interval_s: 0\n"
+        ))
+        .is_ok());
     }
 
     // -- HealerSettings -------------------------------------------------------------
@@ -1761,16 +1782,14 @@ mod tests {
     fn model_alias_entry_forbids_unknown_fields() {
         // Python's `extra="forbid"`: a malformed dict fails validation
         // instead of being silently narrowed.
-        let msg = err_of(
-            &one_provider(
-                "router_settings:\n  model_group_alias:\n    bad: {target: x, typo: 1}\n",
-            ),
-        );
+        let msg = err_of(&one_provider(
+            "router_settings:\n  model_group_alias:\n    bad: {target: x, typo: 1}\n",
+        ));
         assert!(msg.contains("invalid config"), "{msg}");
         // A missing `target` is rejected too (required field).
-        let msg = err_of(
-            &one_provider("router_settings:\n  model_group_alias:\n    bad: {force_mapping: true}\n"),
-        );
+        let msg = err_of(&one_provider(
+            "router_settings:\n  model_group_alias:\n    bad: {force_mapping: true}\n",
+        ));
         assert!(msg.contains("invalid config"), "{msg}");
     }
 
@@ -1793,7 +1812,10 @@ mod tests {
             }))
         );
         // A malformed dict returns None (caller treats as error).
-        assert_eq!(coerce_alias_value(&serde_json::json!({"target": "x", "junk": 1})), None);
+        assert_eq!(
+            coerce_alias_value(&serde_json::json!({"target": "x", "junk": 1})),
+            None
+        );
         // Anything else returns None.
         assert_eq!(coerce_alias_value(&serde_json::json!(42)), None);
         assert_eq!(coerce_alias_value(&serde_json::json!(null)), None);
@@ -1809,12 +1831,18 @@ mod tests {
         });
         let j = alias_value_to_json(&entry);
         // model_dump shape: all four fields, display_name as null.
-        assert_eq!(j, serde_json::json!({"target": "gpt-4o", "force_mapping": true, "display_name": null, "fork": false}));
+        assert_eq!(
+            j,
+            serde_json::json!({"target": "gpt-4o", "force_mapping": true, "display_name": null, "fork": false})
+        );
         // A dict is exactly to_json of the entry it represents, so eq holds
         // across forms; a plain string never equals an entry.
         assert!(alias_value_eq(&entry, &coerce_alias_value(&j).unwrap()));
         assert!(!alias_value_eq(&entry, &AliasValue::Str("gpt-4o".into())));
-        assert!(alias_value_eq(&AliasValue::Str("a".into()), &AliasValue::Str("a".into())));
+        assert!(alias_value_eq(
+            &AliasValue::Str("a".into()),
+            &AliasValue::Str("a".into())
+        ));
     }
 
     // -- defaults ------------------------------------------------------------

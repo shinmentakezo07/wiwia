@@ -32,8 +32,7 @@ pub fn retry_backoff(attempt: i64, retry_after: Option<f64>) -> f64 {
 }
 
 /// Outcome of one upstream attempt: `call_one(dep, key) -> result`.
-pub type BoxCallFut<'a, T> =
-    Pin<Box<dyn Future<Output = Result<T, WiwiError>> + Send + 'a>>;
+pub type BoxCallFut<'a, T> = Pin<Box<dyn Future<Output = Result<T, WiwiError>> + Send + 'a>>;
 
 /// The `call_one` seam. Implemented for any closure with the right shape so
 /// the gateway can pass an inline async block.
@@ -48,11 +47,7 @@ pub trait CallOne<T>: Send + Sync {
 
 impl<T, F> CallOne<T> for F
 where
-    F: for<'a> Fn(
-            Arc<Deployment>,
-            ProviderKeyRef,
-            &'a mut RequestContext,
-        ) -> BoxCallFut<'a, T>
+    F: for<'a> Fn(Arc<Deployment>, ProviderKeyRef, &'a mut RequestContext) -> BoxCallFut<'a, T>
         + Send
         + Sync,
 {
@@ -134,8 +129,7 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
             if cycle_n > 0 {
                 // Iterate PROVIDER NAMES, not deployments, and pop the credit
                 // once per provider (AUDIT #305/#361).
-                let names: HashSet<String> =
-                    deps.iter().map(|d| d.provider.name.clone()).collect();
+                let names: HashSet<String> = deps.iter().map(|d| d.provider.name.clone()).collect();
                 let mut consec = router.provider_consec();
                 for pname in names {
                     if *consec.get(&pname).unwrap_or(&0) >= cycle_n {
@@ -147,9 +141,9 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                 }
                 drop(consec);
             }
-            let picked = router.pick_deployment(&deps, ctx, &prefer_exclude).or_else(|| {
-                router.pick_deployment(&deps, ctx, &tried_dep_ids)
-            });
+            let picked = router
+                .pick_deployment(&deps, ctx, &prefer_exclude)
+                .or_else(|| router.pick_deployment(&deps, ctx, &tried_dep_ids));
             let Some(dep) = picked else {
                 // Distinguish "nothing healthy" (503) from "everything healthy
                 // but at its cap" (429 with a horizon) — and from a lane
@@ -164,19 +158,17 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                     // Concurrency saturation is a 503, not a 429 (the cap is a
                     // horizon-free "this server is full right now").
                     let retry_after = router.settings.inflight_retry_after_s;
-                    last_err = Some(
-                        WiwiError {
-                            retry_after: Some(retry_after),
-                            ..WiwiError::new(
-                                503,
-                                "server_overloaded",
-                                format!(
-                                    "all deployments for '{group_name}' are at their \
+                    last_err = Some(WiwiError {
+                        retry_after: Some(retry_after),
+                        ..WiwiError::new(
+                            503,
+                            "server_overloaded",
+                            format!(
+                                "all deployments for '{group_name}' are at their \
                                      concurrency limit"
-                                ),
-                            )
-                        },
-                    );
+                            ),
+                        )
+                    });
                     router.log_proxy_event(
                         "warn",
                         &format!(
@@ -237,9 +229,8 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                 }
                 drop(consec);
             }
-            let (picked_key, retry_in) = dep
-                .provider
-                .pick_key(&key_exclude, router.probation_weight);
+            let (picked_key, retry_in) =
+                dep.provider.pick_key(&key_exclude, router.probation_weight);
             let Some(key): Option<PickedKey> = picked_key else {
                 // The slot was reserved at pick time but no upstream call will
                 // happen: refund it, or a key outage would hold the deployment's
@@ -252,10 +243,7 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                     ..WiwiError::new(
                         429,
                         "rate_limit_error",
-                        format!(
-                            "all keys cooling for provider '{}'",
-                            dep.provider.name
-                        ),
+                        format!("all keys cooling for provider '{}'", dep.provider.name),
                     )
                 });
                 let fresh = deps
@@ -279,7 +267,11 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
             tried_key_labels.insert((dep.provider.name.clone(), key.label.clone()));
 
             match call_one
-                .call(dep.clone(), ProviderKeyRef::new(key.label.clone(), key.secret.clone()), ctx)
+                .call(
+                    dep.clone(),
+                    ProviderKeyRef::new(key.label.clone(), key.secret.clone()),
+                    ctx,
+                )
                 .await
             {
                 Ok(result) => {
@@ -336,9 +328,7 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                     // A 429 carrying an explicit Retry-After is a statement
                     // about the credential's quota; the deployment is not spent
                     // (AUDIT #597).
-                    if !(status == Some(429)
-                        && e.retry_after.map(|r| r > 0.0).unwrap_or(false))
-                    {
+                    if !(status == Some(429) && e.retry_after.map(|r| r > 0.0).unwrap_or(false)) {
                         tried_dep_ids.insert(dep.id);
                     }
                     if group_first_err.is_none() {
@@ -365,7 +355,7 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                         Some(t) => format!("{t}: "),
                         None => String::new(),
                     };
-                    if e.etype == "permission_error" && matches!(e.status, 401 | 402 | 403) {
+                    if e.etype == "permission_error" && matches!(e.status, 401..=403) {
                         let reset = match e.retry_after.filter(|r| *r > 0.0) {
                             Some(ra) => format!("; resets in {}s", ra as i64),
                             None => String::new(),
@@ -402,7 +392,10 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                         );
                     }
                     if deployment_scoped_failure(status, e.retry_after) {
-                        dep.record_fail(router.settings.allowed_fails, router.settings.cooldown_time);
+                        dep.record_fail(
+                            router.settings.allowed_fails,
+                            router.settings.cooldown_time,
+                        );
                     }
                     if !e.retryable {
                         // Non-retryable, but context-window errors should still
@@ -483,7 +476,11 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
     }
 
     Err(first_error.unwrap_or_else(|| {
-        WiwiError::new(503, "service_unavailable", "no deployment could serve request")
+        WiwiError::new(
+            503,
+            "service_unavailable",
+            "no deployment could serve request",
+        )
     }))
 }
 
@@ -520,8 +517,16 @@ mod tests {
 
     #[test]
     fn entitlement_refusals_are_group_scoped() {
-        assert!(entitlement_refusal(&WiwiError::new(402, "permission_error", "x")));
-        assert!(!entitlement_refusal(&WiwiError::new(401, "authentication_error", "x")));
+        assert!(entitlement_refusal(&WiwiError::new(
+            402,
+            "permission_error",
+            "x"
+        )));
+        assert!(!entitlement_refusal(&WiwiError::new(
+            401,
+            "authentication_error",
+            "x"
+        )));
         assert!(!entitlement_refusal(&WiwiError::new(500, "api_error", "x")));
     }
 }

@@ -117,16 +117,16 @@ fn user_id() -> String {
 /// `hashlib.pbkdf2_hmac("sha256", ...)` with `dklen=None` defaults to the
 /// hash's digest size). Hand-rolled over the workspace `hmac`/`sha2` crates.
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(password)
-        .expect("HMAC accepts any key length");
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(password).expect("HMAC accepts any key length");
     mac.update(salt);
     mac.update(&1u32.to_be_bytes());
     let mut u = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
     out.copy_from_slice(&u);
     for _ in 1..iters {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(password)
-            .expect("HMAC accepts any key length");
+        let mut mac =
+            <Hmac<Sha256> as Mac>::new_from_slice(password).expect("HMAC accepts any key length");
         mac.update(&u);
         u = mac.finalize().into_bytes();
         for (o, x) in out.iter_mut().zip(u.iter()) {
@@ -144,7 +144,11 @@ pub fn hash_password(password: &str) -> String {
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
     let h = pbkdf2_sha256(password.as_bytes(), &salt, PBKDF2_ITERS);
-    format!("pbkdf2_sha256${PBKDF2_ITERS}${}${}", hex_encode(&salt), hex_encode(&h))
+    format!(
+        "pbkdf2_sha256${PBKDF2_ITERS}${}${}",
+        hex_encode(&salt),
+        hex_encode(&h)
+    )
 }
 
 /// Port of `verify_password` — False on any malformed stored value.
@@ -341,8 +345,9 @@ impl UserService {
         // authentication at all (AUDIT #362). Hashed before the transaction
         // opens so the loop is free for the DB round trip too.
         let pw = password.to_string();
-        let pw_hash =
-            tokio::task::spawn_blocking(move || hash_password(&pw)).await.expect("join error");
+        let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+            .await
+            .expect("join error");
         let res = self
             .db
             .execute(
@@ -357,9 +362,9 @@ impl UserService {
             )
             .await;
         match res {
-            Err(e) if crate::is_unique_violation(&e) => Err(AuthError::Invalid(
-                "username already taken".to_string(),
-            )),
+            Err(e) if crate::is_unique_violation(&e) => {
+                Err(AuthError::Invalid("username already taken".to_string()))
+            }
             Err(e) => Err(e.into()),
             Ok(_) => Ok(UserInfo {
                 id: uid,
@@ -370,7 +375,11 @@ impl UserService {
         }
     }
 
-    pub async fn verify(&self, username: &str, password: &str) -> Result<Option<UserInfo>, AuthError> {
+    pub async fn verify(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<UserInfo>, AuthError> {
         let uname = validate_username(username)?;
         let row = self
             .db
@@ -457,7 +466,9 @@ impl UserService {
         let mut params: Vec<(&str, SqlVal)> = Vec::new();
         if let Some(role) = role {
             if role != "user" && role != "admin" {
-                return Err(AuthError::Invalid("role must be 'user' or 'admin'".to_string()));
+                return Err(AuthError::Invalid(
+                    "role must be 'user' or 'admin'".to_string(),
+                ));
             }
             sets.push("role = :role");
             params.push(("role", SqlVal::text(role)));
@@ -480,7 +491,7 @@ impl UserService {
                 &params,
             )
             .await?;
-        Ok(self.one(uid).await?)
+        self.one(uid).await
     }
 
     /// Port of `_one` — the single-row projection behind `patch`.
@@ -581,7 +592,11 @@ mod tests {
         let tampered = format!(
             "{}{}",
             &tok[..tok.len() - 2],
-            if &tok[tok.len() - 2..] != "00" { "00" } else { "11" }
+            if &tok[tok.len() - 2..] != "00" {
+                "00"
+            } else {
+                "11"
+            }
         );
         assert!(verify_session(secret, &tampered).is_none());
         // a different secret must not validate either
@@ -601,10 +616,7 @@ mod tests {
     fn username_validation_normalizes_and_bounds() {
         assert_eq!(validate_username("  Alice_1  ").unwrap(), "alice_1");
         for bad in ["ab", "x".repeat(33).as_str(), "bad name", "naïve"] {
-            assert!(
-                validate_username(bad).is_err(),
-                "{bad:?} must be rejected"
-            );
+            assert!(validate_username(bad).is_err(), "{bad:?} must be rejected");
         }
         assert!(validate_username("a").is_err(), "too short");
     }
@@ -623,7 +635,11 @@ mod tests {
         assert_eq!(again.unwrap().id, u.id);
         assert!(svc.verify("alice", "nope").await.unwrap().is_none());
         // verify on a *missing* user burns the dummy cost and returns None
-        assert!(svc.verify("ghost-user", "password1").await.unwrap().is_none());
+        assert!(svc
+            .verify("ghost-user", "password1")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -632,14 +648,8 @@ mod tests {
         assert!(svc.create_user("ab", "password1").await.is_err());
         let err = svc.create_user("bob", "short").await.unwrap_err();
         assert_eq!(err.to_string(), "password must be at least 8 characters");
-        let err = svc
-            .create_user("bob", &"x".repeat(1025))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "password must be at most 1024 characters"
-        );
+        let err = svc.create_user("bob", &"x".repeat(1025)).await.unwrap_err();
+        assert_eq!(err.to_string(), "password must be at most 1024 characters");
     }
 
     #[tokio::test]
@@ -672,7 +682,11 @@ mod tests {
         let patched = svc.patch(&a.id, Some("admin"), Some(true)).await.unwrap();
         assert!(patched.is_some());
         assert_eq!(patched.unwrap().role, "admin");
-        assert_eq!(svc.count_admins().await.unwrap(), 0, "disabled admin must not count");
+        assert_eq!(
+            svc.count_admins().await.unwrap(),
+            0,
+            "disabled admin must not count"
+        );
         let patched = svc.patch(&a.id, None, Some(false)).await.unwrap();
         assert!(!patched.unwrap().disabled);
         assert_eq!(svc.count_admins().await.unwrap(), 1);

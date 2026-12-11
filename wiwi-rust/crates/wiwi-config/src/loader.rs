@@ -29,9 +29,8 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<WiwiConfig, ConfigError> {
             p.display()
         )));
     }
-    let raw = std::fs::read_to_string(p).map_err(|e| {
-        ConfigError::new(format!("cannot read config file {}: {}", p.display(), e))
-    })?;
+    let raw = std::fs::read_to_string(p)
+        .map_err(|e| ConfigError::new(format!("cannot read config file {}: {}", p.display(), e)))?;
     let doc = parse_top_level(
         &raw,
         &format!("invalid YAML in {}", p.display()),
@@ -125,11 +124,15 @@ fn key_env_vars(raw: &Value) -> HashMap<String, Vec<String>> {
     };
     for p in providers {
         let Value::Mapping(_) = p else { continue };
-        let Some(Value::Sequence(keys)) = p.get("keys") else { continue };
+        let Some(Value::Sequence(keys)) = p.get("keys") else {
+            continue;
+        };
         let mut names: Vec<String> = Vec::new();
         for k in keys {
             let Value::Mapping(m) = k else { continue };
-            let Some(Value::String(key)) = m.get("key") else { continue };
+            let Some(Value::String(key)) = m.get("key") else {
+                continue;
+            };
             if let Some(name) = key.strip_prefix("os.environ/") {
                 names.push(name.to_string());
             }
@@ -193,10 +196,7 @@ fn filter_empty_key_providers(data: &mut Value, key_envs: &HashMap<String, Vec<S
         };
         let real: Vec<Value> = keys.iter().filter(|k| is_real_key(k)).cloned().collect();
         if !real.is_empty() {
-            m.insert(
-                Value::String("keys".to_string()),
-                Value::Sequence(real),
-            );
+            m.insert(Value::String("keys".to_string()), Value::Sequence(real));
             survivors.push(Value::Mapping(m));
         } else {
             removed_names.push(pname.clone());
@@ -261,16 +261,16 @@ mod tests {
     use super::*;
 
     fn write_temp(name: &str, contents: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "wiwi-config-test-{}-{name}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("wiwi-config-test-{}-{name}", std::process::id()));
         std::fs::write(&path, contents).unwrap();
         path
     }
 
     fn err_of(res: Result<WiwiConfig, ConfigError>) -> String {
-        res.err().expect("expected a config error").message().to_string()
+        res.expect_err("expected a config error")
+            .message()
+            .to_string()
     }
 
     // -- test_load_and_interpolate ----------------------------------------------
@@ -395,10 +395,7 @@ mod tests {
         // Pointing --config at a directory used to escape as a raw
         // IsADirectoryError; every I/O failure must fold into ConfigError
         // (AUDIT #392) so the CLI prints one clean line.
-        let dir = std::env::temp_dir().join(format!(
-            "wiwi-config-test-dir-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wiwi-config-test-dir-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let msg = err_of(load_config(&dir));
         assert!(msg.contains("cannot read config file"), "{msg}");

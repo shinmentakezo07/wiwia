@@ -227,7 +227,7 @@ pub fn stream_error_type(d: &StreamError) -> String {
         Some(429) => "rate_limit_error".to_string(),
         Some(504) => "timeout".to_string(),
         _ if d.kind == "timeout" => "timeout".to_string(),
-        Some(s) if matches!(s, 408 | 500 | 502 | 503) => "api_connection_error".to_string(),
+        Some(408 | 500 | 502 | 503) => "api_connection_error".to_string(),
         _ => "api_error".to_string(),
     }
 }
@@ -283,22 +283,38 @@ mod tests {
             status,
             kind: kind.into(),
         };
-        assert_eq!(stream_error_type(&mk(Some("FreeTierError"), None, "unknown")), "FreeTierError");
-        assert_eq!(stream_error_type(&mk(None, Some(529), "unknown")), "overloaded_error");
-        assert_eq!(stream_error_type(&mk(None, Some(429), "unknown")), "rate_limit_error");
-        assert_eq!(stream_error_type(&mk(None, Some(504), "unknown")), "timeout");
+        assert_eq!(
+            stream_error_type(&mk(Some("FreeTierError"), None, "unknown")),
+            "FreeTierError"
+        );
+        assert_eq!(
+            stream_error_type(&mk(None, Some(529), "unknown")),
+            "overloaded_error"
+        );
+        assert_eq!(
+            stream_error_type(&mk(None, Some(429), "unknown")),
+            "rate_limit_error"
+        );
+        assert_eq!(
+            stream_error_type(&mk(None, Some(504), "unknown")),
+            "timeout"
+        );
         assert_eq!(stream_error_type(&mk(None, None, "timeout")), "timeout");
-        assert_eq!(stream_error_type(&mk(None, Some(500), "unknown")), "api_connection_error");
-        assert_eq!(stream_error_type(&mk(None, Some(408), "unknown")), "api_connection_error");
+        assert_eq!(
+            stream_error_type(&mk(None, Some(500), "unknown")),
+            "api_connection_error"
+        );
+        assert_eq!(
+            stream_error_type(&mk(None, Some(408), "unknown")),
+            "api_connection_error"
+        );
         assert_eq!(stream_error_type(&mk(None, None, "unknown")), "api_error");
     }
 
     #[test]
     fn merge_logprobs_concatenates_lists() {
-        let a = serde_json::from_value::<Map<String, Value>>(
-            json!({"content": [{"token": "a"}]}),
-        )
-        .unwrap();
+        let a = serde_json::from_value::<Map<String, Value>>(json!({"content": [{"token": "a"}]}))
+            .unwrap();
         let b = serde_json::from_value::<Map<String, Value>>(
             json!({"content": [{"token": "b"}], "other": 1}),
         )

@@ -233,7 +233,11 @@ fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
             let tail: String = chars[start..].iter().collect();
             match partial_literal(&tail) {
                 Some(completion) => {
-                    return format!("{}{}", &chars[..start].iter().collect::<String>(), completion)
+                    return format!(
+                        "{}{}",
+                        chars[..start].iter().collect::<String>(),
+                        completion
+                    )
                 }
                 None => return text, // true/false/null are already complete
             }
@@ -267,14 +271,19 @@ fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
 /// *key* drops the pair rather than closing a key that can never be given a
 /// value.
 pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
-    let (mut stack, mut in_string, mut open_idx, mut open_is_key) =
+    let (stack, mut in_string, open_idx, mut open_is_key) =
         scanned.unwrap_or_else(|| scan_json(text));
     let mut text = text.to_string();
     // A stream cut mid-key (`{"qu`) has no value to keep: closing the key's
     // quote yields `{"qu"}`, which is not JSON either, so drop the pair and
     // re-scan. Each pass strictly shortens the text, so this terminates.
     while in_string && open_is_key {
-        text = text.chars().take(open_idx.max(0) as usize).collect::<String>().trim_end().to_string();
+        text = text
+            .chars()
+            .take(open_idx.max(0) as usize)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
         // No rescan needed: the text before the key's opening quote ends
         // outside a string, and string contents never touch the stack
         // (AUDIT #620).
@@ -322,7 +331,7 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
                         let prefix: String = text.chars().take(start).collect();
                         let prev = tail_u_escape(&prefix, 4, 4);
                         let valid = prev
-                            .and_then(|(ps, pbs, phex)| {
+                            .and_then(|(_ps, pbs, phex)| {
                                 let code = u32::from_str_radix(&phex, 16).ok()?;
                                 if pbs.len() % 2 == 1 && (0xD800..=0xDBFF).contains(&code) {
                                     Some(true)
@@ -390,7 +399,11 @@ impl PartialJSONParser {
         let mut st = self.scan.clone();
         scan_into(&mut st, &self.buf);
         let lead = self.buf.len() - self.buf.trim_start().len();
-        let idx = if st.open_idx >= 0 { st.open_idx - lead as isize } else { -1 };
+        let idx = if st.open_idx >= 0 {
+            st.open_idx - lead as isize
+        } else {
+            -1
+        };
         (st.stack, st.in_string, idx, st.open_is_key)
     }
 
@@ -403,7 +416,14 @@ impl PartialJSONParser {
             return parse_partial(&self.buf, Some(scanned)).0;
         }
         if fragment.chars().count() >= MAX_BUFFER_BYTES {
-            let tail: String = fragment.chars().rev().take(MAX_BUFFER_BYTES).collect::<Vec<_>>().into_iter().rev().collect();
+            let tail: String = fragment
+                .chars()
+                .rev()
+                .take(MAX_BUFFER_BYTES)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             self.buf = tail;
             self.scan = ScanState::default();
         } else {
@@ -449,7 +469,10 @@ mod tests {
 
     #[test]
     fn repair_closes_containers() {
-        assert_eq!(repair_truncated_json(r#"{"a": [1, 2"#, None), r#"{"a": [1, 2]}"#);
+        assert_eq!(
+            repair_truncated_json(r#"{"a": [1, 2"#, None),
+            r#"{"a": [1, 2]}"#
+        );
         assert_eq!(repair_truncated_json(r#"{"a": "b"#, None), r#"{"a": "b"}"#);
     }
 
@@ -460,7 +483,10 @@ mod tests {
         // Mid-key.
         assert_eq!(repair_truncated_json(r#"{"b":"#, None), r#"{}"#);
         // Mid-literal completes (only outside a string).
-        assert_eq!(repair_truncated_json(r#"{"a": tru"#, None), r#"{"a": true}"#);
+        assert_eq!(
+            repair_truncated_json(r#"{"a": tru"#, None),
+            r#"{"a": true}"#
+        );
         // Mid-number drops the dangling token, and the passes above then
         // drop the key that owned it — the honest answer (no invented value).
         assert_eq!(repair_truncated_json(r#"{"n": 1."#, None), r#"{}"#);
@@ -471,7 +497,10 @@ mod tests {
         // Odd trailing backslash run is a dangling escape.
         assert_eq!(repair_truncated_json(r#"{"a": "x\"#, None), r#"{"a": "x"}"#);
         // Partial \u escape: strip the fresh backslash + hex tail, then close.
-        assert_eq!(repair_truncated_json(r#"{"a": "\u00e"#, None), r#"{"a": ""}"#);
+        assert_eq!(
+            repair_truncated_json(r#"{"a": "\u00e"#, None),
+            r#"{"a": ""}"#
+        );
         // Dangling high surrogate escape is stripped (AUDIT #139).
         let r = repair_truncated_json(r#"{"a": "x\uD83D"#, None);
         assert!(!r.contains("\\uD83D"), "surrogate must be stripped: {r}");

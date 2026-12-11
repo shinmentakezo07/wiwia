@@ -5,16 +5,16 @@
 //! See `docs/OPENCODE.md` — this provider's access depends on the request
 //! shape matching the current OpenCode client.
 
+use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use wiwi_ir as ir;
-use wiwi_ir::translation as tr;
 use wiwi_streaming::deltas as dl;
 
 use crate::anthropic_adapter::AnthropicAdapter;
@@ -64,11 +64,20 @@ fn route_base(route: Route) -> &'static str {
 /// Prefix guessing does not work: the qwen family straddles two wires.
 pub const ROUTE_RULES: &[(&[&str], Route)] = &[
     (
-        &["gpt-", "grok-", "muse-spark-", "muse-ember-", "muse-wonder-"],
+        &[
+            "gpt-",
+            "grok-",
+            "muse-spark-",
+            "muse-ember-",
+            "muse-wonder-",
+        ],
         Route::Responses,
     ),
     (&["claude-", "union-alpha"], Route::Messages),
-    (&["qwen3.8-flash", "qwen3.7-", "qwen3.6-", "qwen3.5-"], Route::Messages),
+    (
+        &["qwen3.8-flash", "qwen3.7-", "qwen3.6-", "qwen3.5-"],
+        Route::Messages,
+    ),
     (&["gemini-"], Route::Gemini),
 ];
 
@@ -89,7 +98,10 @@ pub fn is_free_model(model_id: &str) -> bool {
 pub const FREE_TIER_CLOAK_PARAM: &str = "opencode_free_tier_cloak";
 
 fn cloak_requested(deployment_params: &Map<String, Value>) -> bool {
-    !matches!(deployment_params.get(FREE_TIER_CLOAK_PARAM), Some(Value::Bool(false)))
+    !matches!(
+        deployment_params.get(FREE_TIER_CLOAK_PARAM),
+        Some(Value::Bool(false))
+    )
 }
 
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -118,7 +130,7 @@ static SESSION_SEQ: Mutex<u64> = Mutex::new(0);
 fn random_tail() -> String {
     // A deterministic-but-unpredictable tail: sha256 over the clock and a
     // process counter, mapped onto the base62 alphabet.
-    let mut seq = SESSION_SEQ.lock().unwrap();
+    let mut seq = SESSION_SEQ.lock();
     *seq += 1;
     let mut hasher = Sha256::new();
     hasher.update(now_millis().to_be_bytes());
@@ -160,7 +172,7 @@ pub fn stable_session_id(bucket: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect::<String>()[..32]
         .to_string();
-    let mut sessions = stable_sessions().lock().unwrap();
+    let mut sessions = stable_sessions().lock();
     if let Some((session, inserted)) = sessions.map.get(&key).cloned() {
         if inserted.elapsed().as_secs_f64() < SESSION_TTL_S {
             sessions.order.retain(|k| k != &key);
@@ -176,14 +188,16 @@ pub fn stable_session_id(bucket: &str) -> String {
         }
     }
     let session = canonical_session_id();
-    sessions.map.insert(key.clone(), (session.clone(), Instant::now()));
+    sessions
+        .map
+        .insert(key.clone(), (session.clone(), Instant::now()));
     sessions.order.push(key);
     session
 }
 
 /// Test seam: clear the stable-session map.
 pub fn reset_stable_sessions_for_tests() {
-    let mut sessions = stable_sessions().lock().unwrap();
+    let mut sessions = stable_sessions().lock();
     sessions.map.clear();
     sessions.order.clear();
 }
@@ -292,15 +306,12 @@ fn cloak_responses_tools(body: &mut Map<String, Value>) -> Vec<String> {
     let mut names: HashSet<String> = HashSet::new();
     for t in &tools {
         if let Some(t) = t.as_object() {
-            let name = t
-                .get("name")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    t.get("function")
-                        .and_then(Value::as_object)
-                        .and_then(|f| f.get("name"))
-                        .and_then(Value::as_str)
-                });
+            let name = t.get("name").and_then(Value::as_str).or_else(|| {
+                t.get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+            });
             if let Some(name) = name {
                 names.insert(name.to_string());
             }
@@ -409,8 +420,6 @@ pub struct OpencodeAdapter {
 struct RespTool {
     item_id: String,
     index: i64,
-    name: String,
-    call_id: String,
     buf: String,
     closed: bool,
 }
@@ -547,7 +556,7 @@ impl OpencodeAdapter {
             .get("type")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| if event.is_empty() { None } else { Some(event) })
+            .or(if event.is_empty() { None } else { Some(event) })
             .unwrap_or("")
             .to_string();
         let mut out: Vec<dl::IRStreamDelta> = Vec::new();
@@ -589,8 +598,7 @@ impl OpencodeAdapter {
                         .or_else(|| item.get("call_id").and_then(Value::as_str))
                         .unwrap_or("")
                         .to_string();
-                    if !item_id.is_empty()
-                        && !self.resp_tools.iter().any(|t| t.item_id == item_id)
+                    if !item_id.is_empty() && !self.resp_tools.iter().any(|t| t.item_id == item_id)
                     {
                         let idx = self.resp_next_index;
                         self.resp_next_index += 1;
@@ -608,8 +616,6 @@ impl OpencodeAdapter {
                         self.resp_tools.push(RespTool {
                             item_id,
                             index: idx,
-                            name: name.clone(),
-                            call_id: call_id.clone(),
                             buf: String::new(),
                             closed: false,
                         });
@@ -633,10 +639,12 @@ impl OpencodeAdapter {
                 if let Some(entry) = self.resp_tools.iter_mut().find(|t| t.item_id == item_id) {
                     if !delta.is_empty() {
                         entry.buf.push_str(delta);
-                        out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
-                            index: entry.index,
-                            args_fragment: delta.to_string(),
-                        }));
+                        out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+                            dl::ToolCallArgsDelta {
+                                index: entry.index,
+                                args_fragment: delta.to_string(),
+                            },
+                        ));
                     }
                 }
             }
@@ -648,7 +656,9 @@ impl OpencodeAdapter {
                     .unwrap_or("")
                     .to_string();
                 if etype == "response.output_item.done" {
-                    let Some(item) = item.as_ref() else { return out };
+                    let Some(item) = item.as_ref() else {
+                        return out;
+                    };
                     if item.get("type").and_then(Value::as_str) != Some("function_call") {
                         return out;
                     }
@@ -685,10 +695,15 @@ impl OpencodeAdapter {
                         }));
                         if let Some(args) = args.as_str().filter(|a| !a.is_empty() && *a != "{}") {
                             out.push(dl::IRStreamDelta::ToolCallArgsDelta(
-                                dl::ToolCallArgsDelta { index: idx, args_fragment: args.to_string() },
+                                dl::ToolCallArgsDelta {
+                                    index: idx,
+                                    args_fragment: args.to_string(),
+                                },
                             ));
                         }
-                        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: idx }));
+                        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                            index: idx,
+                        }));
                         return out;
                     }
                     let already_closed = self
@@ -713,11 +728,10 @@ impl OpencodeAdapter {
                     .iter()
                     .position(|t| t.item_id == item_id && !t.closed);
                 let Some(pos) = entry_idx else { return out };
-                let mut close_index = None;
+                let close_index = self.resp_tools[pos].index;
                 {
                     let entry = &mut self.resp_tools[pos];
                     entry.closed = true;
-                    close_index = Some(entry.index);
                     if etype == "response.function_call_arguments.done" {
                         // `arguments` on .done is CUMULATIVE: only emit when it
                         // adds information.
@@ -730,7 +744,8 @@ impl OpencodeAdapter {
                                             args_fragment: args.to_string(),
                                         },
                                     ));
-                                } else if args.starts_with(&entry.buf) && args.len() > entry.buf.len()
+                                } else if args.starts_with(&entry.buf)
+                                    && args.len() > entry.buf.len()
                                 {
                                     let suffix = args[entry.buf.len()..].to_string();
                                     out.push(dl::IRStreamDelta::ToolCallArgsDelta(
@@ -744,9 +759,9 @@ impl OpencodeAdapter {
                         }
                     }
                 }
-                if let Some(index) = close_index {
-                    out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index }));
-                }
+                out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                    index: close_index,
+                }));
             }
             "response.completed" | "response.incomplete" => {
                 let resp = payload
@@ -777,11 +792,14 @@ impl OpencodeAdapter {
                     cached_in_prompt: Some(true),
                     ..Default::default()
                 }));
-                let mut open: Vec<&RespTool> = self.resp_tools.iter().filter(|t| !t.closed).collect();
+                let mut open: Vec<&RespTool> =
+                    self.resp_tools.iter().filter(|t| !t.closed).collect();
                 open.sort_by_key(|t| t.index);
                 let closes: Vec<i64> = open.iter().map(|t| t.index).collect();
                 for index in closes {
-                    out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index }));
+                    out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                        index,
+                    }));
                 }
                 self.resp_tools.clear();
                 let incomplete = etype == "response.incomplete"
@@ -816,7 +834,10 @@ impl OpencodeAdapter {
                     .filter(|v| !is_falsy(v))
                     .map(value_str)
                     .or_else(|| {
-                        payload.get("message").filter(|v| !is_falsy(v)).map(value_str)
+                        payload
+                            .get("message")
+                            .filter(|v| !is_falsy(v))
+                            .map(value_str)
                     })
                     .unwrap_or_else(|| "opencode responses stream failed".to_string());
                 self.resp_tools.clear();
@@ -827,7 +848,9 @@ impl OpencodeAdapter {
                     .and_then(Value::as_str)
                     .filter(|t| !t.is_empty());
                 let body_text = vendor_type
-                    .map(|t| serde_json::to_string(&json!({"error": {"type": t}})).unwrap_or_default())
+                    .map(|t| {
+                        serde_json::to_string(&json!({"error": {"type": t}})).unwrap_or_default()
+                    })
                     .unwrap_or_default();
                 out.push(stream_error(&msg, &body_text));
             }
@@ -914,9 +937,7 @@ fn envelope_stream_error(data: &str) -> Option<dl::IRStreamDelta> {
                 .unwrap_or_else(|| "opencode stream error".to_string());
             Some(stream_error(&msg, data))
         }
-        Some(Value::String(s)) if !s.trim().is_empty() => {
-            Some(stream_error(s.trim(), ""))
-        }
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(stream_error(s.trim(), "")),
         _ => None,
     }
 }
@@ -934,7 +955,9 @@ pub fn encode_responses_request(
 ) -> Map<String, Value> {
     let g = &req.gen_params;
     for name in unhonoured_platform_params(&req.extras) {
-        warnings.push(format!("'{name}' is not supported on this route and was dropped"));
+        warnings.push(format!(
+            "'{name}' is not supported on this route and was dropped"
+        ));
     }
     let mut instructions_parts: Vec<String> = Vec::new();
     let mut input_items: Vec<Value> = Vec::new();
@@ -1036,7 +1059,11 @@ pub fn encode_responses_request(
                     input_items.push(Value::Object(item));
                 }
                 ir::Part::Audio(_) | ir::Part::Document(_) => {
-                    let kind = if matches!(p, ir::Part::Audio(_)) { "audio" } else { "document" };
+                    let kind = if matches!(p, ir::Part::Audio(_)) {
+                        "audio"
+                    } else {
+                        "document"
+                    };
                     warnings.push(format!(
                         "a {kind} attachment was dropped: this route does not accept it"
                     ));
@@ -1066,7 +1093,10 @@ pub fn encode_responses_request(
     body.insert("input".to_string(), Value::Array(input_items));
     body.insert("stream".to_string(), json!(req.stream));
     if !instructions_parts.is_empty() {
-        body.insert("instructions".to_string(), json!(instructions_parts.join("\n")));
+        body.insert(
+            "instructions".to_string(),
+            json!(instructions_parts.join("\n")),
+        );
     }
     let mt = g
         .max_tokens
@@ -1084,9 +1114,11 @@ pub fn encode_responses_request(
         body.insert("reasoning".to_string(), json!({"effort": effort}));
     }
     match g.response_format.as_ref() {
-        Some(ir::ResponseFormat::JsonSchema { json_schema, name, strict })
-            if !json_schema.is_empty() =>
-        {
+        Some(ir::ResponseFormat::JsonSchema {
+            json_schema,
+            name,
+            strict,
+        }) if !json_schema.is_empty() => {
             let mut fmt = Map::new();
             fmt.insert("type".to_string(), json!("json_schema"));
             fmt.insert(
@@ -1100,7 +1132,10 @@ pub fn encode_responses_request(
             body.insert("text".to_string(), json!({"format": fmt}));
         }
         Some(ir::ResponseFormat::JsonObject) => {
-            body.insert("text".to_string(), json!({"format": {"type": "json_object"}}));
+            body.insert(
+                "text".to_string(),
+                json!({"format": {"type": "json_object"}}),
+            );
         }
         _ => {}
     }
@@ -1169,7 +1204,10 @@ pub fn encode_responses_request(
     if let Some(parallel) = parallel {
         body.insert("parallel_tool_calls".to_string(), json!(parallel));
     }
-    if let Some(extra) = deployment_params.get("extra_body").and_then(Value::as_object) {
+    if let Some(extra) = deployment_params
+        .get("extra_body")
+        .and_then(Value::as_object)
+    {
         for (k, v) in extra {
             if !body.contains_key(k) {
                 body.insert(k.clone(), v.clone());
@@ -1187,22 +1225,23 @@ pub fn decode_responses_response(body: &[u8]) -> ir::AssistantTurn {
         return turn;
     };
     for item in as_list(data.get("output").unwrap_or(&Value::Null)) {
-        let Some(item) = item.as_object() else { continue };
+        let Some(item) = item.as_object() else {
+            continue;
+        };
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
                 for c in as_list(item.get("content").unwrap_or(&Value::Null)) {
                     let Some(c) = c.as_object() else { continue };
-                    match c.get("type").and_then(Value::as_str) {
-                        Some("output_text" | "text" | "refusal") => {
-                            let text = c
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .filter(|t| !t.is_empty())
-                                .or_else(|| c.get("refusal").and_then(Value::as_str))
-                                .unwrap_or("");
-                            turn.text.push_str(text);
-                        }
-                        _ => {}
+                    if let Some("output_text" | "text" | "refusal") =
+                        c.get("type").and_then(Value::as_str)
+                    {
+                        let text = c
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                            .or_else(|| c.get("refusal").and_then(Value::as_str))
+                            .unwrap_or("");
+                        turn.text.push_str(text);
                     }
                 }
             }
@@ -1249,7 +1288,11 @@ pub fn decode_responses_response(body: &[u8]) -> ir::AssistantTurn {
                         .or_else(|| item.get("id").and_then(Value::as_str))
                         .unwrap_or("")
                         .to_string(),
-                    name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                     args,
                     raw_args: Some(raw_args.to_string()),
                     ..Default::default()
@@ -1322,10 +1365,7 @@ impl ProviderAdapter for OpencodeAdapter {
         }
         let session = match self.spoof_session.as_ref() {
             Some(s) => s.clone(),
-            None => stable_session_id(&format!(
-                "opencode:{}:{}",
-                key.label, key.secret
-            )),
+            None => stable_session_id(&format!("opencode:{}:{}", key.label, key.secret)),
         };
         h.insert("x-opencode-session".to_string(), session.clone());
         h.insert("x-opencode-session-id".to_string(), session);
@@ -1444,11 +1484,14 @@ impl ProviderAdapter for OpencodeAdapter {
                 }
                 self.resp_ended = true;
                 let mut out: Vec<dl::IRStreamDelta> = Vec::new();
-                let mut open: Vec<&RespTool> = self.resp_tools.iter().filter(|t| !t.closed).collect();
+                let mut open: Vec<&RespTool> =
+                    self.resp_tools.iter().filter(|t| !t.closed).collect();
                 open.sort_by_key(|t| t.index);
                 let closes: Vec<i64> = open.iter().map(|t| t.index).collect();
                 for index in closes {
-                    out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index }));
+                    out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                        index,
+                    }));
                 }
                 self.resp_tools.clear();
                 let had_calls = self.resp_next_index > 0;
@@ -1554,30 +1597,36 @@ mod tests {
     }
 
     fn text_part(s: &str) -> ir::Part {
-        ir::Part::Text(ir::TextPart { text: s.to_string(), cache_control: None })
+        ir::Part::Text(ir::TextPart {
+            text: s.to_string(),
+            cache_control: None,
+        })
     }
 
     fn req() -> ir::Request {
         ir::Request {
             model: "m".into(),
-            messages: vec![ir::Message { role: ir::Role::User, parts: vec![text_part("hi")] }],
+            messages: vec![ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            }],
             ..Default::default()
         }
     }
 
     #[test]
     fn headers_follow_the_route_credential_scheme() {
-        let mut a = OpencodeAdapter::new();
+        let a = OpencodeAdapter::new();
         let key = ProviderKeyRef::new("lab", "sk-1");
         a.build_url("", "gpt-5", true);
         let h = a.headers(&key);
         assert_eq!(h["Authorization"], "Bearer sk-1");
-        assert!(h.get("anthropic-version").is_none());
+        assert!(!h.contains_key("anthropic-version"));
         assert_eq!(h["x-opencode-client"], "cli");
         assert_eq!(h["x-opencode-project"], "global");
         assert!(h["User-Agent"].starts_with("opencode/"));
-        assert!(h.get("x-opencode-request").is_none());
-        assert!(h.get("HTTP-Referer").is_none());
+        assert!(!h.contains_key("x-opencode-request"));
+        assert!(!h.contains_key("HTTP-Referer"));
 
         a.build_url("", "claude-sonnet-4", true);
         let h = a.headers(&key);
@@ -1591,12 +1640,12 @@ mod tests {
 
     #[test]
     fn anonymous_sentinel_sends_bearer_public_only_on_the_openai_wire() {
-        let mut a = OpencodeAdapter::new();
+        let a = OpencodeAdapter::new();
         let key = ProviderKeyRef::new("anon", "anonymous");
         a.build_url("", "gpt-5", true);
         assert_eq!(a.headers(&key)["Authorization"], "Bearer public");
         a.build_url("", "claude-x", true);
-        assert!(a.headers(&key).get("x-api-key").is_none());
+        assert!(!a.headers(&key).contains_key("x-api-key"));
     }
 
     #[test]
@@ -1640,7 +1689,7 @@ mod tests {
         let mut r = req();
         r.extras.insert("metadata".to_string(), json!({"k": 1}));
         let body = a.encode_request(&r, "deepseek-v4", &Map::new());
-        assert!(body.get("metadata").is_none());
+        assert!(!body.contains_key("metadata"));
         let mut params = Map::new();
         params.insert("extra_body".to_string(), json!({"metadata": {"k": 2}}));
         let body = a.encode_request(&r, "deepseek-v4", &params);
@@ -1677,7 +1726,7 @@ mod tests {
         let mut params = Map::new();
         params.insert(FREE_TIER_CLOAK_PARAM.to_string(), json!(false));
         let body = a.encode_request(&r, "mimo-v2.5-free", &params);
-        assert!(body.get("tools").is_none());
+        assert!(!body.contains_key("tools"));
     }
 
     #[test]
@@ -1697,7 +1746,9 @@ mod tests {
             &serde_json::to_string(&json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}))
                 .unwrap(),
         );
-        assert!(matches!(&out[0], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::Stop)));
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::Stop))
+        );
     }
 
     #[test]
@@ -1720,14 +1771,20 @@ mod tests {
     fn responses_request_shape() {
         let mut a = OpencodeAdapter::new();
         let mut r = req();
-        r.messages.insert(0, ir::Message {
-            role: ir::Role::System,
-            parts: vec![text_part("sys")],
-        });
+        r.messages.insert(
+            0,
+            ir::Message {
+                role: ir::Role::System,
+                parts: vec![text_part("sys")],
+            },
+        );
         r.gen_params.max_tokens = Some(64);
         r.gen_params.reasoning_effort = Some("high".into());
         r.gen_params.response_format = Some(ir::ResponseFormat::JsonObject);
-        r.tools = vec![ir::Tool { name: "f".into(), ..Default::default() }];
+        r.tools = vec![ir::Tool {
+            name: "f".into(),
+            ..Default::default()
+        }];
         r.tool_choice = Some(ir::ToolChoice::Auto);
         let body = a.encode_request(&r, "gpt-5", &Map::new());
         assert_eq!(body["instructions"], json!("sys"));
@@ -1746,24 +1803,48 @@ mod tests {
         let ev = |a: &mut OpencodeAdapter, v: Value| {
             a.decode_stream_event("", &serde_json::to_string(&v).unwrap())
         };
-        let out = ev(&mut a, json!({"type":"response.output_item.added",
-            "item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"f"}}));
-        assert!(matches!(&out[1], dl::IRStreamDelta::ToolCallOpen(t) if t.name == "f" && t.id == "call_1"));
-        let out = ev(&mut a, json!({"type":"response.function_call_arguments.delta",
-            "item_id":"fc_1","delta":"{\"a\":"}));
+        let out = ev(
+            &mut a,
+            json!({"type":"response.output_item.added",
+            "item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"f"}}),
+        );
+        assert!(
+            matches!(&out[1], dl::IRStreamDelta::ToolCallOpen(t) if t.name == "f" && t.id == "call_1")
+        );
+        let out = ev(
+            &mut a,
+            json!({"type":"response.function_call_arguments.delta",
+            "item_id":"fc_1","delta":"{\"a\":"}),
+        );
         assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallArgsDelta(_)));
-        let out = ev(&mut a, json!({"type":"response.function_call_arguments.done",
-            "item_id":"fc_1","arguments":"{\"a\":1}"}));
+        let out = ev(
+            &mut a,
+            json!({"type":"response.function_call_arguments.done",
+            "item_id":"fc_1","arguments":"{\"a\":1}"}),
+        );
         // The cumulative args add a suffix, then the call closes.
-        assert!(matches!(&out[0], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == "1}"));
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == "1}")
+        );
         assert!(matches!(&out[1], dl::IRStreamDelta::ToolCallClose(_)));
-        let out = ev(&mut a, json!({"type":"response.completed",
-            "response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}));
-        assert!(matches!(&out[0], dl::IRStreamDelta::UsageFinal(u) if u.prompt == 5 && u.output == 2));
-        assert!(matches!(&out[1], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::ToolCall)));
+        let out = ev(
+            &mut a,
+            json!({"type":"response.completed",
+            "response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}),
+        );
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::UsageFinal(u) if u.prompt == 5 && u.output == 2)
+        );
+        assert!(
+            matches!(&out[1], dl::IRStreamDelta::Finish(f) if f.stop_reason == Some(ir::StopReason::ToolCall))
+        );
         assert!(matches!(&out[2], dl::IRStreamDelta::StreamEnd));
         // Every later frame is a no-op.
-        assert!(ev(&mut a, json!({"type":"response.output_text.delta","delta":"x"})).is_empty());
+        assert!(ev(
+            &mut a,
+            json!({"type":"response.output_text.delta","delta":"x"})
+        )
+        .is_empty());
     }
 
     #[test]

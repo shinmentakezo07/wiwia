@@ -216,7 +216,11 @@ impl BackupError {
     }
 
     pub fn status(message: impl Into<String>, status: u16, etype: &str) -> Self {
-        BackupError { message: message.into(), status, etype: etype.into() }
+        BackupError {
+            message: message.into(),
+            status,
+            etype: etype.into(),
+        }
     }
 }
 
@@ -248,10 +252,7 @@ fn db_error(e: sqlx::Error) -> BackupError {
 // section parsing / query helpers
 // ---------------------------------------------------------------------------
 
-pub fn parse_sections(
-    raw: Option<&str>,
-    default: &[String],
-) -> Result<Vec<String>, BackupError> {
+pub fn parse_sections(raw: Option<&str>, default: &[String]) -> Result<Vec<String>, BackupError> {
     let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
         return Ok(default.to_vec());
     };
@@ -424,10 +425,7 @@ fn cutoff(log_days: i64) -> Option<f64> {
 }
 
 /// Build the backup document.
-pub async fn build_backup(
-    state: &AppState,
-    opts: BuildOptions,
-) -> Result<Value, BackupError> {
+pub async fn build_backup(state: &AppState, opts: BuildOptions) -> Result<Value, BackupError> {
     let mut doc = Map::new();
     doc.insert("kind".into(), json!("wiwi.backup"));
     doc.insert("version".into(), json!(BACKUP_VERSION));
@@ -499,7 +497,9 @@ pub async fn build_backup(
 fn section_counts(doc: &Map<String, Value>) -> Map<String, Value> {
     let mut counts = Map::new();
     for section in SECTIONS {
-        let Some(value) = doc.get(*section) else { continue };
+        let Some(value) = doc.get(*section) else {
+            continue;
+        };
         match value {
             Value::Object(m) => {
                 let inner: Map<String, Value> = m
@@ -539,7 +539,7 @@ fn export_providers(state: &AppState) -> Value {
                 "extra_headers": Value::Object(headers),
                 "round_robin": acct.round_robin,
                 "enabled": acct.enabled,
-                "alias_id": acct.alias_id.lock().unwrap().clone(),
+                "alias_id": acct.alias_id.lock().clone(),
             })
         })
         .collect();
@@ -551,7 +551,9 @@ fn export_keys(state: &AppState, include_secrets: bool) -> Value {
     names.sort();
     let mut out = Vec::new();
     for name in names {
-        let Some(acct) = state.router.provider(&name) else { continue };
+        let Some(acct) = state.router.provider(&name) else {
+            continue;
+        };
         for k in acct.keys() {
             let carries_secret = include_secrets && !k.secret.trim().is_empty();
             let mut entry = Map::new();
@@ -601,7 +603,13 @@ fn export_deployments(state: &AppState) -> Value {
 /// The admin-owned alias overlay: effective live map diffed against the
 /// YAML base. A `null` is a tombstone for a YAML alias an admin removed.
 async fn export_aliases(state: &AppState) -> Value {
-    let base = state.config.read().await.router_settings.model_group_alias.clone();
+    let base = state
+        .config
+        .read()
+        .await
+        .router_settings
+        .model_group_alias
+        .clone();
     let live = state.router.aliases_snapshot();
     Value::Object(alias_overlay(&base, &live))
 }
@@ -637,7 +645,9 @@ async fn export_settings(
     include_secrets: bool,
 ) -> Result<Value, BackupError> {
     let _ = state;
-    let Some(db) = db else { return Ok(Value::Object(Map::new())) };
+    let Some(db) = db else {
+        return Ok(Value::Object(Map::new()));
+    };
     let rows = db
         .fetch_all("SELECT key, value FROM settings ORDER BY key", &[])
         .await
@@ -719,7 +729,9 @@ async fn export_prices(state: &AppState) -> Result<Value, BackupError> {
 }
 
 async fn export_users(db: Option<&Db>) -> Result<Value, BackupError> {
-    let Some(db) = db else { return Ok(Value::Array(Vec::new())) };
+    let Some(db) = db else {
+        return Ok(Value::Array(Vec::new()));
+    };
     let rows = db
         .fetch_all(
             "SELECT id, username, password_hash, role, disabled, created_at, updated_at \
@@ -746,7 +758,9 @@ async fn export_users(db: Option<&Db>) -> Result<Value, BackupError> {
 }
 
 async fn export_vkeys(db: Option<&Db>) -> Result<Value, BackupError> {
-    let Some(db) = db else { return Ok(Value::Array(Vec::new())) };
+    let Some(db) = db else {
+        return Ok(Value::Array(Vec::new()));
+    };
     let rows = db
         .fetch_all(
             "SELECT id, key_hash, key_alias, models, max_budget, spend_to_date, \
@@ -793,7 +807,9 @@ async fn export_logs(
     ts_cutoff: Option<f64>,
     limit: i64,
 ) -> Result<(Vec<Value>, i64), BackupError> {
-    let Some(db) = db else { return Ok((Vec::new(), 0)) };
+    let Some(db) = db else {
+        return Ok((Vec::new(), 0));
+    };
     let present = table_columns(db, "request_logs").await?;
     let present_names: HashSet<&str> = present.iter().map(|(n, _)| n.as_str()).collect();
     let mut wanted: Vec<&str> = REQUEST_LOG_COLUMNS
@@ -804,8 +820,16 @@ async fn export_logs(
     if !include_bodies {
         wanted.retain(|c| !BODY_COLUMNS.contains(c));
     }
-    let (mut rows, truncated) =
-        read_all(db, "request_logs", &wanted, &present, ts_cutoff, "ts", limit).await?;
+    let (mut rows, truncated) = read_all(
+        db,
+        "request_logs",
+        &wanted,
+        &present,
+        ts_cutoff,
+        "ts",
+        limit,
+    )
+    .await?;
     for row in &mut rows {
         for k in ["attempts", "translation_warnings"] {
             if let Some(v) = row.get(k).cloned() {
@@ -844,8 +868,16 @@ async fn export_rollups(
         .copied()
         .filter(|c| present_names.contains(c))
         .collect();
-    let (mut rows, _) =
-        read_all(db, "request_rollups", &wanted, &present, ts_cutoff, "bucket_ts", 0).await?;
+    let (mut rows, _) = read_all(
+        db,
+        "request_rollups",
+        &wanted,
+        &present,
+        ts_cutoff,
+        "bucket_ts",
+        0,
+    )
+    .await?;
     for row in &mut rows {
         if let Some(v) = row.get("p95_hist").cloned() {
             row.insert("p95_hist".into(), decode_json(&v, json!({})));
@@ -879,8 +911,16 @@ async fn export_responses(db: Option<&Db>) -> Result<Vec<Value>, BackupError> {
         "output_json",
     ];
     let present = table_columns(db, "stored_responses").await?;
-    let (rows, _) =
-        read_all(db, "stored_responses", &cols, &present, None, "created_at", 0).await?;
+    let (rows, _) = read_all(
+        db,
+        "stored_responses",
+        &cols,
+        &present,
+        None,
+        "created_at",
+        0,
+    )
+    .await?;
     Ok(rows.into_iter().map(Value::Object).collect())
 }
 
@@ -920,13 +960,21 @@ async fn read_all(
         select.push(("id", ColKind::Int));
     }
     select.extend(usable.iter().copied());
-    let col_sql = select.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
+    let col_sql = select
+        .iter()
+        .map(|(n, _)| *n)
+        .collect::<Vec<_>>()
+        .join(", ");
 
     let mut out: Vec<Map<String, Value>> = Vec::new();
     let mut cursor: Option<i64> = None;
     let mut offset: i64 = 0;
     loop {
-        let remaining = if limit > 0 { limit - out.len() as i64 } else { i64::MAX };
+        let remaining = if limit > 0 {
+            limit - out.len() as i64
+        } else {
+            i64::MAX
+        };
         if remaining <= 0 {
             let total = count_where(db, table, ts_cutoff, ts_col, &present_names).await?;
             let dropped = (total - out.len() as i64).max(0);
@@ -957,8 +1005,10 @@ async fn read_all(
             sql.push_str(" LIMIT :lim OFFSET :off");
             params.push(("off".into(), SqlVal::Int(Some(offset))));
         }
-        let pref: Vec<(&str, SqlVal)> =
-            params.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let pref: Vec<(&str, SqlVal)> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
         let rows = db.fetch_all(&sql, &pref).await.map_err(db_error)?;
         if rows.is_empty() {
             return Ok((out, 0));
@@ -968,7 +1018,10 @@ async fn read_all(
         for r in &rows {
             let mut m = Map::new();
             for (i, (name, kind)) in usable.iter().enumerate() {
-                m.insert((*name).to_string(), row_to_json(r, i + offset_in_row, *kind));
+                m.insert(
+                    (*name).to_string(),
+                    row_to_json(r, i + offset_in_row, *kind),
+                );
             }
             if strip_id {
                 last_id = r.opt_int(0).ok().flatten();
@@ -1000,7 +1053,9 @@ async fn count_where(
         params.push(("cutoff", SqlVal::Real(ts_cutoff)));
     }
     let row = db.fetch_optional(&sql, &params).await.map_err(db_error)?;
-    Ok(row.map(|r| r.opt_int(0).unwrap_or(None).unwrap_or(0)).unwrap_or(0))
+    Ok(row
+        .map(|r| r.opt_int(0).unwrap_or(None).unwrap_or(0))
+        .unwrap_or(0))
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,14 +1122,18 @@ fn section_list(
     match doc.get(key) {
         None | Some(Value::Null) => {
             if required {
-                Err(BackupError::new(format!("'{key}' must be a non-empty list")))
+                Err(BackupError::new(format!(
+                    "'{key}' must be a non-empty list"
+                )))
             } else {
                 Ok(Vec::new())
             }
         }
         Some(Value::Array(a)) => {
             if required && a.is_empty() {
-                Err(BackupError::new(format!("'{key}' must be a non-empty list")))
+                Err(BackupError::new(format!(
+                    "'{key}' must be a non-empty list"
+                )))
             } else {
                 Ok(a.clone())
             }
@@ -1083,10 +1142,7 @@ fn section_list(
     }
 }
 
-fn object_section(
-    doc: &Map<String, Value>,
-    key: &str,
-) -> Result<Map<String, Value>, BackupError> {
+fn object_section(doc: &Map<String, Value>, key: &str) -> Result<Map<String, Value>, BackupError> {
     match doc.get(key) {
         None | Some(Value::Null) => Ok(Map::new()),
         Some(Value::Object(m)) => Ok(m.clone()),
@@ -1201,7 +1257,9 @@ pub async fn validate_backup(
     if version != Some(BACKUP_VERSION) {
         return Err(BackupError::new(format!(
             "unsupported backup version {}; this build reads version {}",
-            doc.get("version").map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            doc.get("version")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
             BACKUP_VERSION
         )));
     }
@@ -1244,7 +1302,10 @@ pub async fn validate_backup(
     counts.insert("logs".into(), json!({"request_logs": logs.len()}));
     counts.insert("rollups".into(), json!({"request_rollups": rollups.len()}));
     counts.insert("audit".into(), json!({"audit_logs": audit.len()}));
-    counts.insert("responses".into(), json!({"stored_responses": responses.len()}));
+    counts.insert(
+        "responses".into(),
+        json!({"stored_responses": responses.len()}),
+    );
 
     Ok(Plan {
         sections,
@@ -1280,13 +1341,20 @@ fn validate_providers(
     let mut seen: HashSet<String> = HashSet::new();
     for (i, entry) in raw.iter().enumerate() {
         let Some(obj) = entry.as_object() else {
-            return Err(BackupError::new(format!("providers[{i}] is not a JSON object")));
+            return Err(BackupError::new(format!(
+                "providers[{i}] is not a JSON object"
+            )));
         };
         let name = req_str(obj.get("name"), &format!("providers[{i}].name"))?;
         if !seen.insert(name.clone()) {
-            return Err(BackupError::new(format!("duplicate provider {name:?} in backup")));
+            return Err(BackupError::new(format!(
+                "duplicate provider {name:?} in backup"
+            )));
         }
-        let ptype = req_str(obj.get("provider_type"), &format!("providers[{i}].provider_type"))?;
+        let ptype = req_str(
+            obj.get("provider_type"),
+            &format!("providers[{i}].provider_type"),
+        )?;
         if !PROVIDER_TYPES.contains(&ptype.as_str()) {
             return Err(BackupError::new(format!(
                 "providers[{i}]: unsupported provider type {ptype:?}"
@@ -1306,7 +1374,11 @@ fn validate_providers(
             .unwrap_or("")
             .trim()
             .to_string();
-        let base_url = if url_str.is_empty() { default_base_url(&ptype) } else { url_str };
+        let base_url = if url_str.is_empty() {
+            default_base_url(&ptype)
+        } else {
+            url_str
+        };
         if base_url.is_empty() {
             return Err(BackupError::new(format!(
                 "providers[{i}]: base_url is required for type {ptype:?}"
@@ -1342,8 +1414,10 @@ fn validate_providers(
                 )))
             }
         };
-        let round_robin =
-            opt_bool_field(obj.get("round_robin"), &format!("providers[{i}].round_robin"))?;
+        let round_robin = opt_bool_field(
+            obj.get("round_robin"),
+            &format!("providers[{i}].round_robin"),
+        )?;
         let enabled = opt_bool_field(obj.get("enabled"), &format!("providers[{i}].enabled"))?;
         let alias_id = match obj.get("alias_id") {
             None | Some(Value::Null) => None,
@@ -1361,11 +1435,23 @@ fn validate_providers(
         parsed.insert("name".into(), json!(name));
         parsed.insert("provider_type".into(), json!(ptype));
         parsed.insert("base_url".into(), json!(base_url));
-        parsed.insert("timeout_s".into(), timeout_s.map(|v| json!(v)).unwrap_or(Value::Null));
+        parsed.insert(
+            "timeout_s".into(),
+            timeout_s.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
         parsed.insert("extra_headers".into(), extra_headers.unwrap_or(Value::Null));
-        parsed.insert("round_robin".into(), round_robin.map(|v| json!(v)).unwrap_or(Value::Null));
-        parsed.insert("enabled".into(), enabled.map(|v| json!(v)).unwrap_or(Value::Null));
-        parsed.insert("alias_id".into(), alias_id.map(|v| json!(v)).unwrap_or(Value::Null));
+        parsed.insert(
+            "round_robin".into(),
+            round_robin.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
+        parsed.insert(
+            "enabled".into(),
+            enabled.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
+        parsed.insert(
+            "alias_id".into(),
+            alias_id.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
         parsed.insert("alias_id_set".into(), json!(obj.contains_key("alias_id")));
         out.push(parsed);
     }
@@ -1381,10 +1467,16 @@ fn validate_providers(
         .collect();
     let mut claimed: HashMap<String, String> = HashMap::new();
     for p in &out {
-        if !p.get("alias_id_set").and_then(Value::as_bool).unwrap_or(false) {
+        if !p
+            .get("alias_id_set")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             continue;
         }
-        let Some(alias) = p.get("alias_id").and_then(Value::as_str) else { continue };
+        let Some(alias) = p.get("alias_id").and_then(Value::as_str) else {
+            continue;
+        };
         if let Some(other) = claimed.get(alias) {
             return Err(BackupError::new(format!(
                 "alias_id {alias:?} is claimed by both {other:?} and {:?}",
@@ -1393,7 +1485,10 @@ fn validate_providers(
         }
         claimed.insert(
             alias.to_string(),
-            p.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+            p.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         );
         if let Some(owner) = future.get(alias) {
             return Err(BackupError::status(
@@ -1423,7 +1518,10 @@ fn validate_keys(
         let Some(obj) = entry.as_object() else {
             return Err(BackupError::new(format!("keys[{i}] is not a JSON object")));
         };
-        let provider = req_str(obj.get("provider_name"), &format!("keys[{i}].provider_name"))?;
+        let provider = req_str(
+            obj.get("provider_name"),
+            &format!("keys[{i}].provider_name"),
+        )?;
         if !known.contains(&provider) {
             return Err(BackupError::new(format!(
                 "keys[{i}]: no provider {provider:?} in this backup or this gateway"
@@ -1439,9 +1537,17 @@ fn validate_keys(
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => {
                 let t = s.trim();
-                if t.is_empty() { None } else { Some(t.to_string()) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
             }
-            Some(_) => return Err(BackupError::new(format!("keys[{i}].secret must be a string"))),
+            Some(_) => {
+                return Err(BackupError::new(format!(
+                    "keys[{i}].secret must be a string"
+                )))
+            }
         };
         let weight = match obj.get("weight") {
             None | Some(Value::Null) => 1,
@@ -1451,7 +1557,10 @@ fn validate_keys(
         let mut parsed = Map::new();
         parsed.insert("provider_name".into(), json!(provider));
         parsed.insert("label".into(), json!(label));
-        parsed.insert("secret".into(), secret.map(|s| json!(s)).unwrap_or(Value::Null));
+        parsed.insert(
+            "secret".into(),
+            secret.map(|s| json!(s)).unwrap_or(Value::Null),
+        );
         parsed.insert("weight".into(), json!(weight));
         parsed.insert("enabled".into(), json!(enabled));
         out.push(parsed);
@@ -1474,11 +1583,18 @@ fn validate_deployments(
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     for (i, entry) in raw.iter().enumerate() {
         let Some(obj) = entry.as_object() else {
-            return Err(BackupError::new(format!("deployments[{i}] is not a JSON object")));
+            return Err(BackupError::new(format!(
+                "deployments[{i}] is not a JSON object"
+            )));
         };
-        let group = req_str(obj.get("group_name"), &format!("deployments[{i}].group_name"))?;
-        let provider =
-            req_str(obj.get("provider_name"), &format!("deployments[{i}].provider_name"))?;
+        let group = req_str(
+            obj.get("group_name"),
+            &format!("deployments[{i}].group_name"),
+        )?;
+        let provider = req_str(
+            obj.get("provider_name"),
+            &format!("deployments[{i}].provider_name"),
+        )?;
         if !known.contains(&provider) {
             return Err(BackupError::new(format!(
                 "deployments[{i}]: no provider {provider:?} in this backup or this gateway"
@@ -1530,8 +1646,11 @@ fn validate_deployments(
             )?;
             parsed.insert("prompt_cache".into(), json!(cache));
         }
-        let detached =
-            bool_field(obj.get("detached"), &format!("deployments[{i}].detached"), false)?;
+        let detached = bool_field(
+            obj.get("detached"),
+            &format!("deployments[{i}].detached"),
+            false,
+        )?;
         parsed.insert("detached".into(), json!(detached));
         out.push(parsed);
     }
@@ -1563,9 +1682,10 @@ fn validate_aliases(doc: &Map<String, Value>) -> Result<Map<String, Value>, Back
     Ok(out)
 }
 
-fn validate_settings(
-    doc: &Map<String, Value>,
-) -> Result<(Map<String, Value>, Option<Vec<String>>), BackupError> {
+/// `(validated settings, names of settings the import skipped)`.
+type ValidatedSettings = (Map<String, Value>, Option<Vec<String>>);
+
+fn validate_settings(doc: &Map<String, Value>) -> Result<ValidatedSettings, BackupError> {
     let raw = object_section(doc, "settings")?;
     let strategies = ["simple-shuffle", "least-busy", "latency-based"];
     let mut out = Map::new();
@@ -1573,7 +1693,10 @@ fn validate_settings(
     for (key, value) in raw {
         match key.as_str() {
             "routing_strategy" => {
-                let ok = value.as_str().map(|s| strategies.contains(&s)).unwrap_or(false);
+                let ok = value
+                    .as_str()
+                    .map(|s| strategies.contains(&s))
+                    .unwrap_or(false);
                 if !ok {
                     return Err(BackupError::new(format!(
                         "settings.routing_strategy must be one of {}",
@@ -1635,16 +1758,22 @@ fn validate_prices(
     let mut seen: HashSet<String> = HashSet::new();
     for (i, entry) in raw.iter().enumerate() {
         let Some(obj) = entry.as_object() else {
-            return Err(BackupError::new(format!("prices[{i}] is not a JSON object")));
+            return Err(BackupError::new(format!(
+                "prices[{i}] is not a JSON object"
+            )));
         };
         let model_id = req_str(obj.get("model_id"), &format!("prices[{i}].model_id"))?;
         if !seen.insert(model_id.clone()) {
-            return Err(BackupError::new(format!("duplicate price entry for {model_id:?}")));
+            return Err(BackupError::new(format!(
+                "duplicate price entry for {model_id:?}"
+            )));
         }
         let mut parsed = Map::new();
         parsed.insert("model_id".into(), json!(model_id));
         for field in PRICE_FIELDS {
-            let Some(value) = obj.get(*field) else { continue };
+            let Some(value) = obj.get(*field) else {
+                continue;
+            };
             if value.is_null() {
                 continue;
             }
@@ -1728,7 +1857,9 @@ fn validate_users(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, B
         };
         let username = req_str(obj.get("username"), &format!("users[{i}].username"))?;
         if !seen.insert(username.clone()) {
-            return Err(BackupError::new(format!("duplicate user {username:?} in backup")));
+            return Err(BackupError::new(format!(
+                "duplicate user {username:?} in backup"
+            )));
         }
         let role = obj
             .get("role")
@@ -1741,8 +1872,10 @@ fn validate_users(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, B
             )));
         }
         let disabled = bool_field(obj.get("disabled"), &format!("users[{i}].disabled"), false)?;
-        let password_hash =
-            opt_str(obj.get("password_hash"), &format!("users[{i}].password_hash"))?;
+        let password_hash = opt_str(
+            obj.get("password_hash"),
+            &format!("users[{i}].password_hash"),
+        )?;
         let id = opt_str(obj.get("id"), &format!("users[{i}].id"))?.unwrap_or_default();
         let mut parsed = Map::new();
         parsed.insert("id".into(), json!(id));
@@ -1794,7 +1927,9 @@ async fn validate_vkeys(
             ));
         }
         if !seen.insert(lower.clone()) {
-            return Err(BackupError::new(format!("duplicate vkey hash at vkeys[{i}]")));
+            return Err(BackupError::new(format!(
+                "duplicate vkey hash at vkeys[{i}]"
+            )));
         }
         let models = coerce_models(obj.get("models"))
             .map_err(|e| BackupError::new(format!("vkeys[{i}]: {e}")))?;
@@ -1817,22 +1952,40 @@ async fn validate_vkeys(
             Some(v) => as_float(v, &format!("vkeys[{i}].budget_reserved"))?,
         };
         let id = opt_str(obj.get("id"), &format!("vkeys[{i}].id"))?.unwrap_or_default();
-        let key_alias = opt_str(obj.get("key_alias"), &format!("vkeys[{i}].key_alias"))?
-            .unwrap_or_default();
+        let key_alias =
+            opt_str(obj.get("key_alias"), &format!("vkeys[{i}].key_alias"))?.unwrap_or_default();
         let mut parsed = Map::new();
         parsed.insert("id".into(), json!(id));
         parsed.insert("key_hash".into(), json!(lower));
         parsed.insert("key_alias".into(), json!(key_alias));
         parsed.insert("models".into(), json!(models));
-        parsed.insert("max_budget".into(), max_budget.map(|v| json!(v)).unwrap_or(Value::Null));
+        parsed.insert(
+            "max_budget".into(),
+            max_budget.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
         parsed.insert("spend_to_date".into(), json!(spend));
         parsed.insert("budget_reserved".into(), json!(reserved));
-        parsed.insert("rpm".into(), rpm.map(|v| json!(v as i64)).unwrap_or(Value::Null));
-        parsed.insert("tpm".into(), tpm.map(|v| json!(v as i64)).unwrap_or(Value::Null));
-        parsed.insert("expires_at".into(), expires.map(|v| json!(v)).unwrap_or(Value::Null));
+        parsed.insert(
+            "rpm".into(),
+            rpm.map(|v| json!(v as i64)).unwrap_or(Value::Null),
+        );
+        parsed.insert(
+            "tpm".into(),
+            tpm.map(|v| json!(v as i64)).unwrap_or(Value::Null),
+        );
+        parsed.insert(
+            "expires_at".into(),
+            expires.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
         parsed.insert("disabled".into(), json!(disabled));
-        parsed.insert("owner_id".into(), owner.map(|v| json!(v)).unwrap_or(Value::Null));
-        parsed.insert("priority".into(), priority.map(|v| json!(v)).unwrap_or(Value::Null));
+        parsed.insert(
+            "owner_id".into(),
+            owner.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
+        parsed.insert(
+            "priority".into(),
+            priority.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
         out.push(parsed);
     }
     Ok(out)
@@ -1853,8 +2006,10 @@ fn validate_logs(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, Ba
                 "logs.request_logs[{i}] is not a JSON object"
             )));
         };
-        let request_id =
-            req_str(obj.get("request_id"), &format!("logs.request_logs[{i}].request_id"))?;
+        let request_id = req_str(
+            obj.get("request_id"),
+            &format!("logs.request_logs[{i}].request_id"),
+        )?;
         if !seen.insert(request_id.clone()) {
             return Err(BackupError::new(format!(
                 "logs.request_logs[{i}]: duplicate request_id {request_id:?} in backup"
@@ -1906,12 +2061,17 @@ fn validate_rollups(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>,
             )));
         }
         let bucket = obj.get("bucket_ts").ok_or_else(|| {
-            BackupError::new(format!("rollups.request_rollups[{i}].bucket_ts is required"))
+            BackupError::new(format!(
+                "rollups.request_rollups[{i}].bucket_ts is required"
+            ))
         })?;
         let mut entry = obj.clone();
         entry.insert(
             "bucket_ts".into(),
-            json!(as_float(bucket, &format!("rollups.request_rollups[{i}].bucket_ts"))?),
+            json!(as_float(
+                bucket,
+                &format!("rollups.request_rollups[{i}].bucket_ts")
+            )?),
         );
         out.push(entry);
     }
@@ -1943,7 +2103,11 @@ fn validate_responses(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>
     let rows = match raw.get("stored_responses") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a.clone(),
-        Some(_) => return Err(BackupError::new("responses.stored_responses must be a list")),
+        Some(_) => {
+            return Err(BackupError::new(
+                "responses.stored_responses must be a list",
+            ))
+        }
     };
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1953,9 +2117,14 @@ fn validate_responses(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>
                 "responses.stored_responses[{i}] is not a JSON object"
             )));
         };
-        let rid = req_str(obj.get("id"), &format!("responses.stored_responses[{i}].id"))?;
+        let rid = req_str(
+            obj.get("id"),
+            &format!("responses.stored_responses[{i}].id"),
+        )?;
         if !seen.insert(rid.clone()) {
-            return Err(BackupError::new(format!("duplicate stored response id {rid:?}")));
+            return Err(BackupError::new(format!(
+                "duplicate stored response id {rid:?}"
+            )));
         }
         out.push(obj.clone());
     }
@@ -1975,7 +2144,10 @@ pub async fn apply_backup(
     let selected: HashSet<&str> = plan.sections.iter().map(String::as_str).collect();
     let mut result = Map::new();
 
-    if selected.iter().any(|s| matches!(*s, "logs" | "rollups" | "responses")) {
+    if selected
+        .iter()
+        .any(|s| matches!(*s, "logs" | "rollups" | "responses"))
+    {
         let bulk = apply_bulk(state, plan, &selected).await?;
         result.extend(bulk);
     }
@@ -2002,7 +2174,10 @@ pub async fn apply_backup(
         );
     }
     if selected.contains("aliases") {
-        result.insert("aliases".into(), json!(apply_aliases(state, &plan.aliases).await));
+        result.insert(
+            "aliases".into(),
+            json!(apply_aliases(state, &plan.aliases).await),
+        );
     }
     if selected.contains("settings") {
         let (applied, skipped) = apply_settings(state, &plan.settings).await;
@@ -2010,7 +2185,10 @@ pub async fn apply_backup(
         result.insert("settings_skipped".into(), json!(skipped));
     }
     if selected.contains("prices") {
-        result.insert("prices".into(), json!(apply_prices(state, &plan.prices).await));
+        result.insert(
+            "prices".into(),
+            json!(apply_prices(state, &plan.prices).await),
+        );
     }
     // Users are applied when selected, and also when only `vkeys` is: a
     // vkey's owner_id must resolve, or the auth check fails CLOSED.
@@ -2075,7 +2253,9 @@ fn bind_value(value: Option<&Value>, kind: ColKind) -> SqlVal {
     match kind {
         ColKind::Int => match value {
             Some(Value::Number(n)) => SqlVal::Int(Some(
-                n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+                n.as_i64()
+                    .or_else(|| n.as_f64().map(|f| f as i64))
+                    .unwrap_or(0),
             )),
             Some(Value::Bool(b)) => SqlVal::Int(Some(if *b { 1 } else { 0 })),
             Some(Value::String(s)) => SqlVal::Int(s.trim().parse::<i64>().ok()),
@@ -2121,8 +2301,15 @@ fn columns_for(union: &[String], present: &[(String, ColKind)]) -> Vec<(String, 
 }
 
 fn build_insert_sql(table: &str, cols: &[(String, ColKind)]) -> String {
-    let names = cols.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-    let ph = (0..cols.len()).map(|i| format!(":p{i}")).collect::<Vec<_>>().join(", ");
+    let names = cols
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ph = (0..cols.len())
+        .map(|i| format!(":p{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!("INSERT INTO {table} ({names}) VALUES ({ph})")
 }
 
@@ -2140,20 +2327,22 @@ async fn execute_row(
     cols: &[(String, ColKind)],
 ) -> Result<u64, sqlx::Error> {
     let params = bind_params(row, cols);
-    let pref: Vec<(&str, SqlVal)> = params.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let pref: Vec<(&str, SqlVal)> = params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
     db.execute(sql, &pref).await
 }
 
 // -- bulk section apply ------------------------------------------------------
 
-async fn apply_logs(
-    state: &AppState,
-    rows: &[Map<String, Value>],
-) -> Result<i64, BackupError> {
+async fn apply_logs(state: &AppState, rows: &[Map<String, Value>]) -> Result<i64, BackupError> {
     if rows.is_empty() {
         return Ok(0);
     }
-    let Some(db) = state.db().await else { return Ok(0) };
+    let Some(db) = state.db().await else {
+        return Ok(0);
+    };
     let present = table_columns(&db, "request_logs").await?;
     let cols = columns_for(&union_columns(rows), &present);
     if !cols.iter().any(|(n, _)| n == "request_id") {
@@ -2163,12 +2352,16 @@ async fn apply_logs(
         .fetch_all("SELECT request_id FROM request_logs", &[])
         .await
         .map_err(db_error)?;
-    let mut existing: HashSet<String> =
-        existing_rows.iter().map(|r| r.text(0).unwrap_or_default()).collect();
+    let mut existing: HashSet<String> = existing_rows
+        .iter()
+        .map(|r| r.text(0).unwrap_or_default())
+        .collect();
     let sql = build_insert_sql("request_logs", &cols);
     let mut written = 0i64;
     for row in rows {
-        let Some(rid) = row.get("request_id").and_then(Value::as_str) else { continue };
+        let Some(rid) = row.get("request_id").and_then(Value::as_str) else {
+            continue;
+        };
         if existing.contains(rid) {
             continue;
         }
@@ -2205,7 +2398,10 @@ async fn apply_rollups(
     }
     let present = table_columns(&db, "request_rollups").await?;
     let cols = columns_for(&union_columns(rows), &present);
-    if !ROLLUP_KEY.iter().all(|k| cols.iter().any(|(n, _)| n.as_str() == *k)) {
+    if !ROLLUP_KEY
+        .iter()
+        .all(|k| cols.iter().any(|(n, _)| n.as_str() == *k))
+    {
         out.insert("written".into(), json!(0));
         out.insert("failed".into(), json!(rows.len()));
         return Ok(out);
@@ -2223,8 +2419,15 @@ async fn apply_rollups(
              DO UPDATE SET {updates}"
         )
     } else {
-        let names = cols.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-        let ph = (0..cols.len()).map(|i| format!(":p{i}")).collect::<Vec<_>>().join(", ");
+        let names = cols
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ph = (0..cols.len())
+            .map(|i| format!(":p{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         format!("INSERT OR REPLACE INTO request_rollups ({names}) VALUES ({ph})")
     };
     let mut written = 0i64;
@@ -2273,10 +2476,20 @@ async fn apply_responses(
         return Ok(out);
     }
     let sql = if db.is_pg() {
-        format!("{} ON CONFLICT (id) DO NOTHING", build_insert_sql("stored_responses", &cols))
+        format!(
+            "{} ON CONFLICT (id) DO NOTHING",
+            build_insert_sql("stored_responses", &cols)
+        )
     } else {
-        let names = cols.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-        let ph = (0..cols.len()).map(|i| format!(":p{i}")).collect::<Vec<_>>().join(", ");
+        let names = cols
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ph = (0..cols.len())
+            .map(|i| format!(":p{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         format!("INSERT OR IGNORE INTO stored_responses ({names}) VALUES ({ph})")
     };
     let mut written = 0i64;
@@ -2312,7 +2525,11 @@ async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i6
         }
         let existing = state.router.provider(name);
         let keys = existing.as_ref().map(|a| a.keys()).unwrap_or_default();
-        let base_url = p.get("base_url").and_then(Value::as_str).unwrap_or("").to_string();
+        let base_url = p
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let timeout = p
             .get("timeout_s")
             .and_then(Value::as_f64)
@@ -2338,10 +2555,16 @@ async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i6
             .and_then(Value::as_bool)
             .or_else(|| existing.as_ref().map(|a| a.enabled))
             .unwrap_or(true);
-        let alias_id = if p.get("alias_id_set").and_then(Value::as_bool).unwrap_or(false) {
-            p.get("alias_id").and_then(Value::as_str).map(str::to_string)
+        let alias_id = if p
+            .get("alias_id_set")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            p.get("alias_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
         } else {
-            existing.as_ref().and_then(|a| a.alias_id.lock().unwrap().clone())
+            existing.as_ref().and_then(|a| a.alias_id.lock().clone())
         };
         let acct = Arc::new(ProviderAccount::new(
             name,
@@ -2358,7 +2581,10 @@ async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i6
         // `upsert_provider` only *adds* an alias mapping; a moved or cleared
         // alias needs the registry's own swap so the old owner stops claiming
         // it (parity with the Python's `set_provider_alias` call).
-        if p.get("alias_id_set").and_then(Value::as_bool).unwrap_or(false) {
+        if p.get("alias_id_set")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             if let Err(e) = state.router.set_provider_alias(name, alias_id.as_deref()) {
                 tracing::warn!(provider = name, error = %e, "backup_alias_rejected");
             }
@@ -2374,7 +2600,10 @@ async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i6
             fields.insert("extra_headers".into(), Value::Object(header_map));
             fields.insert("round_robin".into(), json!(round_robin));
             fields.insert("enabled".into(), json!(enabled));
-            if p.get("alias_id_set").and_then(Value::as_bool).unwrap_or(false) {
+            if p.get("alias_id_set")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 fields.insert(
                     "alias_id".into(),
                     alias_id.clone().map(|a| json!(a)).unwrap_or(Value::Null),
@@ -2383,7 +2612,10 @@ async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i6
             let updated = store.update_provider(name, &fields).await.unwrap_or(false);
             if !updated {
                 let empty = Map::new();
-                let extra = fields.get("extra_headers").and_then(Value::as_object).unwrap_or(&empty);
+                let extra = fields
+                    .get("extra_headers")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&empty);
                 let _ = store
                     .add_provider(
                         name,
@@ -2434,7 +2666,9 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
     for k in entries {
         let provider = k.get("provider_name").and_then(Value::as_str).unwrap_or("");
         let label = k.get("label").and_then(Value::as_str).unwrap_or("");
-        let Some(acct) = state.router.provider(provider) else { continue };
+        let Some(acct) = state.router.provider(provider) else {
+            continue;
+        };
         let doc_secret = k.get("secret").and_then(Value::as_str).map(str::to_string);
         let weight = k.get("weight").and_then(Value::as_i64).unwrap_or(1);
         let enabled = k.get("enabled").and_then(Value::as_bool).unwrap_or(true);
@@ -2448,7 +2682,15 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
                 }
             });
             if let Some(store) = &store {
-                persist_key(store, provider, label, doc_secret.as_deref(), weight, enabled).await;
+                persist_key(
+                    store,
+                    provider,
+                    label,
+                    doc_secret.as_deref(),
+                    weight,
+                    enabled,
+                )
+                .await;
             }
         } else {
             let mut secret = doc_secret.clone().unwrap_or_default().trim().to_string();
@@ -2470,7 +2712,11 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
             keys.push(ProviderKey::new(label, secret.clone(), weight, enabled));
             acct.set_keys(keys);
             if let Some(store) = &store {
-                let persisted = if secret.is_empty() { None } else { Some(secret.as_str()) };
+                let persisted = if secret.is_empty() {
+                    None
+                } else {
+                    Some(secret.as_str())
+                };
                 persist_key(store, provider, label, persisted, weight, enabled).await;
             }
         }
@@ -2499,7 +2745,9 @@ async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> 
         let group = d.get("group_name").and_then(Value::as_str).unwrap_or("");
         let provider = d.get("provider_name").and_then(Value::as_str).unwrap_or("");
         let model = d.get("model_id").and_then(Value::as_str).unwrap_or("");
-        let Some(acct) = state.router.provider(provider) else { continue };
+        let Some(acct) = state.router.provider(provider) else {
+            continue;
+        };
         if group.is_empty() || model.is_empty() {
             continue;
         }
@@ -2510,11 +2758,9 @@ async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> 
             .find(|x| x.provider.name == provider && x.model_id == model);
         let detached = d.get("detached").and_then(Value::as_bool).unwrap_or(false);
         if detached {
-            state
-                .router
-                .remove_deployments(group, |x| {
-                    x.provider.name == provider && x.model_id == model
-                });
+            state.router.remove_deployments(group, |x| {
+                x.provider.name == provider && x.model_id == model
+            });
             if let Some(store) = &store {
                 let _ = store.delete_deployment(group, provider, model).await;
             }
@@ -2599,7 +2845,13 @@ async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> 
 }
 
 async fn apply_aliases(state: &AppState, entries: &Map<String, Value>) -> i64 {
-    let base = state.config.read().await.router_settings.model_group_alias.clone();
+    let base = state
+        .config
+        .read()
+        .await
+        .router_settings
+        .model_group_alias
+        .clone();
     let mut live = state.router.aliases_snapshot();
     for (name, value) in entries {
         if value.is_null() {
@@ -2618,7 +2870,9 @@ async fn apply_aliases(state: &AppState, entries: &Map<String, Value>) -> i64 {
     state.router.set_aliases(live.clone());
     if let Some(store) = state.config_store().await {
         let overlay = alias_overlay(&base, &live);
-        let _ = store.set_setting("model_group_alias", &Value::Object(overlay)).await;
+        let _ = store
+            .set_setting("model_group_alias", &Value::Object(overlay))
+            .await;
     }
     entries.len() as i64
 }
@@ -2685,7 +2939,9 @@ async fn apply_prices(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
         }
         if let Some(Value::Object(scopes)) = p.get("providers") {
             for (scope, rates) in scopes {
-                let Some(rates_map) = rates.as_object() else { continue };
+                let Some(rates_map) = rates.as_object() else {
+                    continue;
+                };
                 if let Some(store) = &store {
                     let _ = store.upsert_price_scope(mid, scope, rates_map).await;
                 }
@@ -2701,7 +2957,9 @@ async fn apply_users(
     entries: &[Map<String, Value>],
 ) -> Result<HashMap<String, String>, BackupError> {
     let mut id_map = HashMap::new();
-    let Some(db) = state.db().await else { return Ok(id_map) };
+    let Some(db) = state.db().await else {
+        return Ok(id_map);
+    };
     let now = wiwi_recovery::wall_clock();
     for u in entries {
         let username = u.get("username").and_then(Value::as_str).unwrap_or("");
@@ -2775,7 +3033,10 @@ async fn user_exists(db: &Db, user_id: &str) -> bool {
 
 async fn vkey_id_exists(db: &Db, id: &str) -> Result<bool, BackupError> {
     let row = db
-        .fetch_optional("SELECT id FROM vkeys WHERE id = :i", &[("i", SqlVal::text(id))])
+        .fetch_optional(
+            "SELECT id FROM vkeys WHERE id = :i",
+            &[("i", SqlVal::text(id))],
+        )
         .await
         .map_err(db_error)?;
     Ok(row.is_some())
@@ -2788,7 +3049,9 @@ async fn apply_vkeys(
 ) -> Result<i64, BackupError> {
     let auth = state.auth.read().await.clone();
     let Some(auth) = auth else { return Ok(0) };
-    let Some(db) = state.db().await else { return Ok(0) };
+    let Some(db) = state.db().await else {
+        return Ok(0);
+    };
     let is_pg = db.is_pg();
     let mut applied = 0;
     for k in entries {
@@ -2796,7 +3059,10 @@ async fn apply_vkeys(
         if key_hash.is_empty() {
             continue;
         }
-        let mut owner_id = k.get("owner_id").and_then(Value::as_str).map(str::to_string);
+        let mut owner_id = k
+            .get("owner_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let key_alias = k.get("key_alias").and_then(Value::as_str).unwrap_or("");
         if let Some(owner) = owner_id.clone() {
             if let Some(mapped) = user_id_map.get(&owner) {
@@ -2810,10 +3076,20 @@ async fn apply_vkeys(
                 owner_id = None;
             }
         }
-        let models_json = k.get("models").cloned().unwrap_or_else(|| json!([])).to_string();
+        let models_json = k
+            .get("models")
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+            .to_string();
         let max_budget = k.get("max_budget").and_then(Value::as_f64);
-        let spend = k.get("spend_to_date").and_then(Value::as_f64).unwrap_or(0.0);
-        let reserved = k.get("budget_reserved").and_then(Value::as_f64).unwrap_or(0.0);
+        let spend = k
+            .get("spend_to_date")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let reserved = k
+            .get("budget_reserved")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         let rpm = k.get("rpm").and_then(Value::as_i64);
         let tpm = k.get("tpm").and_then(Value::as_i64);
         let expires = k.get("expires_at").and_then(Value::as_f64);

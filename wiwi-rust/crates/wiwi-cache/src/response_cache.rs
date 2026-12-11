@@ -35,6 +35,11 @@ impl MemoryResponseCache {
     pub fn len(&self) -> usize {
         self.entries.lock().len()
     }
+
+    /// True when the cache holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.lock().is_empty()
+    }
 }
 
 #[async_trait]
@@ -44,14 +49,14 @@ impl CacheBackend for MemoryResponseCache {
         // Lazy TTL check on read. Both backends treat a non-positive TTL as
         // `disabled`: with ttl_s <= 0 this comparison is always true, so
         // every entry is expired — never serve, never keep.
-        let expired = m.get(key).is_some_and(|e| now_epoch_s() - e.stored_at > self.ttl_s);
+        let expired = m
+            .get(key)
+            .is_some_and(|e| now_epoch_s() - e.stored_at > self.ttl_s);
         if expired {
             m.shift_remove(key);
             return None;
         }
-        let Some(entry) = m.shift_remove(key) else {
-            return None;
-        };
+        let entry = m.shift_remove(key)?;
         // move_to_end: LRU touch
         m.insert(key.to_string(), entry.clone());
         Some(entry)
@@ -131,7 +136,10 @@ mod tests {
         // touch "a" so "b" becomes the LRU end
         c.get("a").await.unwrap();
         c.set("c", entry(now_epoch_s())).await; // evicts "b"
-        assert!(c.get("b").await.is_none(), "the untouched entry was evicted");
+        assert!(
+            c.get("b").await.is_none(),
+            "the untouched entry was evicted"
+        );
         assert!(c.get("a").await.is_some());
         assert!(c.get("c").await.is_some());
     }
