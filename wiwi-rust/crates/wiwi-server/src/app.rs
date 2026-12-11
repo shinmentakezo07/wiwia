@@ -38,7 +38,10 @@ pub type SharedState = Arc<AppState>;
 
 /// Port of `bearer_token`.
 pub fn bearer_token(headers: &HeaderMap) -> String {
-    if let Some(authz) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(authz) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if authz.len() >= 7 && authz[..7].eq_ignore_ascii_case("bearer ") {
             return authz[7..].trim().to_string();
         }
@@ -87,7 +90,11 @@ pub fn session_cookie(headers: &HeaderMap) -> String {
 
 /// Port of `client_ip` — the peer address, honouring `X-Forwarded-For` only
 /// when the trusted-proxy list is non-empty (a deployment behind a proxy).
-pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>, trusted: &[String]) -> String {
+pub fn client_ip(
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    trusted: &[String],
+) -> String {
     if !trusted.is_empty() {
         if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = fwd.split(',').next() {
@@ -104,7 +111,10 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>, truste
 /// Port of `request_is_https`.
 pub fn request_is_https(headers: &HeaderMap, trusted: &[String]) -> bool {
     if !trusted.is_empty() {
-        if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+        {
             return proto.eq_ignore_ascii_case("https");
         }
     }
@@ -114,7 +124,13 @@ pub fn request_is_https(headers: &HeaderMap, trusted: &[String]) -> bool {
 /// Port of `resolve_current_user` — master bearer first, then the signed
 /// session cookie, then anonymous.
 pub async fn resolve_current_user(state: &AppState, headers: &HeaderMap) -> Option<UserInfo> {
-    let master_key = state.config.read().await.general_settings.master_key.clone();
+    let master_key = state
+        .config
+        .read()
+        .await
+        .general_settings
+        .master_key
+        .clone();
     let token = bearer_token(headers);
     if !master_key.is_empty() && !token.is_empty() && token == master_key {
         return Some(master_actor());
@@ -141,16 +157,26 @@ pub async fn resolve_current_user(state: &AppState, headers: &HeaderMap) -> Opti
 
 /// Port of `require_user` — 401 when anonymous.
 pub async fn require_user(state: &AppState, headers: &HeaderMap) -> Result<UserInfo, APIError> {
-    resolve_current_user(state, headers)
-        .await
-        .ok_or_else(|| APIError::new(401, "authentication_error", "not authenticated", Surface::Chat))
+    resolve_current_user(state, headers).await.ok_or_else(|| {
+        APIError::new(
+            401,
+            "authentication_error",
+            "not authenticated",
+            Surface::Chat,
+        )
+    })
 }
 
 /// Port of `require_admin` — 401 when anonymous, 403 when not an admin.
 pub async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<UserInfo, APIError> {
     let actor = require_user(state, headers).await?;
     if actor.role != "admin" {
-        return Err(APIError::new(403, "permission_error", "admin role required", Surface::Chat));
+        return Err(APIError::new(
+            403,
+            "permission_error",
+            "admin role required",
+            Surface::Chat,
+        ));
     }
     Ok(actor)
 }
@@ -166,25 +192,45 @@ pub async fn authenticate(
 ) -> Result<AuthInfo, APIError> {
     let auth = state.auth.read().await.clone();
     let Some(auth) = auth else {
-        return Err(APIError::new(500, "api_error", "gateway not initialized", surface));
+        return Err(APIError::new(
+            500,
+            "api_error",
+            "gateway not initialized",
+            surface,
+        ));
     };
     let token = match bearer_override {
         Some(t) => t.to_string(),
         None => bearer_token(headers),
     };
     if token.is_empty() {
-        return Err(APIError::new(401, "authentication_error", "missing API key", surface));
+        return Err(APIError::new(
+            401,
+            "authentication_error",
+            "missing API key",
+            surface,
+        ));
     }
     let info = auth
         .authenticate(&token)
         .await
         .map_err(|e| APIError::new(500, "api_error", e.to_string(), surface))?;
     let Some(info) = info else {
-        return Err(APIError::new(401, "authentication_error", "invalid API key", surface));
+        return Err(APIError::new(
+            401,
+            "authentication_error",
+            "invalid API key",
+            surface,
+        ));
     };
     let now = wiwi_recovery::wall_clock();
     if info.disabled || info.expires_at.is_some_and(|e| now > e) {
-        return Err(APIError::new(401, "authentication_error", "key disabled or expired", surface));
+        return Err(APIError::new(
+            401,
+            "authentication_error",
+            "key disabled or expired",
+            surface,
+        ));
     }
     if info.over_budget() {
         return Err(APIError::new(
@@ -198,7 +244,11 @@ pub async fn authenticate(
             surface,
         ));
     }
-    if !info.models.is_empty() && !model.is_empty() && model != "*" && !info.models.iter().any(|m| m == model) {
+    if !info.models.is_empty()
+        && !model.is_empty()
+        && model != "*"
+        && !info.models.iter().any(|m| m == model)
+    {
         return Err(APIError::new(
             403,
             "permission_error",
@@ -246,7 +296,12 @@ pub async fn json_body(
         ));
     }
     let value: Value = serde_json::from_slice(&body).map_err(|_| {
-        APIError::new(400, "invalid_request_error", "request body is not valid JSON", surface)
+        APIError::new(
+            400,
+            "invalid_request_error",
+            "request body is not valid JSON",
+            surface,
+        )
     })?;
     match value {
         Value::Object(m) => {
@@ -288,7 +343,8 @@ pub fn json_response(status: u16, value: Value, headers: &[(&str, String)]) -> R
             b = b.header(*name, v);
         }
     }
-    b.body(Body::from(body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    b.body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// The 200 JSON shape every admin/v1 success path uses.
@@ -298,19 +354,25 @@ pub fn ok(value: Value) -> Response {
 
 // -- the shared execution pipeline -----------------------------------------
 
+/// Merges server-held history into a Responses body:
+/// `(body, previous output items, previous input items)`.
+pub type HistoryFn = fn(&Map<String, Value>, &[Value], Option<&[Value]>) -> Map<String, Value>;
+
 /// The per-surface codec triple `run_chat_like` needs.
 #[derive(Clone, Copy)]
 pub struct Codec {
     pub decode: fn(&Map<String, Value>) -> Result<ir::Request, wiwi_wire::common::DialectError>,
     pub encode: fn(&ir::AssistantTurn, &str, &str) -> Map<String, Value>,
     /// `Some` when the surface merges server-held history (`previous_response_id`).
-    pub history: Option<fn(&Map<String, Value>, &[Value], Option<&[Value]>) -> Map<String, Value>>,
+    pub history: Option<HistoryFn>,
     pub store_response: bool,
 }
 
 /// The Responses codec's two-argument decoder adapted to the pipeline's
 /// one-argument shape (history is merged into the body before decode).
-fn decode_responses(body: &Map<String, Value>) -> Result<ir::Request, wiwi_wire::common::DialectError> {
+fn decode_responses(
+    body: &Map<String, Value>,
+) -> Result<ir::Request, wiwi_wire::common::DialectError> {
     wiwi_wire::openai_responses::decode_request(body, None)
 }
 
@@ -362,16 +424,26 @@ pub fn estimate_request_tokens(req: &ir::Request) -> i64 {
         for part in &m.parts {
             match part {
                 ir::Part::Text(t) => total += wiwi_cost::estimate_tokens(&t.text, Some(&req.model)),
-                ir::Part::Thinking(t) => total += wiwi_cost::estimate_tokens(&t.text, Some(&req.model)),
+                ir::Part::Thinking(t) => {
+                    total += wiwi_cost::estimate_tokens(&t.text, Some(&req.model))
+                }
                 ir::Part::ToolResult(t) => {
                     total += wiwi_cost::estimate_tokens(&t.content, Some(&req.model));
                     for img in &t.images {
-                        let bytes = img.b64.as_ref().map(|d| (d.len() as i64 * 3) / 4).unwrap_or(0);
+                        let bytes = img
+                            .b64
+                            .as_ref()
+                            .map(|d| (d.len() as i64 * 3) / 4)
+                            .unwrap_or(0);
                         total += wiwi_cost::estimate_media_tokens(bytes, &img.mime);
                     }
                 }
                 ir::Part::Image(img) => {
-                    let bytes = img.b64.as_ref().map(|d| (d.len() as i64 * 3) / 4).unwrap_or(0);
+                    let bytes = img
+                        .b64
+                        .as_ref()
+                        .map(|d| (d.len() as i64 * 3) / 4)
+                        .unwrap_or(0);
                     total += wiwi_cost::estimate_media_tokens(bytes, &img.mime);
                 }
                 _ => {}
@@ -402,7 +474,7 @@ pub async fn run_chat_like(
     let surf = surface;
     // Server-held Responses history (key-scoped; an id is never a capability).
     let mut body = body;
-    if codec.history.is_some() {
+    if let Some(history) = codec.history {
         if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str) {
             if !prev_id.is_empty() {
                 let info0 = authenticate(
@@ -432,7 +504,7 @@ pub async fn run_chat_like(
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                body = (codec.history.unwrap())(&body, &output_items, Some(&prev.input));
+                body = history(&body, &output_items, Some(&prev.input));
             }
         }
     }
@@ -440,7 +512,14 @@ pub async fn run_chat_like(
         let _ = e;
         APIError::new(400, "invalid_request_error", e.0, surf)
     })?;
-    let info = authenticate(state, headers, &ir_req.model, surf, bearer_override.as_deref()).await?;
+    let info = authenticate(
+        state,
+        headers,
+        &ir_req.model,
+        surf,
+        bearer_override.as_deref(),
+    )
+    .await?;
     let group = state.router.resolve_group(&ir_req.model).0;
     let Some(group) = group else {
         return Err(APIError::new(
@@ -458,13 +537,10 @@ pub async fn run_chat_like(
     };
     let request_id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
     // Admission: rate limit, then budget reservation.
-    let (allowed, retry_after) = state.limiter.check(
-        &info.key_id,
-        info.rpm,
-        info.tpm,
-        est,
-        &request_id,
-    );
+    let (allowed, retry_after) =
+        state
+            .limiter
+            .check(&info.key_id, info.rpm, info.tpm, est, &request_id);
     if !allowed {
         let mut resp = APIError::new(
             429,
@@ -473,15 +549,20 @@ pub async fn run_chat_like(
             surf,
         )
         .into_response();
-        resp.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_str(&retry_after.to_string()).unwrap());
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after.to_string()).unwrap(),
+        );
         return Ok(resp);
     }
     let mut reserved = 0.0;
     if info.key_type != wiwi_auth::KeyType::Master && info.max_budget.is_some() {
         let est_spend = est as f64 / 4.0 * 1e-6 + 0.000_1;
         let ok = match state.auth.read().await.clone() {
-            Some(auth) => auth.reserve_budget(&info.key_id, est_spend).await.unwrap_or(false),
+            Some(auth) => auth
+                .reserve_budget(&info.key_id, est_spend)
+                .await
+                .unwrap_or(false),
             None => false,
         };
         if !ok {
@@ -513,9 +594,15 @@ pub async fn run_chat_like(
     ctx.est_tokens = est;
     ctx.session_id = session_id(headers, None);
     ctx.forward_headers = forward_headers(headers);
-    if let Some(gw_cfg) = state.config.read().await.wiwi_settings.store_prompts_in_spend_logs.then_some(()) {
-        let _ = gw_cfg;
-        ctx.metadata.insert("request_body".to_string(), Value::Object(body.clone()));
+    if state
+        .config
+        .read()
+        .await
+        .wiwi_settings
+        .store_prompts_in_spend_logs
+    {
+        ctx.metadata
+            .insert("request_body".to_string(), Value::Object(body.clone()));
     }
     let gateway = state.gateway.read().await.clone();
     let success_headers = vec![("x-wiwi-request-id", request_id.clone())];
@@ -561,21 +648,31 @@ pub async fn run_chat_like(
         Err(e) => {
             let (status, etype, message, retry_after) =
                 (e.status, e.etype.clone(), e.message.clone(), e.retry_after);
-            ctx.status = status as u16;
+            ctx.status = status;
             ctx.error = Some(Arc::new(e));
             state.logs.log_request(build_log_event(&ctx));
             release_reservation(state, &info, &mut ctx).await;
-            let mut resp = APIError::new(status as u16, etype, message, surf).into_response();
+            let mut resp = APIError::new(status, etype, message, surf).into_response();
             if let Some(r) = retry_after {
                 let _ = r;
             }
-            resp.headers_mut()
-                .insert("x-wiwi-request-id", HeaderValue::from_str(&ctx.request_id).unwrap());
+            resp.headers_mut().insert(
+                "x-wiwi-request-id",
+                HeaderValue::from_str(&ctx.request_id).unwrap(),
+            );
+            // The window the upstream stated rides along, as on the stream
+            // path: `int(max(1.0, retry_after))`, never a fractional second.
+            if let Some(r) = retry_after {
+                if let Ok(v) = HeaderValue::from_str(&format!("{}", r.max(1.0) as u64)) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+            }
             Ok(resp)
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_stream(
     state: &SharedState,
     gateway: Arc<Gateway>,
@@ -588,17 +685,43 @@ async fn start_stream(
 ) -> Result<Response, APIError> {
     let req_id = ctx.request_id.clone();
     let include_usage = ctx.ir_req.stream_options_include_usage;
-    let store_prompts = state.config.read().await.wiwi_settings.store_prompts_in_spend_logs;
+    let _store_prompts = state
+        .config
+        .read()
+        .await
+        .wiwi_settings
+        .store_prompts_in_spend_logs;
     let event_ids = state.config.read().await.router_settings.stream_event_ids;
     let _ = codec;
     let mut out = gateway.stream(ctx);
     // Pull the first item before committing to a streaming response: a
     // connect-time failure is still a real JSON error.
     let first = out.rx.recv().await;
-    let first_is_error = matches!(&first, Some(StreamItem::Delta(dl::IRStreamDelta::StreamError(_))));
+    let first_is_error = matches!(
+        &first,
+        Some(StreamItem::Delta(dl::IRStreamDelta::StreamError(_)))
+    );
     if first_is_error {
         if let Some(StreamItem::Delta(dl::IRStreamDelta::StreamError(e))) = &first {
-            let _ = out.handle.await;
+            // Join the pump for its context: the refused turn is logged and
+            // its reservations (TPM window, budget) are handed back, exactly
+            // like a refused non-streaming request. Dropping the context here
+            // leaked both on every connect-time failure.
+            drop(out.rx);
+            if let Ok(mut ctx) = out.handle.await {
+                ctx.status = 502;
+                ctx.error = Some(Arc::new(wiwi_providers::base::WiwiError::new(
+                    502,
+                    "api_error",
+                    e.message.clone(),
+                )));
+                state.logs.log_request(build_log_event(&ctx));
+                if ctx.usage.is_some() {
+                    record_spend(state, &info, &mut ctx).await;
+                } else {
+                    release_reservation(state, &info, &mut ctx).await;
+                }
+            }
             let mut err = APIError::new(502, "api_error", e.message.clone(), surface);
             err.surface = surface;
             return Err(err);
@@ -617,6 +740,11 @@ async fn start_stream(
         let mut completed = false;
         let mut errored = false;
         let mut first_opt = first;
+        // Only a Responses turn that may be stored replays its deltas into a
+        // stored object, so the other surfaces do no per-delta work.
+        let capture =
+            surface == Surface::Responses && body2.get("store") != Some(&Value::Bool(false));
+        let mut stream_deltas: Vec<dl::IRStreamDelta> = Vec::new();
         // Forward items live as the pump produces them. Awaiting the pump's
         // handle first buffered the whole turn (no streaming) and deadlocked
         // once the bounded channel filled (Playground stuck on loading). The
@@ -629,6 +757,9 @@ async fn start_stream(
             let Some(item) = item else { break };
             match item {
                 StreamItem::Delta(d) => {
+                    if capture {
+                        stream_deltas.push(d.clone());
+                    }
                     if let dl::IRStreamDelta::StreamEnd = d {
                         completed = true;
                     }
@@ -639,7 +770,11 @@ async fn start_stream(
                         if !chunk.is_empty() {
                             chunks += 1;
                             seq += split_frames(&chunk).len() as i64;
-                            let chunk = if event_ids { inject_id(&chunk, seq) } else { chunk };
+                            let chunk = if event_ids {
+                                inject_id(&chunk, seq)
+                            } else {
+                                chunk
+                            };
                             if tx.send(Ok(chunk)).await.is_err() {
                                 break;
                             }
@@ -649,7 +784,11 @@ async fn start_stream(
                 StreamItem::Frame(frame) => {
                     chunks += 1;
                     seq += split_frames(&frame).len() as i64;
-                    let frame = if event_ids { inject_id(&frame, seq) } else { frame };
+                    let frame = if event_ids {
+                        inject_id(&frame, seq)
+                    } else {
+                        frame
+                    };
                     if tx.send(Ok(frame)).await.is_err() {
                         break;
                     }
@@ -674,7 +813,9 @@ async fn start_stream(
                     let _ = tx.send(Ok(tail)).await;
                 }
                 let _ = tx
-                    .send(Ok(b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n".to_vec()))
+                    .send(Ok(
+                        b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n".to_vec(),
+                    ))
                     .await;
             }
         } else if surface == Surface::Chat || surface == Surface::Playground {
@@ -689,7 +830,9 @@ async fn start_stream(
                 let _ = tx.send(Ok(tail)).await;
             }
             let _ = tx
-                .send(Ok(b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n".to_vec()))
+                .send(Ok(
+                    b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n".to_vec(),
+                ))
                 .await;
         } else {
             let tail = encoder.terminal();
@@ -715,25 +858,24 @@ async fn start_stream(
             && body2.get("store") != Some(&Value::Bool(false))
         {
             if let Some(store) = state2.response_store().await {
-                let payload = serde_json::to_value(wiwi_wire::openai_responses::encode_response(
-                    &ir::AssistantTurn {
-                        usage: ctx.usage.clone().unwrap_or_default(),
-                        stop_reason: ir::StopReason::parse(
-                            ctx.stop_reason.as_deref().unwrap_or("stop"),
-                        ),
-                        ..Default::default()
-                    },
-                    &model2,
-                    &ctx.request_id,
-                ))
-                .unwrap_or(Value::Null);
+                // Rebuilt from the turn's own IR deltas, so the stored copy
+                // carries the same output items the client saw (text, tool
+                // calls, encrypted reasoning). A bare usage-only turn stored
+                // an empty `output`, and the next `previous_response_id`
+                // replayed none of the assistant's answer.
+                let payload =
+                    wiwi_wire::openai_responses::ResponsesStreamEncoder::rebuild_stored_payload(
+                        model2.clone(),
+                        ctx.request_id.clone(),
+                        &stream_deltas,
+                    );
                 let _ = store
                     .put(
                         &format!("resp_{}", ctx.request_id),
                         &info2.key_id,
                         ctx.group.as_deref().unwrap_or(""),
                         &stored_input_items(&body2),
-                        &payload,
+                        &Value::Object(payload),
                     )
                     .await;
             }
@@ -765,13 +907,21 @@ impl Encoder {
             Surface::Messages => Encoder::Messages(
                 wiwi_wire::anthropic_messages::AnthropicStreamEncoder::new(model, req_id),
             ),
-            Surface::Responses => {
-                Encoder::Responses(wiwi_wire::openai_responses::ResponsesStreamEncoder::new(model, req_id))
-            }
-            Surface::Completions => Encoder::Completions(
-                wiwi_wire::openai_completions::CompletionStreamEncoder::new(model, req_id, include_usage),
+            Surface::Responses => Encoder::Responses(
+                wiwi_wire::openai_responses::ResponsesStreamEncoder::new(model, req_id),
             ),
-            _ => Encoder::Chat(wiwi_wire::openai_chat::ChatStreamEncoder::new(model, req_id, include_usage)),
+            Surface::Completions => {
+                Encoder::Completions(wiwi_wire::openai_completions::CompletionStreamEncoder::new(
+                    model,
+                    req_id,
+                    include_usage,
+                ))
+            }
+            _ => Encoder::Chat(wiwi_wire::openai_chat::ChatStreamEncoder::new(
+                model,
+                req_id,
+                include_usage,
+            )),
         }
     }
 
@@ -821,20 +971,21 @@ fn inject_id(chunk: &[u8], last_id: i64) -> Vec<u8> {
     if frames.is_empty() {
         return chunk.to_vec();
     }
-    let mut id = last_id - frames.len() as i64 + 1;
-    for frame in frames {
+    let first_id = last_id - frames.len() as i64 + 1;
+    for (id, frame) in (first_id..).zip(frames) {
         out.extend_from_slice(format!("id: {id}\n").as_bytes());
         out.extend_from_slice(frame);
-        id += 1;
     }
     out
 }
 
 async fn record_tpm_usage(state: &AppState, info: &AuthInfo, ctx: &RequestContext) {
     if let Some(u) = &ctx.usage {
-        state
-            .limiter
-            .record_tokens(&info.key_id, u.prompt_tokens + u.completion_tokens, &ctx.request_id);
+        state.limiter.record_tokens(
+            &info.key_id,
+            u.prompt_tokens + u.completion_tokens,
+            &ctx.request_id,
+        );
     }
 }
 
@@ -931,7 +1082,12 @@ pub fn create_app(state: SharedState) -> Router {
     } else {
         app = app.fallback(get(|| async { StatusCode::NOT_FOUND }));
     }
-    app.with_state(state)
+    // The request-body cap is enforced once, in `json_body`, against the
+    // configured `max_request_body_mb` (a 413 in the caller's dialect). axum's
+    // extractor default (2 MiB) would sit in front of it and answer an
+    // oversized body with a plain-text rejection before that check ran.
+    app.layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(state)
 }
 
 /// Helper so a handler can turn an `APIError` into the dialect body with the
@@ -939,7 +1095,11 @@ pub fn create_app(state: SharedState) -> Router {
 pub fn render_error(exc: APIError) -> Response {
     let rid = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
     let body = render(&exc, &rid);
-    json_response(exc.status, Value::Object(body), &[("x-wiwi-request-id", rid)])
+    json_response(
+        exc.status,
+        Value::Object(body),
+        &[("x-wiwi-request-id", rid)],
+    )
 }
 
 /// Expose the shared `AuthService`/`UserService` clones routes need.
@@ -956,5 +1116,7 @@ pub type St<'a> = State<SharedState>;
 
 /// Re-exported so routers can take a raw request when they need the peer IP.
 pub async fn peer_of(req: &Request) -> Option<std::net::SocketAddr> {
-    req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0)
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0)
 }

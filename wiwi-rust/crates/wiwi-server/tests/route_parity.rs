@@ -30,6 +30,32 @@ general_settings:
     create_app(state)
 }
 
+/// The same app over a throwaway SQLite file with its database initialised,
+/// so the execution pipeline has an auth service to admit against.
+async fn live_app(tag: &str) -> axum::Router {
+    // A 1 MiB cap, so the oversized case fits in memory.
+    let extra = "wiwi_settings:\n  max_request_body_mb: 1\n";
+    let path = std::env::temp_dir().join(format!(
+        "wiwi-route-parity-{tag}-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let raw = format!(
+        "providers:\n  - name: openai-main\n    provider: openai\n    base_url: http://127.0.0.1:9/v1\n    keys: [{{label: main, key: 'sk-test-route-parity'}}]\nmodel_list:\n  - model_name: gpt-4o\n    wiwi_params: {{provider: openai-main, model: gpt-4o}}\ngeneral_settings:\n  master_key: 'sk-master-route-parity'\n  database_url: '{}'\n{}",
+        path.to_string_lossy(),
+        extra
+    );
+    let config = wiwi_config::load_config_from_string(&raw).expect("config parses");
+    let state = AppState::new(config).expect("state builds");
+    state.init_db().await.expect("db initialises");
+    let app = create_app(state);
+    let _ = std::fs::remove_file(&path);
+    app
+}
+
 /// Fill `{param}` and `{param:path}` segments with a literal so the route
 /// matcher is reached (the handler's own 404 is then a real answer).
 fn concrete(path: &str) -> String {
@@ -37,7 +63,9 @@ fn concrete(path: &str) -> String {
     let mut rest = path;
     while let Some(start) = rest.find('{') {
         out.push_str(&rest[..start]);
-        let Some(end) = rest[start..].find('}') else { break };
+        let Some(end) = rest[start..].find('}') else {
+            break;
+        };
         out.push_str("probe");
         rest = &rest[start + end + 1..];
     }
@@ -58,11 +86,21 @@ async fn every_expected_route_is_registered() {
             .body(Body::from("{}"))
             .unwrap();
         let resp = app.clone().oneshot(req).await.expect("router responds");
-        if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::METHOD_NOT_ALLOWED {
-            missing.push(format!("{} {} -> {}", route.method, route.path, resp.status()));
+        if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::METHOD_NOT_ALLOWED
+        {
+            missing.push(format!(
+                "{} {} -> {}",
+                route.method,
+                route.path,
+                resp.status()
+            ));
         }
     }
-    assert!(missing.is_empty(), "unregistered routes:\n{}", missing.join("\n"));
+    assert!(
+        missing.is_empty(),
+        "unregistered routes:\n{}",
+        missing.join("\n")
+    );
 }
 
 #[tokio::test]
@@ -74,9 +112,75 @@ async fn health_reports_structure_without_a_database() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(body.get("status").is_some());
     assert!(body.get("providers").is_some());
     assert_eq!(body["providers"], serde_json::json!(1));
+}
+
+/// The configured `max_request_body_mb` (50 by default) is the only body
+/// cap. axum's 2 MiB extractor default used to sit in front of `json_body`, so
+/// a body over the configured cap was refused with a plain-text rejection instead of a 413 in
+/// the caller's dialect.
+#[tokio::test]
+async fn oversized_body_is_a_dialect_413_not_the_extractor_default() {
+    let app = live_app("oversized").await;
+    let filler = "x".repeat(2 * 1024 * 1024);
+    let body = format!(
+        r#"{{"model":"gpt-4o","max_tokens":16,"messages":[{{"role":"user","content":"{filler}"}}]}}"#
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .header("x-api-key", "sk-master-route-parity")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        json["type"], "error",
+        "the refusal is in the Messages dialect"
+    );
+    assert_eq!(json["error"]["type"], "invalid_request_error");
+}
+
+/// A connect-time stream failure (no upstream listening) surfaces as a real
+/// JSON 502 rather than an SSE body or a hang, and joins the pump so its
+/// reservations are handed back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_time_stream_failure_is_a_json_502() {
+    let app = live_app("stream-failure").await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer sk-master-route-parity")
+        .body(Body::from(
+            r#"{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(20), app.oneshot(req))
+        .await
+        .expect("the refused stream must not hang")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(json["error"]["message"].is_string());
 }
