@@ -133,10 +133,7 @@ impl DeltaStreamState {
             }
             IRStreamDelta::ToolCallClose(t) => {
                 if !self.open_tools.contains(&t.index) {
-                    return Some(format!(
-                        "ToolCallClose for closed tool index {}",
-                        t.index
-                    ));
+                    return Some(format!("ToolCallClose for closed tool index {}", t.index));
                 }
                 self.open_tools.remove(&t.index);
                 None
@@ -205,7 +202,10 @@ pub fn validate_stream(deltas: &[IRStreamDelta]) -> Option<String> {
     // complete. FAILED is the abnormal terminal and legitimately has no
     // StreamEnd, so it must not be reported as a truncation.
     if !state.terminal() {
-        return Some(format!("stream ended in phase {} (no StreamEnd)", state.phase.as_str()));
+        return Some(format!(
+            "stream ended in phase {} (no StreamEnd)",
+            state.phase.as_str()
+        ));
     }
     None
 }
@@ -233,7 +233,10 @@ pub fn explain_encoder(
         parts.push(format!("open_tools={:?}", open_list));
     }
     if deferred_items > 0 {
-        parts.push(format!("deferred={}item/{}ch", deferred_items, deferred_chars));
+        parts.push(format!(
+            "deferred={}item/{}ch",
+            deferred_items, deferred_chars
+        ));
     }
     parts.push(format!("usage={}", if usage { "buffered" } else { "none" }));
     parts.join(" ")
@@ -245,7 +248,10 @@ mod tests {
     use crate::deltas::*;
 
     fn start() -> IRStreamDelta {
-        IRStreamDelta::StreamStart(StreamStart { model: "m".into(), ..Default::default() })
+        IRStreamDelta::StreamStart(StreamStart {
+            model: "m".into(),
+            ..Default::default()
+        })
     }
 
     #[test]
@@ -254,11 +260,15 @@ mod tests {
             start(),
             IRStreamDelta::TextDelta(TextDelta { text: "hi".into() }),
             IRStreamDelta::ToolCallOpen(ToolCallOpen {
-                index: 0, id: "c1".into(), name: "f".into(),
-                builtin: None, block_type: Default::default(),
+                index: 0,
+                id: "c1".into(),
+                name: "f".into(),
+                builtin: None,
+                block_type: Default::default(),
             }),
             IRStreamDelta::ToolCallArgsDelta(ToolCallArgsDelta {
-                index: 0, args_fragment: "{\"a\"".into(),
+                index: 0,
+                args_fragment: "{\"a\"".into(),
             }),
             IRStreamDelta::ToolCallClose(ToolCallClose { index: 0 }),
             IRStreamDelta::UsageFinal(UsageFinal::default()),
@@ -273,12 +283,18 @@ mod tests {
         let deltas = vec![
             start(),
             IRStreamDelta::ToolCallOpen(ToolCallOpen {
-                index: 0, id: "c1".into(), name: "f".into(),
-                builtin: None, block_type: Default::default(),
+                index: 0,
+                id: "c1".into(),
+                name: "f".into(),
+                builtin: None,
+                block_type: Default::default(),
             }),
             IRStreamDelta::ToolCallOpen(ToolCallOpen {
-                index: 1, id: "c2".into(), name: "g".into(),
-                builtin: None, block_type: Default::default(),
+                index: 1,
+                id: "c2".into(),
+                name: "g".into(),
+                builtin: None,
+                block_type: Default::default(),
             }),
             // Close out of order.
             IRStreamDelta::ToolCallClose(ToolCallClose { index: 1 }),
@@ -306,20 +322,27 @@ mod tests {
     fn violations_reported() {
         // Delta before StreamStart.
         let bad = vec![IRStreamDelta::TextDelta(TextDelta { text: "x".into() })];
-        assert!(validate_stream(&bad).unwrap().contains("before StreamStart"));
+        assert!(validate_stream(&bad)
+            .unwrap()
+            .contains("before StreamStart"));
 
         // ArgsDelta for a closed tool.
         let bad = vec![
             start(),
             IRStreamDelta::ToolCallArgsDelta(ToolCallArgsDelta {
-                index: 3, args_fragment: "{".into(),
+                index: 3,
+                args_fragment: "{".into(),
             }),
         ];
-        assert!(validate_stream(&bad).unwrap().contains("closed tool index 3"));
+        assert!(validate_stream(&bad)
+            .unwrap()
+            .contains("closed tool index 3"));
 
         // StreamEnd without Finish.
         let bad = vec![start(), IRStreamDelta::StreamEnd];
-        assert!(validate_stream(&bad).unwrap().contains("StreamEnd without Finish"));
+        assert!(validate_stream(&bad)
+            .unwrap()
+            .contains("StreamEnd without Finish"));
 
         // Truncated stream.
         let bad = vec![start()];
@@ -329,7 +352,10 @@ mod tests {
     #[test]
     fn stream_error_legal_from_any_phase() {
         let mk_err = || {
-            IRStreamDelta::StreamError(StreamError { message: "boom".into(), ..Default::default() })
+            IRStreamDelta::StreamError(StreamError {
+                message: "boom".into(),
+                ..Default::default()
+            })
         };
         let deltas = vec![start(), mk_err()];
         assert_eq!(validate_stream(&deltas), None);

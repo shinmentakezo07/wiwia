@@ -20,16 +20,16 @@ use std::sync::LazyLock;
 /// bm25 (natural language, the closer analogue) owns Responses'
 /// `tool_search`. Python dicts are insertion-ordered; a plain HashMap would
 /// lose that.
-pub fn builtin_tool_types()
--> &'static IndexMap<&'static str, HashMap<&'static str, Option<&'static str>>> {
+pub fn builtin_tool_types(
+) -> &'static IndexMap<&'static str, HashMap<&'static str, Option<&'static str>>> {
     static MAP: LazyLock<IndexMap<&'static str, HashMap<&'static str, Option<&'static str>>>> =
         LazyLock::new(|| {
             let mut m: IndexMap<&'static str, HashMap<&'static str, Option<&'static str>>> =
                 IndexMap::new();
-            let mut insert = |canonical: &'static str,
-                              rows: &[(&'static str, Option<&'static str>)]| {
-                m.insert(canonical, rows.iter().copied().collect());
-            };
+            let mut insert =
+                |canonical: &'static str, rows: &[(&'static str, Option<&'static str>)]| {
+                    m.insert(canonical, rows.iter().copied().collect());
+                };
             insert(
                 "web_search",
                 &[
@@ -89,8 +89,13 @@ pub const WIRE_TYPE_KEY: &str = "_wire_type";
 pub const WIRE_SURFACE_KEY: &str = "_wire_surface";
 
 /// Surfaces that can carry a builtin tool definition.
-pub const SURFACES: &[&str] =
-    &["anthropic", "openai_responses", "openai_chat", "openrouter", "gemini"];
+pub const SURFACES: &[&str] = &[
+    "anthropic",
+    "openai_responses",
+    "openai_chat",
+    "openrouter",
+    "gemini",
+];
 
 /// Reverse maps per surface, built once (port of `_build_reverse` +
 /// `_REVERSE`). First canonical to claim a wire type keeps it.
@@ -121,8 +126,8 @@ fn aliases() -> &'static HashMap<&'static str, HashMap<&'static str, &'static st
             m.insert(
                 "openai_responses",
                 HashMap::from([
-                    ("web_search_preview", "web_search"),      // legacy spelling
-                    ("web_search_2025_08_26", "web_search"),   // versioned spelling
+                    ("web_search_preview", "web_search"),    // legacy spelling
+                    ("web_search_2025_08_26", "web_search"), // versioned spelling
                 ]),
             );
             m
@@ -145,7 +150,11 @@ pub fn canonical_for(surface: &str, wire_type: &str) -> Option<&'static str> {
     if let Some(hit) = hit {
         return Some(hit);
     }
-    if let Some(hit) = aliases().get(surface).and_then(|m| m.get(wire_type)).copied() {
+    if let Some(hit) = aliases()
+        .get(surface)
+        .and_then(|m| m.get(wire_type))
+        .copied()
+    {
         return Some(hit);
     }
     if surface == "anthropic" {
@@ -187,7 +196,10 @@ pub fn is_builtin_name(name: &str) -> bool {
 ///
 /// `tool` is the `Tool`'s (`builtin_config`, `builtin`) pair in Rust; callers
 /// pass `tool.builtin_config.as_ref()`.
-pub fn passthrough_wire_type(surface: &str, builtin_config: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<String> {
+pub fn passthrough_wire_type(
+    surface: &str,
+    builtin_config: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
     let cfg = builtin_config?;
     if cfg.get(WIRE_SURFACE_KEY).and_then(|v| v.as_str()) != Some(surface) {
         return None;
@@ -205,22 +217,43 @@ mod tests {
 
     #[test]
     fn canonical_roundtrip() {
-        assert_eq!(canonical_for("anthropic", "web_search_20250305"), Some("web_search"));
+        assert_eq!(
+            canonical_for("anthropic", "web_search_20250305"),
+            Some("web_search")
+        );
         // Versioned family decodes without a registry change.
-        assert_eq!(canonical_for("anthropic", "web_search_20299999"), Some("web_search"));
-        assert_eq!(canonical_for("openai_responses", "web_search"), Some("web_search"));
+        assert_eq!(
+            canonical_for("anthropic", "web_search_20299999"),
+            Some("web_search")
+        );
+        assert_eq!(
+            canonical_for("openai_responses", "web_search"),
+            Some("web_search")
+        );
         // bm25 claims the ambiguous Responses spelling first.
-        assert_eq!(canonical_for("openai_responses", "tool_search"), Some("tool_search_bm25"));
-        assert_eq!(canonical_for("anthropic", "tool_search_tool_regex_20251119"), Some("tool_search_regex"));
+        assert_eq!(
+            canonical_for("openai_responses", "tool_search"),
+            Some("tool_search_bm25")
+        );
+        assert_eq!(
+            canonical_for("anthropic", "tool_search_tool_regex_20251119"),
+            Some("tool_search_regex")
+        );
         // Legacy alias decodes.
-        assert_eq!(canonical_for("openai_responses", "web_search_preview"), Some("web_search"));
+        assert_eq!(
+            canonical_for("openai_responses", "web_search_preview"),
+            Some("web_search")
+        );
         assert_eq!(canonical_for("openai_chat", "web_search"), None);
         assert_eq!(canonical_for("gemini", "google_search"), Some("web_search"));
     }
 
     #[test]
     fn wire_type_roundtrip() {
-        assert_eq!(wire_type_for("anthropic", "web_search"), Some("web_search_20250305"));
+        assert_eq!(
+            wire_type_for("anthropic", "web_search"),
+            Some("web_search_20250305")
+        );
         assert_eq!(wire_type_for("openai_chat", "web_search"), None);
         assert_eq!(wire_type_for("nope", "web_search"), None);
     }

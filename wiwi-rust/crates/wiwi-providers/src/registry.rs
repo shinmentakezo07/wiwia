@@ -20,8 +20,7 @@ use crate::opencode_adapter::OpencodeAdapter;
 use crate::openrouter_adapter::OpenRouterAdapter;
 
 /// The provider types that share the OpenAI Chat wire shape.
-pub const OPENAI_WIRE_TYPES: &[&str] =
-    &["openai", "openai-compatible", "gmicloud", "bai"];
+pub const OPENAI_WIRE_TYPES: &[&str] = &["openai", "openai-compatible", "gmicloud", "bai"];
 
 /// Port of `get_adapter` — the shared singleton, reset on hand-out. For
 /// callers that use the adapter synchronously.
@@ -78,12 +77,24 @@ mod tests {
     #[test]
     fn adapters_report_their_own_type() {
         assert_eq!(fresh_adapter("openai").unwrap().provider_type(), "openai");
-        assert_eq!(fresh_adapter("anthropic").unwrap().provider_type(), "anthropic");
+        assert_eq!(
+            fresh_adapter("anthropic").unwrap().provider_type(),
+            "anthropic"
+        );
         assert_eq!(fresh_adapter("gemini").unwrap().provider_type(), "gemini");
-        assert_eq!(fresh_adapter("openrouter").unwrap().provider_type(), "openrouter");
-        assert_eq!(fresh_adapter("nvidia-nim").unwrap().provider_type(), "nvidia-nim");
+        assert_eq!(
+            fresh_adapter("openrouter").unwrap().provider_type(),
+            "openrouter"
+        );
+        assert_eq!(
+            fresh_adapter("nvidia-nim").unwrap().provider_type(),
+            "nvidia-nim"
+        );
         assert_eq!(fresh_adapter("cline").unwrap().provider_type(), "cline");
-        assert_eq!(fresh_adapter("opencode").unwrap().provider_type(), "opencode");
+        assert_eq!(
+            fresh_adapter("opencode").unwrap().provider_type(),
+            "opencode"
+        );
         assert_eq!(fresh_adapter("hermes").unwrap().provider_type(), "hermes");
         assert_eq!(fresh_adapter("ifm").unwrap().provider_type(), "ifm");
         // The OpenAI-wire group resolves to the shared adapter.

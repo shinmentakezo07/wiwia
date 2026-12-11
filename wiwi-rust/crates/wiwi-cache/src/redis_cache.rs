@@ -158,14 +158,13 @@ impl CacheBackend for RedisResponseCache {
             }
         };
         let mut conn = conn;
-        let raw: Option<Vec<u8>> =
-            match redis::AsyncCommands::get(&mut conn, self.key(key)).await {
-                Ok(v) => v,
-                Err(e) => {
-                    self.failed("get", &e);
-                    return None;
-                }
-            };
+        let raw: Option<Vec<u8>> = match redis::AsyncCommands::get(&mut conn, self.key(key)).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.failed("get", &e);
+                return None;
+            }
+        };
         self.succeeded();
         let raw = raw?;
         Self::decode(&raw)
@@ -182,7 +181,10 @@ impl CacheBackend for RedisResponseCache {
         // mid-request for a sub-second TTL. Clamp instead.
         let ttl = std::cmp::max(1i64, self.ttl_s as i64) as u64;
         let entry = if entry.stored_at == 0.0 {
-            CacheEntry { stored_at: now_epoch_s(), ..entry }
+            CacheEntry {
+                stored_at: now_epoch_s(),
+                ..entry
+            }
         } else {
             entry
         };

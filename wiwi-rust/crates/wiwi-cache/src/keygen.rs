@@ -165,12 +165,21 @@ pub fn response_cache_key(
                 .collect(),
         ),
     );
-    payload.insert("tool_choice".to_string(), encode_tool_choice(&ir_req.tool_choice));
+    payload.insert(
+        "tool_choice".to_string(),
+        encode_tool_choice(&ir_req.tool_choice),
+    );
     // The Python also tags nested GenParams dataclasses (ResponseFormat);
     // hashing the serialized struct is equally injective, which is what the
     // cache key needs.
-    payload.insert("gen_params".to_string(), tagged("GenParams", to_value(&ir_req.gen_params)));
-    payload.insert("extras".to_string(), canonicalize(&Value::Object(ir_req.extras.clone())));
+    payload.insert(
+        "gen_params".to_string(),
+        tagged("GenParams", to_value(&ir_req.gen_params)),
+    );
+    payload.insert(
+        "extras".to_string(),
+        canonicalize(&Value::Object(ir_req.extras.clone())),
+    );
     payload.insert(
         "anthropic_beta".to_string(),
         Value::String(if anthropic_beta.is_empty() {

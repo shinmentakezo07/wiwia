@@ -57,7 +57,10 @@ impl WiwiError {
     }
 
     pub fn retryable(status: u16, etype: &str, message: impl Into<String>) -> Self {
-        WiwiError { retryable: true, ..WiwiError::new(status, etype, message) }
+        WiwiError {
+            retryable: true,
+            ..WiwiError::new(status, etype, message)
+        }
     }
 }
 
@@ -77,7 +80,11 @@ pub fn status_for_key_pool(e: &WiwiError) -> Option<u16> {
         return Some(429);
     }
     if e.status == 401 || e.status == 403 {
-        return if e.etype == "permission_error" { None } else { Some(e.status) };
+        return if e.etype == "permission_error" {
+            None
+        } else {
+            Some(e.status)
+        };
     }
     if is_retryable_status(e.status) {
         return Some(e.status);
@@ -320,7 +327,11 @@ fn entitlement_kind(body_text: &str, msg: &str) -> Option<&'static str> {
 /// about the credential's health. Public because the OpenCode adapter makes
 /// the same call on a refusal that arrives *inside* a 200 event stream.
 pub fn is_quota_refusal(body_text: &str, message: &str) -> bool {
-    let msg = if message.is_empty() { extract_error_message(body_text) } else { message.to_string() };
+    let msg = if message.is_empty() {
+        extract_error_message(body_text)
+    } else {
+        message.to_string()
+    };
     entitlement_kind(body_text, &msg) == Some("billing")
 }
 
@@ -349,7 +360,11 @@ pub fn error_from_provider_status(status: u16, body_text: &str, provider: &str) 
 fn classify_provider_status(status: u16, body_text: &str, provider: &str) -> WiwiError {
     let msg = {
         let m = extract_error_message(body_text);
-        if m.is_empty() { format!("{provider} returned HTTP {status}") } else { m }
+        if m.is_empty() {
+            format!("{provider} returned HTTP {status}")
+        } else {
+            m
+        }
     };
     if status == 401 || status == 403 {
         // Distinguish a rejected credential from an account-level refusal:
@@ -398,7 +413,11 @@ fn classify_provider_status(status: u16, body_text: &str, provider: &str) -> Wiw
                 format!("{provider} quota exhausted ({status}): {msg}"),
             )
         } else {
-            WiwiError::retryable(429, "rate_limit_error", format!("{provider} rate limited: {msg}"))
+            WiwiError::retryable(
+                429,
+                "rate_limit_error",
+                format!("{provider} rate limited: {msg}"),
+            )
         }
     } else if status == 504 {
         WiwiError::retryable(504, "timeout", format!("{provider} timed out: {msg}"))
@@ -412,7 +431,11 @@ fn classify_provider_status(status: u16, body_text: &str, provider: &str) -> Wiw
             format!("{provider} overloaded ({status}): {msg}"),
         )
     } else if status == 408 || status == 500 || status == 502 || status == 503 {
-        WiwiError::retryable(502, "api_connection_error", format!("{provider} error {status}: {msg}"))
+        WiwiError::retryable(
+            502,
+            "api_connection_error",
+            format!("{provider} error {status}: {msg}"),
+        )
     } else if status == 400
         && (msg.to_ascii_lowercase().contains("context")
             || msg.to_ascii_lowercase().contains("maximum")
@@ -438,7 +461,11 @@ fn classify_provider_status(status: u16, body_text: &str, provider: &str) -> Wiw
     } else {
         WiwiError {
             retryable: status >= 500,
-            ..WiwiError::new(502, "api_error", format!("{provider} error {status}: {msg}"))
+            ..WiwiError::new(
+                502,
+                "api_error",
+                format!("{provider} error {status}: {msg}"),
+            )
         }
     }
 }
@@ -452,7 +479,10 @@ pub struct ProviderKeyRef {
 
 impl ProviderKeyRef {
     pub fn new(label: impl Into<String>, secret: impl Into<String>) -> Self {
-        ProviderKeyRef { label: label.into(), secret: secret.into() }
+        ProviderKeyRef {
+            label: label.into(),
+            secret: secret.into(),
+        }
     }
 }
 
@@ -631,10 +661,20 @@ pub trait ProviderAdapter: Send {
 pub fn openai_platform_params() -> &'static HashSet<&'static str> {
     static PARAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         [
-            "user", "frequency_penalty", "presence_penalty", "logit_bias",
-            "service_tier", "store", "prediction", "modalities", "verbosity",
-            "safety_identifier", "prompt_cache_key", "web_search_options",
-            "logprobs", "top_logprobs",
+            "user",
+            "frequency_penalty",
+            "presence_penalty",
+            "logit_bias",
+            "service_tier",
+            "store",
+            "prediction",
+            "modalities",
+            "verbosity",
+            "safety_identifier",
+            "prompt_cache_key",
+            "web_search_options",
+            "logprobs",
+            "top_logprobs",
         ]
         .into_iter()
         .collect()
@@ -667,7 +707,10 @@ mod tests {
             scrub_credentials("Invalid API key: sk-live-abcdefgh12345"),
             "Invalid API key: sk-***"
         );
-        assert_eq!(scrub_credentials("bad AIzaSyD-12345678 token"), "bad AIza*** token");
+        assert_eq!(
+            scrub_credentials("bad AIzaSyD-12345678 token"),
+            "bad AIza*** token"
+        );
         assert_eq!(scrub_credentials("ya29.A0asdfghjklzxcv"), "ya29.***");
         assert_eq!(scrub_credentials("bearer abcdef123456xyz"), "Bearer ***");
         // Query-param/assignment forms scrub (group 1 preserved).
@@ -675,7 +718,10 @@ mod tests {
         assert_eq!(scrub_credentials("api_key: supersecret123"), "api_key: ***");
         // A JSON-quoted key name has a quote between name and colon, which
         // the pattern does not span — parity with the Python (verified).
-        assert_eq!(scrub_credentials(r#"{"api_key": "supersecret123"}"#), r#"{"api_key": "supersecret123"}"#);
+        assert_eq!(
+            scrub_credentials(r#"{"api_key": "supersecret123"}"#),
+            r#"{"api_key": "supersecret123"}"#
+        );
         // Non-credential text passes through.
         assert_eq!(scrub_credentials("plain old error"), "plain old error");
     }
@@ -688,7 +734,10 @@ mod tests {
         // OpenRouter metadata.raw wins over the useless wrapper.
         let b = r#"{"error": {"message": "Provider returned error",
             "metadata": {"provider_name": "acme", "raw": "oom"}}}"#;
-        assert_eq!(extract_error_message(b), "Provider returned error (acme: oom)");
+        assert_eq!(
+            extract_error_message(b),
+            "Provider returned error (acme: oom)"
+        );
         // Anthropic shape.
         let b = r#"{"type": "error", "error": {"message": "overloaded"}}"#;
         assert_eq!(extract_error_message(b), "overloaded");
@@ -702,8 +751,14 @@ mod tests {
 
     #[test]
     fn extracts_error_types() {
-        assert_eq!(extract_error_type(r#"{"type":"error","error":{"type":"FreeTierError"}}"#), "FreeTierError");
-        assert_eq!(extract_error_type(r#"{"error":{"code":"EQuota"}}"#), "EQuota");
+        assert_eq!(
+            extract_error_type(r#"{"type":"error","error":{"type":"FreeTierError"}}"#),
+            "FreeTierError"
+        );
+        assert_eq!(
+            extract_error_type(r#"{"error":{"code":"EQuota"}}"#),
+            "EQuota"
+        );
         assert_eq!(extract_error_type("not json"), "");
         assert_eq!(extract_error_type(r#"{"type":"error"}"#), "");
         assert_eq!(extract_error_type(r#"{"other":1}"#), "");
@@ -711,7 +766,8 @@ mod tests {
 
     #[test]
     fn retry_window_extraction() {
-        let b = r#"{"type":"error","error":{"type":"FreeUsageLimitError","retryAfterMs":32217000}}"#;
+        let b =
+            r#"{"type":"error","error":{"type":"FreeUsageLimitError","retryAfterMs":32217000}}"#;
         assert_eq!(extract_retry_window(b), Some(32217.0));
         let b = r#"{"retryAfter": 30}"#;
         assert_eq!(extract_retry_window(b), Some(30.0));
@@ -724,7 +780,10 @@ mod tests {
     fn classification_401_403() {
         // Genuine auth failure.
         let e = error_from_provider_status(401, r#"{"error":{"message":"bad key"}}"#, "p");
-        assert_eq!((e.status, e.etype.as_str(), e.retryable), (401, "authentication_error", true));
+        assert_eq!(
+            (e.status, e.etype.as_str(), e.retryable),
+            (401, "authentication_error", true)
+        );
         assert_eq!(status_for_key_pool(&e), Some(401));
         // Billing refusal → 402 permission_error, key pool untouched.
         let e = error_from_provider_status(
@@ -763,17 +822,26 @@ mod tests {
         assert_eq!((e.status, e.etype.as_str()), (429, "rate_limit_error"));
         assert_eq!(status_for_key_pool(&e), Some(429));
         // 529 keeps Anthropic's own overload signal (AUDIT #476).
-        let e = error_from_provider_status(529, r#"{"type":"error","error":{"type":"overloaded_error"}}"#, "p");
+        let e = error_from_provider_status(
+            529,
+            r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+            "p",
+        );
         assert_eq!((e.status, e.etype.as_str()), (529, "overloaded_error"));
         // Context-window 400.
-        let e = error_from_provider_status(400, r#"{"error":{"message":"prompt is too long"}}"#, "p");
+        let e =
+            error_from_provider_status(400, r#"{"error":{"message":"prompt is too long"}}"#, "p");
         assert_eq!(e.etype, "context_window_exceeded");
         // Channel refusal 400: retryable permission_error (AUDIT #487).
-        let e = error_from_provider_status(400, r#"{"error":{"message":"unapproved channel"}}"#, "p");
+        let e =
+            error_from_provider_status(400, r#"{"error":{"message":"unapproved channel"}}"#, "p");
         assert_eq!((e.etype.as_str(), e.retryable), ("permission_error", true));
         // Generic 400.
         let e = error_from_provider_status(400, r#"{"error":{"message":"bad shape"}}"#, "p");
-        assert_eq!((e.etype.as_str(), e.retryable), ("invalid_request_error", false));
+        assert_eq!(
+            (e.etype.as_str(), e.retryable),
+            ("invalid_request_error", false)
+        );
     }
 
     #[test]

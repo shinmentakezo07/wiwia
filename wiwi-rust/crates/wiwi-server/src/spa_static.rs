@@ -68,14 +68,11 @@ impl SpaStatic {
         let file_path = self.sanitize(rel);
         if let Some(fp) = file_path {
             if fp.is_file() {
-                let is_html =
-                    rel.is_empty() || rel == "index.html" || rel.ends_with(".html");
+                let is_html = rel.is_empty() || rel == "index.html" || rel.ends_with(".html");
                 let mut resp = self.serve_file(req).await;
                 if is_html {
-                    resp.headers_mut().insert(
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("no-cache"),
-                    );
+                    resp.headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
                 }
                 return resp;
             }
@@ -111,7 +108,9 @@ impl SpaStatic {
 
     /// Reject traversal outside the static dir.
     fn sanitize(&self, rel: &str) -> Option<PathBuf> {
-        let decoded = percent_encoding::percent_decode_str(rel).decode_utf8().ok()?;
+        let decoded = percent_encoding::percent_decode_str(rel)
+            .decode_utf8()
+            .ok()?;
         let candidate = self.dir.join(Path::new(decoded.as_ref()));
         let canonical_dir = self.dir.canonicalize().ok()?;
         let parent = candidate.parent()?.canonicalize().ok()?;
@@ -150,26 +149,47 @@ mod tests {
         let spa = SpaStatic::new(&tmp);
 
         // HTML entry: no-cache.
-        let req = Request::builder().uri("/index.html").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/index.html")
+            .body(Body::empty())
+            .unwrap();
         let resp = spa.serve(req).await;
-        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
 
         // Hashed asset: served.
-        let req = Request::builder().uri("/assets/app-abc123.js").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/assets/app-abc123.js")
+            .body(Body::empty())
+            .unwrap();
         let resp = spa.serve(req).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         // Client-side route: history fallback to index.html, no-cache.
-        let req = Request::builder().uri("/login").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/login")
+            .body(Body::empty())
+            .unwrap();
         let resp = spa.serve(req).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
 
         // Missing asset: hard 404, no-store — NEVER index.html.
-        let req = Request::builder().uri("/assets/removed-chunk.js").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/assets/removed-chunk.js")
+            .body(Body::empty())
+            .unwrap();
         let resp = spa.serve(req).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
     }
 
     fn tempdir_for_test() -> std::path::PathBuf {

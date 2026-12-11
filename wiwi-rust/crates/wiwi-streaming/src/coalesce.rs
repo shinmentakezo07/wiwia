@@ -96,7 +96,9 @@ impl DeltaCoalescer {
         if self.buf.is_empty() {
             return Vec::new();
         }
-        let merged = TextDelta { text: self.buf.concat() };
+        let merged = TextDelta {
+            text: self.buf.concat(),
+        };
         self.buf.clear();
         self.buf_bytes = 0;
         self.buf_start = None;
@@ -140,7 +142,7 @@ impl DeltaCoalescer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deltas::{ToolCallOpen};
+    use crate::deltas::ToolCallOpen;
 
     fn text(s: &str) -> IRStreamDelta {
         IRStreamDelta::TextDelta(TextDelta { text: s.into() })
@@ -235,7 +237,9 @@ mod tests {
             .collect();
         assert_eq!(merged, "hello world");
         // Idempotent: the buffer is drained.
-        assert!(c.flush_due(Some(Instant::now() + std::time::Duration::from_secs(2))).is_empty());
+        assert!(c
+            .flush_due(Some(Instant::now() + std::time::Duration::from_secs(2)))
+            .is_empty());
     }
 
     #[test]
@@ -251,7 +255,9 @@ mod tests {
     #[test]
     fn flush_due_is_silent_on_an_empty_buffer() {
         let mut c = DeltaCoalescer::default();
-        assert!(c.flush_due(Some(Instant::now() + std::time::Duration::from_secs(10))).is_empty());
+        assert!(c
+            .flush_due(Some(Instant::now() + std::time::Duration::from_secs(10)))
+            .is_empty());
     }
 
     #[test]

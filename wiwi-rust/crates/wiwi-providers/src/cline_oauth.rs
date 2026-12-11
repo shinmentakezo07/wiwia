@@ -130,7 +130,11 @@ fn jwt_claims(token: &str) -> Map<String, Value> {
 fn extract_fields(decoded: &[u8]) -> Map<String, Value> {
     if let Some(last_brace) = decoded.iter().rposition(|&b| b == b'}') {
         if let Ok(Value::Object(data)) = serde_json::from_slice::<Value>(&decoded[..=last_brace]) {
-            if data.get("accessToken").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            if data
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
                 return data;
             }
         }
@@ -145,7 +149,9 @@ fn extract_fields(decoded: &[u8]) -> Map<String, Value> {
 
     if !fields.contains_key("accessToken") {
         if let Some(cap) = TRUNCATED_ACCESS_RE.captures(decoded) {
-            let access = String::from_utf8_lossy(&cap[1]).trim_end_matches('"').to_string();
+            let access = String::from_utf8_lossy(&cap[1])
+                .trim_end_matches('"')
+                .to_string();
             if !access.is_empty() {
                 let claims = jwt_claims(&access);
                 fields.insert("accessToken".to_string(), Value::String(access));
@@ -156,8 +162,8 @@ fn extract_fields(decoded: &[u8]) -> Map<String, Value> {
                 }
                 if !fields.contains_key("expiresAt") {
                     if let Some(exp) = claims.get("exp").and_then(Value::as_f64) {
-                        let dt = chrono::DateTime::from_timestamp(exp as i64, 0)
-                            .unwrap_or_default();
+                        let dt =
+                            chrono::DateTime::from_timestamp(exp as i64, 0).unwrap_or_default();
                         fields.insert(
                             "expiresAt".to_string(),
                             Value::String(dt.format("%Y-%m-%dT%H:%M:%S.000Z").to_string()),
@@ -210,10 +216,24 @@ pub fn exchange_code(code: &str) -> Result<ClineTokens, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "code payload missing accessToken".to_string())?
         .to_string();
-    let refresh = data.get("refreshToken").and_then(Value::as_str).map(str::to_string);
-    let expires_at = data.get("expiresAt").and_then(Value::as_str).map(str::to_string);
-    let email = data.get("email").and_then(Value::as_str).map(str::to_string);
-    Ok(ClineTokens { access_token: access, refresh_token: refresh, expires_at, email })
+    let refresh = data
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let expires_at = data
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let email = data
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(ClineTokens {
+        access_token: access,
+        refresh_token: refresh,
+        expires_at,
+        email,
+    })
 }
 
 /// Claims of a pool key's JWT, for accounts provisioned by credential paste.
@@ -271,7 +291,9 @@ fn extract_error_code(body_text: &str) -> Option<String> {
 /// dead (re-login required), or `Transient` on a network/parse error or any
 /// other non-200 (retry later via the circuit breaker).
 pub async fn refresh_token(refresh_token_value: &str) -> RefreshOutcome {
-    let Ok(client) = cline_http_client() else { return RefreshOutcome::Transient };
+    let Ok(client) = cline_http_client() else {
+        return RefreshOutcome::Transient;
+    };
     let resp = client
         .post(format!("{CLINE_API_BASE}/auth/refresh"))
         .json(&serde_json::json!({
@@ -299,8 +321,15 @@ pub async fn refresh_token(refresh_token_value: &str) -> RefreshOutcome {
         Ok(p) => p,
         Err(_) => return RefreshOutcome::Transient,
     };
-    let data = payload.get("data").filter(|d| d.is_object()).unwrap_or(&payload);
-    let Some(access) = data.get("accessToken").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+    let data = payload
+        .get("data")
+        .filter(|d| d.is_object())
+        .unwrap_or(&payload);
+    let Some(access) = data
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return RefreshOutcome::Transient;
     };
     let refresh = data

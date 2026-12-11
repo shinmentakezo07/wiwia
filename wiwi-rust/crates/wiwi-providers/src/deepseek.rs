@@ -73,7 +73,10 @@ mod tests {
                     cache_control: None,
                 })],
             }],
-            tools: vec![ir::Tool { name: "f".into(), ..Default::default() }],
+            tools: vec![ir::Tool {
+                name: "f".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         }
     }
@@ -108,14 +111,29 @@ mod tests {
             json!([{"role": "assistant", "content": "x"},
                    {"role": "user", "content": "y"}]),
         );
-        assert!(apply_deepseek_reasoning_roundtrip(&mut body, &r, "deepseek-v4", true));
+        assert!(apply_deepseek_reasoning_roundtrip(
+            &mut body,
+            &r,
+            "deepseek-v4",
+            true
+        ));
         assert_eq!(body["messages"][0]["reasoning_content"], json!(""));
         assert!(body["messages"][1].get("reasoning_content").is_none());
         // Idempotent.
-        assert!(!apply_deepseek_reasoning_roundtrip(&mut body, &r, "deepseek-v4", true));
+        assert!(!apply_deepseek_reasoning_roundtrip(
+            &mut body,
+            &r,
+            "deepseek-v4",
+            true
+        ));
         // Untouched without tools.
         let mut body2 = Map::new();
         body2.insert("messages".to_string(), json!([{"role": "assistant"}]));
-        assert!(!apply_deepseek_reasoning_roundtrip(&mut body2, &r, "deepseek-v4", false));
+        assert!(!apply_deepseek_reasoning_roundtrip(
+            &mut body2,
+            &r,
+            "deepseek-v4",
+            false
+        ));
     }
 }

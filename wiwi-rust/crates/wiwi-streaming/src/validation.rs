@@ -56,8 +56,7 @@ pub fn validate_tool_args(
     // itself — just length and a short fingerprint.
     let raw_bytes = raw_args.len();
     if raw_bytes > MAX_TOOL_ARGS_BYTES {
-        let msg =
-            format!("tool '{tool_name}': arguments exceed {MAX_TOOL_ARGS_BYTES} byte cap");
+        let msg = format!("tool '{tool_name}': arguments exceed {MAX_TOOL_ARGS_BYTES} byte cap");
         tracing::warn!(
             tool = tool_name,
             bytes = raw_bytes,
@@ -398,28 +397,35 @@ mod tests {
 
     #[test]
     fn union_type_array_in_property_is_a_union() {
-        let s = schema(json!({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}));
+        let s =
+            schema(json!({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}));
         let (ok, msg) = validate_tool_args("t", r#"{"a": "x"}"#, s.as_ref());
         assert!(ok, "a legal union type was rejected: {msg}");
     }
 
     #[test]
     fn union_type_array_at_top_level_is_a_union() {
-        let s = schema(json!({"type": ["object", "null"], "properties": {"a": {"type": "integer"}}}));
+        let s =
+            schema(json!({"type": ["object", "null"], "properties": {"a": {"type": "integer"}}}));
         let (ok, msg) = validate_tool_args("t", r#"{"a": 1}"#, s.as_ref());
         assert!(ok, "a legal top-level union was rejected: {msg}");
     }
 
     #[test]
     fn union_type_still_rejects_a_real_mismatch() {
-        let s = schema(json!({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}));
+        let s =
+            schema(json!({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}));
         let (ok, _) = validate_tool_args("t", r#"{"a": 42}"#, s.as_ref());
-        assert!(!ok, "a value matching no union member must still be rejected");
+        assert!(
+            !ok,
+            "a value matching no union member must still be rejected"
+        );
     }
 
     #[test]
     fn union_type_accepts_null_for_nullable_property() {
-        let s = schema(json!({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}));
+        let s =
+            schema(json!({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}));
         let (ok, msg) = validate_tool_args("t", r#"{"a": null}"#, s.as_ref());
         assert!(ok, "null must satisfy a [string,null] union: {msg}");
     }
@@ -428,7 +434,9 @@ mod tests {
 
     #[test]
     fn repairs_truncated_args_before_flagging() {
-        let s = schema(json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}));
+        let s = schema(
+            json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}),
+        );
         let (ok, msg) = validate_tool_args("f", r#"{"a": 1"#, s.as_ref());
         assert!(ok, "{msg}");
     }
@@ -461,8 +469,8 @@ mod tests {
             json!({"type": "object", "properties": 7}),
             json!({"type": "object", "required": null}),
             json!({"type": "object", "required": 3}),
-            json!({"type": "object", "required": [{"a": 1}]}),  // unhashable member
-            json!({"type": "object", "required": [["a"]]}),     // unhashable member
+            json!({"type": "object", "required": [{"a": 1}]}), // unhashable member
+            json!({"type": "object", "required": [["a"]]}),    // unhashable member
         ] {
             let s = schema(s).unwrap();
             assert_eq!(
@@ -478,14 +486,17 @@ mod tests {
         // None IS hashable in Python: it lands in `missing`, the ordinary
         // reject path — the contract is "nothing raises", not "everything
         // validates clean".
-        let s = schema(json!({"type": "object", "required": [null, {"a": 1}], "properties": ["a"]}));
+        let s =
+            schema(json!({"type": "object", "required": [null, {"a": 1}], "properties": ["a"]}));
         let (ok, msg) = validate_tool_args("t", r#"{"x": 1}"#, s.as_ref());
         assert!(!ok, "the hashable None member must count as missing: {msg}");
     }
 
     #[test]
     fn malformed_nested_schema_does_not_suppress_real_violations() {
-        let s = schema(json!({"type": "object", "required": ["y"], "properties": {"y": {"type": "string"}}}));
+        let s = schema(
+            json!({"type": "object", "required": ["y"], "properties": {"y": {"type": "string"}}}),
+        );
         let (ok, msg) = validate_tool_args("t", r#"{"x": 1}"#, s.as_ref());
         assert!(!ok);
         assert!(msg.contains("y"));

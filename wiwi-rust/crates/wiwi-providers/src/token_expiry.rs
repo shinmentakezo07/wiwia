@@ -59,7 +59,10 @@ mod tests {
 
     #[test]
     fn usable_values_honoured() {
-        assert_eq!(compute_expires_at(&json!(3600), Some(100.0), None, 30.0), 3700.0);
+        assert_eq!(
+            compute_expires_at(&json!(3600), Some(100.0), None, 30.0),
+            3700.0
+        );
     }
 
     #[test]
@@ -78,6 +81,9 @@ mod tests {
         // Numeric strings parse (int(expires_in) accepts them).
         assert_eq!(f(json!("3600")), 3700.0);
         // An explicit fallback window.
-        assert_eq!(compute_expires_at(&json!(null), Some(100.0), Some(500.0), 30.0), 600.0);
+        assert_eq!(
+            compute_expires_at(&json!(null), Some(100.0), Some(500.0), 30.0),
+            600.0
+        );
     }
 }

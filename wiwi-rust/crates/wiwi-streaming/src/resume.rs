@@ -150,13 +150,18 @@ impl StreamTape {
         // Control-only deltas (StreamStart/End/Error) are not stored.
         if matches!(
             delta,
-            IRStreamDelta::StreamStart(_) | IRStreamDelta::StreamEnd | IRStreamDelta::StreamError(_)
+            IRStreamDelta::StreamStart(_)
+                | IRStreamDelta::StreamEnd
+                | IRStreamDelta::StreamError(_)
         ) {
             return self.seq;
         }
         let size = delta_size(&delta);
         self.seq += 1;
-        let entry = TapeEntry { seq: self.seq, delta };
+        let entry = TapeEntry {
+            seq: self.seq,
+            delta,
+        };
         self.entries.push_back(entry);
         self.bytes += size;
         self.evict();
@@ -213,9 +218,7 @@ impl StreamTape {
         self.entries
             .iter()
             .filter_map(|e| match &e.delta {
-                IRStreamDelta::ThinkingDelta(t) if !t.text.is_empty() => {
-                    Some(t.text.as_str())
-                }
+                IRStreamDelta::ThinkingDelta(t) if !t.text.is_empty() => Some(t.text.as_str()),
                 _ => None,
             })
             .collect()
@@ -267,8 +270,10 @@ impl StreamTape {
                 }
                 IRStreamDelta::ToolCallClose(d) => {
                     let tc = open_calls.remove(&d.index);
-                    let raw: String =
-                        arg_bufs.remove(&d.index).map(|b| b.concat()).unwrap_or_default();
+                    let raw: String = arg_bufs
+                        .remove(&d.index)
+                        .map(|b| b.concat())
+                        .unwrap_or_default();
                     if let Some(mut tc) = tc {
                         finalize_tool_args(&mut tc, &raw);
                         out.push(tc);
@@ -282,8 +287,7 @@ impl StreamTape {
         still_open.sort_unstable();
         for idx in still_open {
             let mut tc = open_calls.remove(&idx).expect("key just collected");
-            let raw: String =
-                arg_bufs.get(&idx).map(|b| b.concat()).unwrap_or_default();
+            let raw: String = arg_bufs.get(&idx).map(|b| b.concat()).unwrap_or_default();
             finalize_tool_args(&mut tc, &raw);
             out.push(tc);
         }
@@ -421,17 +425,25 @@ pub fn build_continuation_messages(
     // cannot host them, and their results came from the provider that just
     // died. Only client-dispatched calls are replayed — those are the ones
     // the model must not re-emit, because the client already received them.
-    let client_calls: Vec<ToolUsePart> =
-        tool_calls.into_iter().filter(|tc| tc.builtin.is_none()).collect();
+    let client_calls: Vec<ToolUsePart> = tool_calls
+        .into_iter()
+        .filter(|tc| tc.builtin.is_none())
+        .collect();
     let mut msgs = original_messages.to_vec();
     let mut parts: Vec<Part> = Vec::new();
     parts.extend(thinking_parts.into_iter().map(Part::Thinking));
     if !text.is_empty() {
-        parts.push(Part::Text(TextPart { text, cache_control: None }));
+        parts.push(Part::Text(TextPart {
+            text,
+            cache_control: None,
+        }));
     }
     parts.extend(client_calls.iter().cloned().map(Part::ToolUse));
     if !parts.is_empty() {
-        msgs.push(Message { role: Role::Assistant, parts });
+        msgs.push(Message {
+            role: Role::Assistant,
+            parts,
+        });
         // A continuation user turn must answer any tool_use in the partial
         // assistant message: Anthropic rejects an assistant turn whose
         // tool_use blocks have no matching tool_result in the following user
@@ -449,7 +461,10 @@ pub fn build_continuation_messages(
             text: "Continue from where you left off.".to_string(),
             cache_control: None,
         }));
-        msgs.push(Message { role: Role::User, parts: follow_up });
+        msgs.push(Message {
+            role: Role::User,
+            parts: follow_up,
+        });
     }
     msgs
 }
@@ -468,7 +483,10 @@ mod tests {
     }
 
     fn thinking(s: &str) -> IRStreamDelta {
-        IRStreamDelta::ThinkingDelta(ThinkingDelta { text: s.into(), ..Default::default() })
+        IRStreamDelta::ThinkingDelta(ThinkingDelta {
+            text: s.into(),
+            ..Default::default()
+        })
     }
 
     fn tool_open(index: i64, id: &str, name: &str) -> IRStreamDelta {
@@ -484,7 +502,10 @@ mod tests {
     fn user_msg(s: &str) -> Message {
         Message {
             role: Role::User,
-            parts: vec![Part::Text(TextPart { text: s.into(), cache_control: None })],
+            parts: vec![Part::Text(TextPart {
+                text: s.into(),
+                cache_control: None,
+            })],
         }
     }
 
@@ -508,7 +529,9 @@ mod tests {
         tape.append(IRStreamDelta::StreamEnd);
         let replayed = tape.replay(0);
         assert_eq!(replayed.len(), 2); // StreamEnd not stored
-        assert!(replayed.iter().all(|d| matches!(d, IRStreamDelta::TextDelta(_))));
+        assert!(replayed
+            .iter()
+            .all(|d| matches!(d, IRStreamDelta::TextDelta(_))));
     }
 
     #[test]
@@ -652,7 +675,10 @@ mod tests {
         let mut tape = StreamTape::new(8);
         tape.append(text("aaa")); // seq 1, evicted by the next
         tape.append(text(&"b".repeat(100))); // seq 2, overshoots on its own
-        assert!(tape.head_evicted(0), "the tape dropped seq 1 and must not claim the prefix is complete");
+        assert!(
+            tape.head_evicted(0),
+            "the tape dropped seq 1 and must not claim the prefix is complete"
+        );
         let replayed = tape.replay(0);
         assert_eq!(replayed.len(), 1);
         assert!(matches!(&replayed[0], IRStreamDelta::TextDelta(t) if t.text == "b".repeat(100)));
@@ -670,11 +696,13 @@ mod tests {
             builtin: Some("web_search".into()),
             block_type: Default::default(),
         }));
-        tape.append(IRStreamDelta::ServerToolResultDelta(crate::deltas::ServerToolResultDelta {
-            index: 0,
-            block: serde_json::Map::new(),
-            builtin: Some("web_search".into()),
-        }));
+        tape.append(IRStreamDelta::ServerToolResultDelta(
+            crate::deltas::ServerToolResultDelta {
+                index: 0,
+                block: serde_json::Map::new(),
+                builtin: Some("web_search".into()),
+            },
+        ));
         assert_eq!(tape.bytes(), 0); // builtin deltas are free
         assert_eq!(tape.replay(0).len(), 2); // but still replayed verbatim
     }
@@ -701,7 +729,10 @@ mod tests {
         let original = vec![user_msg("Q")];
         let result = build_continuation_messages(&tape, &original);
         let assistant = &result[1];
-        assert!(assistant.parts.iter().any(|p| matches!(p, Part::Thinking(_))));
+        assert!(assistant
+            .parts
+            .iter()
+            .any(|p| matches!(p, Part::Thinking(_))));
     }
 
     #[test]
@@ -768,7 +799,10 @@ mod tests {
         assert_eq!(tool_parts.len(), 1);
         assert_eq!(tool_parts[0].name, "write");
         // Truncated JSON was auto-repaired (unterminated string closed).
-        assert_eq!(tool_parts[0].args.get("path"), Some(&serde_json::json!("/tmp/f")));
+        assert_eq!(
+            tool_parts[0].args.get("path"),
+            Some(&serde_json::json!("/tmp/f"))
+        );
     }
 
     #[test]
@@ -896,7 +930,10 @@ mod tests {
         let parts = fold_thinking_parts(&deltas);
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[0].text, "before");
-        assert!(matches!(parts[1].block_type, ThinkingBlockType::RedactedThinking));
+        assert!(matches!(
+            parts[1].block_type,
+            ThinkingBlockType::RedactedThinking
+        ));
         assert_eq!(parts[1].data.as_deref(), Some("blob"));
         assert_eq!(parts[2].text, "after");
     }

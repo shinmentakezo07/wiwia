@@ -2,8 +2,8 @@
 //! `wiwi/server/routers/`).
 
 pub mod admin;
-pub mod oauth;
 pub mod auth;
+pub mod oauth;
 pub mod public;
 pub mod system;
 pub mod v1;

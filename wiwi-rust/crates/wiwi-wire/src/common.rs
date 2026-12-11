@@ -39,7 +39,8 @@ pub fn max_token_cap(body: &serde_json::Map<String, Value>) -> Option<i64> {
     if primary.is_some() {
         return primary;
     }
-    body.get("max_completion_tokens").and_then(wiwi_ir::coerce_int)
+    body.get("max_completion_tokens")
+        .and_then(wiwi_ir::coerce_int)
 }
 
 /// Port of `_stop_list` — normalize a decoded `stop` field to the
@@ -75,7 +76,8 @@ mod tests {
             serde_json::from_value(json!({"max_tokens": 0, "max_completion_tokens": 512})).unwrap();
         assert_eq!(max_token_cap(&body), Some(0));
         let body: serde_json::Map<String, Value> =
-            serde_json::from_value(json!({"max_tokens": "junk", "max_completion_tokens": 512})).unwrap();
+            serde_json::from_value(json!({"max_tokens": "junk", "max_completion_tokens": 512}))
+                .unwrap();
         assert_eq!(max_token_cap(&body), Some(512));
         let body: serde_json::Map<String, Value> = serde_json::from_value(json!({})).unwrap();
         assert_eq!(max_token_cap(&body), None);

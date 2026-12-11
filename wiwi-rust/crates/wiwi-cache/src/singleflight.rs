@@ -138,9 +138,16 @@ impl<E: Clone> SingleFlight<E> {
                 } else {
                     flights.insert(
                         key.to_string(),
-                        Flight { waiters: 0, senders: Vec::new() },
+                        Flight {
+                            waiters: 0,
+                            senders: Vec::new(),
+                        },
                     );
-                    Some(LeaderGuard { sf: self, key: key.to_string(), armed: true })
+                    Some(LeaderGuard {
+                        sf: self,
+                        key: key.to_string(),
+                        armed: true,
+                    })
                 }
             };
             let Some(mut guard) = guard else {
@@ -221,7 +228,11 @@ mod tests {
     use tokio::sync::Notify;
 
     fn fr(n: i64) -> FlightResult {
-        FlightResult { payload: serde_json::json!({"n": n}), cost: n as f64, ..Default::default() }
+        FlightResult {
+            payload: serde_json::json!({"n": n}),
+            cost: n as f64,
+            ..Default::default()
+        }
     }
 
     /// Spin until the flight for *key* is registered / has *n* waiters.
@@ -287,7 +298,11 @@ mod tests {
         let (jr, jj) = joiner.await.unwrap().unwrap();
         assert_eq!(lr.payload, fr(1).payload);
         assert!(!lj, "the leader is not a joiner");
-        assert_eq!(jr.payload, fr(1).payload, "waiter served the leader's result");
+        assert_eq!(
+            jr.payload,
+            fr(1).payload,
+            "waiter served the leader's result"
+        );
         assert!(jj, "the waiter reports joined");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "factory ran exactly once");
         assert_eq!(sf.leaders.load(Ordering::Relaxed), 1);
@@ -312,9 +327,8 @@ mod tests {
         until(&sf, "k", Some(0)).await;
 
         let sf_j = sf.clone();
-        let joiner = tokio::spawn(async move {
-            sf_j.run("k", || async { Ok::<_, String>(fr(9)) }).await
-        });
+        let joiner =
+            tokio::spawn(async move { sf_j.run("k", || async { Ok::<_, String>(fr(9)) }).await });
         until(&sf, "k", Some(1)).await;
 
         gate.notify_one();
@@ -336,9 +350,8 @@ mod tests {
         until(&sf, "k", Some(0)).await;
 
         let sf_j = sf.clone();
-        let joiner = tokio::spawn(async move {
-            sf_j.run("k", || async { Ok::<_, String>(fr(7)) }).await
-        });
+        let joiner =
+            tokio::spawn(async move { sf_j.run("k", || async { Ok::<_, String>(fr(7)) }).await });
         until(&sf, "k", Some(1)).await;
 
         leader.abort();
@@ -366,7 +379,10 @@ mod tests {
         });
         until(&sf, "k", Some(0)).await;
 
-        let (res, joined) = sf.run("k", || async { Ok::<_, String>(fr(2)) }).await.unwrap();
+        let (res, joined) = sf
+            .run("k", || async { Ok::<_, String>(fr(2)) })
+            .await
+            .unwrap();
         assert_eq!(res.payload, fr(2).payload);
         assert!(!joined);
         assert_eq!(sf.bypassed.load(Ordering::Relaxed), 1);
@@ -393,7 +409,10 @@ mod tests {
         });
         until(&sf, "a", Some(0)).await;
 
-        let (res, joined) = sf.run("b", || async { Ok::<_, String>(fr(5)) }).await.unwrap();
+        let (res, joined) = sf
+            .run("b", || async { Ok::<_, String>(fr(5)) })
+            .await
+            .unwrap();
         assert_eq!(res.payload, fr(5).payload);
         assert!(!joined);
         assert_eq!(sf.bypassed.load(Ordering::Relaxed), 1);

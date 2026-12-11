@@ -72,7 +72,11 @@ fn data_url(url: &str, default_mime: &str) -> Option<(String, String)> {
     let mime = raw.split(';').next().unwrap_or("");
     Some((
         b64.to_string(),
-        if mime.is_empty() { default_mime.to_string() } else { mime.to_string() },
+        if mime.is_empty() {
+            default_mime.to_string()
+        } else {
+            mime.to_string()
+        },
     ))
 }
 
@@ -133,7 +137,9 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
         Some("input_audio") => {
             let ia = c.get("input_audio").and_then(Value::as_object);
             let data = ia.and_then(|a| a.get("data")).and_then(Value::as_str);
-            let Some(data) = data.filter(|d| !d.is_empty()) else { return };
+            let Some(data) = data.filter(|d| !d.is_empty()) else {
+                return;
+            };
             let fmt = ia
                 .and_then(|a| a.get("format"))
                 .and_then(Value::as_str)
@@ -147,7 +153,11 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
         Some("refusal") => {
             // A content-filter refusal item: the text the model actually
             // returned. Dropping it emptied the turn on replay (round 213).
-            if let Some(t) = c.get("refusal").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+            if let Some(t) = c
+                .get("refusal")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
                 parts.push(ir::Part::Text(ir::TextPart {
                     text: t.to_string(),
                     cache_control: None,
@@ -157,15 +167,24 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
         Some("file") => {
             // The Chat surface's own outbound document form. file_data may be
             // a data URL, a remote URL, or (files API) a bare file_id.
-            let Some(cf) = c.get("file").and_then(Value::as_object) else { return };
-            if let Some(fid) = cf.get("file_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let Some(cf) = c.get("file").and_then(Value::as_object) else {
+                return;
+            };
+            if let Some(fid) = cf
+                .get("file_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 parts.push(ir::Part::Document(ir::DocumentPart {
                     file_id: Some(fid.to_string()),
                     ..ir::DocumentPart::new()
                 }));
                 return;
             }
-            let Some(fraw) = cf.get("file_data").and_then(Value::as_str).filter(|s| !s.is_empty())
+            let Some(fraw) = cf
+                .get("file_data")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             else {
                 return;
             };
@@ -206,7 +225,14 @@ fn decode_tool_calls(
                 o.clone(),
                 serde_json::to_string(&Value::Object(o.clone())).unwrap_or_default(),
             ),
-            Some(Value::String(s)) => (Map::new(), if s.is_empty() { "{}".to_string() } else { s.clone() }),
+            Some(Value::String(s)) => (
+                Map::new(),
+                if s.is_empty() {
+                    "{}".to_string()
+                } else {
+                    s.clone()
+                },
+            ),
             // A truthy scalar (`true`, `5`, `["a"]`) would make the parse
             // raise a TypeError in the Python; treat any non-string as
             // unparseable args rather than crashing (AUDIT #124).
@@ -250,14 +276,19 @@ fn decode_tool_calls(
 
 /// Port of `decode_request` — a Chat Completions body into the IR.
 pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectError> {
-    let model = body.get("model").and_then(Value::as_str).filter(|m| !m.is_empty());
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty());
     let Some(model) = model else {
         return Err(DialectError::new("'model' is required"));
     };
     // `n` may be absent (null) or 1; anything else is unsupported.
     if let Some(n) = body.get("n") {
         if !(n.is_null() || ir::coerce_int(n) == Some(1)) {
-            return Err(DialectError::new("'n' must be 1 (multiple choices unsupported)"));
+            return Err(DialectError::new(
+                "'n' must be 1 (multiple choices unsupported)",
+            ));
         }
     }
     let raw_messages = match body.get("messages") {
@@ -278,7 +309,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         let mut parts: Vec<ir::Part> = Vec::new();
 
         let mut tool_calls: Vec<Map<String, Value>> = match m.get("tool_calls") {
-            Some(Value::Array(items)) => items.iter().filter_map(|tc| tc.as_object().cloned()).collect(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|tc| tc.as_object().cloned())
+                .collect(),
             _ => Vec::new(),
         };
         if role == ir::Role::Assistant && tool_calls.is_empty() {
@@ -286,8 +320,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // `tool_calls` and carries no id. Synthesize the deterministic id
             // so the paired `role:"function"` reply answers this call.
             if let Some(fc) = m.get("function_call").and_then(Value::as_object) {
-                if let Some(name) =
-                    fc.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())
+                if let Some(name) = fc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
                 {
                     let mut wrapper = Map::new();
                     wrapper.insert("id".to_string(), json!(legacy_call_id(name)));
@@ -317,7 +353,11 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // content-filter text (arrives with `content: null`). It is model
             // history: without it the replayed turn reached the upstream
             // empty. Assistant-only.
-            if let Some(r) = m.get("refusal").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+            if let Some(r) = m
+                .get("refusal")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+            {
                 parts.push(ir::Part::Text(ir::TextPart {
                     text: r.to_string(),
                     cache_control: None,
@@ -327,8 +367,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // it into a ThinkingPart. It must be the FIRST part: Anthropic
             // extended-thinking requires the final assistant turn to begin
             // with a thinking block.
-            if let Some(rc) =
-                m.get("reasoning_content").and_then(Value::as_str).filter(|r| !r.is_empty())
+            if let Some(rc) = m
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
             {
                 parts.insert(
                     0,
@@ -620,7 +662,11 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     message.insert("role".to_string(), json!("assistant"));
     message.insert(
         "content".to_string(),
-        if turn.text.is_empty() { Value::Null } else { json!(turn.text) },
+        if turn.text.is_empty() {
+            Value::Null
+        } else {
+            json!(turn.text)
+        },
     );
     if let Some(refusal) = &turn.refusal {
         // Own slot, not content (AUDIT #618). The adapter mirrored the
@@ -634,8 +680,11 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     // A1: provider-hosted builtin calls are suppressed — the client would
     // otherwise try to execute a phantom function. Keyed on the `builtin`
     // flag, not the tool name (AUDIT #156).
-    let tool_calls: Vec<&ir::ToolUsePart> =
-        turn.tool_calls.iter().filter(|t| t.builtin.is_none()).collect();
+    let tool_calls: Vec<&ir::ToolUsePart> = turn
+        .tool_calls
+        .iter()
+        .filter(|t| t.builtin.is_none())
+        .collect();
     if !tool_calls.is_empty() {
         message.insert(
             "tool_calls".to_string(),
@@ -703,7 +752,10 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     body.insert("object".to_string(), json!("chat.completion"));
     body.insert("created".to_string(), json!(now_unix()));
     body.insert("model".to_string(), json!(model));
-    body.insert("choices".to_string(), Value::Array(vec![Value::Object(choice)]));
+    body.insert(
+        "choices".to_string(),
+        Value::Array(vec![Value::Object(choice)]),
+    );
     body.insert("usage".to_string(), usage);
     body
 }
@@ -818,7 +870,8 @@ impl ChatStreamEncoder {
     /// Port of `_defer` — buffer prose that arrived while a tool call was
     /// open, evicting from the front so the newest content survives.
     fn defer(&mut self, kind: &str, text: &str) {
-        self.deferred.push_back((kind.to_string(), text.to_string()));
+        self.deferred
+            .push_back((kind.to_string(), text.to_string()));
         let mut total = self.deferred_chars + text.chars().count();
         while total > MAX_DEFERRED_CHARS && !self.deferred.is_empty() {
             let (k, t) = self.deferred.pop_front().expect("checked non-empty");
@@ -826,8 +879,10 @@ impl ChatStreamEncoder {
             if total < MAX_DEFERRED_CHARS {
                 let keep = MAX_DEFERRED_CHARS - total;
                 if keep > 0 && !t.is_empty() {
-                    let trimmed: String =
-                        t.chars().skip(t.chars().count().saturating_sub(keep)).collect();
+                    let trimmed: String = t
+                        .chars()
+                        .skip(t.chars().count().saturating_sub(keep))
+                        .collect();
                     self.deferred.push_front((k, trimmed));
                     total += keep;
                 }
@@ -845,7 +900,11 @@ impl ChatStreamEncoder {
         let entries: Vec<(String, String)> = self.deferred.drain(..).collect();
         let mut out = Vec::new();
         for (kind, text) in entries {
-            let key = if kind == "thinking" { "reasoning_content" } else { "content" };
+            let key = if kind == "thinking" {
+                "reasoning_content"
+            } else {
+                "content"
+            };
             out.extend(self.shell(json!({ key: text }), None));
         }
         self.deferred_chars = 0;
@@ -868,7 +927,8 @@ impl ChatStreamEncoder {
                 }
                 self.choice.insert("delta".to_string(), json!({}));
                 self.choice.insert("finish_reason".to_string(), Value::Null);
-                self.choice.insert("logprobs".to_string(), Value::Object(lp.clone()));
+                self.choice
+                    .insert("logprobs".to_string(), Value::Object(lp.clone()));
                 Some(self.render_choice())
             }
             dl::IRStreamDelta::TextDelta(t) => {
@@ -946,11 +1006,7 @@ impl ChatStreamEncoder {
                 self.stop_seq = f.stop_sequence.clone();
                 // A tool_call finish is legal only when a function tool_calls
                 // frame reached the client (AUDIT #271).
-                if !tr::tool_call_finish_is_valid(
-                    &self.stop,
-                    usize::from(self.saw_tool_calls),
-                    0,
-                ) {
+                if !tr::tool_call_finish_is_valid(&self.stop, usize::from(self.saw_tool_calls), 0) {
                     self.stop = "stop".to_string();
                     // Null the sequence now, or final_frame's re-check sees an
                     // already-"stop" reason and forwards the stale sequence.
@@ -994,11 +1050,7 @@ impl ChatStreamEncoder {
 
     /// Emit the terminal chunk(s): any buffered prose, the finish_reason
     /// chunk (with stop_sequence), then the usage chunk when requested.
-    pub fn final_frame(
-        &mut self,
-        usage: Option<&dl::UsageFinal>,
-        stop: Option<&str>,
-    ) -> Vec<u8> {
+    pub fn final_frame(&mut self, usage: Option<&dl::UsageFinal>, stop: Option<&str>) -> Vec<u8> {
         let mut out = self.flush_deferred();
         let mut stop = stop
             .filter(|s| !s.is_empty())
@@ -1012,7 +1064,11 @@ impl ChatStreamEncoder {
             self.stop_seq = None;
         }
         let fr = tr::ir_to_openai_finish(&stop);
-        let stop_seq = if fr == "stop" { self.stop_seq.clone() } else { None };
+        let stop_seq = if fr == "stop" {
+            self.stop_seq.clone()
+        } else {
+            None
+        };
         out.extend(self.shell(json!({}), Some(fr)));
         if let Some(seq) = stop_seq {
             self.choice.insert("stop_sequence".to_string(), json!(seq));
@@ -1263,7 +1319,10 @@ mod tests {
         .unwrap();
         assert_eq!(req.tools.len(), 1);
         assert_eq!(req.tools[0].name, "lookup");
-        assert_eq!(req.tool_choice, Some(ir::ToolChoice::Named("lookup".to_string())));
+        assert_eq!(
+            req.tool_choice,
+            Some(ir::ToolChoice::Named("lookup".to_string()))
+        );
         match &req.messages[0].parts[0] {
             ir::Part::ToolUse(t) => {
                 assert_eq!(t.id, "call_legacy_lookup");
@@ -1298,8 +1357,10 @@ mod tests {
 
     #[test]
     fn decode_tool_choice_spellings() {
-        let auto = decode_request(&m(json!({"model": "m", "messages": [], "tool_choice": "auto"})))
-            .unwrap();
+        let auto = decode_request(&m(
+            json!({"model": "m", "messages": [], "tool_choice": "auto"}),
+        ))
+        .unwrap();
         assert_eq!(auto.tool_choice, Some(ir::ToolChoice::Auto));
         let none = decode_request(&m(json!({"model": "m", "messages": [],
                                             "tool_choice": {"type": "none"}})))
@@ -1309,7 +1370,10 @@ mod tests {
                                              "tool_choice": {"type": "function",
                                                              "function": {"name": "f"}}})))
         .unwrap();
-        assert_eq!(named.tool_choice, Some(ir::ToolChoice::Named("f".to_string())));
+        assert_eq!(
+            named.tool_choice,
+            Some(ir::ToolChoice::Named("f".to_string()))
+        );
     }
 
     #[test]
@@ -1387,8 +1451,14 @@ mod tests {
         // input_tokens EXCLUSIVE of cache reads → re-based to inclusive.
         assert_eq!(body["usage"]["prompt_tokens"], json!(14));
         assert_eq!(body["usage"]["total_tokens"], json!(19));
-        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], json!(4));
-        assert_eq!(body["usage"]["completion_tokens_details"]["reasoning_tokens"], json!(2));
+        assert_eq!(
+            body["usage"]["prompt_tokens_details"]["cached_tokens"],
+            json!(4)
+        );
+        assert_eq!(
+            body["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            json!(2)
+        );
     }
 
     #[test]
@@ -1425,7 +1495,10 @@ mod tests {
     }
 
     fn start() -> dl::IRStreamDelta {
-        dl::IRStreamDelta::StreamStart(dl::StreamStart { model: "m".into(), ..Default::default() })
+        dl::IRStreamDelta::StreamStart(dl::StreamStart {
+            model: "m".into(),
+            ..Default::default()
+        })
     }
 
     fn open(index: i64, id: &str, name: &str) -> dl::IRStreamDelta {
@@ -1495,14 +1568,18 @@ mod tests {
         // what must not appear is the deferred PROSE.
         assert!(
             frames.iter().all(|f| {
-                f["choices"][0]["delta"]["content"].as_str().is_none_or(str::is_empty)
+                f["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
             }),
             "prose emitted between two parallel calls"
         );
         assert!(!enc.deferred.is_empty());
         // Closing the last sibling flushes it.
         let chunk = enc
-            .feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: 0 }))
+            .feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                index: 0,
+            }))
             .expect("flush on last close");
         let flushed = events(&chunk);
         assert_eq!(flushed.len(), 1);
@@ -1532,9 +1609,14 @@ mod tests {
         }
         raw.extend(enc.final_frame(None, None));
         let frames = events(&raw);
-        assert!(frames.iter().all(|f| f["choices"][0]["delta"].get("tool_calls").is_none()));
+        assert!(frames
+            .iter()
+            .all(|f| f["choices"][0]["delta"].get("tool_calls").is_none()));
         // No real call reached the client → the tool finish downgrades.
-        assert_eq!(frames.last().unwrap()["choices"][0]["finish_reason"], json!("stop"));
+        assert_eq!(
+            frames.last().unwrap()["choices"][0]["finish_reason"],
+            json!("stop")
+        );
     }
 
     #[test]

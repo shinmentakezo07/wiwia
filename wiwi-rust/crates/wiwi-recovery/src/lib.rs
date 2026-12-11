@@ -33,11 +33,19 @@ pub struct Backoff {
 
 impl Backoff {
     pub fn new(base_s: f64, cap_s: f64) -> Self {
-        Backoff { base_s, cap_s, jitter_s: 0.0 }
+        Backoff {
+            base_s,
+            cap_s,
+            jitter_s: 0.0,
+        }
     }
 
     pub fn with_jitter(base_s: f64, cap_s: f64, jitter_s: f64) -> Self {
-        Backoff { base_s, cap_s, jitter_s }
+        Backoff {
+            base_s,
+            cap_s,
+            jitter_s,
+        }
     }
 
     pub fn delay(&self, attempt: i64, retry_after: Option<f64>) -> f64 {
@@ -148,7 +156,11 @@ pub enum ProbeVerdict {
 /// restored into rotation (AUDIT #96). `allow_unframed` gates the lenient
 /// SSE parser used for envelope providers (Cline): every other provider gets
 /// the strict parser (round 194).
-pub fn probe_verdict(status: Option<u16>, body: Option<&[u8]>, allow_unframed: bool) -> ProbeVerdict {
+pub fn probe_verdict(
+    status: Option<u16>,
+    body: Option<&[u8]>,
+    allow_unframed: bool,
+) -> ProbeVerdict {
     match status {
         Some(200) => {
             if body_is_error_envelope(body, allow_unframed) {
@@ -177,7 +189,9 @@ pub fn body_is_error_envelope(body: Option<&[u8]>, allow_unframed: bool) -> bool
     let text = String::from_utf8_lossy(body);
 
     fn is_error(data: &Value) -> bool {
-        let Some(obj) = data.as_object() else { return false };
+        let Some(obj) = data.as_object() else {
+            return false;
+        };
         match obj.get("code") {
             Some(Value::Bool(_)) => false,
             Some(Value::Number(n)) => n.as_i64() != Some(0),
@@ -186,7 +200,9 @@ pub fn body_is_error_envelope(body: Option<&[u8]>, allow_unframed: bool) -> bool
     }
 
     fn is_error_object(data: &Value) -> bool {
-        let Some(obj) = data.as_object() else { return false };
+        let Some(obj) = data.as_object() else {
+            return false;
+        };
         if obj.get("type") == Some(&Value::String("error".into()))
             && obj.get("error").map(|e| e.is_object()).unwrap_or(false)
         {
@@ -197,7 +213,9 @@ pub fn body_is_error_envelope(body: Option<&[u8]>, allow_unframed: bool) -> bool
                 // OpenAI's `{"error": {"message": …, "type": …}}`. Require a
                 // marker so a content body that merely carries an "error"
                 // key is not misread.
-                ["message", "type", "code", "param"].iter().any(|k| err.contains_key(*k))
+                ["message", "type", "code", "param"]
+                    .iter()
+                    .any(|k| err.contains_key(*k))
             }
             _ => false,
         }
@@ -295,7 +313,7 @@ mod tests {
         assert_eq!(b.delay(1, Some(500.0)), 30.0); // capped
         assert_eq!(b.delay(0, Some(0.0)), 0.5); // zero retry_after ignored
         assert_eq!(b.delay(0, Some(-1.0)), 0.5); // negative ignored
-        // Jitter only adds.
+                                                 // Jitter only adds.
         let bj = Backoff::with_jitter(1.0, 10.0, 0.25);
         let d = bj.delay(0, None);
         assert!((1.0..=1.25).contains(&d));
@@ -333,21 +351,45 @@ mod tests {
     #[test]
     fn verdicts() {
         assert_eq!(probe_verdict(Some(200), None, false), ProbeVerdict::Healthy);
-        assert_eq!(probe_verdict(Some(429), None, false), ProbeVerdict::AliveThrottled);
-        assert_eq!(probe_verdict(Some(401), None, false), ProbeVerdict::CredsRejected);
-        assert_eq!(probe_verdict(Some(403), None, false), ProbeVerdict::CredsRejected);
-        assert_eq!(probe_verdict(Some(400), None, false), ProbeVerdict::CredsValidModelBad);
-        assert_eq!(probe_verdict(Some(404), None, false), ProbeVerdict::CredsValidModelBad);
-        assert_eq!(probe_verdict(Some(500), None, false), ProbeVerdict::Unreachable);
+        assert_eq!(
+            probe_verdict(Some(429), None, false),
+            ProbeVerdict::AliveThrottled
+        );
+        assert_eq!(
+            probe_verdict(Some(401), None, false),
+            ProbeVerdict::CredsRejected
+        );
+        assert_eq!(
+            probe_verdict(Some(403), None, false),
+            ProbeVerdict::CredsRejected
+        );
+        assert_eq!(
+            probe_verdict(Some(400), None, false),
+            ProbeVerdict::CredsValidModelBad
+        );
+        assert_eq!(
+            probe_verdict(Some(404), None, false),
+            ProbeVerdict::CredsValidModelBad
+        );
+        assert_eq!(
+            probe_verdict(Some(500), None, false),
+            ProbeVerdict::Unreachable
+        );
         assert_eq!(probe_verdict(None, None, false), ProbeVerdict::Unreachable);
     }
 
     #[test]
     fn envelope_detection() {
         // Bare {"code": 0} is not an error.
-        assert!(!body_is_error_envelope(Some(br#"{"code": 0, "msg": "ok"}"#), false));
+        assert!(!body_is_error_envelope(
+            Some(br#"{"code": 0, "msg": "ok"}"#),
+            false
+        ));
         // Non-zero code envelope on 200 = dead session (AUDIT #96).
-        assert!(body_is_error_envelope(Some(br#"{"code": 401, "msg": "expired"}"#), false));
+        assert!(body_is_error_envelope(
+            Some(br#"{"code": 401, "msg": "expired"}"#),
+            false
+        ));
         // Anthropic/OpenAI dialect error bodies (AUDIT #269).
         assert!(body_is_error_envelope(
             Some(br#"{"type": "error", "error": {"type": "overloaded_error"}}"#),

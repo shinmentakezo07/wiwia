@@ -308,7 +308,15 @@ mod tests {
         assert_eq!(ctx.status, 200);
         assert_eq!(ctx.request_id.len(), 16);
         assert!(!ctx.is_cancelled());
-        ctx.note_attempt("g/deepseek-chat", "dsk", "k1", "ok", 42, "", "deepseek-chat");
+        ctx.note_attempt(
+            "g/deepseek-chat",
+            "dsk",
+            "k1",
+            "ok",
+            42,
+            "",
+            "deepseek-chat",
+        );
         assert_eq!(ctx.attempts.len(), 1);
         assert_eq!(ctx.attempts[0].model_id, "deepseek-chat");
         let _ = Role::User; // touch ir

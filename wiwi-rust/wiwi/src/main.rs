@@ -1,1 +1,3 @@
-fn main() { println!("wiwi (port in progress)"); }
+fn main() {
+    println!("wiwi (port in progress)");
+}

@@ -280,6 +280,9 @@ mod tests {
             fires.push(det.feed("b"));
             fires.push(det.feed("c"));
         }
-        assert!(fires.into_iter().any(|f| f), "a repeating cycle at period 3 must still be detected");
+        assert!(
+            fires.into_iter().any(|f| f),
+            "a repeating cycle at period 3 must still be detected"
+        );
     }
 }

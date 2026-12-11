@@ -72,7 +72,9 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     };
     if let Some(n) = body.get("n") {
         if !(n.is_null() || n.as_i64() == Some(1)) {
-            return Err(DialectError("'n' must be 1 (multiple choices unsupported)".to_string()));
+            return Err(DialectError(
+                "'n' must be 1 (multiple choices unsupported)".to_string(),
+            ));
         }
     }
     for key in ["logprobs", "echo"] {
@@ -90,14 +92,22 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     let raw_best_of = body.get("best_of");
     let best_of = raw_best_of.and_then(ir::coerce_int);
     if best_of.is_some_and(|b| b > 1) {
-        return Err(DialectError("'best_of' must be 1 (unsupported on this surface)".to_string()));
+        return Err(DialectError(
+            "'best_of' must be 1 (unsupported on this surface)".to_string(),
+        ));
     }
     if best_of.is_none() && raw_best_of.is_some_and(|v| !v.is_null()) {
         return Err(DialectError("'best_of' must be an integer".to_string()));
     }
     let text = prompt_text(body)?;
-    if body.get("suffix").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
-        return Err(DialectError("'suffix' is not supported on this surface".to_string()));
+    if body
+        .get("suffix")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(DialectError(
+            "'suffix' is not supported on this surface".to_string(),
+        ));
     }
     let gen_params = ir::GenParams {
         temperature: tr::coerce_float(body.get("temperature").unwrap_or(&Value::Null)),
@@ -112,7 +122,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         model,
         messages: vec![ir::Message {
             role: ir::Role::User,
-            parts: vec![ir::Part::Text(ir::TextPart { text, cache_control: None })],
+            parts: vec![ir::Part::Text(ir::TextPart {
+                text,
+                cache_control: None,
+            })],
         }],
         gen_params,
         stream: tr::wire_bool(body.get("stream").unwrap_or(&Value::Null)),
@@ -224,7 +237,11 @@ impl CompletionStreamEncoder {
             dl::IRStreamDelta::StreamError(e) => {
                 let etype = dl::stream_error_type(e);
                 let err = json!({"error": {"message": e.message, "type": etype, "code": etype}});
-                Some(sse_frame("", &serde_json::to_vec(&err).unwrap_or_default(), None))
+                Some(sse_frame(
+                    "",
+                    &serde_json::to_vec(&err).unwrap_or_default(),
+                    None,
+                ))
             }
             _ => None,
         }
@@ -235,12 +252,14 @@ impl CompletionStreamEncoder {
     }
 
     /// Port of `final_frame`.
-    pub fn final_frame(&mut self, usage: Option<dl::UsageFinal>, stop: Option<ir::StopReason>) -> Vec<u8> {
+    pub fn final_frame(
+        &mut self,
+        usage: Option<dl::UsageFinal>,
+        stop: Option<ir::StopReason>,
+    ) -> Vec<u8> {
         let u = usage.or_else(|| self.usage.clone()).unwrap_or_default();
         let mut stop = stop.unwrap_or(self.stop);
-        if self.suppressed_tool
-            || tr::ir_to_openai_finish_typed(stop) == "tool_calls"
-        {
+        if self.suppressed_tool || tr::ir_to_openai_finish_typed(stop) == "tool_calls" {
             stop = ir::StopReason::Stop;
         }
         let finish = tr::ir_to_openai_finish_typed(stop);
@@ -259,7 +278,11 @@ impl CompletionStreamEncoder {
                     "total_tokens": prompt_incl + u.output,
                 },
             });
-            out.extend(sse_frame("", &serde_json::to_vec(&chunk).unwrap_or_default(), None));
+            out.extend(sse_frame(
+                "",
+                &serde_json::to_vec(&chunk).unwrap_or_default(),
+                None,
+            ));
         }
         out
     }
@@ -319,7 +342,8 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(req.gen_params.max_tokens, Some(7));
-        let req = decode_request(&body(json!({"model": "g", "prompt": "x", "max_tokens": 0}))).unwrap();
+        let req =
+            decode_request(&body(json!({"model": "g", "prompt": "x", "max_tokens": 0}))).unwrap();
         assert_eq!(req.gen_params.max_tokens, Some(0));
     }
 
@@ -327,7 +351,10 @@ mod tests {
     fn encode_drops_tools_and_rebases_the_prompt() {
         let turn = ir::AssistantTurn {
             text: "done".into(),
-            tool_calls: vec![ir::ToolUsePart { name: "f".into(), ..Default::default() }],
+            tool_calls: vec![ir::ToolUsePart {
+                name: "f".into(),
+                ..Default::default()
+            }],
             stop_reason: ir::StopReason::ToolCall,
             usage: ir::Usage {
                 prompt_tokens: 10,
@@ -348,18 +375,28 @@ mod tests {
     #[test]
     fn stream_emits_text_and_a_usage_tail_only_when_asked() {
         let mut enc = CompletionStreamEncoder::new("m", "r", true);
-        assert!(enc.feed(&dl::IRStreamDelta::StreamStart(Default::default())).is_some());
+        assert!(enc
+            .feed(&dl::IRStreamDelta::StreamStart(Default::default()))
+            .is_some());
         let frame = enc
-            .feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta { text: "hi".into() }))
+            .feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                text: "hi".into(),
+            }))
             .unwrap();
         let text = String::from_utf8(frame).unwrap();
         assert!(text.contains("\"text\":\"hi\""), "{text}");
-        assert!(enc.feed(&dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
-            text: "why".into(),
-            ..Default::default()
-        })).is_none());
+        assert!(enc
+            .feed(&dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "why".into(),
+                ..Default::default()
+            }))
+            .is_none());
         let tail = enc.final_frame(
-            Some(dl::UsageFinal { prompt: 2, output: 1, ..Default::default() }),
+            Some(dl::UsageFinal {
+                prompt: 2,
+                output: 1,
+                ..Default::default()
+            }),
             Some(ir::StopReason::Stop),
         );
         let tail = String::from_utf8(tail).unwrap();

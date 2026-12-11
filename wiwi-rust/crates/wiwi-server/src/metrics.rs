@@ -52,7 +52,10 @@ const HEADER: &str = r#"# HELP wiwi_requests_total Total number of requests.
 "#;
 
 fn escape_label(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 /// Port of `render_metrics`.
@@ -68,7 +71,9 @@ pub fn render_metrics(
     realtime_usage_missing: i64,
 ) -> String {
     let total = events.len();
-    let lost = dropped_request_logs + failed_request_log_writes + dropped_proxy_logs
+    let lost = dropped_request_logs
+        + failed_request_log_writes
+        + dropped_proxy_logs
         + failed_audit_log_writes;
     let mut lines: Vec<String> = vec![
         HEADER.to_string(),
@@ -84,9 +89,21 @@ pub fn render_metrics(
         lines.push("# wiwi no requests in window".to_string());
         return lines.join("\n") + "\n";
     }
-    let mut durations: Vec<f64> = events.iter().filter(|e| e.latency_ms > 0.0).map(|e| e.latency_ms).collect();
-    let mut ttfts: Vec<f64> = events.iter().filter(|e| e.ttft_ms > 0.0).map(|e| e.ttft_ms).collect();
-    let mut tps_values: Vec<f64> = events.iter().filter(|e| e.tps > 0.0).map(|e| e.tps).collect();
+    let mut durations: Vec<f64> = events
+        .iter()
+        .filter(|e| e.latency_ms > 0.0)
+        .map(|e| e.latency_ms)
+        .collect();
+    let mut ttfts: Vec<f64> = events
+        .iter()
+        .filter(|e| e.ttft_ms > 0.0)
+        .map(|e| e.ttft_ms)
+        .collect();
+    let mut tps_values: Vec<f64> = events
+        .iter()
+        .filter(|e| e.tps > 0.0)
+        .map(|e| e.tps)
+        .collect();
     let mut status_counts: BTreeMap<i64, i64> = BTreeMap::new();
     for e in events {
         *status_counts.entry(e.status).or_insert(0) += 1;
@@ -96,20 +113,44 @@ pub fn render_metrics(
         *provider_counts.entry(e.provider.clone()).or_insert(0) += 1;
     }
     lines.push(format!("wiwi_requests_total {}", totals.requests));
-    lines.push(format!("wiwi_tokens_total{{kind=\"input\"}} {}", totals.tok_in));
-    lines.push(format!("wiwi_tokens_total{{kind=\"output\"}} {}", totals.tok_out));
-    lines.push(format!("wiwi_tokens_total{{kind=\"cached\"}} {}", totals.tok_cached));
+    lines.push(format!(
+        "wiwi_tokens_total{{kind=\"input\"}} {}",
+        totals.tok_in
+    ));
+    lines.push(format!(
+        "wiwi_tokens_total{{kind=\"output\"}} {}",
+        totals.tok_out
+    ));
+    lines.push(format!(
+        "wiwi_tokens_total{{kind=\"cached\"}} {}",
+        totals.tok_cached
+    ));
     lines.push(format!(
         "wiwi_tokens_total{{kind=\"cache_creation\"}} {}",
         totals.tok_cache_creation
     ));
-    lines.push(format!("wiwi_tokens_total{{kind=\"reasoning\"}} {}", totals.tok_reasoning));
-    lines.push(format!("wiwi_prompt_cache_hits_total {}", totals.cache_hits));
-    lines.push(format!("wiwi_response_cache_hits_total {}", totals.response_cache_hits));
-    lines.push(format!("wiwi_usage_estimated_requests_total {}", totals.usage_estimated));
+    lines.push(format!(
+        "wiwi_tokens_total{{kind=\"reasoning\"}} {}",
+        totals.tok_reasoning
+    ));
+    lines.push(format!(
+        "wiwi_prompt_cache_hits_total {}",
+        totals.cache_hits
+    ));
+    lines.push(format!(
+        "wiwi_response_cache_hits_total {}",
+        totals.response_cache_hits
+    ));
+    lines.push(format!(
+        "wiwi_usage_estimated_requests_total {}",
+        totals.usage_estimated
+    ));
     lines.push(format!("wiwi_cost_total {:.6}", totals.cost));
     lines.push(format!("wiwi_stream_errors_total {}", totals.stream_errors));
-    let window_cache_hits = events.iter().filter(|e| e.cache_hit || e.tok_cached > 0).count();
+    let window_cache_hits = events
+        .iter()
+        .filter(|e| e.cache_hit || e.tok_cached > 0)
+        .count();
     let rate = if total > 0 {
         (window_cache_hits as f64 / total as f64 * 10000.0).round() / 10000.0
     } else {

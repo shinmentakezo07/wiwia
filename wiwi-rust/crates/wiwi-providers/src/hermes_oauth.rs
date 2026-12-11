@@ -25,7 +25,11 @@ pub struct HermesAuthError {
 
 impl HermesAuthError {
     pub fn new(message: impl Into<String>) -> Self {
-        HermesAuthError { message: message.into(), code: None, relogin_required: false }
+        HermesAuthError {
+            message: message.into(),
+            code: None,
+            relogin_required: false,
+        }
     }
 
     pub fn with_code(
@@ -33,7 +37,11 @@ impl HermesAuthError {
         code: Option<String>,
         relogin_required: bool,
     ) -> Self {
-        HermesAuthError { message: message.into(), code, relogin_required }
+        HermesAuthError {
+            message: message.into(),
+            code,
+            relogin_required,
+        }
     }
 }
 
@@ -149,11 +157,13 @@ pub async fn poll_token(
             continue;
         }
         if status >= 500 || status == 408 || status == 429 {
-            tokio::time::sleep(std::time::Duration::from_secs((interval * 2).min(30) as u64))
-                .await;
+            tokio::time::sleep(std::time::Duration::from_secs((interval * 2).min(30) as u64)).await;
             continue;
         }
-        let desc = err.get("error_description").map(value_str).unwrap_or_default();
+        let desc = err
+            .get("error_description")
+            .map(value_str)
+            .unwrap_or_default();
         let detail = if !desc.is_empty() {
             desc
         } else if !code.is_empty() {
@@ -163,7 +173,11 @@ pub async fn poll_token(
         };
         return Err(HermesAuthError::with_code(
             format!("Nous Portal rejected the device code: {detail}"),
-            Some(if code.is_empty() { "access_denied".to_string() } else { code }),
+            Some(if code.is_empty() {
+                "access_denied".to_string()
+            } else {
+                code
+            }),
             false,
         ));
     }
@@ -275,10 +289,15 @@ pub fn encode_credential(
     label: Option<&str>,
 ) -> String {
     let mut blob = Map::new();
-    blob.insert("access_token".to_string(), Value::String(access_token.to_string()));
+    blob.insert(
+        "access_token".to_string(),
+        Value::String(access_token.to_string()),
+    );
     blob.insert(
         "refresh_token".to_string(),
-        refresh_token.map(|r| Value::String(r.to_string())).unwrap_or(Value::Null),
+        refresh_token
+            .map(|r| Value::String(r.to_string()))
+            .unwrap_or(Value::Null),
     );
     blob.insert(
         "expires_at".to_string(),

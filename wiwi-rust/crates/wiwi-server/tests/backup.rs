@@ -82,13 +82,21 @@ async fn envelope_validation_rejects_bad_documents() {
     let err = validate_backup(&state, &bad_kind, default_sections())
         .await
         .expect_err("wrong kind rejected");
-    assert!(err.message.contains("not a wiwi backup document"), "{}", err.message);
+    assert!(
+        err.message.contains("not a wiwi backup document"),
+        "{}",
+        err.message
+    );
 
     let bad_version = obj(&json!({"kind": "wiwi.backup", "version": 2}));
     let err = validate_backup(&state, &bad_version, default_sections())
         .await
         .expect_err("future version rejected");
-    assert!(err.message.contains("unsupported backup version"), "{}", err.message);
+    assert!(
+        err.message.contains("unsupported backup version"),
+        "{}",
+        err.message
+    );
 
     // An unknown top-level key is a typo, not a future extension: reject it so
     // a misspelled section cannot silently restore nothing.
@@ -143,12 +151,9 @@ async fn oauth_settings_are_redacted_field_by_field() {
         .await
         .expect("setting stored");
 
-    let redacted = build_backup(
-        &state,
-        opts(vec!["settings".into()], false, false),
-    )
-    .await
-    .expect("export");
+    let redacted = build_backup(&state, opts(vec!["settings".into()], false, false))
+        .await
+        .expect("export");
     let v = &redacted["settings"]["cline_oauth:acct1"];
     assert!(v.get("access_token").is_none(), "token leaked: {v}");
     assert!(v.get("refresh_token").is_none(), "token leaked: {v}");
@@ -165,7 +170,9 @@ async fn oauth_settings_are_redacted_field_by_field() {
         full["settings"]["cline_oauth:acct1"]["access_token"],
         json!("tok-secret")
     );
-    assert!(full["settings"]["cline_oauth:acct1"].get("redacted").is_none());
+    assert!(full["settings"]["cline_oauth:acct1"]
+        .get("redacted")
+        .is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -249,7 +256,10 @@ async fn bulk_and_identity_sections_round_trip() {
         .expect("re-export");
     assert_eq!(restored["counts"]["logs"]["request_logs"], json!(1));
     assert_eq!(restored["counts"]["rollups"]["request_rollups"], json!(1));
-    assert_eq!(restored["counts"]["responses"]["stored_responses"], json!(1));
+    assert_eq!(
+        restored["counts"]["responses"]["stored_responses"],
+        json!(1)
+    );
     assert_eq!(restored["counts"]["users"], json!(1));
     assert_eq!(restored["counts"]["vkeys"], json!(1));
 

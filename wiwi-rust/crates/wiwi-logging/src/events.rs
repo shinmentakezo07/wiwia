@@ -223,7 +223,11 @@ impl LogEvent {
     /// Python's only required fields (`stream`, `ts`); every other field at
     /// its dataclass default.
     pub fn new(stream: LogStream, ts: f64) -> Self {
-        LogEvent { stream, ts, ..Default::default() }
+        LogEvent {
+            stream,
+            ts,
+            ..Default::default()
+        }
     }
 }
 

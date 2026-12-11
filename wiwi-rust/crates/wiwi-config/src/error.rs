@@ -22,12 +22,18 @@ impl ConfigError {
     /// A config error without parser position (validator failures, missing
     /// file, unreadable file).
     pub fn new(message: impl Into<String>) -> Self {
-        ConfigError { message: message.into(), line: None }
+        ConfigError {
+            message: message.into(),
+            line: None,
+        }
     }
 
     /// A config error carrying the YAML line the parser choked on.
     pub fn with_line(message: impl Into<String>, line: usize) -> Self {
-        ConfigError { message: message.into(), line: Some(line) }
+        ConfigError {
+            message: message.into(),
+            line: Some(line),
+        }
     }
 
     /// The human-readable message (what the CLI prints).

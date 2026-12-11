@@ -90,9 +90,9 @@ pub fn interpolate(value: Value) -> Value {
             other => Value::Sequence(vec![interpolate(other)]),
         },
         Value::Sequence(seq) => Value::Sequence(seq.into_iter().map(interpolate).collect()),
-        Value::Mapping(map) => Value::Mapping(
-            map.into_iter().map(|(k, v)| (k, interpolate(v))).collect(),
-        ),
+        Value::Mapping(map) => {
+            Value::Mapping(map.into_iter().map(|(k, v)| (k, interpolate(v))).collect())
+        }
         other => other,
     }
 }
@@ -118,7 +118,9 @@ mod tests {
 
     #[test]
     fn interpolate_missing_resolves_empty() {
-        let v = interpolate(Value::String("os.environ/WIWI_CFG_DEFINITELY_NOT_SET".into()));
+        let v = interpolate(Value::String(
+            "os.environ/WIWI_CFG_DEFINITELY_NOT_SET".into(),
+        ));
         assert_eq!(v, Value::String("".into()));
     }
 
@@ -156,7 +158,11 @@ mod tests {
     fn load_env_fills_gaps_without_overriding() {
         let dir = std::env::temp_dir();
         let path = dir.join("wiwi-config-load-env-test.env");
-        std::fs::write(&path, "WIWI_CFG_DOTENV_A=from_file\nWIWI_CFG_DOTENV_B=from_file\n").unwrap();
+        std::fs::write(
+            &path,
+            "WIWI_CFG_DOTENV_A=from_file\nWIWI_CFG_DOTENV_B=from_file\n",
+        )
+        .unwrap();
         std::env::set_var("WIWI_CFG_DOTENV_A", "from_env");
         std::env::remove_var("WIWI_CFG_DOTENV_B");
 

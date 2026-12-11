@@ -78,7 +78,10 @@ pub struct MiniMaxFramer {
 
 impl MiniMaxFramer {
     pub fn new() -> Self {
-        Self { mode: Some(FramingMode::Text), ..Default::default() }
+        Self {
+            mode: Some(FramingMode::Text),
+            ..Default::default()
+        }
     }
 
     fn mode(&self) -> FramingMode {
@@ -113,7 +116,9 @@ impl MiniMaxFramer {
         };
         if let Some(ns_idx) = candidate.find(NAMESPACE) {
             if ns_idx as i64 != protected_ns {
-                return Err(NimToolProtocolError::new("unexpected NIM namespace in text"));
+                return Err(NimToolProtocolError::new(
+                    "unexpected NIM namespace in text",
+                ));
             }
         }
         if let Some(idx) = marker_idx {
@@ -219,7 +224,11 @@ pub fn parse_tool_block(
         if let Some(tool_aliases) = aliases.get(&name) {
             arguments = unalias_nim_tool_args(&arguments, tool_aliases);
         }
-        calls.push(NativeToolCall { index: calls.len() as i64, name, arguments });
+        calls.push(NativeToolCall {
+            index: calls.len() as i64,
+            name,
+            arguments,
+        });
     }
     if calls.is_empty() {
         return Err(NimToolProtocolError::new("empty native tool block"));
@@ -227,7 +236,10 @@ pub fn parse_tool_block(
     Ok(calls)
 }
 
-fn parse_invoke(text: &str, cursor: usize) -> Result<(String, String, usize), NimToolProtocolError> {
+fn parse_invoke(
+    text: &str,
+    cursor: usize,
+) -> Result<(String, String, usize), NimToolProtocolError> {
     if !text[cursor..].starts_with(INVOKE_START) {
         return Err(NimToolProtocolError::new("malformed invoke tag"));
     }
@@ -242,7 +254,11 @@ fn parse_invoke(text: &str, cursor: usize) -> Result<(String, String, usize), Ni
         .find(INVOKE_END)
         .map(|i| body_start + i)
         .ok_or_else(|| NimToolProtocolError::new("incomplete invoke block"))?;
-    Ok((name, text[body_start..body_end].to_string(), body_end + INVOKE_END.len()))
+    Ok((
+        name,
+        text[body_start..body_end].to_string(),
+        body_end + INVOKE_END.len(),
+    ))
 }
 
 fn parse_invoke_name(attrs: &str) -> Result<String, NimToolProtocolError> {
@@ -277,7 +293,10 @@ fn parse_invoke_name(attrs: &str) -> Result<String, NimToolProtocolError> {
     Ok(name)
 }
 
-fn parse_arguments(body: &str, schema: &Map<String, Value>) -> Result<Map<String, Value>, NimToolProtocolError> {
+fn parse_arguments(
+    body: &str,
+    schema: &Map<String, Value>,
+) -> Result<Map<String, Value>, NimToolProtocolError> {
     let mut cursor = 0usize;
     let mut elements: Vec<Element> = Vec::new();
     loop {
@@ -300,8 +319,7 @@ fn parse_element(
     if depth > MAX_ARG_DEPTH {
         return Err(NimToolProtocolError::new("excessively nested arguments"));
     }
-    if !text[cursor..].starts_with(ELEMENT_START) || text[cursor..].starts_with(ELEMENT_END_START)
-    {
+    if !text[cursor..].starts_with(ELEMENT_START) || text[cursor..].starts_with(ELEMENT_END_START) {
         return Err(NimToolProtocolError::new("malformed argument tag"));
     }
     let name_start = cursor + ELEMENT_START.len();
@@ -310,10 +328,7 @@ fn parse_element(
         .map(|i| name_start + i)
         .ok_or_else(|| NimToolProtocolError::new("incomplete argument tag"))?;
     let name = &text[name_start..tag_end];
-    if name.is_empty()
-        || name.trim() != name
-        || name.chars().any(char::is_whitespace)
-    {
+    if name.is_empty() || name.trim() != name || name.chars().any(char::is_whitespace) {
         return Err(NimToolProtocolError::new("invalid argument name"));
     }
     let close_tag = format!("{ELEMENT_END_START}{name}>");
@@ -330,7 +345,8 @@ fn parse_element(
             cursor = marker + close_tag.len();
             break;
         }
-        if text[marker..].starts_with(ELEMENT_START) && !text[marker..].starts_with(ELEMENT_END_START)
+        if text[marker..].starts_with(ELEMENT_START)
+            && !text[marker..].starts_with(ELEMENT_END_START)
         {
             let (child, next) = parse_element(text, marker, depth + 1)?;
             children.push(child);
@@ -468,7 +484,10 @@ fn coerce_text_inner(value: &str, schema: &Map<String, Value>) -> Option<Value> 
     let vt = schema_type(schema);
     let stripped = value.trim();
     match vt.as_deref() {
-        Some("integer") => stripped.parse::<i64>().ok().map(|i| Value::Number(i.into())),
+        Some("integer") => stripped
+            .parse::<i64>()
+            .ok()
+            .map(|i| Value::Number(i.into())),
         Some("number") => serde_json::from_str::<Value>(stripped)
             .ok()
             .filter(|v| v.is_number()),
@@ -517,7 +536,11 @@ pub fn native_calls_to_deltas(
     tool_names: &mut HashMap<i64, String>,
 ) -> Vec<dl::IRStreamDelta> {
     let mut out = Vec::new();
-    let mut known: Vec<i64> = open_indices.iter().chain(tool_names.keys()).copied().collect();
+    let mut known: Vec<i64> = open_indices
+        .iter()
+        .chain(tool_names.keys())
+        .copied()
+        .collect();
     known.sort_unstable();
     let mut next_free = known.last().copied().unwrap_or(-1) + 1;
     for call in calls {
@@ -535,12 +558,16 @@ pub fn native_calls_to_deltas(
             builtin: None,
             block_type: Default::default(),
         }));
-        out.push(dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
+        out.push(dl::IRStreamDelta::ToolCallArgsDelta(
+            dl::ToolCallArgsDelta {
+                index: idx,
+                args_fragment: serde_json::to_string(&Value::Object(call.arguments.clone()))
+                    .unwrap_or_else(|_| "{}".to_string()),
+            },
+        ));
+        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
             index: idx,
-            args_fragment: serde_json::to_string(&Value::Object(call.arguments.clone()))
-                .unwrap_or_else(|_| "{}".to_string()),
         }));
-        out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: idx }));
         open_indices.remove(&idx);
     }
     out
@@ -553,11 +580,17 @@ pub fn tool_schemas_from_body(body: &Map<String, Value>) -> HashMap<String, Map<
         return schemas;
     };
     for tool in tools {
-        let Some(tool) = tool.as_object() else { continue };
+        let Some(tool) = tool.as_object() else {
+            continue;
+        };
         let Some(fn_) = tool.get("function").and_then(Value::as_object) else {
             continue;
         };
-        let Some(name) = fn_.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+        let Some(name) = fn_
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        else {
             continue;
         };
         schemas.insert(
@@ -604,7 +637,6 @@ fn partial_marker_suffix_length(text: &str, marker: &str) -> usize {
     }
     0
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -695,14 +727,25 @@ mod tests {
         schema.insert("properties".to_string(), Value::Object(props));
         let schemas = [("edit".to_string(), schema)].into_iter().collect();
         let calls = parse_tool_block(&b, &schemas, &HashMap::new()).unwrap();
-        assert_eq!(calls[0].arguments["edits"][0]["old"], serde_json::json!("a"));
+        assert_eq!(
+            calls[0].arguments["edits"][0]["old"],
+            serde_json::json!("a")
+        );
     }
 
     #[test]
     fn native_calls_get_fresh_indices_and_ids() {
         let calls = vec![
-            NativeToolCall { index: 0, name: "f".into(), arguments: Map::new() },
-            NativeToolCall { index: 1, name: "g".into(), arguments: Map::new() },
+            NativeToolCall {
+                index: 0,
+                name: "f".into(),
+                arguments: Map::new(),
+            },
+            NativeToolCall {
+                index: 1,
+                name: "g".into(),
+                arguments: Map::new(),
+            },
         ];
         let mut open: HashSet<i64> = [0i64].into_iter().collect();
         let mut names: HashMap<i64, String> = HashMap::new();
