@@ -5,7 +5,8 @@
 //! task; the synchronous header path only reads the cache, so a slow or
 //! failing registry never blocks a gateway request.
 
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub const NPM_CLI_LATEST_URL: &str = "https://registry.npmjs.org/cline/latest";
@@ -36,7 +37,6 @@ fn cache() -> &'static Mutex<Cache> {
 pub fn get_cached_cli_version() -> String {
     cache()
         .lock()
-        .unwrap()
         .cli
         .clone()
         .unwrap_or_else(|| FALLBACK_VERSION.to_string())
@@ -46,7 +46,6 @@ pub fn get_cached_cli_version() -> String {
 pub fn get_cached_core_version() -> String {
     cache()
         .lock()
-        .unwrap()
         .core
         .clone()
         .unwrap_or_else(|| FALLBACK_VERSION.to_string())
@@ -57,7 +56,7 @@ pub fn get_cached_core_version() -> String {
 /// The Python compares `min(_cli_fetched_at, _core_fetched_at)`, and both
 /// start at 0 — so an unset side makes the pair stale immediately.
 pub fn is_stale(now: Option<f64>) -> bool {
-    let cache = cache().lock().unwrap();
+    let cache = cache().lock();
     let now = now.unwrap_or_else(boot_elapsed_s);
     let age = |t: Option<Instant>| -> f64 {
         match t {
@@ -79,7 +78,7 @@ fn boot_elapsed_s() -> f64 {
 
 /// Test seam: seed or reset both module caches without network.
 pub fn set_cached_for_tests(cli: Option<&str>, core: Option<&str>, fetched_at: Option<Instant>) {
-    let mut c = cache().lock().unwrap();
+    let mut c = cache().lock();
     c.cli = cli.map(String::from);
     c.core = core.map(String::from);
     c.fetched_at = fetched_at;
@@ -96,11 +95,7 @@ fn parse_version(value: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
-async fn fetch_npm_version(
-    client: &reqwest::Client,
-    url: &str,
-    _kind: &str,
-) -> Option<String> {
+async fn fetch_npm_version(client: &reqwest::Client, url: &str, _kind: &str) -> Option<String> {
     let resp = client
         .get(url)
         .header("Accept", "application/json")
@@ -129,7 +124,7 @@ pub async fn refresh_version() -> (Option<String>, Option<String>) {
     let core = fetch_npm_version(&client, NPM_CORE_LATEST_URL, "core").await;
     let now = Instant::now();
     {
-        let mut c = cache().lock().unwrap();
+        let mut c = cache().lock();
         if let Some(v) = cli.clone() {
             c.cli = Some(v);
             c.cli_fetched = Some(now);
@@ -167,7 +162,10 @@ impl Default for ClineVersionRefresh {
 
 impl ClineVersionRefresh {
     pub fn new() -> Self {
-        ClineVersionRefresh { stop: std::sync::Arc::new(tokio::sync::Notify::new()), task: None }
+        ClineVersionRefresh {
+            stop: std::sync::Arc::new(tokio::sync::Notify::new()),
+            task: None,
+        }
     }
 
     pub fn start(&mut self) {
@@ -201,8 +199,13 @@ impl ClineVersionRefresh {
 mod tests {
     use super::*;
 
+    /// Every test seeds and resets the one process-wide cache, so they must
+    /// not interleave: run under a single lock (AUDIT-style shared-state race).
+    static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn cached_values_default_to_unknown() {
+        let _guard = CACHE_LOCK.lock();
         set_cached_for_tests(None, None, None);
         assert_eq!(get_cached_cli_version(), "unknown");
         assert_eq!(get_cached_core_version(), "unknown");
@@ -210,6 +213,7 @@ mod tests {
 
     #[test]
     fn seeded_values_are_returned() {
+        let _guard = CACHE_LOCK.lock();
         set_cached_for_tests(Some("1.2.3"), Some("4.5.6"), Some(Instant::now()));
         assert_eq!(client_version(), "1.2.3");
         assert_eq!(core_version(), "4.5.6");
@@ -220,6 +224,7 @@ mod tests {
 
     #[test]
     fn unset_cache_is_stale() {
+        let _guard = CACHE_LOCK.lock();
         set_cached_for_tests(None, None, None);
         assert!(is_stale(Some(1000.0)));
     }

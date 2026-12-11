@@ -26,7 +26,7 @@ from `wiwi/server/static` with SPA history fallback, exactly as the Python does.
 | `wiwi-server` | `wiwi/server/` + `wiwi/main.py` (binary `wiwi`) |
 
 `crates/wiwi-server/src/route_inventory.rs` is the binding route truth: 9 `/v1`,
-54 `/admin`, 5 `/auth`, `/public/models`, `/health` = 70 routes. The
+55 `/admin`, 5 `/auth`, `/public/models`, `/health` = 71 routes. The
 `tests/route_parity.rs` integration test drives every one of them through the
 real axum app.
 
@@ -57,9 +57,12 @@ WIWI_TEST_PG_URL=postgres://user:pass@host/db \
 ## Gate
 
 ```bash
-cargo check --workspace --all-targets
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast
 ```
+
+CI runs the same three gates on every push (`rust` job in `.github/workflows/ci.yml`).
 
 ## Known gaps versus the Python
 

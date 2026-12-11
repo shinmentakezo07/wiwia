@@ -1,7 +1,8 @@
 //! Port of `wiwi/providers/opencode_version.py` — the cached OpenCode (Zen)
 //! CLI version used for the `User-Agent: opencode/<version>` header.
 
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub const NPM_LATEST_URL: &str = "https://registry.npmjs.org/opencode-ai/latest";
@@ -30,7 +31,6 @@ fn cache() -> &'static Mutex<Cache> {
 pub fn get_cached_version() -> String {
     cache()
         .lock()
-        .unwrap()
         .version
         .clone()
         .unwrap_or_else(|| FALLBACK_VERSION.to_string())
@@ -38,7 +38,7 @@ pub fn get_cached_version() -> String {
 
 /// True when the cached version has reached the five-minute TTL.
 pub fn is_stale(_now: Option<f64>) -> bool {
-    let cache = cache().lock().unwrap();
+    let cache = cache().lock();
     match cache.fetched_at {
         Some(t) => t.elapsed().as_secs_f64() >= TTL_S,
         None => true,
@@ -84,7 +84,7 @@ pub async fn refresh_version() -> Option<String> {
         .build()
         .ok()?;
     let version = fetch_npm_version(&client).await?;
-    let mut c = cache().lock().unwrap();
+    let mut c = cache().lock();
     c.version = Some(version.clone());
     c.fetched_at = Some(Instant::now());
     Some(version)
@@ -97,7 +97,7 @@ pub fn build_user_agent() -> String {
 
 /// Test seam: seed/reset the module cache without network.
 pub fn set_cached_for_tests(version: Option<&str>, fetched_at: Option<Instant>) {
-    let mut c = cache().lock().unwrap();
+    let mut c = cache().lock();
     c.version = version.map(String::from);
     c.fetched_at = fetched_at;
 }
@@ -153,8 +153,12 @@ impl OpencodeVersionRefresh {
 mod tests {
     use super::*;
 
+    /// The tests share one process-wide cache; keep them from interleaving.
+    static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn fallback_is_a_version_the_gate_accepts() {
+        let _guard = CACHE_LOCK.lock();
         set_cached_for_tests(None, None);
         assert_eq!(get_cached_version(), "1.19.0");
         assert_eq!(build_user_agent(), "opencode/1.19.0");
@@ -163,6 +167,7 @@ mod tests {
 
     #[test]
     fn seeded_version_is_used() {
+        let _guard = CACHE_LOCK.lock();
         set_cached_for_tests(Some("1.42.0"), Some(Instant::now()));
         assert_eq!(build_user_agent(), "opencode/1.42.0");
         assert!(!is_stale(None));
@@ -171,8 +176,14 @@ mod tests {
 
     #[test]
     fn versions_are_sanitized_for_the_header() {
-        assert_eq!(parse_version(Some(&serde_json::json!(" 1.2.3 "))), Some("1.2.3".into()));
-        assert_eq!(parse_version(Some(&serde_json::json!("1.2\r\n3"))), Some("1.23".into()));
+        assert_eq!(
+            parse_version(Some(&serde_json::json!(" 1.2.3 "))),
+            Some("1.2.3".into())
+        );
+        assert_eq!(
+            parse_version(Some(&serde_json::json!("1.2\r\n3"))),
+            Some("1.23".into())
+        );
         assert_eq!(parse_version(Some(&serde_json::json!(7))), None);
         assert_eq!(parse_version(Some(&serde_json::json!("   "))), None);
         assert_eq!(parse_version(None), None);
