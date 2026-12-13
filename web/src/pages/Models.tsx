@@ -1,42 +1,51 @@
-// Models page — the routing ledger.
+// Models — the routing ledger.
 //
-// A model group is a signal source; its deployments are where that signal is
-// split. So this page is one continuous ruled table rather than a stack of
-// cards: a group header row, then its deployment rows indented beneath it.
-// The rule between groups carries the hierarchy, and a hairline carries the
-// parent/child relationship — no nested boxes, no card per group.
+// A model group is the name a caller sends; its deployments are the accounts
+// that name fans out to. So the page is ONE ruled ledger, not a wall of cards:
+// each group is a header row (name, aliases, its traffic split, rolled-up
+// health), and each deployment is a row indented beneath it. At the live pod
+// scale (58 groups / 72 deployments) five cards per screen that you have to
+// hunt through is not an adequate answer; a single column you scroll top to
+// bottom and compare across is.
 //
-// What the page shows, and why each thing earns its place:
+// What the ledger states, and why each column earns its place:
 //
-//   * the group's own name, in the sans and at size — it is the subject;
-//   * a split bar, measured the way the router measures it, so the width of
-//     each segment is the deployment's real share of routable traffic;
-//   * per-deployment share, p95 and in-flight in right-aligned columns, so
-//     a scan down the page compares like with like;
-//   * the deployment's state as a word in the state colour, not a pill — a
-//     pill per row is a wall of chips that reads as decoration;
-//   * the weight editor, the one control on the page you actually touch.
+//   * route      provider, state, model id — the three facts that identify a
+//                deployment. State is a WORD in the state colour, not a pill:
+//                a pill per row is a wall of chips that reads as decoration.
+//   * split      the deployment's real share of routable traffic, drawn to
+//                scale (the same measure the router composes), plus the
+//                weight, which is the one control the operator touches.
+//   * p95 / live latency and in-flight — the two figures that legitimately
+//                move a weight; right-aligned so a scan compares like values.
+//   * neighbours at the group level: every other account's colour, so an
+//                operator can see redundancy without expanding anything.
 //
-// Colour is spent in exactly one place: the provider hue. A provider keeps
-// its hue in the split bar, in the legend, and in the summary line, so a
-// provider is recognisable before you read its name. Everything else is the
-// house greyscale.
+// Colour is spent in exactly one place: the provider hue, shared with the
+// Combos editor and the Providers ledger through `providerHue`, so an account
+// is recognisable before its name is read. Everything else is greyscale.
 //
-// The previous layout was one card per group holding a wrapped pile of
-// chips. At the live scale on this box (58 groups / 72 deployments) that
-// meant scrolling a wall of near-identical cards with no way to search, and
-// a bare "w 1" badge that says nothing about a deployment's real share of
-// traffic. The search, provider/status filters and summary line address
-// that; an explicit warning marks any group holding two deployments with
-// the same provider + model_id, which the admin API cannot address
-// individually.
+// The old layout (one card per group, a wrapped pile of chips) put the same
+// facts on screen in a different shape on every breakpoint; below md it also
+// dropped the p95 / in-flight figures entirely. This version keeps ONE
+// composition: a grid whose tracks shrink, with a scrollable header rail when
+// the viewport cannot hold every column — no data leaves the page at 375px.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Layers, Search, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Layers,
+  Search,
+  Server,
+  X,
+} from "lucide-react";
+import { Link } from "react-router-dom";
 import { getModels, patchModelGroup } from "@/api/client";
 import {
   aliasDisplayName,
+  aliasForceMapping,
   aliasTarget,
   type DeploymentInfo,
   type ModelAliasEntry,
@@ -47,6 +56,7 @@ import {
   EmptyState,
   ErrorText,
   Figure,
+  IconButton,
   Input,
   NumberInput,
   PageHeader,
@@ -62,7 +72,9 @@ import {
   DEPLOYMENT_STATE_COLOR,
   DEPLOYMENT_STATE_TITLE,
   DEPLOYMENT_STATE_WORD,
+  duplicateDeploymentIdents,
   routableDeployments,
+  type DeploymentState,
 } from "@/lib/deployment-health";
 import { providerHue } from "@/lib/provider-hue";
 
@@ -82,18 +94,26 @@ const STATUS_FILTERS = [
 type StatusFilter = (typeof STATUS_FILTERS)[number]["value"];
 
 const SORTS = [
-  { value: "name", label: "Sort by name" },
-  { value: "deployments", label: "Sort by route count" },
-  { value: "weight", label: "Sort by weight" },
+  { value: "name", label: "Name" },
+  { value: "deployments", label: "Route count" },
+  { value: "weight", label: "Total weight" },
+  { value: "attention", label: "Needs attention first" },
 ];
 
-// Provider hue is the ONLY colour the page spends: a provider keeps its hue
-// in the split bar, in the legend and in the summary line. It is shared with
-// the Combos editor through `providerHue`.
+const FOCUS_RING =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50";
 
-// Router state per deployment is shared with the Combos editor. The ledger
-// only adds the group-level rollup below; `comboReadiness` owns the per-state
-// counts, so the two surfaces cannot disagree.
+// The ledger's tracks live in CSS (`.wl-row` / `.wl-tracks`, in styles.css),
+// not here: the column guide, the group header and every deployment row read
+// one declaration, so a heading can never drift from the values under it. The
+// tracks are written once per breakpoint and every metric is rendered at every
+// width — the narrow tracks shrink and the rail scrolls, rather than dropping
+// the p95 / live figures the operator came for.
+
+const HEAD =
+  "text-[9.5px] font-semibold uppercase tracking-[0.13em] text-[var(--admin-text-dim)] whitespace-nowrap";
+
+// -- group health -------------------------------------------------------------
 
 interface GroupHealth {
   color: string;
@@ -114,7 +134,7 @@ function groupHealth(group: ModelGroup): GroupHealth {
     return {
       color: DEPLOYMENT_STATE_COLOR.down,
       word: "no routes",
-      title: "this group has no deployments — it cannot route any traffic",
+      title: "This group has no deployments — it cannot route any traffic.",
       down: 0,
       cooling: 0,
       standby: 0,
@@ -140,13 +160,20 @@ function groupHealth(group: ModelGroup): GroupHealth {
     word: problems.length > 0 ? problems.join(", ") : "all routing",
     title:
       problems.length > 0
-        ? `${problems.join(", ")} — routing excludes the affected deployments`
-        : "every deployment is available and in rotation",
+        ? `${problems.join(", ")} — routing excludes the affected deployments.`
+        : "Every deployment is available and in rotation.",
     down: readiness.down,
     cooling: readiness.cooling,
     standby: readiness.probation,
   };
 }
+
+/** A group is healthy only when it can actually serve. */
+function isHealthy(g: ModelGroup): boolean {
+  return g.deployments.length > 0 && g.deployments.every((d) => d.available);
+}
+
+// -- the weight editor --------------------------------------------------------
 
 /**
  * Per-deployment weight editor.
@@ -242,7 +269,7 @@ function WeightEditor(props: {
   }
 
   return (
-    <span className="inline-flex items-center justify-end gap-2">
+    <span className="wl-weight-editor inline-flex items-center justify-end">
       <NumberInput
         value={value}
         onChange={setValue}
@@ -266,273 +293,377 @@ function WeightEditor(props: {
   );
 }
 
+// -- split bar ----------------------------------------------------------------
+
+const SPLIT_TIP = (d: DeploymentInfo, pct: number, state: DeploymentState) =>
+  `${d.provider} · ${d.model_id}\n${Math.round(pct * 100)}% of routable traffic · weight ${deploymentWeight(d)}${
+    state === "routing" ? "" : ` · ${DEPLOYMENT_STATE_WORD[state]}`
+  }`;
+
 /**
- * The split bar: one segment per provider, each segment's width being that
- * provider's share of the group's routable weight.
- *
- * This is the page's protagonist, so it is drawn at real scale against a
- * measured background rather than as a decorative strip.
+ * One continuous split, in deployment order, drawn to scale. Segments are
+ * sized by the share the router actually composes; a deployment that is not
+ * routing gets a hollow segment sized by the weight it WOULD carry, so a
+ * cooling route still shows its slot instead of vanishing.
  */
-function SplitBar(props: { group: ModelGroup }) {
-  const g = props.group;
-  const avail = routableDeployments(g.deployments);
-
-  const byProvider = new Map<string, number>();
-  for (const d of avail) {
-    byProvider.set(d.provider, (byProvider.get(d.provider) ?? 0) + deploymentWeight(d));
-  }
-  const total = [...byProvider.values()].reduce((a, b) => a + b, 0);
-  if (total <= 0) return null;
-  const segs = [...byProvider.entries()].sort((a, b) => b[1] - a[1]);
-
-  // A group with one routable provider has no split to show. Drawing a
-  // full-width 100% bar for it states nothing and fills the row with a
-  // slab, and naming the provider repeats the row below. So the band says
-  // only what the row cannot: how many deployments are NOT taking traffic.
-  if (segs.length === 1) {
-    const held = g.deployments.length - avail.length;
-    if (held === 0) return null;
-    return (
-      <p className="text-[11.5px] text-amber-400/90">
-        {fmtInt(held)} deployment{held === 1 ? "" : "s"} held back from routing
-      </p>
-    );
-  }
-
+function SplitBar(props: { group: ModelGroup; className?: string }) {
+  const { group } = props;
+  const routable = routableDeployments(group.deployments);
+  const total = group.deployments.reduce((s, d) => s + deploymentWeight(d), 0) || 1;
+  if (group.deployments.length === 0) return null;
   return (
-    <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-      {/* The track is a fixed-width meter with visible empty space, not a
-          full-width banner: a bar that stretches the whole card turns a
-          measurement into a slab. At this width a 50/50 split and a 90/10
-          split are visibly different quantities, which is the whole point
-          of drawing it. */}
-      <div
-        className="wl-split w-full max-w-[22rem] shrink-0"
-        role="img"
-        aria-label={`Traffic split by provider — ${segs
-          .map(([p, w]) => `${p} ${Math.round((w / total) * 100)}%`)
-          .join(", ")}`}
-      >
-        {segs.map(([p, w]) => (
+    <span
+      className={`wl-split ${props.className ?? ""}`}
+      role="img"
+      aria-label={`Traffic split — ${
+        routable
+          .map(
+            (d) => `${d.provider} ${Math.round(deploymentShare(d, group.deployments) * 100)}%`,
+          )
+          .join(", ") || "nothing routing"
+      }`}
+    >
+      {group.deployments.map((d, i) => {
+        const state = deploymentState(d, routable);
+        const pct = deploymentShare(d, group.deployments);
+        return (
           <span
-            key={p}
-            title={`${p} — ${Math.round((w / total) * 100)}% of routable weight`}
-            style={{ width: `${(w / total) * 100}%`, backgroundColor: providerHue(p) }}
+            key={`${d.provider}/${d.model_id}#${i}`}
+            title={SPLIT_TIP(d, pct, state)}
+            className={state === "routing" ? undefined : "wl-split-out"}
+            style={{
+              flexGrow: state === "routing" ? pct * 100 : deploymentWeight(d) / total,
+              backgroundColor: state === "routing" ? providerHue(d.provider) : undefined,
+            }}
           />
-        ))}
-      </div>
-      {/* The legend names each segment, so the bar is readable without
-          hovering it. The percentage lives on the deployment row, which is
-          the per-route truth; repeating it here would say the same number
-          twice on the same screen. */}
-      <span className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1">
-        {segs.map(([p]) => (
-          <span
-            key={p}
-            className="flex items-center gap-1.5 text-[11px] text-[var(--admin-text-dim)]"
-          >
-            <span className="wl-hue" style={{ backgroundColor: providerHue(p) }} />
-            <span className="font-mono">{p}</span>
-          </span>
-        ))}
-      </span>
-    </div>
+        );
+      })}
+    </span>
   );
 }
 
-function DeploymentRow(props: {
+// -- rows ---------------------------------------------------------------------
+
+function AliasChip(props: { alias: string; v: string | ModelAliasEntry; target: string }) {
+  const display = aliasDisplayName(props.v);
+  const forced = aliasForceMapping(props.v);
+  const title = [
+    `Callers requesting "${props.alias}" are answered by ${props.target}.`,
+    display ? `Display name: ${display}.` : null,
+    forced ? null : "Soft mapping — falls through when this group is unavailable.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return (
+    <code
+      title={title}
+      className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-px font-mono text-[10.5px] leading-5 ${
+        forced
+          ? "border-white/[0.07] bg-white/[0.03] text-[var(--admin-text-muted)]"
+          : "border-dashed border-white/[0.12] bg-transparent text-[var(--admin-text-dim)]"
+      }`}
+    >
+      <span className="truncate">{props.alias}</span>
+      {display && (
+        <span className="hidden shrink-0 text-[var(--admin-text-dim)] lg:inline">
+          · {display}
+        </span>
+      )}
+    </code>
+  );
+}
+
+function RouteRow(props: {
   d: DeploymentInfo;
   group: ModelGroup;
+  routable: DeploymentInfo[];
   ambiguous: boolean;
   editable: boolean;
   pending: boolean;
   onSave: (group: string, ident: string, weight: number) => void;
 }) {
-  const { d, group } = props;
+  const { d, group, routable } = props;
   const ident = `${d.provider}/${d.model_id}`;
-  const state = deploymentState(d, routableDeployments(group.deployments));
+  const state = deploymentState(d, routable);
   const pct = deploymentShare(d, group.deployments);
-
-  const statusTitle =
-    state === "routing"
-      ? `available · ${d.inflight} in flight${
-          d.p95_latency_ms > 0 ? ` · p95 ${Math.round(d.p95_latency_ms)}ms` : ""
-        }`
-      : DEPLOYMENT_STATE_TITLE[state];
+  const hue = providerHue(d.provider);
+  const live = state === "routing";
+  const p95 = live && d.p95_latency_ms > 0 ? `${fmtInt(Math.round(d.p95_latency_ms))}ms` : "—";
 
   return (
-    <tr className="wl-dep">
-      <td colSpan={2} className="wl-indent wl-ident">
-        <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+    <li
+      className="wl-row wl-dep relative items-center py-2 transition-colors hover:bg-white/[0.018]"
+      data-state={state}
+      style={{ ["--hue" as string]: hue }}
+    >
+      {/* route: provider, state, model id */}
+      <div className="wl-indent min-w-0">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="wl-hue" aria-hidden />
+          <span className="truncate text-[12.5px] font-medium text-[var(--admin-text)]">
+            {d.provider}
+          </span>
           <span
-            aria-hidden
-            className="wl-hue !h-2 !w-2 !rounded-full"
+            className="wl-state shrink-0"
+            style={{ color: DEPLOYMENT_STATE_COLOR[state] }}
+            title={DEPLOYMENT_STATE_TITLE[state]}
+          >
+            {DEPLOYMENT_STATE_WORD[state]}
+            {state === "cooling" && ` ${Math.ceil(d.cooldown_remaining_s)}s`}
+          </span>
+        </div>
+        <p
+          className="m-0 truncate pl-[18px] font-mono text-[10.5px] leading-5 text-[var(--admin-text-dim)]"
+          title={d.model_id}
+        >
+          {d.model_id}
+        </p>
+      </div>
+
+      {/* split: this deployment's share, measured, then the weight you touch.
+          The percentage and the meter ride one row: the meter is the figure
+          drawn to scale, not a second statement of it. */}
+      <div className="wl-splitc min-w-0">
+        <span
+          className="absolute bottom-1.5 left-0 right-0 block h-[3px] rounded-full bg-white/[0.05]"
+          aria-hidden
+        >
+          <span
+            className="block h-full rounded-full transition-[width] duration-500"
             style={{
-              backgroundColor: providerHue(d.provider),
-              boxShadow: `0 0 6px ${providerHue(d.provider)}55`,
+              width: `${pct * 100}%`,
+              backgroundColor: live ? hue : "var(--admin-border-hover)",
             }}
           />
-          <span className="text-[13px] font-medium text-[var(--admin-text)]">{d.provider}</span>
-          <span className="truncate font-mono text-[11.5px] text-[var(--admin-text-dim)]">
-            {d.model_id}
-          </span>
-          <span className="wl-state" style={{ color: DEPLOYMENT_STATE_COLOR[state] }} title={statusTitle}>
-            {state === "routing" ? (
-              <>
-                {Math.round(pct * 100)}% share
-              </>
-            ) : (
-              <>
-                {DEPLOYMENT_STATE_WORD[state]}
-                {state === "cooling" && (
-                  <span className="ml-1.5 text-[var(--admin-text-dim)]">
-                    {Math.ceil(d.cooldown_remaining_s)}s
-                  </span>
-                )}
-              </>
-            )}
-          </span>
-          {/* The metrics ride inline here below md, where the table's own
-              p95 / in-flight columns cannot fit. One set of values, one
-              place: rendering a second copy for the narrow layout gave
-              two editors for one weight, and the two fought. */}
-          <span className="wl-m-inline">
-            {state === "routing" && d.p95_latency_ms > 0 ? (
-              <span title="p95 latency of recent requests on this deployment">
-                p95 {fmtInt(Math.round(d.p95_latency_ms))}ms
-              </span>
-            ) : null}
-            <span title={`${d.inflight} request(s) in flight`}>
-              {fmtInt(d.inflight)} in flight
-            </span>
-          </span>
         </span>
-      </td>
+        <div className="relative flex items-center justify-between gap-2">
+          <span
+            className="wl-num"
+            style={{ color: live ? "var(--admin-text)" : "var(--admin-text-dim)" }}
+            title={`${Math.round(pct * 100)}% of this group's routable traffic`}
+          >
+            {Math.round(pct * 100)}
+            <span className="text-[var(--admin-text-dim)]">%</span>
+          </span>
+          <WeightEditor
+            weight={d.weight}
+            pending={props.pending}
+            disabled={!props.editable || props.ambiguous}
+            disabledReason={
+              props.ambiguous
+                ? "This group has two deployments with the same provider and model — the admin API keys weights by that pair, so it can only address one of them."
+                : "Deployment weights are admin-only."
+            }
+            onSave={(w) => props.onSave(group.name, ident, w)}
+          />
+        </div>
+      </div>
 
-      <td
-        className="wl-num wl-metric wl-m-p95"
-        data-label="p95"
-        title="p95 latency of recent requests on this deployment"
+      {/* figures: one quiet line under the route on a phone, the ledger's own
+          right-aligned tracks above it. Same markup, same values. */}
+      <p className="wl-m wl-metric m-0 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums text-[var(--admin-text-dim)]">
+        <span title="p95 latency over the recent window">p95 {p95}</span>
+        <span title="requests currently held by this deployment">
+          live {live ? fmtInt(d.inflight) : "—"}
+        </span>
+        <span title="weight this deployment carries in the router's split">
+          wt {deploymentWeight(d)}
+        </span>
+      </p>
+      <span
+        className="wl-num wl-c-p95 block text-right"
+        title="p95 latency over the recent window"
       >
-        {state === "routing" && d.p95_latency_ms > 0 ? `${fmtInt(Math.round(d.p95_latency_ms))}ms` : "—"}
-      </td>
-
-      <td
-        className="wl-num wl-metric wl-m-inflight"
-        data-label="in flight"
-        title={`${d.inflight} request(s) in flight`}
+        {p95}
+      </span>
+      <span
+        className="wl-num wl-c-live block text-right"
+        title="requests currently held by this deployment"
       >
-        {state === "routing" ? fmtInt(d.inflight) : "—"}
-      </td>
-
-      <td
-        className="wl-num wl-weight"
-        data-label="weight"
-        title="Configured weight — the router picks by this"
+        {live ? fmtInt(d.inflight) : "—"}
+      </span>
+      <span
+        className="wl-num wl-c-wt block text-right text-[var(--admin-text-muted)]"
+        title="weight this deployment carries in the router's split"
       >
-        <WeightEditor
-          weight={d.weight}
-          pending={props.pending}
-          disabled={!props.editable || props.ambiguous}
-          disabledReason={
-            props.ambiguous
-              ? "This group has two deployments with the same provider and model — the admin API keys weights by that pair, so it can only address one of them."
-              : "Deployment weights are admin-only."
-          }          onSave={(w) => props.onSave(group.name, ident, w)}
-        />
-      </td>
-    </tr>
+        {deploymentWeight(d)}
+      </span>
+      <span className="wl-c-nei block">
+        <NeighbourRail d={d} group={group} routable={routable} />
+      </span>
+    </li>
   );
 }
-function GroupRows(props: {
+
+/** Every other account in the group, as a row of hues. On a wide screen this
+ *  answers "what else serves this name" without reading the rows above. */
+function NeighbourRail(props: { d: DeploymentInfo; group: ModelGroup; routable: DeploymentInfo[] }) {
+  const others = props.group.deployments.filter((x) => x !== props.d);
+  if (others.length === 0) {
+    return (
+      <span className="wl-meta block text-right" title="No other deployment serves this group">
+        single route
+      </span>
+    );
+  }
+  return (
+    <span
+      className="flex items-center justify-end gap-1.5"
+      role="img"
+      aria-label={`Other deployments in this group: ${others.map((d) => d.provider).join(", ")}`}
+    >
+      <span className="flex items-center gap-0.5" aria-hidden>
+        {others.map((d, i) => (
+          <span
+            key={`${d.provider}/${d.model_id}#${i}`}
+            title={`${d.provider} · ${DEPLOYMENT_STATE_WORD[deploymentState(d, props.routable)]}`}
+            className="wl-hue"
+            style={{
+              backgroundColor: providerHue(d.provider),
+              opacity: deploymentState(d, props.routable) === "routing" ? 1 : 0.3,
+            }}
+          />
+        ))}
+      </span>
+      <span className="wl-num !text-[10.5px] text-[var(--admin-text-dim)]">
+        +{others.length}
+      </span>
+    </span>
+  );
+}
+
+function GroupHeader(props: {
   g: ModelGroup;
   aliases: Record<string, string | ModelAliasEntry>;
-  editable: boolean;
-  pendingIdent: string | null;
-  onSave: (group: string, ident: string, weight: number) => void;
+  open: boolean;
+  onToggle: () => void;
+  panelId: string;
+  titleId: string;
 }) {
   const { g } = props;
   const health = groupHealth(g);
-
-  // Count how many deployments share each provider/model_id pair: the admin
-  // API keys weights by that pair (app.py builds a last-wins dict), so a
-  // duplicate is genuinely unaddressable rather than merely ugly.
-  const identCounts = new Map<string, number>();
-  for (const d of g.deployments) {
-    const k = `${d.provider}/${d.model_id}`;
-    identCounts.set(k, (identCounts.get(k) ?? 0) + 1);
-  }
-  const dupIdents = [...identCounts.entries()].filter(([, n]) => n > 1).map(([k]) => k);
-
-  const aliasEntries = Object.entries(props.aliases).filter(([, v]) => aliasTarget(v) === g.name);
+  const routable = routableDeployments(g.deployments);
+  const inflight = g.deployments.reduce((n, d) => n + (d.available ? d.inflight : 0), 0);
+  const p95s = routable.map((d) => d.p95_latency_ms).filter((v) => v > 0);
+  const bestP95 = p95s.length ? Math.min(...p95s) : 0;
+  const totalWeight = g.deployments.reduce((s, d) => s + deploymentWeight(d), 0);
+  const dupIdents = duplicateDeploymentIdents(g.deployments);
+  const aliasEntries = Object.entries(props.aliases).filter(
+    ([, v]) => aliasTarget(v) === g.name,
+  );
 
   return (
-    <>
-      {/* The group is a band, not a row of the same table: it spans the full
-          width so the split bar has room to be read as a bar, and so it never
-          sits under the p95 / in-flight / weight headers, which describe the
-          deployment rows beneath it. */}
-      <tr className="wl-group">
-        <td colSpan={5}>
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
-            <span className="wl-group-name truncate" title={g.name}>
-              {g.name}
-            </span>
-            {/* The group's own health, as a word in the state colour. A pill
-                per group was a row of chips; one coloured word reads faster
-                and spends no chrome. */}
-            <span className="wl-state" style={{ color: health.color }} title={health.title}>
-              {health.word}
-            </span>
-            {aliasEntries.map(([alias, v]) => (
-              <span
-                key={alias}
-                className="truncate rounded-[5px] border border-[var(--admin-border)] px-1.5 py-0.5 text-[10.5px] text-[var(--admin-text-muted)]"
-                title={
-                  aliasDisplayName(v) ? `${aliasDisplayName(v)} → ${g.name}` : `alias → ${g.name}`
-                }
-              >
-                {alias}
-              </span>
-            ))}
-            {/* Only what the rows below do NOT already say. The provider
-                names, the route count and the per-route weight all appear
-                on the deployment rows, so repeating them here made the band
-                a second, redundant copy of its own children. */}
-            {dupIdents.length > 0 && (
-              <span className="text-[11px] text-amber-400/90">
-                {dupIdents.length} duplicate pair{dupIdents.length === 1 ? "" : "s"} (
-                {dupIdents.join(", ")}) — weight cannot be set individually
-              </span>
-            )}
-          </div>
-
-          {/* The split, on its own line under the group's identity, indented
-              to line up with the deployment rows below it, so the group
-              reads as a heading over its own children. */}
-          <div className="wl-indent mt-2.5">
-            <SplitBar group={g} />
-          </div>
-        </td>
-      </tr>
-
-      {g.deployments.map((d, i) => {
-        const ident = `${d.provider}/${d.model_id}`;
-        return (
-          <DeploymentRow
-            // Duplicate pairs are addressable only by position, so the
-            // index disambiguates React keys as well as the API warning.
-            key={`${ident}#${i}`}
-            d={d}
-            group={g}
-            ambiguous={dupIdents.includes(ident)}
-            editable={props.editable}
-            pending={props.pendingIdent === ident}
-            onSave={props.onSave}
+    <button
+      type="button"
+      onClick={props.onToggle}
+      aria-expanded={props.open}
+      aria-controls={props.panelId}
+      className={`wl-row wl-group-head w-full items-center border-t border-[var(--admin-border)] bg-white/[0.022] py-2.5 text-left transition-colors first:border-t-0 hover:bg-white/[0.035] ${FOCUS_RING}`}
+    >
+      <div className="min-w-0">
+        <div className="flex min-w-0 items-center gap-2">
+          <ChevronRight
+            size={13}
+            aria-hidden
+            className={`shrink-0 text-[var(--admin-text-dim)] transition-transform duration-150 ${
+              props.open ? "rotate-90" : ""
+            }`}
           />
-        );
-      })}
-    </>
+          <h3
+            id={props.titleId}
+            className="m-0 min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]"
+          >
+            {g.name}
+          </h3>
+          <span className="wl-state wl-group-health shrink-0" style={{ color: health.color }}>
+            {health.word}
+          </span>
+          {dupIdents.length > 0 && (
+            <span
+              className="shrink-0 rounded border border-amber-400/25 px-1 font-mono text-[10px] leading-4 text-amber-300/90"
+              title={`${dupIdents.join(", ")} appear twice in this group. The admin API keys weights by provider + model, so it can only address one of each pair.`}
+            >
+              dup
+            </span>
+          )}
+        </div>
+        <p className="wl-meta m-0 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-[21px]">
+          <span className="shrink-0 font-mono tabular-nums">
+            {fmtInt(g.deployments.length)} route{g.deployments.length === 1 ? "" : "s"}
+          </span>
+          {aliasEntries.length > 0 ? (
+            <>
+              <span aria-hidden className="text-[var(--admin-border)]">
+                ·
+              </span>
+              <span className="shrink-0">requested as</span>
+              {aliasEntries.map(([alias, v]) => (
+                <AliasChip key={alias} alias={alias} v={v} target={g.name} />
+              ))}
+            </>
+          ) : (
+            <span className="shrink-0 text-[var(--admin-text-dim)]">no aliases</span>
+          )}
+        </p>
+      </div>
+
+      {/* the group's whole split, at real scale */}
+      <div className="min-w-0">
+        <SplitBar group={g} className="w-full" />
+        <div className="mt-1.5 flex items-center gap-1.5">
+          <span className="wl-meta truncate tabular-nums">
+            {routable.length}/{g.deployments.length} routing
+          </span>
+          <span
+            className="wl-c-nei ml-auto flex shrink-0 items-center gap-0.5"
+            title="Every account in this group; a hollow dot is not routing"
+          >
+            {g.deployments.slice(0, 6).map((d, i) => (
+              <span
+                key={`${d.provider}/${d.model_id}#${i}`}
+                className="wl-hue !h-1.5 !w-1.5 !rounded-full"
+                style={{
+                  backgroundColor: providerHue(d.provider),
+                  opacity: deploymentState(d, routable) === "routing" ? 1 : 0.3,
+                }}
+              />
+            ))}
+          </span>
+        </div>
+      </div>
+
+      {/* The rolled-up figures, on the same tracks as the rows below them. */}
+      <p className="wl-m wl-metric m-0 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums text-[var(--admin-text-dim)]">
+        <span title="best p95 among routable deployments">
+          p95 {bestP95 ? `${fmtInt(Math.round(bestP95))}ms` : "—"}
+        </span>
+        <span title="requests in flight across this group">{fmtInt(inflight)} live</span>
+        <span title="sum of deployment weights">Σ wt {fmtInt(totalWeight)}</span>
+      </p>
+      <span
+        className="wl-num wl-c-p95 block text-right"
+        title="best p95 among routable deployments"
+      >
+        {bestP95 ? `${fmtInt(Math.round(bestP95))}ms` : "—"}
+      </span>
+      <span
+        className="wl-num wl-c-live block text-right"
+        title="requests in flight across this group"
+      >
+        {fmtInt(inflight)}
+      </span>
+      <span
+        className="wl-num wl-c-wt block text-right text-[var(--admin-text-muted)]"
+        title="sum of deployment weights"
+      >
+        {fmtInt(totalWeight)}
+      </span>
+      <span className="wl-c-nei block text-right">
+        <span className="wl-meta">
+          {g.deployments.length === 1 ? "single route" : `${fmtInt(g.deployments.length)} accounts`}
+        </span>
+      </span>
+    </button>
   );
 }
 
@@ -555,15 +686,13 @@ function ModelsSkeleton() {
           </span>
         ))}
       </div>
-      {/* The ledger's own shape: a group band, then its rows. */}
       <div className="wl-shell">
         {[0, 1, 2].map((g) => (
-          <div key={g} className="wl-group border-t border-[var(--admin-border)] px-4 py-3.5">
-            <span className="admin-skeleton mb-2.5 block h-4 w-52" />
-            <span className="admin-skeleton block h-2 w-full max-w-[22rem]" />
-            <div className="mt-3 space-y-2.5 pl-[1.125rem]">
-              <span className="admin-skeleton block h-3 w-72" />
-              <span className="admin-skeleton block h-3 w-60" />
+          <div key={g} className="border-t border-[var(--admin-border)] px-3 py-2.5 first:border-t-0">
+            <span className="admin-skeleton mb-2 block h-4 w-52" />
+            <div className="space-y-2 pl-[21px]">
+              <span className="admin-skeleton block h-2 w-full max-w-[22rem]" />
+              <span className="admin-skeleton block h-2 w-40" />
             </div>
           </div>
         ))}
@@ -571,6 +700,8 @@ function ModelsSkeleton() {
     </div>
   );
 }
+
+// -- page ---------------------------------------------------------------------
 
 export function ModelsPage() {
   const qc = useQueryClient();
@@ -582,6 +713,9 @@ export function ModelsPage() {
   const [provider, setProvider] = useState("");
   const [sort, setSort] = useState("name");
   const [pendingIdent, setPendingIdent] = useState<string | null>(null);
+  // Which groups are open. Held here (not per row) so "expand all" is one
+  // state change rather than a loop of drill-downs.
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const query = useQuery({ queryKey: ["models"], queryFn: getModels, refetchInterval: 30_000 });
 
   // Hooks must run unconditionally: declared before the loading/error early
@@ -607,6 +741,7 @@ export function ModelsPage() {
 
   const save = useCallback(
     (group: string, ident: string, weight: number) => {
+      setError(null);
       setPendingIdent(ident);
       patchWeight.mutate({ group, ident, weight });
     },
@@ -642,17 +777,8 @@ export function ModelsPage() {
 
       // A group with no deployments routes nothing, so it is not healthy —
       // same rule the filter counts use, so the count and the result agree.
-      if (
-        status === "healthy" &&
-        !(g.deployments.length > 0 && g.deployments.every((d) => d.available))
-      )
-        return false;
-      if (
-        status === "attention" &&
-        g.deployments.length > 0 &&
-        g.deployments.every((d) => d.available)
-      )
-        return false;
+      if (status === "healthy" && !isHealthy(g)) return false;
+      if (status === "attention" && isHealthy(g)) return false;
       if (status === "multi" && g.deployments.length < 2) return false;
 
       return true;
@@ -666,6 +792,12 @@ export function ModelsPage() {
     } else if (sort === "weight") {
       const w = (g: ModelGroup) => g.deployments.reduce((s, d) => s + deploymentWeight(d), 0);
       sorted.sort((a, b) => w(b) - w(a) || a.name.localeCompare(b.name));
+    } else if (sort === "attention") {
+      const rank = (g: ModelGroup) => {
+        const r = comboReadiness(g.deployments);
+        return r.down * 4 + r.cooling * 2 + r.probation;
+      };
+      sorted.sort((a, b) => rank(b) - rank(a) || a.name.localeCompare(b.name));
     } else {
       sorted.sort((a, b) => a.name.localeCompare(b.name));
     }
@@ -677,9 +809,7 @@ export function ModelsPage() {
   // number before any search text narrows the list.
   const filterCounts = useMemo<Record<StatusFilter, number>>(() => {
     const groups = query.data?.groups ?? [];
-    const healthy = groups.filter(
-      (g) => g.deployments.length > 0 && g.deployments.every((d) => d.available),
-    ).length;
+    const healthy = groups.filter(isHealthy).length;
     return {
       all: groups.length,
       healthy,
@@ -697,33 +827,42 @@ export function ModelsPage() {
   const attention = allDeployments.length - healthy;
   // Available but held back by the router while a healthy sibling serves.
   const standby = data.groups.reduce((n, g) => n + comboReadiness(g.deployments).probation, 0);
+  const groupsDown = data.groups.filter((g) => g.deployments.length === 0).length;
   const totalGroups = data.groups.length;
   const totalDeployments = allDeployments.length;
   const hasFilters = q !== "" || status !== "all" || provider !== "";
+  const allOpen = visible.length > 0 && visible.every((g) => !collapsed.has(g.name));
 
-  // Provider shares for the summary line, coloured with the same hues the
-  // ledger uses, so the line and the table read as one system.
   const byProviderCount = new Map<string, number>();
   for (const d of allDeployments) {
     byProviderCount.set(d.provider, (byProviderCount.get(d.provider) ?? 0) + 1);
   }
-  const providerShares = [...byProviderCount.entries()].sort((a, b) => b[1] - a[1]);
+  const providerShares = [...byProviderCount.entries()].sort(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+  );
 
   // Strategy label for the read-only (non-admin) view.
   const strategyLabel = STRATEGIES.find((s) => s.value === data.strategy)?.label ?? data.strategy;
 
+  const resetFilters = () => {
+    setQ("");
+    setStatus("all");
+    setProvider("");
+  };
+
   return (
-    <div>
+    <div className="wl-page">
       <PageHeader
         title="Models"
         subtitle={
           editable
-            ? "Model groups, their deployments, and how traffic splits across them."
-            : "Model groups and their deployments. Read-only — ask an admin to change weights."
+            ? "Every model group, the deployments behind it, and how the router splits traffic across them."
+            : "Every model group and its deployments. Read-only — ask an admin to change weights."
         }
         right={
           editable ? (
-            <div className="flex items-center gap-2">
+            <label className="flex items-center gap-2">
+              <span className="sr-only">Routing strategy</span>
               <Select
                 value={data.strategy}
                 onChange={(s) => {
@@ -731,11 +870,11 @@ export function ModelsPage() {
                   // PATCH applies globally on the router settings; any group path works.
                   setStrategy.mutate(s);
                 }}
-                className="min-h-11"
+                className="min-h-11 max-w-[15rem]"
                 options={STRATEGIES}
               />
               {setStrategy.isPending && <Spinner className="h-4 w-4" />}
-            </div>
+            </label>
           ) : (
             <span className="text-[12.5px] text-[var(--admin-text-dim)]">{strategyLabel}</span>
           )
@@ -748,17 +887,26 @@ export function ModelsPage() {
         </div>
       )}
 
-      {/* Summary: one line of figures, not four stat cards. Four cards would
-          be the generic answer; the operator needs six numbers, and a single
-          ruled line carries them without four boxes of chrome. */}
-      <div className="mb-5 flex flex-wrap items-center gap-x-7 gap-y-4 border-y border-[var(--admin-border)] py-4">
+      {/* Summary: one ruled line of figures, the same composition the
+          Providers and Combos ledgers use — not a band of stat boxes. The
+          square brackets are the router's view: [what it picks from / what
+          exists]. */}
+      <div className="mb-4 flex flex-wrap items-center gap-x-7 gap-y-4 border-y border-[var(--admin-border)] py-4">
+        <Figure
+          label="Routable"
+          value={`${fmtInt(healthy)} of ${fmtInt(totalDeployments)}`}
+          tone={
+            totalDeployments === 0
+              ? undefined
+              : healthy === totalDeployments
+                ? "var(--admin-success)"
+                : healthy > 0
+                  ? "var(--admin-warning)"
+                  : "var(--admin-danger)"
+          }
+        />
         <Figure label="Model groups" value={fmtInt(totalGroups)} />
         <Figure label="Deployments" value={fmtInt(totalDeployments)} />
-        <Figure
-          label="Available"
-          value={`${fmtInt(healthy)} of ${fmtInt(totalDeployments)}`}
-          tone={attention === 0 ? "var(--admin-success)" : undefined}
-        />
         <Figure
           label="Needs attention"
           value={fmtInt(attention)}
@@ -769,25 +917,34 @@ export function ModelsPage() {
           value={fmtInt(standby)}
           tone={standby > 0 ? "var(--admin-accent)" : undefined}
         />
-        {providerShares.length > 0 && (
-          <span className="ml-auto flex flex-wrap items-center gap-x-4 gap-y-1.5">
+        {groupsDown > 0 && (
+          <Figure
+            label="Empty groups"
+            value={fmtInt(groupsDown)}
+            tone="var(--admin-danger)"
+          />
+        )}
+        {providerShares.length > 0 ? (
+          <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 lg:ml-auto">
             {providerShares.map(([p, n]) => (
-              <span key={p} className="flex items-center gap-1.5" title={`${p}: ${n} deployment(s)`}>
-                <span className="wl-hue" style={{ backgroundColor: providerHue(p) }} />
-                <span className="font-mono text-[11.5px] text-[var(--admin-text-dim)]">{p}</span>
-                <span
-                  className="wl-num !text-[11.5px]"
-                  style={{ color: "var(--admin-text-muted)" }}
-                >
-                  {n}
-                </span>
+              <span
+                key={p}
+                className="flex items-center gap-1.5"
+                title={`${n} deployment${n === 1 ? "" : "s"} on ${p}`}
+              >
+                <span className="wl-hue" style={{ backgroundColor: providerHue(p) }} aria-hidden />
+                <span className="font-mono text-[11.5px] text-[var(--admin-text-muted)]">{p}</span>
+                <span className="wl-num !text-[11px] text-[var(--admin-text-dim)]">{n}</span>
               </span>
             ))}
           </span>
-        )}
+        ) : null}
       </div>
 
-      <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2">
+      {/* Toolbar: search answers "find the name a client sent", the selects
+          narrow and order. The clear control only exists once it would do
+          something. */}
+      <div className="mb-2 flex flex-wrap items-center gap-2">
         <div className="relative min-w-0 flex-1 basis-64">
           <Search
             size={14}
@@ -798,57 +955,62 @@ export function ModelsPage() {
             type="search"
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="Search groups, providers, model ids, aliases"
+            placeholder="Search groups, aliases, providers, model ids…"
             aria-label="Search model groups"
             spellCheck={false}
             autoComplete="off"
             className="min-h-11 pl-9 pr-12"
           />
           {q !== "" && (
-            <button
-              type="button"
-              aria-label="Clear search"
+            <IconButton
+              label="Clear search"
               onClick={() => setQ("")}
-              className="absolute right-1 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg text-[var(--admin-text-dim)] transition-colors hover:bg-white/[0.04] hover:text-[var(--admin-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50"
+              className="absolute right-1 top-1/2 -translate-y-1/2"
             >
               <X size={14} />
-            </button>
+            </IconButton>
           )}
         </div>
-        <Select
-          value={provider}
-          onChange={setProvider}
-          className="min-h-11"
-          options={[
-            { value: "", label: "All providers" },
-            ...providers.map((p) => ({ value: p, label: p })),
-          ]}
-        />
-        <Select value={sort} onChange={setSort} className="min-h-11" options={SORTS} />
+        <label className="flex items-center gap-1.5">
+          <Server size={13} aria-hidden className="shrink-0 text-[var(--admin-text-dim)]" />
+          <span className="sr-only">Filter by provider</span>
+          <Select
+            value={provider}
+            onChange={setProvider}
+            className="min-h-11"
+            options={[
+              { value: "", label: "All providers" },
+              ...providers.map((p) => ({ value: p, label: p })),
+            ]}
+          />
+        </label>
+        <label className="flex items-center gap-1.5">
+          <span className="sr-only">Sort groups</span>
+          <Select value={sort} onChange={setSort} className="min-h-11" options={SORTS} />
+        </label>
         {hasFilters && (
           <button
             type="button"
-            onClick={() => {
-              setQ("");
-              setStatus("all");
-              setProvider("");
-            }}
-            className="flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-[var(--admin-text-dim)] transition-colors hover:text-[var(--admin-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50"
+            onClick={resetFilters}
+            className={`flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-[var(--admin-text-dim)] transition-colors hover:text-[var(--admin-text)] ${FOCUS_RING}`}
           >
-            <X size={13} aria-hidden /> Clear filters
+            <X size={13} aria-hidden /> Clear
           </button>
         )}
       </div>
 
-      {/* Filter rail: quiet text choices with an underline on the active one. */}
-      <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-[var(--admin-border)]">
+      {/* Filter rail: quiet text choices with an underline on the active one,
+          and the one control that changes the ledger's density. It wraps
+          rather than scrolling on a phone, so no filter and no count is ever
+          off-screen. */}
+      <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-0 border-b border-[var(--admin-border)]">
         {STATUS_FILTERS.map((o) => (
           <button
             key={o.value}
             type="button"
             aria-pressed={status === o.value}
             onClick={() => setStatus(o.value)}
-            className="wl-filter focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50"
+            className={`wl-filter ${FOCUS_RING}`}
           >
             {o.label}
             <span className="ml-1.5 font-mono text-[11px] tabular-nums opacity-60">
@@ -856,18 +1018,38 @@ export function ModelsPage() {
             </span>
           </button>
         ))}
-        <span
-          className="ml-auto py-2 font-mono text-[11px] tabular-nums text-[var(--admin-text-muted)]"
-          aria-live="polite"
-        >
-          {fmtInt(visible.length)} of {fmtInt(totalGroups)} groups
+        <span className="ml-auto flex shrink-0 items-center gap-3">
+          <span
+            className="hidden py-2 font-mono text-[11px] tabular-nums text-[var(--admin-text-muted)] sm:inline"
+            aria-live="polite"
+          >
+            {fmtInt(visible.length)} of {fmtInt(totalGroups)} groups
+          </span>
+          {visible.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (allOpen) setCollapsed(new Set(visible.map((g) => g.name)));
+                else setCollapsed(new Set());
+              }}
+              aria-label={allOpen ? "Collapse every group" : "Expand every group"}
+              className={`flex min-h-11 items-center gap-1 text-[11.5px] text-[var(--admin-text-dim)] transition-colors hover:text-[var(--admin-text)] ${FOCUS_RING}`}
+            >
+              <ChevronDown
+                size={13}
+                aria-hidden
+                className={`transition-transform ${allOpen ? "rotate-180" : ""}`}
+              />
+              {allOpen ? "Collapse all" : "Expand all"}
+            </button>
+          )}
         </span>
       </div>
 
       {visible.length === 0 ? (
         <div className="wl-shell">
           {hasFilters ? (
-            <EmptyState icon={Search} title="No groups match these filters.">
+            <EmptyState icon={Search} title="No group matches these filters.">
               Try a shorter search term, a different provider, or the All groups filter.
             </EmptyState>
           ) : (
@@ -879,32 +1061,134 @@ export function ModelsPage() {
         </div>
       ) : (
         <div className="wl-shell">
-          <table className="wl-table w-full text-left">
-            <thead className="wl-head">
-              <tr>
-                {/* The first header spans the group's own band, so it names
-                    the route column only — the group sits above it, not in
-                    it. */}
-                <th colSpan={2}>Route</th>
-                <th className="wl-plain wl-right">p95</th>
-                <th className="wl-right">In flight</th>
-                <th className="wl-right">Weight</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map((g) => (
-                <GroupRows
-                  key={g.name}
-                  g={g}
-                  aliases={data.aliases}
-                  editable={editable}
-                  pendingIdent={pendingIdent}
-                  onSave={save}
-                />
-              ))}
-            </tbody>
-          </table>
+          {/* Column guide — literally the strides row: the same `.wl-row`
+              tracks as every group header and deployment row, so a heading
+              cannot drift from the values it names. */}
+          <div className="wl-row wl-guide items-center border-b border-[var(--admin-border)] bg-white/[0.012] py-2">
+            <span className={`${HEAD} wl-guide-route`}>Model group / route</span>
+            <span className={`${HEAD} wl-c-split text-right`}>Split · weight</span>
+            <span className={`${HEAD} wl-c-p95 text-right`}>p95</span>
+            <span className={`${HEAD} wl-c-live text-right`}>Live</span>
+            <span className={`${HEAD} wl-c-wt text-right`}>Wt</span>
+            <span className={`${HEAD} wl-c-nei text-right`}>Also in group</span>
+          </div>
+
+          <ul className="m-0 list-none p-0">
+              {visible.map((g) => {
+                const open = !collapsed.has(g.name);
+                const panelId = `models-group-${encodeURIComponent(g.name)}`;
+                const titleId = `${panelId}-title`;
+                const routable = routableDeployments(g.deployments);
+                const dupIdents = duplicateDeploymentIdents(g.deployments);
+                return (
+                  <li key={g.name} className="wl-group border-b border-[var(--admin-border)] last:border-b-0">
+                    <GroupHeader
+                      g={g}
+                      aliases={data.aliases}
+                      open={open}
+                      panelId={panelId}
+                      titleId={titleId}
+                      onToggle={() =>
+                        setCollapsed((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(g.name)) next.delete(g.name);
+                          else next.add(g.name);
+                          return next;
+                        })
+                      }
+                    />
+                    <div id={panelId} role="region" aria-labelledby={titleId} hidden={!open}>
+                      {g.deployments.length === 0 ? (
+                        <p className="wl-meta m-0 px-3 py-3 pl-[33px]">
+                          No deployments. This group cannot route any traffic — a client that
+                          requests{" "}
+                          <code className="font-mono text-[var(--admin-text-muted)]">{g.name}</code>{" "}
+                          will be refused.
+                        </p>
+                      ) : (
+                        <ul className="m-0 list-none p-0">
+                          {g.deployments.map((d, i) => {
+                            const ident = `${d.provider}/${d.model_id}`;
+                            return (
+                              <RouteRow
+                                key={`${ident}#${i}`}
+                                d={d}
+                                group={g}
+                                routable={routable}
+                                ambiguous={dupIdents.includes(ident)}
+                                editable={editable}
+                                pending={pendingIdent === ident}
+                                onSave={save}
+                              />
+                            );
+                          })}
+                        </ul>
+                      )}
+                      {dupIdents.length > 0 && (
+                        <p
+                          role="note"
+                          className="m-0 border-t border-amber-400/10 bg-amber-400/[0.04] px-3 py-2 pl-[33px] text-[11.5px] text-amber-300/90"
+                        >
+                          {dupIdents.length} duplicate pair
+                          {dupIdents.length === 1 ? "" : "s"} ({dupIdents.join(", ")}) — the
+                          admin API keys weights by provider + model, so each pair can only be
+                          weighted as one.
+                        </p>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+          </ul>
         </div>
+      )}
+
+      {/* Legend: the page's one colour register, explained once at the foot. */}
+      {visible.length > 0 && (
+        <p className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--admin-text-dim)]">
+          <span className="flex items-center gap-1.5">
+            <span className="wl-hue" style={{ backgroundColor: "var(--admin-success)" }} aria-hidden />
+            routing
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span
+              className="wl-hue"
+              style={{ backgroundColor: DEPLOYMENT_STATE_COLOR.probation }}
+              aria-hidden
+            />
+            probation — held while a healthy sibling serves
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span
+              className="wl-hue"
+              style={{ backgroundColor: DEPLOYMENT_STATE_COLOR.cooling }}
+              aria-hidden
+            />
+            cooling
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span
+              className="wl-hue"
+              style={{ backgroundColor: DEPLOYMENT_STATE_COLOR.down }}
+              aria-hidden
+            />
+            down
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-sm bg-white/20" aria-hidden />
+            colour identifies the provider account
+          </span>
+          {editable && (
+            <span className="flex items-center gap-1.5">
+              <Link
+                to="/console/providers"
+                className={`rounded underline underline-offset-2 hover:text-[var(--admin-text)] ${FOCUS_RING}`}
+              >
+                Manage accounts
+              </Link>
+            </span>
+          )}
+        </p>
       )}
     </div>
   );

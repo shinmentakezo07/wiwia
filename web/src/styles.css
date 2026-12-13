@@ -3640,9 +3640,21 @@ select.admin-input option {
   from { transform: translateY(-100%); }
   to   { transform: translateY(200%); }
 }
+/* Chip glow fades an overlay's opacity (compositor-only) instead of animating
+   background/border colour, which repainted all 12 chips every frame. */
 @keyframes ent-chip-glow {
-  0%, 100% { background-color: rgba(255, 255, 255, 0.03); border-color: rgba(255, 255, 255, 0.06); }
-  50%      { background-color: rgba(59, 130, 246, 0.16); border-color: rgba(96, 165, 250, 0.35); }
+  0%, 100% { opacity: 0; }
+  50%      { opacity: 1; }
+}
+.ent-chip { position: relative; overflow: hidden; }
+.ent-chip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgba(59, 130, 246, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.35);
+  opacity: 0;
 }
 
 .ent-beam { opacity: 0; }
@@ -3652,22 +3664,47 @@ select.admin-input option {
     opacity: 1;
     animation: ent-beam-fall 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
   }
-  .ent-in-view .ent-chip { animation: ent-chip-glow 3s ease-in-out infinite; }
+  .ent-in-view .ent-chip::after {
+    animation: ent-chip-glow 3s ease-in-out infinite;
+    animation-delay: inherit;
+  }
 }
 
+/* Performance: the band used to run ~10 looping animations at once, several of
+   them full repaints (grid background-position pan, gradient-text pan, conic
+   border via an animated custom property, which also re-blurred the backdrop
+   every frame) under a scroll-driven scale of the whole panel. Here those
+   repaint loops are static; only transform/opacity loops remain, and they
+   pause whenever the band is offscreen. */
+.ent-showcase .hero-grid,
+.ent-showcase .hero-gradient-text,
+.ent-showcase .wiwi-conic-border { animation: none; }
+.ent-showcase .hero-orb-1,
+.ent-showcase .hero-orb-2 { will-change: transform; }
+.ent-showcase:not(.ent-in-view) *,
+.ent-showcase:not(.ent-in-view) *::before,
+.ent-showcase:not(.ent-in-view) *::after { animation-play-state: paused; }
+
 /* Quickstart terminal: beam travelling down the step spine + blinking caret */
+/* Moves by transform only. The old version animated `top`, which forced
+   layout + repaint of the terminal card every frame. The beam element now
+   spans the whole spine and draws a 24px band at its centre. */
 @keyframes qs-spine-fall {
-  0%   { top: -1.5rem; opacity: 0; }
+  0%   { transform: translateY(-55%); opacity: 0; }
   15%  { opacity: 1; }
   85%  { opacity: 1; }
-  100% { top: 100%; opacity: 0; }
+  100% { transform: translateY(55%); opacity: 0; }
+}
+.qs-spine-beam {
+  background: linear-gradient(to bottom, transparent calc(50% - 12px), rgb(96 165 250) 50%, transparent calc(50% + 12px));
+  will-change: transform, opacity;
 }
 @keyframes qs-caret-blink {
   0%, 49%   { opacity: 1; }
   50%, 100% { opacity: 0; }
 }
 
-.qs-spine-beam { top: -1.5rem; opacity: 0; }
+.qs-spine-beam { opacity: 0; }
 
 @media (prefers-reduced-motion: no-preference) {
   .qs-spine-beam { animation: qs-spine-fall 2.7s ease-in-out infinite; }
@@ -5445,73 +5482,168 @@ select.admin-input option {
   }
 }
 
-/* The inline metric copy, used only below md where the table's own p95 /
-   in-flight columns are dropped. */
-.wl-m-inline {
-  display: none;
+/* ─── Models ledger: group header row + indented deployment rows ──────────
+   One ruled table, not a card per group. A group is a <button> that owns the
+   whole header row (so the target is the row, not a 13px chevron), and its
+   deployments are the rows beneath it. Colour is spent only on the provider
+   hue — `.wl-hue`, the group split, and each deployment's own share meter —
+   plus the state word, which wears the router's own state colour. */
+
+/* A group header: the source of the signal. Set apart by the band, the rule
+   above it and the sans at weight — not by a card, a shadow or a gradient. */
+.wl-group {
+  position: relative;
+}
+.wl-group:focus-within {
+  background: rgba(255, 255, 255, 0.01);
 }
 
-/* Below md the ledger stops being a table. Five columns cannot fit a
-   phone, and a table that scrolls sideways hides the data the operator
-   came for. So below md the p95 / in-flight columns are dropped and
-   their values ride inline with the route, and the weight editor moves
-   to the end of the route line.
+/* The group's name is the subject of the page: the one place a confident face
+   is set in the sans; everything else recedes. */
+.wl-group-health {
+  font-size: 10.5px;
+}
 
-   The weight editor is the ONE editor in the page, not a second copy
-   rendered for the narrow layout: two editors for one value meant two
-   independent debounce timers, and the server refetch (every 10s) fed
-   each of them a different server value, so the two fought and the
-   weight flip-flopped between what was typed and what was stored. */
-@media (max-width: 767px) {
-  .wl-table thead {
+/* A deployment row: an indented child of the group above it. The tree is
+   drawn by position and a hairline, not by another box. */
+.wl-dep {
+  border-top: 1px solid rgba(255, 255, 255, 0.035);
+}
+
+/* The ledger's one grid. The column guide, every group header and every
+   deployment row carry `.wl-row`, so a heading cannot drift from the values
+   it names — the tracks are written here, once.
+
+   Phones: route | split, with the figures on their own line beneath. The
+   percentage and its meter share a line, the weight field keeps its 44px
+   floor. sm+: the full ledger. The narrow figures shrink; nothing is dropped. */
+.wl-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) 6.75rem;
+  grid-template-areas:
+    "route split"
+    "metric metric";
+  column-gap: 10px;
+  row-gap: 2px;
+  padding-inline: 12px;
+}
+.wl-page .wl-row > .wl-c-route,
+.wl-page .wl-row > .wl-guide-route {
+  grid-area: route;
+}
+.wl-page .wl-row > .wl-splitc,
+.wl-page .wl-row > .wl-c-split {
+  grid-area: split;
+}
+/* Phones carry the figures on one quiet line under the route (`.wl-metric`)
+   and the ledger's own tracks are retired below sm; sm+ gives each carrier
+   its column. The areas are assigned per carrier, never left to a `md:`
+   breakpoint variant, so a utility on the element can never move a value
+   into another column. */
+.wl-page .wl-row > .wl-c-p95 {
+  grid-area: p95;
+}
+.wl-page .wl-row > .wl-c-live {
+  grid-area: live;
+}
+.wl-page .wl-row > .wl-c-wt {
+  grid-area: wt;
+}
+.wl-page .wl-row > .wl-c-nei {
+  grid-area: nei;
+}
+.wl-row > .wl-metric {
+  /* On a phone this is the only carrier of the figures, so it owns the
+     second line; above sm a display utility retires it. */
+  grid-column: 1 / -1;
+}
+
+@media (min-width: 640px) {
+  .wl-row {
+    grid-template-columns:
+      minmax(0, 1fr) 8rem 3.5rem 3rem minmax(3.25rem, auto);
+    grid-template-areas: "route split p95 live wt";
+    column-gap: 16px;
+    padding-inline: 14px;
+  }
+  .wl-page .wl-row > .wl-metric {
     display: none;
   }
-  .wl-table,
-  .wl-table tbody {
+}
+
+@media (min-width: 1280px) {
+  .wl-row {
+    grid-template-columns:
+      minmax(0, 1fr) 12rem 3.5rem 3rem minmax(3.25rem, auto) 8rem;
+    grid-template-areas: "route split p95 live wt nei";
+  }
+}
+
+@media (max-width: 639px) {
+  /* The metric line is the only carrier of the figures at this width. */
+  .wl-page .wl-row > .wl-c-p95,
+  .wl-page .wl-row > .wl-c-live,
+  .wl-page .wl-row > .wl-c-wt,
+  .wl-page .wl-row > .wl-c-nei {
+    display: none;
+  }
+  /* The guide names the two columns that survive at 375px; the others are
+     named on every wider breakpoint, where their tracks exist. */
+  .wl-page .wl-guide > .wl-guide-route {
+    /* `guide-route` carries both `route` and `metric`; in the guide's own
+       single-line composition it stays on line one. */
+    grid-area: route;
+  }
+  .wl-page .wl-guide > .wl-c-split,
+  .wl-page .wl-guide > .wl-c-p95,
+  .wl-page .wl-guide > .wl-c-live,
+  .wl-page .wl-guide > .wl-c-wt,
+  .wl-page .wl-guide > .wl-c-nei {
+    display: none;
+  }
+  /* The weight field owns the whole split track on a phone. The shared
+     stepper turns into a 88px sibling on a coarse pointer, which cannot fit
+     beside the field inside a 108px track — so the field keeps the track and
+     the stepper is dropped. The input is 44px tall and still types, and the
+     `<input type="number">` keeps its keyboard arrows. */
+  .wl-weight-editor .admin-number-stepper {
+    display: none;
+  }
+  .wl-weight-editor .admin-number-field {
     display: block;
+  }
+  .wl-weight-editor .admin-number-field .admin-input {
     width: 100%;
-  }
-  .wl-table tr {
-    display: block;
-  }
-  .wl-table td {
-    display: block;
     min-width: 0;
+    min-height: 44px;
+    padding-right: 10px;
   }
-  /* The p95 / in-flight cells are replaced by the inline copy in the
-     route cell, so the table's own cells are not rendered. */
-  .wl-dep td.wl-metric {
-    display: none;
-  }
-  .wl-m-inline {
-    display: inline-flex;
-    gap: 12px;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    color: var(--admin-text-dim);
-  }
-  /* The route and the weight editor share line one. The editor is
-     positioned against the ROW (not the route cell): the route cell is
-     `display:block` and its own box would be only as tall as its text, so
-     anchoring to it put the editor at the top of the whole table. */
-  .wl-dep {
-    position: relative;
-  }
-  .wl-dep td.wl-ident {
-    padding-right: 7rem;
-  }
-  .wl-dep td.wl-weight {
-    position: absolute;
-    right: 16px;
-    top: 9px;
-    width: auto;
-    padding-left: 0;
-    text-align: right;
-  }
-  /* The group band is a block too, so its split bar gets the full width. */
-  .wl-group td {
-    display: block;
+}
+
+/* The guide is chrome, not a row: no hover, no padding that moves the tracks. */
+.wl-guide {
+  background: rgba(255, 255, 255, 0.012);
+  padding-block: 8px;
+}
+
+/* The deployment's own share meter is drawn on the row's baseline, spanning
+   its track, so the figure and the scale are one mark rather than two
+   statements of the same number. */
+.wl-splitc {
+  position: relative;
+  padding-bottom: 7px;
+}
+
+.wl-indent {
+  border-left: 1px solid var(--admin-border-hover);
+  margin-left: 5px;
+  padding-left: 14px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .wl-dep,
+  .wl-dep span {
+    transition: none;
   }
 }
 
@@ -6791,4 +6923,225 @@ mark.mc-hit {
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
+}
+
+
+/* ─── Quickstart band performance ────────────────────────────────────────────
+   Same treatment as the Enterprise showcase: no scroll-driven scale of the
+   whole panel, no repaint loops (grid pan, conic spin), and every remaining
+   loop pauses while the band is offscreen. */
+.qs-band .hero-grid,
+.qs-band .hero-gradient-text,
+.qs-band .wiwi-conic-border { animation: none; }
+.qs-band .hero-orb-1,
+.qs-band .hero-orb-2 { will-change: transform; }
+.qs-band:not(.qs-in-view) *,
+.qs-band:not(.qs-in-view) *::before,
+.qs-band:not(.qs-in-view) *::after { animation-play-state: paused; }
+
+
+/* ─── Band box: the framed panel behind the Enterprise and Quickstart bands ──
+   Replaces the old drifting orbs + panning grid with one static, cheap frame:
+   a gradient hairline border (masked pseudo-element), a soft blue tint pooled
+   at the top edge, and a faint dot texture that fades out by mid-panel.
+   Nothing here animates. */
+.band-box {
+  isolation: isolate;
+  background:
+    radial-gradient(110% 70% at 50% -10%, rgba(59, 130, 246, 0.11), transparent 60%),
+    radial-gradient(60% 50% at 100% 100%, rgba(139, 92, 246, 0.06), transparent 70%),
+    linear-gradient(180deg, #0c0c0f 0%, #070708 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 30px 80px -40px rgba(0, 0, 0, 0.9);
+}
+.band-box::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(
+    180deg,
+    rgba(96, 165, 250, 0.45) 0%,
+    rgba(139, 92, 246, 0.18) 30%,
+    rgba(255, 255, 255, 0.05) 65%,
+    rgba(255, 255, 255, 0.09) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+}
+.band-box::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1px);
+  background-size: 22px 22px;
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, transparent 55%);
+  mask-image: linear-gradient(180deg, #000 0%, transparent 55%);
+  pointer-events: none;
+}
+
+/* ─── /guides: diff panel motion ─── */
+@keyframes guides-diff-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes guides-caret { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  .guides-diff-in > * { animation: guides-diff-in 360ms cubic-bezier(.2,.7,.2,1) both; }
+  .guides-diff-in > *:nth-child(2) { animation-delay: 60ms; }
+  .guides-diff-in > *:nth-child(3) { animation-delay: 160ms; }
+  .guides-diff-in > *:nth-child(4) { animation-delay: 220ms; }
+  .guides-caret { animation: guides-caret 1s steps(1) infinite; }
+}
+
+
+/* ─── Landing reliability: attempts appear one by one when scrolled into view ─
+   One-shot, driven by InView's data-in. Static with reduced motion. */
+@media (prefers-reduced-motion: no-preference) {
+  .rel-attempt {
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 0.4s cubic-bezier(0.22, 0.61, 0.36, 1), transform 0.4s cubic-bezier(0.22, 0.61, 0.36, 1);
+    transition-delay: calc(var(--i, 0) * 450ms + 150ms);
+  }
+  [data-in="true"] .rel-attempt { opacity: 1; transform: none; }
+  .rel-seg {
+    transform: scaleX(0);
+    transform-origin: left;
+    transition: transform 0.45s ease-out;
+    transition-delay: calc(var(--i, 0) * 450ms + 250ms);
+  }
+  [data-in="true"] .rel-seg { transform: none; }
+}
+
+/* ─── Dashboard: instrument-panel identity (consolidated) ───────────────────
+   Concept: a gateway is routing equipment, so the page reads like its front
+   panel — numbered channels, a measurement ruler under each reading, one
+   dominant primary reading, colour only where it encodes state. */
+.admin-dash { counter-reset: dash-ch dash-sec; }
+.admin-dash::before { height: 360px; background: radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px) 0 0 / 22px 22px; }
+.admin-dash h2 { font-size: clamp(1.5rem, 2.4vw, 1.9rem); letter-spacing: -0.03em; }
+
+.admin-dash-hero { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 28px; margin-bottom: 14px; padding: 12px 18px; background: var(--dash-surface); border: 1px solid var(--dash-line); border-left: 3px solid #22c55e; border-radius: 3px 10px 10px 3px; }
+.admin-dash-hero.is-warn { border-left-color: #eab308; }
+.admin-dash-hero.is-idle { border-left-color: #52525b; }
+.admin-dash-hero-status { display: flex; align-items: center; gap: 10px; font: 500 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: #e4e4e7; }
+.admin-dash-hero-dot { width: 7px; height: 7px; border-radius: 1px; background: #22c55e; }
+.admin-dash-hero.is-warn .admin-dash-hero-dot { background: #eab308; }
+.admin-dash-hero.is-idle .admin-dash-hero-dot { background: #71717a; }
+.admin-dash-hero-figs { display: flex; flex-wrap: wrap; gap: 8px 0; margin: 0; }
+.admin-dash-hero-figs > div { display: flex; flex-direction: column; padding: 0 22px; border-left: 1px solid var(--dash-line); }
+.admin-dash-hero-figs > div:first-child { border-left: 0; padding-left: 0; }
+.admin-dash-hero-figs dt { font: 500 10px/1.4 ui-monospace, monospace; text-transform: uppercase; letter-spacing: .08em; color: var(--admin-text-dim); }
+.admin-dash-hero-figs dd { margin: 0; font: 500 15px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: #f4f4f5; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.admin-dash-hero-figs dd.is-good { color: #86efac; }
+
+/* Asymmetric primary band: throughput is THE reading. */
+@media (min-width: 1024px) { .admin-dash .admin-kpi-band.is-hero { grid-template-columns: minmax(0, 1.35fr) repeat(3, minmax(0, 1fr)); } }
+.admin-kpi-band.is-hero > .admin-card { position: relative; overflow: hidden; counter-increment: dash-ch; padding-bottom: 30px; }
+.admin-kpi-band.is-hero .admin-stat-value { font-size: clamp(1.5rem, 2vw, 1.95rem); line-height: 1.05; }
+.admin-kpi-band.is-hero > .admin-card:first-child .admin-stat-value { font-size: clamp(2.2rem, 3.4vw, 3rem); }
+.admin-kpi-band.is-hero .admin-stat-body svg.overflow-visible { width: 112px; height: 36px; }
+.admin-kpi-band.is-hero > .admin-card::before { display: block !important; content: "CH-0" counter(dash-ch); position: absolute; inset: 14px 16px auto auto; z-index: 2; background: none; opacity: 1; font: 500 9.5px/1 ui-monospace, monospace; letter-spacing: .1em; color: #52525b; }
+.admin-kpi-band.is-hero > .admin-card::after { content: ""; position: absolute; left: 24px; right: 24px; bottom: 12px; height: 7px; opacity: .45; background: repeating-linear-gradient(90deg, var(--tile-accent, #3f3f46) 0 1px, transparent 1px 8px) bottom / 100% 4px no-repeat, repeating-linear-gradient(90deg, var(--tile-accent, #3f3f46) 0 1px, transparent 1px 40px) bottom / 100% 7px no-repeat; }
+.admin-kpi-band.is-hero > .admin-card:hover::after { opacity: .8; }
+.admin-kpi-band.is-hero > .admin-card:has([data-tone="brand"])   { --tile-accent: var(--admin-accent); }
+.admin-kpi-band.is-hero > .admin-card:has([data-tone="success"]) { --tile-accent: var(--admin-success); }
+.admin-kpi-band.is-hero > .admin-card:has([data-tone="danger"])  { --tile-accent: var(--admin-danger); }
+.admin-kpi-band.is-hero > .admin-card:has([data-tone="warning"]) { --tile-accent: var(--admin-warning); }
+
+.admin-dash .admin-kpi-band .admin-label { font: 500 10.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .09em; color: var(--admin-text-muted); }
+.admin-dash .admin-stat-icon, .admin-vc-icon { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 5px; color: var(--admin-text-muted); background: rgba(255,255,255,0.02); box-shadow: inset 0 0 0 1px var(--dash-line-strong); }
+.admin-kpi-band.is-secondary .admin-stat-icon svg { color: var(--admin-text-dim) !important; }
+.admin-kpi-band.is-secondary .admin-stat-value { font-size: 1.15rem; }
+
+.admin-dash .admin-delta-chip { border-radius: 3px; font-family: ui-monospace, monospace; }
+.admin-dash .admin-delta-up { background: rgba(34,197,94,0.1); color: #86efac; }
+.admin-dash .admin-delta-down { background: rgba(239,68,68,0.1); color: #fca5a5; }
+.admin-dash .admin-delta-flat { background: rgba(255,255,255,0.04); color: var(--admin-text-dim); }
+
+/* Numbered panel zones: 01 LIVE ──────── hint */
+.admin-dash-section { counter-increment: dash-sec; font: 500 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .1em; color: #d4d4d8; }
+.admin-dash-section::before { content: counter(dash-sec, decimal-leading-zero); color: #52525b; }
+.admin-dash-section::after { order: 2; }
+.admin-dash-section-hint { order: 3; text-transform: none; letter-spacing: 0; font-size: 11px; }
+
+.admin-dash .admin-card h3 { font-size: 13.5px; font-weight: 600; color: #f4f4f5; }
+.admin-dash .admin-lb tbody tr:first-child td:first-child { box-shadow: inset 2px 0 0 #eab308; }
+
+@media (max-width: 640px) {
+  .admin-dash-hero { padding: 12px 14px; }
+  .admin-dash-hero-figs > div { padding: 0 14px 0 0; border-left: 0; }
+  .admin-kpi-band.is-hero > .admin-card { padding: 16px 16px 28px; }
+  .admin-kpi-band.is-hero > .admin-card::after { left: 16px; right: 16px; }
+  .admin-kpi-band.is-hero .admin-stat-body svg.overflow-visible { width: 80px; height: 28px; }
+}
+@media (prefers-reduced-motion: reduce) { .admin-dash .admin-card, .admin-kpi-band.is-hero > .admin-card::after { transition: none; } }
+
+/* ─── Usage: Requests table + pager, instrument-panel treatment ─────────── */
+.admin-req-card .admin-table th { font: 500 10.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .08em; }
+.admin-req-card .admin-table tbody tr { transition: background-color .12s ease; }
+.admin-req-card .admin-table tbody tr:nth-child(even):not(:last-child) { background: rgba(255,255,255,0.012); }
+.admin-req-card .admin-table tbody tr:hover { background: rgba(255,255,255,0.03); }
+/* Status encoded as a left rule on the row, so failures scan without reading. */
+.admin-req-card .admin-table tbody tr > td:first-child { box-shadow: inset 2px 0 0 transparent; }
+.admin-req-card .admin-table tbody tr[data-status="4xx"] > td:first-child { box-shadow: inset 2px 0 0 #eab308; }
+.admin-req-card .admin-table tbody tr[data-status="5xx"] > td:first-child { box-shadow: inset 2px 0 0 #ef4444; }
+.admin-req-card .admin-table tbody tr[data-status="5xx"] { background: rgba(239,68,68,0.035); }
+.admin-req-card .admin-table tbody tr:last-child td { border-top: 1px solid var(--dash-line-strong, rgba(255,255,255,.11)); font-family: ui-monospace, monospace; }
+
+/* Pager: square panel keys, mono figures, active key marked by an underline. */
+.admin-req-card .admin-pager { padding: 12px 16px; background: rgba(255,255,255,0.012); }
+.admin-req-card .admin-pager-info { font-size: 11px; letter-spacing: .04em; color: var(--admin-text-muted); }
+.admin-req-card .admin-pager-controls { gap: 0; border: 1px solid var(--dash-line-strong, rgba(255,255,255,.11)); border-radius: 6px; overflow: hidden; }
+.admin-req-card .admin-pager-btn { min-width: 34px; height: 32px; border: 0; border-radius: 0; border-left: 1px solid var(--dash-line, rgba(255,255,255,.07)); background: transparent; font-variant-numeric: tabular-nums; position: relative; }
+.admin-req-card .admin-pager-controls > .admin-pager-btn:first-child { border-left: 0; }
+.admin-req-card .admin-pager-btn.is-active { background: rgba(255,255,255,0.05); color: #f4f4f5; border-color: var(--dash-line, rgba(255,255,255,.07)); }
+.admin-req-card .admin-pager-btn.is-active::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: 4px; height: 2px; background: var(--admin-accent); }
+.admin-req-card .admin-pager-btn:focus-visible { outline-offset: -2px; }
+.admin-req-card .admin-pager-gap { display: inline-flex; align-items: center; height: 32px; padding: 0 8px; border-left: 1px solid var(--dash-line, rgba(255,255,255,.07)); }
+@media (max-width: 640px) {
+  .admin-req-card .admin-pager { flex-direction: column; align-items: stretch; }
+  .admin-req-card .admin-pager-controls { justify-content: center; }
+  .admin-req-card .admin-pager-btn, .admin-req-card .admin-pager-gap { min-width: 44px; height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) { .admin-req-card .admin-table tbody tr { transition: none; } }
+
+/* ─── Models ledger: the provider split ────────────────────────────────────
+   The page's protagonist. Segments are sized by the share the router actually
+   composes (a deployment's weight over the routable weight), in deployment
+   order, so the bar reads left-to-right as the rows below it. A deployment
+   that is not routing keeps a hollow slot sized by the weight it would carry,
+   so a cooling route stays visible without implying it takes traffic. */
+.wl-split {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.045);
+}
+.wl-split > span {
+  display: block;
+  min-width: 3px;
+  border-radius: 2px;
+  transition: flex-grow 500ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.wl-split > span.wl-split-out {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.16) 0 3px,
+    rgba(255, 255, 255, 0.05) 3px 6px
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wl-split > span {
+    transition: none;
+  }
 }
