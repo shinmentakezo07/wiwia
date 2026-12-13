@@ -743,10 +743,9 @@ export function VisualCard(props: {
         title={
           <span className="flex items-center gap-2">
             {Icon && (
-              <Icon
-                className="h-3.5 w-3.5"
-                style={{ color: "var(--admin-accent)", opacity: 0.65 }}
-              />
+              <span className="admin-vc-icon" aria-hidden>
+                <Icon className="h-3.5 w-3.5" />
+              </span>
             )}
             {props.title}
           </span>

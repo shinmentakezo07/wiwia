@@ -103,9 +103,6 @@ const RANGE_OPTIONS = [
 
 const RANGE_STORAGE_KEY = "wiwi.usage.range";
 
-/** Rows rendered before the "show more" control appears. Keeps the DOM bounded
- *  when a wide range (24h+) returns thousands of requests. */
-const ROWS_PER_PAGE = 250;
 
 function loadStoredRange(): number {
   try {
@@ -437,13 +434,16 @@ export function UsagePage() {
   // table alone is ~136k nodes and the page visibly stalls on each sort,
   // filter and poll. The aggregates above still use the full `sorted` set, so
   // the numbers are unaffected — only the row list is paged.
-  const [visible, setVisible] = useState(ROWS_PER_PAGE);
+  const REQ_PAGE_SIZE = 10;
+  const [reqPage, setReqPage] = useState(0);
   useEffect(() => {
-    setVisible(ROWS_PER_PAGE);
+    setReqPage(0);
   }, [range, sortKey, sortDir, filterGroup]);
+  const reqPageCount = Math.max(1, Math.ceil(sorted.length / REQ_PAGE_SIZE));
+  const safeReqPage = Math.min(reqPage, reqPageCount - 1);
   const visibleRows = useMemo(
-    () => (sorted.length > visible ? sorted.slice(0, visible) : sorted),
-    [sorted, visible],
+    () => sorted.slice(safeReqPage * REQ_PAGE_SIZE, safeReqPage * REQ_PAGE_SIZE + REQ_PAGE_SIZE),
+    [sorted, safeReqPage],
   );
 
   /** Download every row the table is scoped to — the selected range and the
@@ -1407,7 +1407,7 @@ export function UsagePage() {
       </Card>
 
       {/* Requests table */}
-      <Card className="mt-4">
+      <Card className="admin-req-card mt-4">
         <CardHeader
           title="Requests"
           right={
@@ -1415,8 +1415,7 @@ export function UsagePage() {
               {fmtInt(sorted.length)} rows · {filterGroup
                 ? `filtered by ${filterGroup.dim}: ${filterGroup.name}`
                 : "click a column to sort"}
-              {sorted.length > visibleRows.length &&
-                ` · showing first ${fmtInt(visibleRows.length)}`}
+              {reqPageCount > 1 && ` · page ${fmtInt(safeReqPage + 1)} of ${fmtInt(reqPageCount)}`}
             </span>
           }
         />
@@ -1444,7 +1443,10 @@ export function UsagePage() {
             }}
           >
             {visibleRows.map((l) => (
-              <tr key={l.request_id}>
+              <tr
+                key={l.request_id}
+                data-status={l.status >= 500 ? "5xx" : l.status >= 400 ? "4xx" : "ok"}
+              >
                 <TD className="font-mono text-[12px] text-[var(--admin-text-dim)]">{fmtDateTime(l.ts)}</TD>
                 <TD>{l.key_alias || "(none)"}</TD>
                 <TD>{l.model_group}</TD>
@@ -1475,19 +1477,51 @@ export function UsagePage() {
             </tr>
           </Table>
         )}
-        {sorted.length > visibleRows.length && (
-          <div className="flex items-center justify-center gap-3 border-t border-[var(--admin-border)] px-3 py-3">
-            <span className="font-mono text-[11px] text-[var(--admin-text-dim)]">
-              showing {fmtInt(visibleRows.length)} of {fmtInt(sorted.length)} rows
+        {reqPageCount > 1 && (
+          <nav className="admin-pager" aria-label="Requests pages">
+            <span className="admin-pager-info">
+              {fmtInt(safeReqPage * REQ_PAGE_SIZE + 1)}–
+              {fmtInt(Math.min(sorted.length, (safeReqPage + 1) * REQ_PAGE_SIZE))} of {fmtInt(sorted.length)}
             </span>
-            <button
-              type="button"
-              onClick={() => setVisible((v) => v + ROWS_PER_PAGE)}
-              className="min-h-11 rounded-md border border-[var(--admin-border)] px-4 text-[12px] font-medium hover:bg-white/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
-            >
-              Show {fmtInt(Math.min(ROWS_PER_PAGE, sorted.length - visibleRows.length))} more
-            </button>
-          </div>
+            <div className="admin-pager-controls">
+              <button
+                type="button"
+                className="admin-pager-btn"
+                onClick={() => setReqPage(Math.max(0, safeReqPage - 1))}
+                disabled={safeReqPage === 0}
+                aria-label="Previous page"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              {Array.from({ length: reqPageCount }, (_, i) => i)
+                .filter((i) => i === 0 || i === reqPageCount - 1 || Math.abs(i - safeReqPage) <= 1)
+                .map((i, idx, arr) => (
+                  <span key={i} className="contents">
+                    {idx > 0 && i - arr[idx - 1] > 1 && (
+                      <span className="admin-pager-gap" aria-hidden>…</span>
+                    )}
+                    <button
+                      type="button"
+                      className={`admin-pager-btn${i === safeReqPage ? " is-active" : ""}`}
+                      onClick={() => setReqPage(i)}
+                      aria-current={i === safeReqPage ? "page" : undefined}
+                      aria-label={`Page ${i + 1}`}
+                    >
+                      {i + 1}
+                    </button>
+                  </span>
+                ))}
+              <button
+                type="button"
+                className="admin-pager-btn"
+                onClick={() => setReqPage(Math.min(reqPageCount - 1, safeReqPage + 1))}
+                disabled={safeReqPage >= reqPageCount - 1}
+                aria-label="Next page"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </nav>
         )}
       </Card>
     </div>

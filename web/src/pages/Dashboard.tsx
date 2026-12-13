@@ -557,6 +557,26 @@ export function DashboardPage() {
           </>
         }
       />
+      {o && (
+        <section className={`admin-dash-hero is-${hasTraffic ? (o.error_rate > 0.05 ? "warn" : "ok") : "idle"}`} aria-label="Gateway summary">
+          <div className="admin-dash-hero-status">
+            <span className="admin-dash-hero-dot" aria-hidden />
+            <span>
+              {!hasTraffic
+                ? `Gateway idle · 0 requests in ${o.window_minutes} min`
+                : o.error_rate > 0.05
+                  ? `${fmtPct(o.error_rate)} of requests failing · ${fmtInt(o.errors)} errors`
+                  : `Routing ${o.requests_per_minute.toFixed(1)} req/min · ${fmtPct(o.error_rate)} errors`}
+            </span>
+          </div>
+          <dl className="admin-dash-hero-figs">
+            <div><dt>requests</dt><dd>{fmtInt(o.requests)}</dd></div>
+            <div><dt>tokens</dt><dd>{fmtTokens(totalTokens)}</dd></div>
+            <div><dt>spend</dt><dd>{fmtUsd(o.cost)}</dd></div>
+            <div><dt>saved by cache</dt><dd className="is-good">{fmtUsd(o.cache_savings)}</dd></div>
+          </dl>
+        </section>
+      )}
       {overviewQuery.isLoading && (
         <div className="flex justify-center py-10">
           <Spinner />

@@ -476,10 +476,12 @@ export function StatCard(props: {
         className={`admin-stat-wash pointer-events-none absolute inset-0${props.compact ? " hidden" : ""}`}
         style={{ background: `radial-gradient(120% 90% at 100% 0%, ${accent}0F 0%, transparent 60%)` }}
       />
-      <div className="relative z-10">
+      <div className="admin-stat-body relative z-10" data-tone={props.tone ?? "default"} style={{ ["--stat-accent" as string]: accent }}>
         <div className={`flex items-center gap-2 ${props.compact ? "mb-2" : "mb-3"}`}>
           {Icon && (
-            <Icon className="h-3.5 w-3.5 shrink-0" style={{ color: accent, opacity: 0.6 }} />
+            <span className="admin-stat-icon" aria-hidden>
+              <Icon className="h-3.5 w-3.5 shrink-0" style={{ color: accent }} />
+            </span>
           )}
           <span className="admin-label">{props.label}</span>
         </div>
