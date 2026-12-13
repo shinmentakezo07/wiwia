@@ -3,7 +3,7 @@
 // strip, FAQ accordion, enterprise CTA, and final CTA. All in wiwi's dark
 // design system.
 
-import { useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowRight,
@@ -27,6 +27,23 @@ import { QuickstartBand } from "@/components/landing/QuickstartBand";
 import { HERO_BEAMS_FULL, HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
 
 const MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
+
+// Sets data-in="true" once the element scrolls into view (one-shot).
+function InView({ className, children }: { className?: string; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === "undefined") { setInView(true); return; }
+    const io = new IntersectionObserver(([e]) => {
+      if (e?.isIntersecting) { setInView(true); io.disconnect(); }
+    }, { threshold: 0.35 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return <div ref={ref} className={className} data-in={inView ? "true" : "false"}>{children}</div>;
+}
 
 // ── data ───────────────────────────────────────────────────────────────────
 
@@ -727,9 +744,11 @@ export function LandingPage() {
       </section>
 
       {/* ══ reliability ══ */}
-      <section className="scroll-reveal py-20 sm:py-28">
-        <div className="mx-auto max-w-5xl">
-          <div className="mb-12 text-center sm:mb-16">
+      <section className="scroll-reveal relative py-20 sm:py-28">
+        <div aria-hidden className="absolute top-0 left-0 right-0 h-px bg-gradient-to-r from-transparent via-[var(--admin-border)] to-transparent" />
+        <div className="mx-auto grid max-w-6xl items-center gap-12 lg:grid-cols-[1fr_1.15fr] lg:gap-16">
+          {/* copy */}
+          <div>
             <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-4 py-1.5">
               <span className="relative flex h-2 w-2">
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-75" />
@@ -738,53 +757,102 @@ export function LandingPage() {
               <span className="font-mono text-xs tracking-wider text-emerald-400">RELIABILITY</span>
             </div>
             <h2 className="mb-4 text-3xl font-bold tracking-tight text-[var(--admin-text)] sm:text-4xl lg:text-5xl">
-              Retries and failover,{" "}
-              <span className="text-[var(--admin-text-muted)]">not a status page.</span>
+              Providers fail.{" "}
+              <span className="text-[var(--admin-text-muted)]">Your requests don&apos;t have to.</span>
             </h2>
-            <p className="mx-auto max-w-3xl text-lg leading-relaxed text-[var(--admin-text-muted)]">
-              When a key is throttled or a provider returns a retryable error, the router
-              backs off, tries another key or deployment, and records every attempt.
+            <p className="max-w-xl text-lg leading-relaxed text-[var(--admin-text-muted)]">
+              A throttled key or a flaky deployment is handled inside the gateway: back off, reroute,
+              and record every attempt — so your app sees one clean response.
             </p>
-          </div>
-          <div className="relative">
-            <div
-              aria-hidden
-              className="pointer-events-none absolute left-[38px] right-[calc((100%-48px)/4-38px)] top-[39px] hidden h-px bg-gradient-to-r from-emerald-500/0 via-emerald-500/40 to-emerald-500/0 lg:block"
-            />
-            <ol className="relative grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+
+            <ul className="mt-8 grid gap-3 sm:grid-cols-2">
               {[
-                { icon: Layers, step: "01", title: "Key pools", tag: "spread", body: "Several keys per provider, spread by smooth weighted round-robin." },
-                { icon: Timer, step: "02", title: "Cooldowns", tag: "skip", body: "A failing key is cooled down and skipped instead of retried forever." },
-                { icon: GitBranch, step: "03", title: "Fallbacks", tag: "reroute", body: "Deployment and model-group chains pick the next healthy route." },
-                { icon: HeartPulse, step: "04", title: "Health healer", tag: "restore", body: "An opt-in probe restores cooling keys early, on probation at first." },
-              ].map(({ icon: Icon, step, title, tag, body }) => (
+                { icon: Layers, title: "Key pools", body: "Weighted round-robin across keys." },
+                { icon: Timer, title: "Cooldowns", body: "Failing keys are benched, not hammered." },
+                { icon: GitBranch, title: "Fallbacks", body: "Chains pick the next healthy route." },
+                { icon: HeartPulse, title: "Health healer", body: "Opt-in probes restore keys early." },
+              ].map(({ icon: Icon, title, body }) => (
                 <li
                   key={title}
-                  className="group relative overflow-hidden rounded-2xl border border-[var(--admin-border)] bg-[var(--admin-surface)] p-5 transition-all duration-300 hover:-translate-y-1 hover:border-emerald-500/40 hover:shadow-[0_12px_40px_-12px_rgba(16,185,129,0.35)] focus-within:border-emerald-500/40"
+                  className="group flex items-start gap-3 rounded-xl border border-[var(--admin-border)] bg-[var(--admin-surface)] p-3.5 transition-colors duration-300 hover:border-emerald-500/40"
                 >
-                  <div
-                    aria-hidden
-                    className="pointer-events-none absolute inset-0 bg-gradient-to-br from-emerald-500/0 to-teal-500/0 opacity-0 transition-opacity duration-300 group-hover:from-emerald-500/10 group-hover:to-teal-500/5 group-hover:opacity-100"
-                  />
-                  <div className="relative mb-4 flex items-center justify-between">
-                    <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-[var(--admin-surface)] text-emerald-400 ring-4 ring-[var(--admin-bg,transparent)] transition-transform duration-300 group-hover:scale-110">
-                      <Icon size={17} aria-hidden />
-                    </span>
-                    <span className="font-mono text-[11px] tracking-wider text-[var(--admin-text-dim)]">{step}</span>
-                  </div>
-                  <h3 className="relative text-[15px] font-semibold text-[var(--admin-text)]">{title}</h3>
-                  <p className="relative mt-2 text-[13px] leading-relaxed text-[var(--admin-text-muted)]">{body}</p>
-                  <span className="relative mt-4 inline-flex rounded-full border border-emerald-500/20 bg-emerald-500/5 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-emerald-400/90">
-                    {tag}
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/5 text-emerald-400 transition-transform duration-300 group-hover:scale-110">
+                    <Icon size={15} aria-hidden />
+                  </span>
+                  <span>
+                    <span className="block text-[14px] font-semibold text-[var(--admin-text)]">{title}</span>
+                    <span className="block text-[12.5px] leading-snug text-[var(--admin-text-muted)]">{body}</span>
                   </span>
                 </li>
               ))}
-            </ol>
-          </div>
-          <div className="mt-8 text-center">
-            <Link to="/reliability" className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--admin-text-muted)] transition-colors hover:text-[var(--admin-text)]">
+            </ul>
+
+            <Link
+              to="/reliability"
+              className="mt-8 inline-flex items-center gap-1.5 text-sm font-medium text-emerald-400 transition-colors hover:text-emerald-300"
+            >
               How recovery works <ArrowRight size={14} />
             </Link>
+          </div>
+
+          {/* attempt trace */}
+          <div className="relative">
+            <div aria-hidden className="absolute -inset-4 rounded-3xl bg-emerald-500/5 blur-2xl" />
+            <InView className="relative overflow-hidden rounded-2xl border border-[var(--admin-border)] bg-[var(--admin-surface)] shadow-[0_24px_60px_-24px_rgba(16,185,129,0.25)]">
+              <div className="flex items-center justify-between border-b border-[var(--admin-border)] px-5 py-3">
+                <div className="flex items-center gap-2 font-mono text-[12px]">
+                  <span className="rounded bg-blue-500/10 px-1.5 py-0.5 text-blue-400">POST</span>
+                  <span className="text-[var(--admin-text)]">/v1/chat/completions</span>
+                </div>
+                <span className="font-mono text-[11px] text-[var(--admin-text-dim)]">req_8f2c…a91</span>
+              </div>
+
+              <ol className="relative px-5 py-5">
+                <span aria-hidden className="absolute left-[33px] top-8 bottom-8 w-px bg-gradient-to-b from-amber-500/40 via-red-500/40 to-emerald-500/60" />
+                {[
+                  { n: 1, route: "openai · key-a", code: "429", note: "rate limited → cooldown 30s", ms: "118ms", tone: "amber" },
+                  { n: 2, route: "openai · key-b", code: "503", note: "upstream error → fallback", ms: "342ms", tone: "red" },
+                  { n: 3, route: "azure · gpt-4o-eu", code: "200", note: "served by fallback deployment", ms: "806ms", tone: "emerald" },
+                ].map((a) => {
+                  const tone = {
+                    amber: "border-amber-500/40 text-amber-400 bg-amber-500/10",
+                    red: "border-red-500/40 text-red-400 bg-red-500/10",
+                    emerald: "border-emerald-500/50 text-emerald-400 bg-emerald-500/10",
+                  }[a.tone as "amber" | "red" | "emerald"];
+                  return (
+                    <li key={a.n} className="rel-attempt relative flex items-start gap-4 py-2.5" style={{ "--i": a.n - 1 } as CSSProperties}>
+                      <span className={`relative z-10 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border bg-[var(--admin-surface)] font-mono text-[11px] ${tone}`}>
+                        {a.n}
+                      </span>
+                      <div className="min-w-0 flex-1 rounded-lg border border-[var(--admin-border)] bg-white/[0.015] px-3.5 py-2.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="truncate font-mono text-[12.5px] text-[var(--admin-text)]">{a.route}</span>
+                          <span className={`rounded-md border px-1.5 py-0.5 font-mono text-[11px] ${tone}`}>{a.code}</span>
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-3 text-[12px]">
+                          <span className="truncate text-[var(--admin-text-muted)]">{a.note}</span>
+                          <span className="font-mono text-[var(--admin-text-dim)]">{a.ms}</span>
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              <div className="rel-attempt border-t border-[var(--admin-border)] px-5 py-4" style={{ "--i": 3 } as CSSProperties}>
+                <div className="mb-3 flex h-1.5 overflow-hidden rounded-full bg-white/[0.04]" aria-hidden>
+                  <span className="rel-seg w-[9%] bg-amber-500/70" style={{ "--i": 0 } as CSSProperties} />
+                  <span className="rel-seg w-[27%] bg-red-500/70" style={{ "--i": 1 } as CSSProperties} />
+                  <span className="rel-seg w-[64%] bg-emerald-500/80" style={{ "--i": 2 } as CSSProperties} />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11.5px]">
+                  <span className="text-[var(--admin-text-muted)]">3 attempts · 1.27s total</span>
+                  <span className="inline-flex items-center gap-1.5 text-emerald-400">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> client saw: 200 OK
+                  </span>
+                </div>
+              </div>
+            </InView>
           </div>
         </div>
       </section>

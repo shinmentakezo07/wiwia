@@ -42,7 +42,7 @@ const REASONS: { icon: LucideIcon; title: string; description: string }[] = [
 
 const PROOF: { value: string; label: string }[] = [
   { value: "MIT", label: "Licence" },
-  { value: "13", label: "Provider types" },
+  { value: "12", label: "Provider types" },
   { value: "1", label: "Process to run" },
   { value: "0", label: "Platform fee" },
 ];

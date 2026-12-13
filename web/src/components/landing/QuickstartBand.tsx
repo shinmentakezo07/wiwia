@@ -37,12 +37,32 @@ export interface QuickstartBandProps {
   status?: { left: string; right: string };
 }
 
-/** Track the pointer so the step's radial spotlight follows it. */
+/** Track the pointer so the step's radial spotlight follows it, coalesced to one write per frame. */
 function trackSpotlight(e: PointerEvent<HTMLElement>) {
-  const el = e.currentTarget;
-  const r = el.getBoundingClientRect();
-  el.style.setProperty("--x", `${e.clientX - r.left}px`);
-  el.style.setProperty("--y", `${e.clientY - r.top}px`);
+  const el = e.currentTarget as HTMLElement & { _spotlightRaf?: number };
+  const x = e.clientX;
+  const y = e.clientY;
+  if (el._spotlightRaf) return;
+  el._spotlightRaf = requestAnimationFrame(() => {
+    const r = el.getBoundingClientRect();
+    el.style.setProperty("--x", `${x - r.left}px`);
+    el.style.setProperty("--y", `${y - r.top}px`);
+    el._spotlightRaf = undefined;
+  });
+}
+
+/** True while the element is on (or near) screen; gates the band's looping animations. */
+function useInView<T extends HTMLElement>() {
+  const ref = useRef<T | null>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(([entry]) => setInView(entry.isIntersecting), { rootMargin: "100px" });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return { ref, inView };
 }
 
 function TerminalCard(props: { steps: QuickstartStep[]; status: { left: string; right: string } }) {
@@ -78,7 +98,7 @@ function TerminalCard(props: { steps: QuickstartStep[]; status: { left: string; 
     <div className="relative min-w-0">
       {/* glow pooled under the card */}
       <div
-        className="pointer-events-none absolute left-1/2 top-1/2 h-[320px] w-[440px] max-w-full -translate-x-1/2 -translate-y-1/2 rounded-full blur-3xl"
+        className="pointer-events-none absolute left-1/2 top-1/2 h-[320px] w-[440px] max-w-full -translate-x-1/2 -translate-y-1/2 rounded-full"
         style={{ background: "radial-gradient(circle, rgba(59,130,246,0.16) 0%, rgba(139,92,246,0.06) 45%, transparent 70%)" }}
         aria-hidden
       />
@@ -129,12 +149,12 @@ function TerminalCard(props: { steps: QuickstartStep[]; status: { left: string; 
                       className="absolute left-[21.5px] top-12 h-[calc(100%-28px)] w-px overflow-hidden bg-gradient-to-b from-white/[0.14] to-white/[0.03]"
                     >
                       <span
-                        className="qs-spine-beam absolute inset-x-0 h-6 bg-gradient-to-b from-transparent via-blue-400 to-transparent"
+                        className="qs-spine-beam absolute inset-0"
                         style={{ animationDelay: `${i * 0.9}s` }}
                       />
                     </span>
                   )}
-                  <span className="relative z-10 mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-white/[0.08] bg-gradient-to-b from-[#121212] to-[#0a0a0a] font-mono text-[10px] font-semibold tracking-[0.04em] text-[var(--admin-text-dim)] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-[color,border-color,box-shadow] duration-300 group-hover/step:border-blue-400/40 group-hover/step:text-blue-300 group-hover/step:shadow-[0_0_18px_-2px_rgba(59,130,246,0.55)]">
+                  <span className="relative z-10 mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-white/[0.08] bg-gradient-to-b from-[#121212] to-[#0a0a0a] font-mono text-[10px] font-semibold tracking-[0.04em] text-[var(--admin-text-dim)] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-[color,border-color] duration-300 group-hover/step:border-blue-400/40 group-hover/step:text-blue-300">
                     {String(i + 1).padStart(2, "0")}
                   </span>
                   <div className="relative min-w-0 flex-1">
@@ -185,39 +205,18 @@ function TerminalCard(props: { steps: QuickstartStep[]; status: { left: string; 
 }
 
 export function QuickstartBand(props: QuickstartBandProps) {
+  const { ref, inView } = useInView<HTMLElement>();
   return (
-    <section aria-labelledby={props.id} className="scroll-reveal relative py-20 sm:py-28 md:py-32">
+    <section
+      ref={ref}
+      aria-labelledby={props.id}
+      className={`qs-band relative py-20 sm:py-28 md:py-32 ${inView ? "qs-in-view" : ""}`}
+    >
       <div className="relative mx-auto max-w-6xl px-4 sm:px-6">
-        {/* soft outer halo so the panel lifts off the page */}
-        <div
-          className="pointer-events-none absolute -inset-x-2 -inset-y-10 -z-10 opacity-70 blur-3xl"
-          style={{ background: "radial-gradient(ellipse 60% 50% at 50% 50%, rgba(34,211,238,0.07), transparent 70%)" }}
-          aria-hidden
-        />
 
-        <div className="relative overflow-hidden rounded-[24px] border border-[var(--admin-border)] bg-[var(--admin-surface)] shadow-[0_40px_120px_-40px_rgba(0,0,0,0.9)] sm:rounded-[32px]">
-          <div
-            className="pointer-events-none absolute inset-0 bg-gradient-to-b from-white/[0.035] via-transparent to-transparent"
-            aria-hidden
-          />
-          <div className="wiwi-top-highlight pointer-events-none absolute inset-x-0 top-0 h-px opacity-70" aria-hidden />
+        <div className="band-box relative overflow-hidden rounded-[24px] sm:rounded-[32px]">
+                    <div className="wiwi-top-highlight pointer-events-none absolute inset-x-0 top-0 h-px opacity-70" aria-hidden />
 
-          {/* ambient backdrop: panning grid wash + cyan/blue/violet glows */}
-          <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden>
-            <div className="hero-grid absolute inset-0 opacity-60" />
-            <div
-              className="hero-orb-1 absolute -left-32 -top-32 h-[440px] w-[440px] rounded-full"
-              style={{ background: "radial-gradient(circle, rgba(34,211,238,0.12) 0%, transparent 62%)" }}
-            />
-            <div
-              className="hero-orb-2 absolute -right-24 top-1/4 h-[420px] w-[420px] rounded-full"
-              style={{ background: "radial-gradient(circle, rgba(139,92,246,0.14) 0%, transparent 62%)" }}
-            />
-            <div
-              className="absolute inset-x-0 bottom-0 h-[260px]"
-              style={{ background: "radial-gradient(ellipse 70% 100% at 50% 120%, rgba(59,130,246,0.10), transparent 70%)" }}
-            />
-          </div>
 
           <div className="relative grid items-center gap-12 px-6 py-14 sm:px-10 sm:py-16 lg:grid-cols-[minmax(0,0.94fr)_minmax(0,1.06fr)] lg:gap-14 lg:px-14 lg:py-20">
             <div className="min-w-0 text-center lg:text-left">
@@ -256,7 +255,7 @@ export function QuickstartBand(props: QuickstartBandProps) {
                 {props.secondary && (
                   <Link
                     to={props.secondary.to}
-                    className="inline-flex min-h-12 w-full items-center justify-center gap-1.5 rounded-full border border-white/[0.09] bg-white/[0.02] px-6 text-[14px] font-medium text-[var(--admin-text)] backdrop-blur transition-colors hover:border-white/[0.18] hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/20 sm:w-auto"
+                    className="inline-flex min-h-12 w-full items-center justify-center gap-1.5 rounded-full border border-white/[0.09] bg-white/[0.02] px-6 text-[14px] font-medium text-[var(--admin-text)] transition-colors hover:border-white/[0.18] hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/20 sm:w-auto"
                   >
                     {props.secondary.label}
                   </Link>

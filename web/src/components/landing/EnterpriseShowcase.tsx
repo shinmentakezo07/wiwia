@@ -48,7 +48,7 @@ const CAPABILITIES: { icon: LucideIcon; title: string; body: string }[] = [
 ];
 
 const PROOF: { value: string; label: string }[] = [
-  { value: "13", label: "Provider types" },
+  { value: "12", label: "Provider types" },
   { value: "3", label: "Inbound dialects" },
   { value: "MIT", label: "Licence" },
   { value: "0", label: "Platform fee" },
@@ -78,7 +78,7 @@ function trackSpotlight(e: PointerEvent<HTMLElement>) {
   });
 }
 
-/** True once the element has scrolled into view; stays true afterward (used to gate CSS animations). */
+/** True while the element is on (or near) screen. Gates every looping animation in the band so nothing runs offscreen. */
 function useInView<T extends HTMLElement>() {
   const ref = useRef<T | null>(null);
   const [inView, setInView] = useState(false);
@@ -87,12 +87,9 @@ function useInView<T extends HTMLElement>() {
     if (!el) return;
     const observer = new IntersectionObserver(
       ([entry]) => {
-        if (entry.isIntersecting) {
-          setInView(true);
-          observer.disconnect();
-        }
+        setInView(entry.isIntersecting);
       },
-      { rootMargin: "200px" },
+      { rootMargin: "100px" },
     );
     observer.observe(el);
     return () => observer.disconnect();
@@ -114,37 +111,11 @@ export function EnterpriseShowcase(props: {
   const { ref: sectionRef, inView } = useInView<HTMLElement>();
 
   return (
-    <section ref={sectionRef} className={`scroll-reveal relative ${inView ? "ent-in-view" : ""}`}>
-      {/* soft outer halo so the panel lifts off the page */}
-      <div
-        className="pointer-events-none absolute -inset-x-6 -inset-y-10 -z-10 opacity-70 blur-3xl"
-        style={{ background: "radial-gradient(ellipse 60% 50% at 50% 40%, rgba(99,102,241,0.10), transparent 70%)" }}
-        aria-hidden
-      />
+    <section ref={sectionRef} className={`ent-showcase relative ${inView ? "ent-in-view" : ""}`}>
 
-      <div className="relative overflow-hidden rounded-[24px] border border-[var(--admin-border)] bg-[var(--admin-surface)] shadow-[0_40px_120px_-40px_rgba(0,0,0,0.9)] sm:rounded-[32px]">
-        <div
-          className="pointer-events-none absolute inset-0 bg-gradient-to-b from-white/[0.035] via-transparent to-transparent"
-          aria-hidden
-        />
-        <div className="wiwi-top-highlight pointer-events-none absolute inset-x-0 top-0 h-px opacity-70" aria-hidden />
+      <div className="band-box relative overflow-hidden rounded-[24px] sm:rounded-[32px]">
+                <div className="wiwi-top-highlight pointer-events-none absolute inset-x-0 top-0 h-px opacity-70" aria-hidden />
 
-        {/* ambient backdrop: panning grid wash + blue/violet glows */}
-        <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden>
-          <div className="hero-grid absolute inset-x-0 top-0 h-[620px] opacity-70" />
-          <div
-            className="hero-orb-1 absolute -left-28 -top-32 h-[460px] w-[460px] rounded-full"
-            style={{ background: "radial-gradient(circle, rgba(59,130,246,0.18) 0%, transparent 62%)" }}
-          />
-          <div
-            className="hero-orb-2 absolute -right-32 -top-16 h-[420px] w-[420px] rounded-full"
-            style={{ background: "radial-gradient(circle, rgba(139,92,246,0.16) 0%, transparent 62%)" }}
-          />
-          <div
-            className="absolute inset-x-0 bottom-0 h-[280px]"
-            style={{ background: "radial-gradient(ellipse 70% 100% at 50% 120%, rgba(59,130,246,0.10), transparent 70%)" }}
-          />
-        </div>
 
         <div className="relative px-6 py-14 sm:px-10 sm:py-16 lg:px-14 lg:py-20">
           {/* ── hero: copy + deployment diagram ── */}
@@ -187,7 +158,7 @@ export function EnterpriseShowcase(props: {
                 {secondary && (
                   <Link
                     to={secondary.to}
-                    className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.02] px-6 text-sm font-medium text-[var(--admin-text)] backdrop-blur transition-colors hover:border-white/[0.16] hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/20 sm:w-auto"
+                    className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.02] px-6 text-sm font-medium text-[var(--admin-text)] transition-colors hover:border-white/[0.16] hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/20 sm:w-auto"
                   >
                     {secondary.label}
                   </Link>
@@ -313,7 +284,7 @@ function DeploymentDiagram() {
   return (
     <div className="relative mx-auto w-full max-w-md" aria-hidden>
       <div className="wiwi-conic-border shadow-[0_30px_80px_-30px_rgba(59,130,246,0.35)]">
-        <div className="relative rounded-[15px] bg-[#070707]/95 p-5 backdrop-blur sm:p-6">
+        <div className="relative rounded-[15px] bg-[#070707] p-5 sm:p-6">
           {/* window chrome */}
           <div className="mb-5 flex items-center justify-between">
             <div className="flex gap-1.5">
@@ -351,7 +322,7 @@ function DeploymentDiagram() {
             <div className="mb-2.5 flex items-center justify-between">
               <span className="text-[13px] font-medium text-[var(--admin-text)]">Upstream providers</span>
               <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--admin-text-dim)]">
-                13 types
+                12 types
               </span>
             </div>
             <div className="grid grid-cols-6 gap-1.5">
