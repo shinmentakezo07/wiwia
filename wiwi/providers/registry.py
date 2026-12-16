@@ -94,6 +94,29 @@ def fresh_adapter(provider_type: str) -> ProviderAdapter:
     raise ValueError(msg)
 
 
+def speaks_messages(provider_type: str, model_id: str) -> bool:
+    """Whether an upstream of *provider_type* serving *model_id* natively
+    speaks the Anthropic Messages dialect.
+
+    The generic seam the core layer asks instead of importing a concrete
+    adapter (AUDIT #630). The answer drives callers that must follow the
+    **wire shape**, never the provider type: ``Gateway._headers`` forwards
+    the caller's Messages headers only when they mean something upstream
+    (AUDIT #158), and ``prompt_includes_cached`` — mirrored by db_sink's
+    re-pricing over persisted rows — derives the usage convention from it
+    (AUDIT #227).
+
+    Total on purpose: an unrecognised *provider_type* answers ``False``
+    (it certainly does not speak Messages) rather than raising, because
+    the callers use this to pick defaults, and a persisted row naming an
+    unknown provider must not kill the re-pricing sweep.
+    """
+    try:
+        return get_adapter(provider_type).speaks_messages(model_id)
+    except ValueError:
+        return False
+
+
 # Sanity check: every provider type in PROVIDER_TYPES must be handled by
 # get_adapter — either via an explicit branch or the OpenAI wire-format
 # fallback. Catches drift at import time.

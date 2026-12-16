@@ -8,6 +8,46 @@
 
 Each entry below records the before→after state, the exact files and lines changed, and the tests that cover it. When extending or modifying any of those areas, check this file for existing invariants before writing new code. When a new fix lands in one of these areas, add an entry to this file so a later agent does not rediscover and re-fix the same thing.
 
+## Round 219 — the Messages-route predicate moved behind the adapter contract (AUDIT #630) (2026-12-16)
+
+`core/gateway.py` (`_speaks_messages`) and `logging_core/db_sink.py` (its
+re-pricing mirror) each held a function-local import of
+`providers.opencode_adapter.route_for_model` to ask "does this upstream speak
+the Anthropic Messages dialect?" — provider-specific imports inside layers
+the Import Rules scope, invisible to any module-header scan.
+
+- **The predicate is now an adapter-contract method.**
+  `ProviderAdapter.speaks_messages(model_id)` is declared in
+  `providers/base.py` and stated explicitly on every adapter: Anthropic
+  answers True (the Messages wire is its native dialect), opencode consults
+  its own `route_for_model` table (True only on the Messages route — the
+  AUDIT #158/#227 wire-shape rule, unchanged), and the OpenAI-shaped rest
+  answer False (BAI/Hermes/IFM inherit OpenAIAdapter's). No behavior changed.
+- **`providers.registry.speaks_messages(provider_type, model_id)`** is the
+  dispatch the core layer asks — the registry is one of the two
+  `wiwi.providers` imports the rules allow. Total on purpose: an unknown
+  provider type answers False rather than raising, so db_sink's re-pricing
+  of persisted rows — whose `provider` field can name anything — keeps the
+  historical default (cache reads included in the prompt term), exactly as
+  the old `else: includes_cached = True` did.
+- **Invariants kept:** `Gateway._headers` forwards caller Messages headers
+  only when the upstream speaks them (AUDIT #158);
+  `prompt_includes_cached` still follows the wire shape, not the provider
+  type (AUDIT #227); `route_for_model` stays exported from
+  `opencode_adapter` (the route table is its own knowledge; rounds 27, 49,
+  71–73, 87, 148 pin it directly).
+- **Tests:** `tests/test_fix_round219.py` — an AST sweep over the ruled
+  packages that fails on any `wiwi.wire*` / `wiwi.providers.<concrete>`
+  import at ANY nesting depth (the original violation was function-local),
+  the registry predicate's truth table, and a parity check that every
+  adapter states its answer. `tests/test_fix_round90.py` (the
+  `prompt_includes_cached` table) passes unchanged.
+
+**Files**: `wiwi/providers/base.py` (protocol), `wiwi/providers/registry.py`
+(dispatch), `wiwi/providers/{anthropic,opencode,openai,gemini,openrouter,nim,cline}_adapter.py`
+(explicit answers), `wiwi/core/gateway.py`, `wiwi/logging_core/db_sink.py`
+(delegation), `CLAUDE.md` (Import Rules note), `AUDIT.md` #630.
+
 ## Round 218 — typed-wrong passthrough scalars are None-dropped, and the output-token cap is range-checked (AUDIT #629) (2026-12-14)
 
 The AUDIT #83 rule ("a malformed sampling param is treated as unset, never

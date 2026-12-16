@@ -235,6 +235,12 @@ def _flatten_extra_blocks(p: ir.ToolResultPart) -> str:
 class AnthropicAdapter(WarningMixin):
     provider_type = "anthropic"
 
+    def speaks_messages(self, model_id: str) -> bool:
+        """The Messages wire IS this provider's dialect — every model answers
+        True (see ``ProviderAdapter.speaks_messages``).
+        """
+        return True
+
     def __init__(self) -> None:
         self._init_warnings()
         self._tool_indices: set[int] = set()

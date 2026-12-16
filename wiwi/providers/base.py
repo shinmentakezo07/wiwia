@@ -568,6 +568,21 @@ class ProviderAdapter(Protocol):
     def decode_response(self, status: int, body: bytes) -> AssistantTurn: ...
     def decode_stream_event(self, event: str, data: str) -> list[IRStreamDelta]: ...
 
+    def speaks_messages(self, model_id: str) -> bool:
+        """Whether this provider, serving *model_id*, natively speaks the
+        Anthropic Messages dialect.
+
+        The gateway reads this to decide whether the caller's forwarded
+        Messages headers (``anthropic-beta``) mean anything upstream
+        (AUDIT #158) and which usage convention the wire reports
+        (``prompt_includes_cached``, AUDIT #227) — so the answer must
+        reflect the *wire shape*, never the provider type: ``opencode``
+        serves ``claude-*`` models over a genuine Messages endpoint and
+        answers True for exactly those. Default False; every adapter
+        states its own answer (a missing override must fail loudly rather
+        than silently revive the provider-type equality test — AUDIT #630).
+        """
+
 
 def take_adapter_warnings(adapter: Any) -> list[str]:
     """Drain an adapter's advisory translation warnings, if it keeps any.

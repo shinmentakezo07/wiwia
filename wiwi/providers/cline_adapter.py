@@ -92,6 +92,10 @@ class ClineAdapter(OpenAIAdapter):
     provider_type = "cline"
     force_stream = True  # gateway reads this: upstream has no non-streaming mode
 
+    def speaks_messages(self, model_id: str) -> bool:
+        """No Messages wire here — see ``ProviderAdapter.speaks_messages``."""
+        return False
+
     def __init__(self) -> None:
         super().__init__()
         self._context: dict[str, str] = {}

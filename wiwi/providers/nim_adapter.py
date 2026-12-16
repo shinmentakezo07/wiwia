@@ -103,6 +103,10 @@ class NimAdapter(OpenAIAdapter):
 
     provider_type = "nvidia-nim"
 
+    def speaks_messages(self, model_id: str) -> bool:
+        """No Messages wire here — see ``ProviderAdapter.speaks_messages``."""
+        return False
+
     def headers(self, key: ProviderKeyRef) -> dict[str, str]:
         return {"Authorization": f"Bearer {key.secret}"}
 

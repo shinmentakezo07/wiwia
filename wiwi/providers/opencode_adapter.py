@@ -569,6 +569,14 @@ class OpencodeAdapter(WarningMixin):
     # what Cline (`force_stream = True`) and WorkBuddy already do.
     force_stream = True
 
+    def speaks_messages(self, model_id: str) -> bool:
+        """True only on the Messages route: Zen is multi-protocol, and the
+        route table — not the provider type — says which models answer on
+        a genuine Anthropic Messages endpoint (AUDIT #158/#227; see
+        ``ProviderAdapter.speaks_messages``).
+        """
+        return route_for_model(model_id) == "messages"
+
     def __init__(self) -> None:
         self._init_warnings()
         self._chat = OpenAIAdapter()

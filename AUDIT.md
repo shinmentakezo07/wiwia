@@ -50,6 +50,23 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — core layer round 219 (2026-12-16)
+
+**Section status:** fixed — #630 (round 219).
+
+### 630. `_speaks_messages` imports a concrete adapter inside `core/` — the import rule's known spirit violation, live in the code but absent from this register
+
+**Severity:** ⚪ Low · **Status: fixed** — round 219 (tests/test_fix_round219.py)
+**Files:** `wiwi/core/gateway.py:134` — `from wiwi.providers.opencode_adapter import route_for_model`, function-local inside `_speaks_messages` (`wiwi/core/gateway.py:120`), read by `Gateway._headers` (`wiwi/core/gateway.py:648`) and `prompt_includes_cached` (`wiwi/core/gateway.py:138`); a second, untracked copy of the same import sat in `wiwi/logging_core/db_sink.py:1028` (found while fixing)
+
+**Trigger:** every request to an `anthropic` or `opencode` deployment funnels through `_speaks_messages`; the import runs on the first `opencode` call. Not a runtime defect — a maintainability one: `core/` gains provider-specific branching through a side door that `registry.py`'s import-time `assert` cannot catch (it catches missing registry branches, not out-of-place imports), which is exactly the failure mode the Import Rules exist to prevent.
+
+**Why filed now:** `CLAUDE.md`'s Import Rules state this violation "is tracked in `AUDIT.md`", but no entry for it exists — the register and `docs/audit-archive/fixed.md` were searched for `route_for_model`/`opencode_adapter`/`_speaks_messages` (2026-12-16): no match. The binding doc and the register disagreed; this entry makes the claim true.
+
+**Fix sketch:** move the Messages-route predicate behind the generic contract — e.g. a `speaks_messages(dep)` method on the adapter base dispatched via `registry`, so `core/` asks the registry instead of importing the concrete adapter; `_speaks_messages`/`prompt_includes_cached` then delegate to it.
+
+**Fix:** as sketched (round 219): `ProviderAdapter.speaks_messages(model_id)` is declared on the protocol and stated explicitly on every adapter — Anthropic answers True, opencode consults its own `route_for_model` route table, the OpenAI-shaped rest answer False (BAI/Hermes/IFM inherit OpenAIAdapter's). `providers.registry.speaks_messages(provider_type, model_id)` dispatches it, total over unknown types so db_sink's re-pricing of persisted rows keeps the historical default. `tests/test_fix_round219.py` AST-walks the ruled packages for wire/concrete-adapter imports at any nesting depth, pins the predicate's truth table, and requires every adapter to state its answer.
+
 ## Archive index (fixed, newest first)
 
 ## ✅ Fixed — a typed-wrong response id, and the pool's only key charged for a deployment fault (2026-12-14)

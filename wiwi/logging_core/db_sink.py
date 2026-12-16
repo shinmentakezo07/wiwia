@@ -18,6 +18,7 @@ import structlog
 
 from wiwi.logging_core import hist as hist_mod
 from wiwi.logging_core.events import LogEvent
+from wiwi.providers.registry import speaks_messages
 from wiwi.server.stats import VALID_METRICS, tps_sample_ratio
 
 log = structlog.get_logger("wiwi.db_sink")
@@ -1019,16 +1020,14 @@ class DBSink:
                 # ``opencode`` row served by a Messages-route model reports
                 # ``input_tokens`` EXCLUDING cache reads, so subtracting
                 # ``cached`` from ``tok_in`` billed the fresh input at $0 on
-                # long Claude Code sessions (AUDIT #227).
+                # long Claude Code sessions (AUDIT #227). Delegated to the
+                # adapter contract (AUDIT #630) so logging_core imports no
+                # concrete adapter; the registry predicate is total, so a row
+                # naming no provider or an unknown one keeps the pre-fix
+                # default (cache reads included in the prompt term).
                 provider_type = serving.get("provider") or ""
                 model_id = serving.get("model_id") or ""
-                if provider_type == "anthropic":
-                    includes_cached = False
-                elif provider_type == "opencode":
-                    from wiwi.providers.opencode_adapter import route_for_model
-                    includes_cached = route_for_model(model_id) != "messages"
-                else:
-                    includes_cached = True
+                includes_cached = not speaks_messages(provider_type, model_id)
                 uncached_prompt = (max(0, tok_in - tok_cached)
                                    if includes_cached else tok_in)
                 new_cost = round(

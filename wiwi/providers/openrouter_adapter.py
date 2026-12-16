@@ -75,6 +75,10 @@ class OpenRouterAdapter(OpenAIAdapter):
 
     provider_type = "openrouter"
 
+    def speaks_messages(self, model_id: str) -> bool:
+        """No Messages wire here — see ``ProviderAdapter.speaks_messages``."""
+        return False
+
     def headers(self, key: ProviderKeyRef) -> dict[str, str]:
         return {"Authorization": f"Bearer {key.secret}"}
 

@@ -31,7 +31,7 @@ from wiwi.providers.base import (
     status_for_key_pool,
     take_adapter_warnings,
 )
-from wiwi.providers.registry import fresh_adapter
+from wiwi.providers.registry import fresh_adapter, speaks_messages
 from wiwi.router.router import (
     Deployment,
     Router,
@@ -123,16 +123,12 @@ def _speaks_messages(dep: Deployment) -> bool:
     ``anthropic`` obviously does. ``opencode`` (Zen) is multi-protocol and
     routes ``claude-*`` models to a genuine Messages endpoint, so it needs the
     caller's ``anthropic-beta`` just as much — an equality test on
-    ``provider_type`` silently dropped it there (AUDIT #158). Imported lazily:
-    the adapter module is not otherwise needed on this path.
+    ``provider_type`` silently dropped it there (AUDIT #158). Asked through the
+    adapter contract (``providers.registry.speaks_messages``, AUDIT #630):
+    ``core/`` must not import a concrete adapter, and the per-model route
+    table is the opencode adapter's own knowledge.
     """
-    ptype = dep.provider.provider_type
-    if ptype == "anthropic":
-        return True
-    if ptype == "opencode":
-        from wiwi.providers.opencode_adapter import route_for_model
-        return route_for_model(dep.model_id) == "messages"
-    return False
+    return speaks_messages(dep.provider.provider_type, dep.model_id)
 
 
 def prompt_includes_cached(dep: Deployment) -> bool:
@@ -661,7 +657,7 @@ class Gateway:
         relaying it to an unrelated provider would be meaningless at best and a
         rejected unknown header at worst. The ``opencode`` (Zen) adapter serves
         ``claude-*`` models over a genuine Anthropic Messages endpoint
-        (opencode_adapter.route_for_model), so a provider-type equality test
+        (see ``ProviderAdapter.speaks_messages``), so a provider-type equality test
         against "anthropic" alone dropped the header exactly where it was
         still needed — every beta-gated body field on that route arrived
         without its authorizing header (AUDIT #158).

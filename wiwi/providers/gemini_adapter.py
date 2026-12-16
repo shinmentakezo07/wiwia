@@ -82,6 +82,10 @@ _FINISH_MAP: dict[str, ir.StopReason] = {
 class GeminiAdapter(WarningMixin):
     provider_type = "gemini"
 
+    def speaks_messages(self, model_id: str) -> bool:
+        """No Messages wire here — see ``ProviderAdapter.speaks_messages``."""
+        return False
+
     def __init__(self) -> None:
         self._init_warnings()
         self._started = False
