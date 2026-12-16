@@ -381,10 +381,12 @@ def check_output_cap(cap: int | None, field: str) -> int | None:
     if cap is None:
         return None
     if cap < 0:
-        raise ValueError(f"'{field}' must not be negative (got {cap})")
+        msg = f"'{field}' must not be negative (got {cap})"
+        raise ValueError(msg)
     if cap > MAX_OUTPUT_TOKENS:
-        raise ValueError(
+        msg = (
             f"'{field}' must be no greater than {MAX_OUTPUT_TOKENS} (got {cap})")
+        raise ValueError(msg)
     return cap
 
 

@@ -185,9 +185,10 @@ def parse_sections(raw: str | None, *, default: tuple[str, ...]
     wanted = [s.strip() for s in raw.split(",") if s.strip()]
     unknown = [s for s in wanted if s not in SECTIONS]
     if unknown:
-        raise BackupError(
+        msg = (
             f"unknown backup section(s): {', '.join(sorted(unknown))}; "
             f"valid sections are {', '.join(SECTIONS)}")
+        raise BackupError(msg)
     # Preserve SECTIONS order regardless of query order, so a restore always
     # applies parents before children.
     return tuple(s for s in SECTIONS if s in set(wanted))
@@ -240,8 +241,8 @@ def _engine(state):
         return state.auth.engine
     if state.users is not None:
         return state.users.engine
-    raise BackupError("no database engine is initialised", status=503,
-                      etype="api_error")
+    msg = "no database engine is initialised"
+    raise BackupError(msg, status=503, etype="api_error")
 
 
 @contextlib.asynccontextmanager
@@ -296,38 +297,46 @@ def truthy(raw: str | None) -> bool:
 
 def _as_int(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise BackupError(f"{field} must be a number")
+        msg = f"{field} must be a number"
+        raise BackupError(msg)
     try:
         return int(value)
     except (TypeError, ValueError):
-        raise BackupError(f"{field} must be an integer") from None
+        msg = f"{field} must be an integer"
+        raise BackupError(msg) from None
 
 
 def _as_float(value: Any, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise BackupError(f"{field} must be a number")
+        msg = f"{field} must be a number"
+        raise BackupError(msg)
     try:
         return float(value)
     except (TypeError, ValueError):
-        raise BackupError(f"{field} must be a number") from None
+        msg = f"{field} must be a number"
+        raise BackupError(msg) from None
 
 
 def _as_bool(value: Any, field: str) -> bool:
     if not isinstance(value, bool):
-        raise BackupError(f"{field} must be a boolean")
+        msg = f"{field} must be a boolean"
+        raise BackupError(msg)
     return value
 
 
 def _as_str(value: Any, field: str, *, required: bool = True) -> str:
     if value is None:
         if required:
-            raise BackupError(f"{field} is required")
+            msg = f"{field} is required"
+            raise BackupError(msg)
         return ""
     if not isinstance(value, str):
-        raise BackupError(f"{field} must be a string")
+        msg = f"{field} must be a string"
+        raise BackupError(msg)
     value = value.strip()
     if required and not value:
-        raise BackupError(f"{field} is required")
+        msg = f"{field} is required"
+        raise BackupError(msg)
     return value
 
 
@@ -787,7 +796,7 @@ async def _read_all(engine, table: str, cols: list[str], *,
         return [], 0
     has_id = "id" in present
     strip_id = has_id and "id" not in usable
-    select_cols = (["id"] + usable) if strip_id else list(usable)
+    select_cols = ["id", *usable] if strip_id else list(usable)
     col_sql = ", ".join(select_cols)
     out: list[dict] = []
     cursor: Any = None
@@ -823,7 +832,7 @@ async def _read_all(engine, table: str, cols: list[str], *,
         if not rows:
             return out, truncated
         for r in rows:
-            row = dict(zip(select_cols, r))
+            row = dict(zip(select_cols, r, strict=True))
             if strip_id:
                 row.pop("id", None)
             out.append(_coerce_row(row, select_cols))
@@ -901,19 +910,23 @@ async def validate_backup(state, doc: Any, *,
     the same validation for free.
     """
     if not isinstance(doc, dict):
-        raise BackupError("backup document must be a JSON object")
+        msg = "backup document must be a JSON object"
+        raise BackupError(msg)
     kind = doc.get("kind")
     if kind is not None and kind != "wiwi.backup":
-        raise BackupError(f"not a wiwi backup document (kind={kind!r})")
+        msg = f"not a wiwi backup document (kind={kind!r})"
+        raise BackupError(msg)
     version = doc.get("version")
     if version != BACKUP_VERSION:
-        raise BackupError(
+        msg = (
             f"unsupported backup version {version!r}; this build reads "
             f"version {BACKUP_VERSION}")
+        raise BackupError(msg)
     unknown = sorted(set(doc) - _KNOWN_DOC_KEYS)
     if unknown:
-        raise BackupError(
+        msg = (
             f"unrecognized backup field(s): {', '.join(unknown)}")
+        raise BackupError(msg)
 
     plan: dict[str, Any] = {"_validated": True, "sections": sections,
                             "counts": {}}
@@ -951,12 +964,15 @@ def _section_list(doc: dict, key: str, *, required: bool = False
     value = doc.get(key)
     if value is None:
         if required:
-            raise BackupError(f"'{key}' must be a non-empty list")
+            msg = f"'{key}' must be a non-empty list"
+            raise BackupError(msg)
         return []
     if not isinstance(value, list):
-        raise BackupError(f"'{key}' must be a list")
+        msg = f"'{key}' must be a list"
+        raise BackupError(msg)
     if required and not value:
-        raise BackupError(f"'{key}' must be a non-empty list")
+        msg = f"'{key}' must be a non-empty list"
+        raise BackupError(msg)
     return value
 
 
@@ -971,48 +987,58 @@ def _validate_providers(state, doc: dict, plan: dict) -> None:
     seen: set[str] = set()
     for i, entry in enumerate(raw):
         if not isinstance(entry, dict):
-            raise BackupError(f"providers[{i}] is not a JSON object")
+            msg = f"providers[{i}] is not a JSON object"
+            raise BackupError(msg)
         name = _as_str(entry.get("name"), f"providers[{i}].name")
         if name in seen:
-            raise BackupError(f"duplicate provider {name!r} in backup")
+            msg = f"duplicate provider {name!r} in backup"
+            raise BackupError(msg)
         seen.add(name)
         ptype = _as_str(entry.get("provider_type"),
                         f"providers[{i}].provider_type")
         if ptype not in PROVIDER_TYPES:
-            raise BackupError(
+            msg = (
                 f"providers[{i}]: unsupported provider type {ptype!r}")
+            raise BackupError(msg)
         raw_url = _interpolate(entry.get("base_url"))
         if raw_url is not None and not isinstance(raw_url, str):
-            raise BackupError(f"providers[{i}].base_url must be a string")
+            msg = f"providers[{i}].base_url must be a string"
+            raise BackupError(msg)
         base_url = ((raw_url or "").strip() or _default_base_url(ptype))
         if not base_url:
-            raise BackupError(
+            msg = (
                 f"providers[{i}]: base_url is required for type {ptype!r}")
+            raise BackupError(msg)
         timeout_s = entry.get("timeout_s")
         if timeout_s is not None:
             timeout_s = _as_float(timeout_s, f"providers[{i}].timeout_s")
             if timeout_s <= 0:
-                raise BackupError(f"providers[{i}].timeout_s must be positive")
+                msg = f"providers[{i}].timeout_s must be positive"
+                raise BackupError(msg)
         headers = entry.get("extra_headers")
         if headers is not None:
             if not isinstance(headers, dict) or not all(
                     isinstance(k, str) and isinstance(v, str)
                     for k, v in headers.items()):
-                raise BackupError(
+                msg = (
                     f"providers[{i}].extra_headers must map strings to strings")
+                raise BackupError(msg)
             headers = dict(headers)
         rr = entry.get("round_robin")
         if rr is not None and not isinstance(rr, bool):
-            raise BackupError(f"providers[{i}].round_robin must be a boolean")
+            msg = f"providers[{i}].round_robin must be a boolean"
+            raise BackupError(msg)
         en = entry.get("enabled")
         if en is not None and not isinstance(en, bool):
-            raise BackupError(f"providers[{i}].enabled must be a boolean")
+            msg = f"providers[{i}].enabled must be a boolean"
+            raise BackupError(msg)
         alias = entry.get("alias_id")
         if alias is not None:
             alias = _as_str(alias, f"providers[{i}].alias_id")
             if any(ch.isspace() for ch in alias):
-                raise BackupError(
+                msg = (
                     f"providers[{i}].alias_id must not contain whitespace")
+                raise BackupError(msg)
         out.append({"name": name, "provider_type": ptype,
                     "base_url": base_url, "timeout_s": timeout_s,
                     "extra_headers": headers, "round_robin": rr,
@@ -1030,15 +1056,15 @@ def _validate_providers(state, doc: dict, plan: dict) -> None:
         if not p["alias_id_set"] or alias is None:
             continue
         if alias in claimed:
-            raise BackupError(
+            msg = (
                 f"alias_id {alias!r} is claimed by both {claimed[alias]!r} "
                 f"and {p['name']!r}")
+            raise BackupError(msg)
         claimed[alias] = p["name"]
         owner = future.get(alias)
         if owner is not None:
-            raise BackupError(
-                f"alias_id {alias!r} already used by provider {owner!r}",
-                status=409)
+            msg = f"alias_id {alias!r} already used by provider {owner!r}"
+            raise BackupError(msg, status=409)
     plan["providers"] = out
 
 
@@ -1049,17 +1075,20 @@ def _validate_keys(state, doc: dict, plan: dict) -> None:
     seen: set[tuple[str, str]] = set()
     for i, entry in enumerate(raw):
         if not isinstance(entry, dict):
-            raise BackupError(f"keys[{i}] is not a JSON object")
+            msg = f"keys[{i}] is not a JSON object"
+            raise BackupError(msg)
         provider = _as_str(entry.get("provider_name"),
                            f"keys[{i}].provider_name")
         if provider not in known:
-            raise BackupError(
+            msg = (
                 f"keys[{i}]: no provider {provider!r} in this backup or "
                 "this gateway")
+            raise BackupError(msg)
         label = _as_str(entry.get("label"), f"keys[{i}].label")
         if (provider, label) in seen:
-            raise BackupError(
+            msg = (
                 f"duplicate key {label!r} on provider {provider!r}")
+            raise BackupError(msg)
         seen.add((provider, label))
         secret = entry.get("secret")
         if secret is not None:
@@ -1077,7 +1106,8 @@ def _validate_keys(state, doc: dict, plan: dict) -> None:
         if enabled is None:
             enabled = True
         if not isinstance(enabled, bool):
-            raise BackupError(f"keys[{i}].enabled must be a boolean")
+            msg = f"keys[{i}].enabled must be a boolean"
+            raise BackupError(msg)
         out.append({"provider_name": provider, "label": label,
                     "secret": secret, "weight": weight, "enabled": enabled})
     plan["keys"] = out
@@ -1096,22 +1126,26 @@ def _validate_deployments(state, doc: dict, plan: dict) -> None:
     seen: set[tuple[str, str, str]] = set()
     for i, entry in enumerate(raw):
         if not isinstance(entry, dict):
-            raise BackupError(f"deployments[{i}] is not a JSON object")
+            msg = f"deployments[{i}] is not a JSON object"
+            raise BackupError(msg)
         group = _as_str(entry.get("group_name"), f"deployments[{i}].group_name")
         provider = _as_str(entry.get("provider_name"),
                            f"deployments[{i}].provider_name")
         if provider not in known:
-            raise BackupError(
+            msg = (
                 f"deployments[{i}]: no provider {provider!r} in this backup "
                 "or this gateway")
+            raise BackupError(msg)
         model_id = _as_str(entry.get("model_id"), f"deployments[{i}].model_id")
         if any(ch.isspace() for ch in model_id):
-            raise BackupError(
+            msg = (
                 f"deployments[{i}].model_id must not contain whitespace")
+            raise BackupError(msg)
         if (group, provider, model_id) in seen:
-            raise BackupError(
+            msg = (
                 f"duplicate deployment {group}/{model_id} on "
                 f"{provider!r}")
+            raise BackupError(msg)
         seen.add((group, provider, model_id))
         parsed: dict[str, Any] = {
             "group_name": group, "provider_name": provider,
@@ -1150,17 +1184,20 @@ def _validate_aliases(doc: dict, plan: dict) -> None:
         plan["aliases"] = {}
         return
     if not isinstance(raw, dict):
-        raise BackupError("'aliases' must be a JSON object")
+        msg = "'aliases' must be a JSON object"
+        raise BackupError(msg)
     out: dict[str, Any] = {}
     for name, value in raw.items():
         if not isinstance(name, str) or not name.strip():
-            raise BackupError("alias names must be non-empty strings")
+            msg = "alias names must be non-empty strings"
+            raise BackupError(msg)
         if value is None:
             out[name] = None          # tombstone: admin removed a YAML alias
             continue
         coerced = coerce_alias_value(value)
         if coerced is None:
-            raise BackupError(f"aliases[{name!r}] is not a valid alias entry")
+            msg = f"aliases[{name!r}] is not a valid alias entry"
+            raise BackupError(msg)
         out[name] = alias_value_to_json(coerced)
     plan["aliases"] = out
 
@@ -1172,27 +1209,32 @@ def _validate_settings(doc: dict, plan: dict) -> None:
         plan["cline_default_models"] = None
         return
     if not isinstance(raw, dict):
-        raise BackupError("'settings' must be a JSON object")
+        msg = "'settings' must be a JSON object"
+        raise BackupError(msg)
     strategies = ("simple-shuffle", "least-busy", "latency-based")
     out: dict[str, Any] = {}
     cline_models: list[str] | None = None
     for key, value in raw.items():
         if not isinstance(key, str):
-            raise BackupError("settings keys must be strings")
+            msg = "settings keys must be strings"
+            raise BackupError(msg)
         if key == "routing_strategy":
             if value not in strategies:
-                raise BackupError(
+                msg = (
                     f"settings.routing_strategy must be one of "
                     f"{', '.join(strategies)}")
+                raise BackupError(msg)
         elif key == "alert_rules":
             if not isinstance(value, list):
-                raise BackupError("settings.alert_rules must be a list")
+                msg = "settings.alert_rules must be a list"
+                raise BackupError(msg)
         elif key == "cline_settings:default_models":
             if not isinstance(value, list) or not all(
                     isinstance(v, str) for v in value):
-                raise BackupError(
+                msg = (
                     "settings.cline_settings:default_models must be a list "
                     "of strings")
+                raise BackupError(msg)
             cline_models = list(value)
         out[key] = value
     plan["settings"] = out
@@ -1218,10 +1260,12 @@ def _validate_prices(state, doc: dict, plan: dict) -> None:
     seen: set[str] = set()
     for i, entry in enumerate(raw):
         if not isinstance(entry, dict):
-            raise BackupError(f"prices[{i}] is not a JSON object")
+            msg = f"prices[{i}] is not a JSON object"
+            raise BackupError(msg)
         model_id = _as_str(entry.get("model_id"), f"prices[{i}].model_id")
         if model_id in seen:
-            raise BackupError(f"duplicate price entry for {model_id!r}")
+            msg = f"duplicate price entry for {model_id!r}"
+            raise BackupError(msg)
         seen.add(model_id)
         parsed: dict[str, Any] = {"model_id": model_id}
         for field in _PRICE_FIELDS:
@@ -1242,16 +1286,19 @@ def _validate_prices(state, doc: dict, plan: dict) -> None:
         scopes = entry.get("providers")
         if scopes is not None:
             if not isinstance(scopes, dict):
-                raise BackupError(
+                msg = (
                     f"prices[{i}].providers must map a scope to its rates")
+                raise BackupError(msg)
             clean: dict[str, dict] = {}
             for scope, rates in scopes.items():
                 if scope not in valid_scopes:
-                    raise BackupError(
+                    msg = (
                         f"prices[{i}]: unknown price scope {scope!r}")
+                    raise BackupError(msg)
                 if not isinstance(rates, dict):
-                    raise BackupError(
+                    msg = (
                         f"prices[{i}].providers[{scope!r}] must be an object")
+                    raise BackupError(msg)
                 clean[scope] = {
                     f: _as_float(rates[f],
                                  f"prices[{i}].providers[{scope!r}].{f}")
@@ -1270,25 +1317,30 @@ def _validate_users(doc: dict, plan: dict) -> None:
     seen: set[str] = set()
     for i, entry in enumerate(raw):
         if not isinstance(entry, dict):
-            raise BackupError(f"users[{i}] is not a JSON object")
+            msg = f"users[{i}] is not a JSON object"
+            raise BackupError(msg)
         username = _as_str(entry.get("username"), f"users[{i}].username")
         if username in seen:
-            raise BackupError(f"duplicate user {username!r} in backup")
+            msg = f"duplicate user {username!r} in backup"
+            raise BackupError(msg)
         seen.add(username)
         role = entry.get("role", "user")
         if role not in ("user", "admin"):
-            raise BackupError(f"users[{i}].role must be 'user' or 'admin'")
+            msg = f"users[{i}].role must be 'user' or 'admin'"
+            raise BackupError(msg)
         disabled = entry.get("disabled", False)
         if disabled is None:
             disabled = False
         if not isinstance(disabled, bool):
-            raise BackupError(f"users[{i}].disabled must be a boolean")
+            msg = f"users[{i}].disabled must be a boolean"
+            raise BackupError(msg)
         # password_hash is opaque: carried through verbatim, never parsed or
         # re-derived. An absent one leaves the target's password alone rather
         # than blanking it.
         pw = entry.get("password_hash")
         if pw is not None and not isinstance(pw, str):
-            raise BackupError(f"users[{i}].password_hash must be a string")
+            msg = f"users[{i}].password_hash must be a string"
+            raise BackupError(msg)
         out.append({
             "id": _as_str(entry.get("id"), f"users[{i}].id", required=False),
             "username": username, "password_hash": pw or None, "role": role,
@@ -1304,21 +1356,24 @@ def _validate_vkeys(state, doc: dict, plan: dict) -> None:
     seen: set[str] = set()
     for i, entry in enumerate(raw):
         if not isinstance(entry, dict):
-            raise BackupError(f"vkeys[{i}] is not a JSON object")
+            msg = f"vkeys[{i}] is not a JSON object"
+            raise BackupError(msg)
         key_hash = _as_str(entry.get("key_hash"), f"vkeys[{i}].key_hash")
         if len(key_hash) != 64 or any(
                 c not in "0123456789abcdef" for c in key_hash.lower()):
-            raise BackupError(
+            msg = (
                 f"vkeys[{i}].key_hash must be a 64-character hex digest")
+            raise BackupError(msg)
         if master_hash is not None and key_hash == master_hash:
             # The master credential lives in config, not the vkeys table. A row
             # with its hash would be a second master-equivalent secret smuggled
             # in through the restore path.
-            raise BackupError(
-                "vkeys contains the master key hash; the master credential is "
-                "configuration, not restorable data", status=409)
+            msg = ("vkeys contains the master key hash; the master credential "
+                   "is configuration, not restorable data")
+            raise BackupError(msg, status=409)
         if key_hash in seen:
-            raise BackupError(f"duplicate vkey hash at vkeys[{i}]")
+            msg = f"duplicate vkey hash at vkeys[{i}]"
+            raise BackupError(msg)
         seen.add(key_hash)
         try:
             models = _coerce_models(entry.get("models"))
@@ -1326,18 +1381,22 @@ def _validate_vkeys(state, doc: dict, plan: dict) -> None:
             rpm = _coerce_limit(entry.get("rpm"), "rpm")
             tpm = _coerce_limit(entry.get("tpm"), "tpm")
         except ValueError as exc:
-            raise BackupError(f"vkeys[{i}]: {exc}") from None
+            msg = f"vkeys[{i}]: {exc}"
+            raise BackupError(msg) from None
         priority = entry.get("priority")
         if priority is not None and not isinstance(priority, str):
-            raise BackupError(f"vkeys[{i}].priority must be a string or null")
+            msg = f"vkeys[{i}].priority must be a string or null"
+            raise BackupError(msg)
         owner = entry.get("owner_id")
         if owner is not None and not isinstance(owner, str):
-            raise BackupError(f"vkeys[{i}].owner_id must be a string or null")
+            msg = f"vkeys[{i}].owner_id must be a string or null"
+            raise BackupError(msg)
         disabled = entry.get("disabled", False)
         if disabled is None:
             disabled = False
         if not isinstance(disabled, bool):
-            raise BackupError(f"vkeys[{i}].disabled must be a boolean")
+            msg = f"vkeys[{i}].disabled must be a boolean"
+            raise BackupError(msg)
         expires = entry.get("expires_at")
         out.append({
             "id": _as_str(entry.get("id"), f"vkeys[{i}].id", required=False),
@@ -1368,15 +1427,18 @@ _LOG_NUMERIC = ("status", "tok_in", "tok_cached", "tok_cache_creation",
 def _validate_logs(doc: dict, plan: dict) -> None:
     raw = doc.get("logs") or {}
     if not isinstance(raw, dict):
-        raise BackupError("'logs' must be a JSON object")
+        msg = "'logs' must be a JSON object"
+        raise BackupError(msg)
     rows = raw.get("request_logs") or []
     if not isinstance(rows, list):
-        raise BackupError("logs.request_logs must be a list")
+        msg = "logs.request_logs must be a list"
+        raise BackupError(msg)
     out: list[dict] = []
     seen: set[str] = set()
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
-            raise BackupError(f"logs.request_logs[{i}] is not a JSON object")
+            msg = f"logs.request_logs[{i}] is not a JSON object"
+            raise BackupError(msg)
         # request_id is the merge key, not id: request_logs.id is
         # AUTOINCREMENT/SERIAL and is not portable across databases, so
         # re-inserting a source id would collide with whatever the target
@@ -1384,9 +1446,10 @@ def _validate_logs(doc: dict, plan: dict) -> None:
         request_id = _as_str(row.get("request_id"),
                              f"logs.request_logs[{i}].request_id")
         if request_id in seen:
-            raise BackupError(
+            msg = (
                 f"logs.request_logs[{i}]: duplicate request_id "
                 f"{request_id!r} in backup")
+            raise BackupError(msg)
         seen.add(request_id)
         entry = dict(row)
         entry["request_id"] = request_id
@@ -1405,16 +1468,19 @@ _ROLLUP_KEY = ("bucket_ts", "key_id", "model_group", "provider",
 def _validate_rollups(doc: dict, plan: dict) -> None:
     raw = doc.get("rollups") or {}
     if not isinstance(raw, dict):
-        raise BackupError("'rollups' must be a JSON object")
+        msg = "'rollups' must be a JSON object"
+        raise BackupError(msg)
     rows = raw.get("request_rollups") or []
     if not isinstance(rows, list):
-        raise BackupError("rollups.request_rollups must be a list")
+        msg = "rollups.request_rollups must be a list"
+        raise BackupError(msg)
     out: list[dict] = []
     seen: set[tuple] = set()
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
-            raise BackupError(
+            msg = (
                 f"rollups.request_rollups[{i}] is not a JSON object")
+            raise BackupError(msg)
         # The natural key is the DB's own UNIQUE index (db_sink's
         # idx_rollup_unique), so a re-import overwrites the same bucket rather
         # than double-counting it.
@@ -1422,9 +1488,10 @@ def _validate_rollups(doc: dict, plan: dict) -> None:
             row.get(f, "" if f != "bucket_ts" else None)
             for f in _ROLLUP_KEY)
         if ident in seen:
-            raise BackupError(
+            msg = (
                 f"rollups.request_rollups[{i}]: duplicate bucket "
                 f"{ident!r} in backup")
+            raise BackupError(msg)
         seen.add(ident)
         entry = dict(row)
         entry["bucket_ts"] = _as_float(row.get("bucket_ts"),
@@ -1446,13 +1513,16 @@ def _validate_audit(doc: dict, plan: dict) -> None:
     """
     raw = doc.get("audit") or {}
     if not isinstance(raw, dict):
-        raise BackupError("'audit' must be a JSON object")
+        msg = "'audit' must be a JSON object"
+        raise BackupError(msg)
     rows = raw.get("audit_logs") or []
     if not isinstance(rows, list):
-        raise BackupError("audit.audit_logs must be a list")
+        msg = "audit.audit_logs must be a list"
+        raise BackupError(msg)
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
-            raise BackupError(f"audit.audit_logs[{i}] is not a JSON object")
+            msg = f"audit.audit_logs[{i}] is not a JSON object"
+            raise BackupError(msg)
         _as_str(row.get("action"), f"audit.audit_logs[{i}].action",
                 required=False)
     plan["audit"] = {"audit_logs": rows}
@@ -1461,20 +1531,24 @@ def _validate_audit(doc: dict, plan: dict) -> None:
 def _validate_responses(doc: dict, plan: dict) -> None:
     raw = doc.get("responses") or {}
     if not isinstance(raw, dict):
-        raise BackupError("'responses' must be a JSON object")
+        msg = "'responses' must be a JSON object"
+        raise BackupError(msg)
     rows = raw.get("stored_responses") or []
     if not isinstance(rows, list):
-        raise BackupError("responses.stored_responses must be a list")
+        msg = "responses.stored_responses must be a list"
+        raise BackupError(msg)
     out: list[dict] = []
     seen: set[str] = set()
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
-            raise BackupError(
+            msg = (
                 f"responses.stored_responses[{i}] is not a JSON object")
+            raise BackupError(msg)
         rid = _as_str(row.get("id"),
                       f"responses.stored_responses[{i}].id")
         if rid in seen:
-            raise BackupError(f"duplicate stored response id {rid!r}")
+            msg = f"duplicate stored response id {rid!r}"
+            raise BackupError(msg)
         seen.add(rid)
         out.append(dict(row))
     plan["responses"] = {"stored_responses": out}
@@ -1539,7 +1613,8 @@ async def apply_backup(state, plan: dict) -> dict:
     deselected section must not appear in it at all.
     """
     if plan.get("_validated") is not True:
-        raise BackupError("plan was not validated; call validate_backup first")
+        msg = "plan was not validated; call validate_backup first"
+        raise BackupError(msg)
     selected = frozenset(plan.get("sections") or SECTIONS)
     result: dict[str, Any] = {}
     if selected & {"logs", "rollups", "responses"}:
@@ -1633,10 +1708,9 @@ async def _apply_bulk(state, plan: dict,
     except BackupError:
         raise
     except Exception as exc:
-        raise BackupError(
-            f"import failed while writing the log/rollup/response sections and "
-            f"was rolled back in full: {exc}",
-            status=500, etype="api_error") from exc
+        msg = (f"import failed while writing the log/rollup/response sections "
+               f"and was rolled back in full: {exc}")
+        raise BackupError(msg, status=500, etype="api_error") from exc
     # After the commit: invalidating the sink's query cache before it would
     # advertise rows that the rollback then erased.
     sink = state.logs.db_sink
@@ -1845,10 +1919,11 @@ async def _apply_deployments(state, entries: list[dict]) -> int:
             # The limits travel with it so the restore survives a restart; a
             # field the document omitted stays _UNSET and keeps its stored
             # value (AUDIT #461).
+            limits = {("timeout_s" if f == "timeout" else f): d[f]
+                      for f in DEPLOYMENT_LIMIT_FIELDS if f in d}
             await store.add_deployment(
                 d["group_name"], d["provider_name"], d["model_id"],
-                d["weight"],
-                **{f: d[f] for f in DEPLOYMENT_LIMIT_FIELDS if f in d})
+                d["weight"], **limits)
         applied += 1
     # Mandatory: without it a group that gained a second provider keeps stale
     # cross-provider WRR membership.

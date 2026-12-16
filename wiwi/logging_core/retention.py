@@ -62,9 +62,10 @@ class LogRetention:
     async def _run(self) -> None:
         try:
             await asyncio.wait_for(self._stop.wait(), timeout=FIRST_SWEEP_DELAY_S)
-            return  # stopped during the initial delay
         except TimeoutError:
             pass
+        else:
+            return  # stopped during the initial delay
         while not self._stop.is_set():
             # Every 24th pass is forced even when this process wrote nothing:
             # a sibling on a shared database never touches our sink's dirty

@@ -33,7 +33,8 @@ MAX_DEFERRED_CHARS = 256 * 1024
 
 def decode_request(body: dict[str, Any]) -> ir.Request:
     if not isinstance(body.get("model"), str) or not body["model"]:
-        raise DialectError("'model' is required")
+        msg = "'model' is required"
+        raise DialectError(msg)
     messages: list[ir.Message] = []
     system_text = body.get("system")
     if isinstance(system_text, str) and system_text:
@@ -49,7 +50,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
     if raw_messages is not None and not isinstance(raw_messages, list):
         # Mirror of the chat codec's guard: a non-list `messages` is not
         # iterable the way this loop needs, and the TypeError escaped as a 500.
-        raise DialectError("'messages' must be a list")
+        msg = "'messages' must be a list"
+        raise DialectError(msg)
     for m in raw_messages or []:
         if not isinstance(m, dict):
             continue  # malformed entry: skip rather than 500 on .get
@@ -178,7 +180,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         # Mirror the tool_result guard (AUDIT #331): an empty id
                         # can never be answered, and Anthropic rejects an
                         # unpaired tool_use on replay (AUDIT #368).
-                        raise DialectError("tool_use is missing 'id'")
+                        msg = "tool_use is missing 'id'"
+                        raise DialectError(msg)
                     parts.append(ir.ToolUsePart(
                         id=raw_id,
                         # ``b.get("name", "")`` defaults only a MISSING key:
@@ -327,7 +330,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                     # rather than substituting an empty/placeholder id.
                     raw_tool_use_id = b.get("tool_use_id")
                     if not isinstance(raw_tool_use_id, str) or not raw_tool_use_id:
-                        raise DialectError("tool_result is missing 'tool_use_id'")
+                        msg = "tool_result is missing 'tool_use_id'"
+                        raise DialectError(msg)
                     parts.append(ir.ToolResultPart(tool_use_id=raw_tool_use_id,
                                                    content=text,
                                                    is_error=bool(b.get("is_error")),
@@ -378,7 +382,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
     tools: list[ir.Tool] = []
     raw_tools = body.get("tools")
     if raw_tools is not None and not isinstance(raw_tools, list):
-        raise DialectError("'tools' must be a list")  # non-iterable -> 500
+        msg = "'tools' must be a list"
+        raise DialectError(msg)  # non-iterable -> 500
     for t in raw_tools or []:
         if not isinstance(t, dict):
             continue  # junk entry: skip rather than crash the whole request

@@ -89,9 +89,11 @@ def _stop_list(raw: Any) -> list[str]:
 
 def decode_request(body: dict[str, Any]) -> ir.Request:
     if not isinstance(body.get("model"), str) or not body["model"]:
-        raise DialectError("'model' is required")
+        msg = "'model' is required"
+        raise DialectError(msg)
     if body.get("n") not in (None, 1):
-        raise DialectError("'n' must be 1 (multiple choices unsupported)")
+        msg = "'n' must be 1 (multiple choices unsupported)"
+        raise DialectError(msg)
     messages = []
     raw_messages = body.get("messages")
     if raw_messages is not None and not isinstance(raw_messages, list):
@@ -100,7 +102,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         # `for m in 7` raises TypeError, which run_chat_like does not catch —
         # an HTTP 500 for a plainly malformed body. Reject it as a client
         # error so it reaches the 400 path.
-        raise DialectError("'messages' must be a list")
+        msg = "'messages' must be a list"
+        raise DialectError(msg)
     for m in raw_messages or []:
         if not isinstance(m, dict):
             continue  # malformed entry: skip rather than 500 on .get
@@ -283,7 +286,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                 # be answered: the result side rejects an empty call_id, so the
                 # turn is permanently unpairable and the upstream receives a
                 # nameless tool_use it 400s on (AUDIT #368).
-                raise DialectError("tool_call is missing 'id'")
+                msg = "tool_call is missing 'id'"
+                raise DialectError(msg)
             parts.append(ir.ToolUsePart(id=call_id,
                                         name=_str_or_empty(fn.get("name")),
                                         args=args, raw_args=raw_args))
@@ -340,7 +344,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                 if isinstance(legacy_name, str) and legacy_name:
                     raw_tool_call_id = _legacy_call_id(legacy_name)
             if not isinstance(raw_tool_call_id, str) or not raw_tool_call_id:
-                raise DialectError("tool message is missing 'tool_call_id'")
+                msg = "tool message is missing 'tool_call_id'"
+                raise DialectError(msg)
             parts = [ir.ToolResultPart(tool_use_id=raw_tool_call_id,
                                        content=tool_content,
                                        images=tool_images)]
@@ -354,14 +359,16 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         # Same class as `messages` above: a non-list tools value (7, "oops")
         # is either not iterable or iterates into junk, and the TypeError
         # escaped as a 500. Reject it on the 400 path.
-        raise DialectError("'tools' must be a list")
+        msg = "'tools' must be a list"
+        raise DialectError(msg)
     # The pre-``tools`` protocol puts the function objects straight into
     # ``functions`` (no wrapper, no ``type``). Both lists are decoded into the
     # same IR tool set: dropping ``functions`` meant a legacy catalog reached
     # the model as nothing at all, with no warning anywhere.
     legacy_functions = body.get("functions")
     if legacy_functions is not None and not isinstance(legacy_functions, list):
-        raise DialectError("'functions' must be a list")
+        msg = "'functions' must be a list"
+        raise DialectError(msg)
     tool_entries: list[dict] = [t for t in (raw_tools or []) if isinstance(t, dict)]
     tool_entries.extend({"type": "function", "function": f}
                         for f in (legacy_functions or []) if isinstance(f, dict))

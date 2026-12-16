@@ -39,16 +39,20 @@ def _coerce_limit(value: object, name: str) -> float | None:
     if isinstance(value, bool):
         # ValueError (not TypeError) on purpose: every caller translates
         # ValueError into a 400 for the client, and these are input problems.
-        raise ValueError(f"{name} must be a number, not a boolean")  # noqa: TRY004
+        msg = f"{name} must be a number, not a boolean"
+        raise ValueError(msg)  # noqa: TRY004
     try:
         num = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
-        raise ValueError(f"{name} must be a number") from None
+        msg = f"{name} must be a number"
+        raise ValueError(msg) from None
     # NaN is the only value that is not equal to itself.
     if num != num or num in (float("inf"), float("-inf")):  # noqa: PLR0124
-        raise ValueError(f"{name} must be a finite number")
+        msg = f"{name} must be a finite number"
+        raise ValueError(msg)
     if num < 0:
-        raise ValueError(f"{name} must be >= 0")
+        msg = f"{name} must be >= 0"
+        raise ValueError(msg)
     if num == 0 and name in _ZERO_IS_NOT_A_CAP:
         # A zero scalar cap on a virtual key is not a cap, it is a *skipped*
         # cap: the rate limiter guards each scope with ``if key_rpm:`` /
@@ -63,7 +67,8 @@ def _coerce_limit(value: object, name: str) -> float | None:
         # 0 is a meaningful "spend nothing" cap that the limiter's budget
         # check reads with ``is not None``, and ``expires_at`` is an absolute
         # epoch where 0 already means "long expired".
-        raise ValueError(f"{name} must be > 0")
+        msg = f"{name} must be > 0"
+        raise ValueError(msg)
     return num
 
 
@@ -85,10 +90,12 @@ def _coerce_lane(value: object) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ValueError("priority must be a lane name string")  # noqa: TRY004
+        msg = "priority must be a lane name string"
+        raise ValueError(msg)  # noqa: TRY004
     name = value.strip()
     if not name:
-        raise ValueError("priority must be a non-empty lane name")
+        msg = "priority must be a non-empty lane name"
+        raise ValueError(msg)
     return name
 
 
@@ -107,10 +114,12 @@ def _coerce_models(value: object) -> list[str] | None:
         for item in value:
             if not isinstance(item, str):
                 # ValueError: callers map it to a 400 for the client.
-                raise ValueError("models must be a list of strings")  # noqa: TRY004
+                msg = "models must be a list of strings"
+                raise ValueError(msg)  # noqa: TRY004
             out.append(item)
         return out
-    raise ValueError("models must be a list of strings")
+    msg = "models must be a list of strings"
+    raise ValueError(msg)
 
 
 @dataclass
@@ -491,7 +500,8 @@ class AuthService:
         """Returns (plaintext, key_id). Custom keys allowed (>=16 chars)."""
         plaintext = custom_key or generate_virtual_key()
         if custom_key and len(custom_key) < 16:
-            raise ValueError("custom key must be >= 16 characters")
+            msg = "custom key must be >= 16 characters"
+            raise ValueError(msg)
         models = _coerce_models(models)
         rpm = _coerce_limit(rpm, "rpm")
         tpm = _coerce_limit(tpm, "tpm")
@@ -525,9 +535,10 @@ class AuthService:
             # users creating keys at the same time still run concurrently.
             async with self._owner_lock(owner_id):
                 if await self.count_keys(owner_id) >= self.max_keys_per_user:
-                    raise ValueError(
+                    msg = (
                         f"key limit reached ({self.max_keys_per_user} live keys); "
                         f"delete or expire an existing key first")
+                    raise ValueError(msg)
                 await self._insert_key(kid, plaintext, alias, models, max_budget,
                                        rpm, tpm, expires, owner_id, now, priority)
         # a failed guess of this plaintext may sit in the negative cache for the
@@ -553,7 +564,8 @@ class AuthService:
                      "prio": priority, "c": now},
                 )
             except IntegrityError as e:
-                raise ValueError("custom key already exists") from e
+                msg = "custom key already exists"
+                raise ValueError(msg) from e
 
     def _owner_lock(self, owner_id: str) -> asyncio.Lock:
         """The per-owner create lock, created on first use.
@@ -621,8 +633,9 @@ class AuthService:
         if allow is not None:
             refused = [k for k in fields if k not in allow]
             if refused:
-                raise ValueError(
+                msg = (
                     f"field '{refused[0]}' may not be set by this actor")
+                raise ValueError(msg)
         sets: dict[str, object] = {}
         for name in self.UPDATABLE_FIELDS:
             if name not in fields:
@@ -657,7 +670,8 @@ class AuthService:
                 num = _coerce_limit(val, name)
                 if num is not None and name not in ("max_budget", "expires_at"):
                     if num != int(num):
-                        raise ValueError(f"{name} must be a whole number")
+                        msg = f"{name} must be a whole number"
+                        raise ValueError(msg)
                     num = int(num)
                 val = num
             sets[name] = val
@@ -733,7 +747,7 @@ class AuthService:
         The post-hoc ``update_spend`` gate is a real conditional UPDATE, but it
         runs only *after* the upstream has served the request — the TOCTOU
         window spans the whole upstream call, and overspend scaled with
-        concurrency (measured 250× at 500 concurrent; AUDIT #324). The fix is
+        concurrency (measured 250x at 500 concurrent; AUDIT #324). The fix is
         to move the cap check to admission: this method atomically moves
         *amount* from budget headroom into a reservation, refusing when the
         headroom is insufficient, so N concurrent admissions cannot all pass

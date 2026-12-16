@@ -94,7 +94,8 @@ def hash_password(password: str) -> str:
     if not isinstance(password, str):
         # ValueError, not TypeError: the auth handlers translate ValueError
         # into a client error; TypeError would escape as a 500 (AUDIT #80).
-        raise ValueError("password must be a string")  # noqa: TRY004
+        msg = "password must be a string"
+        raise ValueError(msg)  # noqa: TRY004
     salt = os.urandom(16)
     h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERS)
     return f"pbkdf2_sha256${PBKDF2_ITERS}${salt.hex()}${h.hex()}"
@@ -173,10 +174,12 @@ def _validate_username(username: str) -> str:
     # here. `(non_str or "").strip()` raised AttributeError previously and
     # surfaced as a 500; reject it as a client error instead (AUDIT #80).
     if not isinstance(username, str):
-        raise ValueError("username must be a string")  # noqa: TRY004
+        msg = "username must be a string"
+        raise ValueError(msg)  # noqa: TRY004
     u = username.strip().lower()
     if not (3 <= len(u) <= 32) or not USERNAME_RE.match(u):
-        raise ValueError("username must be 3-32 chars [a-zA-Z0-9_-]")
+        msg = "username must be 3-32 chars [a-zA-Z0-9_-]"
+        raise ValueError(msg)
     return u
 
 
@@ -200,15 +203,18 @@ class UserService:
     async def create_user(self, username: str, password: str) -> UserInfo:
         uname = _validate_username(username)
         if not isinstance(password, str):
-            raise ValueError("password must be a string")  # noqa: TRY004
+            msg = "password must be a string"
+            raise ValueError(msg)  # noqa: TRY004
         if len(password) < 8:
-            raise ValueError("password must be at least 8 characters")
+            msg = "password must be at least 8 characters"
+            raise ValueError(msg)
         # The upper bound matters as much as the lower one: PBKDF2 cost scales
         # with input length, so an unbounded password is a CPU-exhaustion
         # vector on an endpoint that needs no authentication.
         if len(password) > _MAX_PASSWORD_LEN:
-            raise ValueError(
+            msg = (
                 f"password must be at most {_MAX_PASSWORD_LEN} characters")
+            raise ValueError(msg)
         uid = _user_id()
         now = _now()
         # Same ~75 ms of blocking CPU as verify(), and public signup needs no
@@ -224,7 +230,8 @@ class UserService:
                     {"id": uid, "u": uname, "h": pw_hash, "t": now},
                 )
         except IntegrityError as e:
-            raise ValueError("username already taken") from e
+            msg = "username already taken"
+            raise ValueError(msg) from e
         return UserInfo(id=uid, username=uname, role="user")
 
     async def verify(self, username: str, password: str) -> UserInfo | None:
@@ -276,7 +283,8 @@ class UserService:
         params: dict = {"id": uid, "t": _now()}
         if role is not None:
             if role not in ("user", "admin"):
-                raise ValueError("role must be 'user' or 'admin'")
+                msg = "role must be 'user' or 'admin'"
+                raise ValueError(msg)
             sets.append("role = :role")
             params["role"] = role
         if disabled is not None:

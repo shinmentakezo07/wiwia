@@ -54,7 +54,8 @@ def get_adapter(provider_type: str) -> ProviderAdapter:
     if adapter is None:
         # Should never happen: config validation and the admin API both reject
         # unknown provider types before we get here, but fail loudly if they do.
-        raise ValueError(f"unsupported provider type {provider_type!r}")
+        msg = f"unsupported provider type {provider_type!r}"
+        raise ValueError(msg)
     adapter.reset()
     return adapter
 
@@ -89,7 +90,8 @@ def fresh_adapter(provider_type: str) -> ProviderAdapter:
         return IFMAdapter()
     if provider_type in _OPENAI_WIRE_TYPES:
         return OpenAIAdapter()
-    raise ValueError(f"unsupported provider type {provider_type!r}")
+    msg = f"unsupported provider type {provider_type!r}"
+    raise ValueError(msg)
 
 
 # Sanity check: every provider type in PROVIDER_TYPES must be handled by

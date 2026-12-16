@@ -74,7 +74,8 @@ def request_device_code(*, client_id: str | None = None,
     for field in ("device_code", "user_code", "verification_uri",
                   "verification_uri_complete", "expires_in", "interval"):
         if field not in data:
-            raise HermesAuthError(f"device code response missing {field!r}")
+            msg = f"device code response missing {field!r}"
+            raise HermesAuthError(msg)
     return data
 
 
@@ -105,7 +106,8 @@ def poll_token(device_code: str, *, client_id: str | None = None,
             if resp.status_code == 200:
                 payload = resp.json()
                 if "access_token" not in payload:
-                    raise HermesAuthError("token response missing access_token")
+                    msg = "token response missing access_token"
+                    raise HermesAuthError(msg)
                 return payload
             try:
                 err = resp.json()
@@ -127,9 +129,10 @@ def poll_token(device_code: str, *, client_id: str | None = None,
             desc = str(err.get("error_description") or "") \
                 if isinstance(err, dict) else ""
             detail = desc or code or "authentication failed"
-            raise HermesAuthError(f"Nous Portal rejected the device code: {detail}",
-                                  code=code or "access_denied")
-    raise HermesAuthError("Timed out waiting for device-code approval.", code="expired")
+            msg = f"Nous Portal rejected the device code: {detail}"
+            raise HermesAuthError(msg, code=code or "access_denied")
+    msg = "Timed out waiting for device-code approval."
+    raise HermesAuthError(msg, code="expired")
 
 
 def refresh_access_token(refresh_token: str, *, client_id: str | None = None) -> dict[str, Any]:
@@ -149,12 +152,13 @@ def refresh_access_token(refresh_token: str, *, client_id: str | None = None) ->
     if resp.status_code == 200:
         payload = resp.json()
         if "access_token" not in payload:
-            raise HermesAuthError("refresh response missing access_token",
-                                  code="invalid_token", relogin_required=True)
+            msg = "refresh response missing access_token"
+            raise HermesAuthError(msg, code="invalid_token", relogin_required=True)
         return payload
     if resp.status_code >= 500:
-        raise HermesAuthError(f"Nous Portal is temporarily unavailable "
-                              f"(HTTP {resp.status_code}).", code="temporarily_unavailable")
+        msg = (f"Nous Portal is temporarily unavailable "
+               f"(HTTP {resp.status_code}).")
+        raise HermesAuthError(msg, code="temporarily_unavailable")
     try:
         err = resp.json()
     except ValueError:
@@ -168,8 +172,8 @@ def refresh_access_token(refresh_token: str, *, client_id: str | None = None) ->
     code = str(code) if code is not None else None
     desc = str(err.get("error_description") or "refresh token exchange failed")
     relogin = code in _TERMINAL_CODES
-    raise HermesAuthError(f"Nous Portal token refresh failed: {desc}", code=code,
-                          relogin_required=relogin)
+    msg = f"Nous Portal token refresh failed: {desc}"
+    raise HermesAuthError(msg, code=code, relogin_required=relogin)
 
 
 def expires_within_lead(expires_at: float | None, now: float,

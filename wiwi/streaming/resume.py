@@ -335,11 +335,10 @@ def build_continuation_messages(
         # (AUDIT #107). Synthesize a placeholder result — the real execution
         # happens client-side, but the resume only needs a well-formed history
         # so the model can continue.
-        follow_up: list[ir.Part] = []
-        for tc in client_calls:
-            follow_up.append(ir.ToolResultPart(
-                tool_use_id=tc.id, content="(continuing)",
-                block_type="tool_result"))
+        follow_up: list[ir.Part] = [
+            ir.ToolResultPart(tool_use_id=tc.id, content="(continuing)",
+                              block_type="tool_result")
+            for tc in client_calls]
         follow_up.append(ir.TextPart("Continue from where you left off."))
         msgs.append(ir.Message(role="user", parts=follow_up))
     return msgs

@@ -1242,10 +1242,11 @@ class AppState:
         # is the only thing protecting ``resolve_current_user``'s uid == "master"
         session_secret = os.environ.get("WIWI_SESSION_SECRET") or mk
         if not session_secret:
-            raise RuntimeError(
+            msg = (
                 "no session secret configured: set WIWI_MASTER_KEY (or "
                 "WIWI_SESSION_SECRET). Refusing to start with a default "
                 "secret, which would allow forged admin sessions.")
+            raise RuntimeError(msg)
         if not os.environ.get("WIWI_SESSION_SECRET") and mk:
             import structlog as _sl
             _sl.get_logger("wiwi.startup").info(
@@ -1354,10 +1355,9 @@ class AppState:
         for p in data["providers"]:
             alias = p.get("alias_id")
             if alias and p["name"] in self.router.providers:
-                try:
+                with contextlib.suppress(ValueError):
+                    # duplicate alias; surface via the PATCH path
                     self.router.set_provider_alias(p["name"], alias)
-                except ValueError:
-                    pass  # duplicate alias; surface via the PATCH path
         # keys
         for k in data["keys"]:
             acct = self.router.providers.get(k["provider_name"])
@@ -1712,6 +1712,21 @@ def _inject_id(chunk: bytes, first_id: int) -> tuple[bytes, int]:
     return b"".join(out), event_id
 
 
+def _cached_payload_object(payload: bytes) -> dict:
+    """Decode a cached response payload into a JSON object.
+
+    Raises rather than returning a fallback so the caller's single corrupt-
+    entry handler catches both a bad decode and a well-formed non-object
+    payload with the same warning (AUDIT #626 follow-up: cache entries from a
+    foreign writer or an older format must degrade to a miss, never a 500).
+    """
+    parsed = orjson.loads(payload)
+    if not isinstance(parsed, dict):
+        msg = f"cached payload is {type(parsed).__name__}, not a JSON object"
+        raise TypeError(msg)
+    return parsed
+
+
 def create_app(config: WiwiConfig) -> FastAPI:
     # Fail fast (and closed) on a config that would allow forged admin
     # sessions. Checked here as well as in startup, so a misconfigured
@@ -1719,10 +1734,11 @@ def create_app(config: WiwiConfig) -> FastAPI:
     # lifespan runs.
     if not (os.environ.get("WIWI_SESSION_SECRET")
             or config.general_settings.master_key):
-        raise RuntimeError(
+        msg = (
             "no session secret configured: set WIWI_MASTER_KEY (or "
             "WIWI_SESSION_SECRET). Refusing to start with a default secret, "
             "which would allow forged admin sessions.")
+        raise RuntimeError(msg)
     # Feed the sliding-renewal helper (module-level so the ASGI middleware
     # can reach it without an app instance). The middleware runs before the
     # lifespan, so the secret cannot come from app state.
@@ -2079,7 +2095,6 @@ def create_app(config: WiwiConfig) -> FastAPI:
         try:
             await asyncio.to_thread(journal.persist_owner_sync, kid)
             state_.journals.note_owner_durable(journal_id)
-            return True
         except OSError as e:
             state_.logs.log_proxy(
                 "error",
@@ -2089,6 +2104,8 @@ def create_app(config: WiwiConfig) -> FastAPI:
                 f" {type(e).__name__}: {e}",
                 journal_id)
             return False
+        else:
+            return True
 
     async def _abandon_journal(state_, journal, journal_id) -> None:
         """Close and drop a journal opened for an attempt that failed before
@@ -2495,7 +2512,7 @@ def create_app(config: WiwiConfig) -> FastAPI:
         # non-atomic read at authenticate() plus a conditional UPDATE only
         # *after* the upstream had served the request, so the TOCTOU window
         # spanned the whole upstream call and overspend scaled with
-        # concurrency (measured 250× at 500 concurrent). The reserve is a
+        # concurrency (measured 250x at 500 concurrent). The reserve is a
         # conditional UPDATE of its own — N concurrent admissions against
         # single-request headroom now admit exactly one.
         #
@@ -2747,11 +2764,7 @@ def create_app(config: WiwiConfig) -> FastAPI:
                 # a corrupt entry surfaced as an undialected 500 with no
                 # request-log row and an un-refunded admission reservation.
                 try:
-                    parsed = orjson.loads(entry.payload)
-                    if not isinstance(parsed, dict):
-                        raise TypeError(
-                            f"cached payload is {type(parsed).__name__},"
-                            " not a JSON object")
+                    parsed = _cached_payload_object(entry.payload)
                     served = rebase_cached_body(parsed, ctx.request_id)
                 except Exception as e:  # noqa: BLE001 — corrupt entry = miss
                     served = None

@@ -132,7 +132,7 @@ class RedisRateLimiter:
             for scope, _limit, _is_token in scopes:
                 pipe.zremrangebyscore(scope, 0, now - _WINDOW_S)
             for (scope, _limit, _is_token), member, uid in zip(
-                    scopes, members, uids):
+                    scopes, members, uids, strict=True):
                 pipe.zadd(scope, {member: now})
                 pipe.hset(_reserved_key(scope), uid, member)
             # Tokens-per-minute is a token budget, not a request budget: sum
@@ -146,7 +146,7 @@ class RedisRateLimiter:
             # results: [prune x N, zadd x N, hset x N, zrange x N]
             n = len(scopes)
             raw_members = results[3 * n:]
-            for i, (scope, limit, is_token) in enumerate(scopes):
+            for i, (scope, limit, _is_token) in enumerate(scopes):
                 if limit is None or limit <= 0:
                     await self._undo_reservations(scopes, members, uids)
                     return False, int(_WINDOW_S)
@@ -157,11 +157,12 @@ class RedisRateLimiter:
                     await self._undo_reservations(scopes, members, uids)
                     retry_after = await self._compute_retry_after(scope, now)
                     return False, min(retry_after, int(_WINDOW_S))
-            return True, 0
         except Exception:  # noqa: BLE001
             # Redis error: fall back to memory
             return await self._memory.check(key_id, key_rpm, key_tpm,
                                             est_tokens, request_id)
+        else:
+            return True, 0
 
     async def _compute_retry_after(self, scope: str, now: float) -> int:
         """Return Retry-After seconds based on the oldest live member in *scope*.
@@ -191,7 +192,7 @@ class RedisRateLimiter:
         try:
             pipe = self._redis.pipeline()
             for i, ((scope, _limit, _is_token), member) in enumerate(
-                    zip(scopes, members)):
+                    zip(scopes, members, strict=True)):
                 pipe.zrem(scope, member)
                 if uids is not None and i < len(uids):
                     pipe.hdel(_reserved_key(scope), uids[i])

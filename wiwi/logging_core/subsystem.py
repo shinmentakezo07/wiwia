@@ -10,6 +10,7 @@ Nothing here ever blocks a response; the DB sink degrades to drop+count when slo
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, replace
@@ -97,10 +98,9 @@ class SSEBroadcastSink:
         # replay() still returns (seq, event) for the ring-replay path.
         frame = encode_sse(seq, ring_evt)
         for q in subs:
-            try:
+            with contextlib.suppress(asyncio.QueueFull):
+                # slow admin client: drop rather than backpressure the gateway
                 q.put_nowait((seq, ring_evt.stream, frame))
-            except asyncio.QueueFull:
-                pass  # slow admin client: drop rather than backpressure the gateway
 
 
 @dataclass
@@ -217,7 +217,6 @@ class LoggingSubsystem:
         if self._db_sink is not None:
             try:
                 await self._db_sink.write_audit(evt)
-                return
             except Exception:
                 # The mutation this audit row describes has already been
                 # applied, so losing the durable row is unrecoverable: the
@@ -226,6 +225,8 @@ class LoggingSubsystem:
                 self.failed_audit_log_writes += 1
                 log.warning("audit_write_failed", actor=actor, action=action,
                             target=target, exc_info=True)
+                return
+            else:
                 return
         log.warning("audit_no_db_sink", actor=actor, action=action, target=target)
 
@@ -258,10 +259,8 @@ class LoggingSubsystem:
 
     async def stop(self) -> None:
         for q in (self._request_q, self._proxy_q):
-            try:
+            with contextlib.suppress(asyncio.QueueFull):
                 q.put_nowait(None)  # never block shutdown on a full log queue
-            except asyncio.QueueFull:
-                pass
         for t in self._tasks:
             try:
                 await asyncio.wait_for(t, timeout=5)
@@ -293,13 +292,14 @@ class LoggingSubsystem:
         if stream == "request" and self._db_sink is not None:
             try:
                 await self._db_sink.write_requests(batch)
-            except Exception as e:  # noqa: BLE001 — logging must never crash the gateway
+            except Exception as e:  # logging must never crash the gateway
                 # The batch is discarded and request_logs is the only durable
                 # copy, so count every lost row: without this the drop counter
                 # stayed at 0 and a DB outage reported itself as healthy
                 # (AUDIT #171).
                 self.failed_request_log_writes += len(batch)
-                log.error("request_log_db_write_failed", error=str(e), count=len(batch))
+                log.exception("request_log_db_write_failed", error=str(e),
+                              count=len(batch))
 
 
 def public_dict(evt: LogEvent) -> dict:

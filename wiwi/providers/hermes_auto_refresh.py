@@ -34,6 +34,7 @@ credential.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -81,10 +82,8 @@ class HermesAutoRefresh:
         self._stop.set()
         if self._task is not None:
             self._task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-            except asyncio.CancelledError:
-                pass
             self._task = None
 
     async def _run(self) -> None:
@@ -95,10 +94,8 @@ class HermesAutoRefresh:
                     await self._sweep()
                 except Exception:
                     log.exception("hermes_auto_refresh_sweep_error")
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=TICK_S)
-                except TimeoutError:
-                    pass
         except asyncio.CancelledError:
             pass
 
@@ -221,8 +218,8 @@ class HermesAutoRefresh:
                 # re-authenticates it. The circuit is per-account, so sibling
                 # accounts keep serving (AUDIT #427).
                 self._circuit.mark_dead(ident)
-                log.error("hermes_auto_refresh_unrecoverable", provider=name,
-                          key=label, code=e.code)
+                log.exception("hermes_auto_refresh_unrecoverable", provider=name,
+                              key=label, code=e.code)
             else:
                 self._trip_circuit(ident)
                 log.warning("hermes_auto_refresh_transient", provider=name,
@@ -395,10 +392,8 @@ def _worker_for(state: AppState) -> HermesAutoRefresh:
     worker = getattr(state, _FALLBACK_ATTR, None)
     if worker is None:
         worker = HermesAutoRefresh(state)
-        try:
-            setattr(state, _FALLBACK_ATTR, worker)
-        except AttributeError:
+        with contextlib.suppress(AttributeError):
             # A slotted/frozen stand-in (some tests build a minimal state):
             # a fresh worker per call is the old behaviour, not a cache bug.
-            pass
+            setattr(state, _FALLBACK_ATTR, worker)
     return worker

@@ -96,7 +96,8 @@ class KeyDef(BaseModel):
     @classmethod
     def _key_required(cls, v: str) -> str:
         if not v.strip():
-            raise ValueError("provider key entry needs a non-empty 'key'")
+            msg = "provider key entry needs a non-empty 'key'"
+            raise ValueError(msg)
         return v
 
     @field_validator("weight")
@@ -110,7 +111,8 @@ class KeyDef(BaseModel):
         API already clamps to ``>= 1``; the config path was the inconsistent
         one."""
         if v < 1:
-            raise ValueError("key weight must be >= 1")
+            msg = "key weight must be >= 1"
+            raise ValueError(msg)
         return v
 
 
@@ -142,7 +144,8 @@ class ProviderDef(BaseModel):
     @classmethod
     def _need_keys(cls, v: list[KeyDef]) -> list[KeyDef]:
         if not v:
-            raise ValueError("provider needs at least one key entry")
+            msg = "provider needs at least one key entry"
+            raise ValueError(msg)
         return v
 
     @field_validator("alias_id")
@@ -154,7 +157,8 @@ class ProviderDef(BaseModel):
         if not v:
             return None
         if any(c.isspace() for c in v):
-            raise ValueError("alias_id must not contain whitespace")
+            msg = "alias_id must not contain whitespace"
+            raise ValueError(msg)
         return v
 
 
@@ -205,7 +209,8 @@ class DeploymentParams(BaseModel):
         A negative value has no sensible meaning at all.
         """
         if v is not None and v <= 0:
-            raise ValueError(f"{info.field_name} must be a positive integer")
+            msg = f"{info.field_name} must be a positive integer"
+            raise ValueError(msg)
         return v
 
     @field_validator("weight")
@@ -220,7 +225,8 @@ class DeploymentParams(BaseModel):
         accepting what the API rejects.
         """
         if v < 1:
-            raise ValueError("weight must be >= 1")
+            msg = "weight must be >= 1"
+            raise ValueError(msg)
         return v
 
 
@@ -383,13 +389,15 @@ class RouterSettings(BaseModel):
             return v
         for name, share in v.items():
             if not name or not 0 < share <= 1:
-                raise ValueError(
+                msg = (
                     f"priority_lanes[{name!r}]={share}: share must be in (0, 1]")
+                raise ValueError(msg)
         total = sum(v.values())
         if total > 1.0 + 1e-9:
-            raise ValueError(
+            msg = (
                 f"priority_lanes shares sum to {total:.3f} > 1.0: lanes partition"
                 " concurrency, they do not create it")
+            raise ValueError(msg)
         return v
 
     # Prometheus /metrics endpoint
@@ -453,9 +461,10 @@ class RouterSettings(BaseModel):
         (AUDIT #382).
         """
         if v < 0:
-            raise ValueError(
+            msg = (
                 f"{info.field_name} must not be negative (got {v}); "
                 "0 is a valid value for this knob")
+            raise ValueError(msg)
         return v
 
     @field_validator("prometheus_path")
@@ -473,13 +482,15 @@ class RouterSettings(BaseModel):
         the offending value (AUDIT #172).
         """
         if not v.startswith("/"):
-            raise ConfigError(
+            msg = (
                 f"router_settings.prometheus_path must start with '/': {v!r} "
                 "(e.g. \"/metrics\"); FastAPI cannot register it as a route")
+            raise ConfigError(msg)
         if "{" in v or "}" in v:
-            raise ConfigError(
+            msg = (
                 f"router_settings.prometheus_path must be a literal path with "
                 f"no path parameters: {v!r}")
+            raise ConfigError(msg)
         return v
 
     # Cycle rotation: every N successful requests served by the same provider
@@ -584,10 +595,11 @@ class HealerSettings(BaseModel):
         every probe time out, which reads as "still sick" forever.
         """
         if not v > 0:
-            raise ValueError(
+            msg = (
                 f"{info.field_name} must be greater than 0 (got {v}); the "
                 "healer probes spend real provider money, so a zero cadence "
                 "or timeout is never meaningful")
+            raise ValueError(msg)
         return v
 
     @field_validator("max_probes_per_sweep", "probes_to_restore")
@@ -602,9 +614,10 @@ class HealerSettings(BaseModel):
         premature restore the streak exists to prevent (AUDIT #383).
         """
         if v < 1:
-            raise ValueError(
+            msg = (
                 f"{info.field_name} must be at least 1 (got {v}); 0 disables "
                 "the guard it exists to provide")
+            raise ValueError(msg)
         return v
 
     @field_validator("min_probe_interval_s", "probe_backoff_base_s",
@@ -619,9 +632,10 @@ class HealerSettings(BaseModel):
         would make every target immediately due again.
         """
         if v < 0:
-            raise ValueError(
+            msg = (
                 f"{info.field_name} must not be negative (got {v}); 0 means "
                 "no minimum interval")
+            raise ValueError(msg)
         return v
 
     @field_validator("probation_weight")
@@ -692,7 +706,8 @@ class GeneralSettings(BaseModel):
     @classmethod
     def _key_cap_sane(cls, v: int) -> int:
         if v < 1:
-            raise ValueError("max_keys_per_user must be >= 1")
+            msg = "max_keys_per_user must be >= 1"
+            raise ValueError(msg)
         return v
 
 
@@ -779,9 +794,10 @@ class WiwiSettings(BaseModel):
         """0 is the documented "no background sweeper" switch; a negative
         interval would make ``asyncio.sleep`` raise inside the loop."""
         if v < 0:
-            raise ValueError(
+            msg = (
                 f"response_store_sweep_interval_s must not be negative (got {v}); "
                 "0 disables the background sweeper")
+            raise ValueError(msg)
         return v
 
 
@@ -841,9 +857,10 @@ class WiwiConfig(BaseModel):
                 continue
             prior = seen_alias.get(p.alias_id)
             if prior is not None:
-                raise ValueError(
+                msg = (
                     f"alias_id {p.alias_id!r} is used by both provider"
                     f" {prior!r} and {p.name!r}")
+                raise ValueError(msg)
             # An alias that equals another provider's *name* would capture it:
             # ``resolve_group`` resolves a literal group name to the alias
             # target, and the deps view exposes providers under their own
@@ -851,22 +868,25 @@ class WiwiConfig(BaseModel):
             # Aliasing yourself is legal (both spellings mean the same
             # account).
             if p.alias_id != p.name and p.alias_id in names:
-                raise ValueError(
+                msg = (
                     f"alias_id {p.alias_id!r} on provider {p.name!r} equals"
                     f" the name of another provider — rename one of them")
+                raise ValueError(msg)
             seen_alias[p.alias_id] = p.name
         for entry in self.model_list:
             if entry.wiwi_params.provider not in names:
-                raise ValueError(
+                msg = (
                     f"model {entry.model_name!r} references unknown provider"
                     f" {entry.wiwi_params.provider!r}")
+                raise ValueError(msg)
         return self
 
 
 def load_config(path: str | Path) -> WiwiConfig:
     p = Path(path)
     if not p.exists():
-        raise ConfigError(f"config file not found: {p}")
+        msg = f"config file not found: {p}"
+        raise ConfigError(msg)
     # ``p.read_text()`` sits INSIDE this try, so an unreadable path raised its own
     # OSError out of here: pointing --config at a directory gave
     # ``IsADirectoryError``, a root-owned wiwi.yaml read by the non-root
@@ -879,11 +899,14 @@ def load_config(path: str | Path) -> WiwiConfig:
     try:
         raw = yaml.safe_load(p.read_text()) or {}
     except OSError as e:
-        raise ConfigError(f"cannot read config file {p}: {e}") from e
+        msg = f"cannot read config file {p}: {e}"
+        raise ConfigError(msg) from e
     except yaml.YAMLError as e:
-        raise ConfigError(f"invalid YAML in {p}: {e}") from e
+        msg = f"invalid YAML in {p}: {e}"
+        raise ConfigError(msg) from e
     if not isinstance(raw, dict):
-        raise ConfigError(f"{p} must contain a YAML mapping at top level")
+        msg = f"{p} must contain a YAML mapping at top level"
+        raise ConfigError(msg)
     return _validate(raw)
 
 def load_config_from_string(raw_yaml: str) -> WiwiConfig:
@@ -891,9 +914,11 @@ def load_config_from_string(raw_yaml: str) -> WiwiConfig:
     try:
         raw = yaml.safe_load(raw_yaml) or {}
     except yaml.YAMLError as e:
-        raise ConfigError(f"invalid YAML in WIWI_CONFIG: {e}") from e
+        msg = f"invalid YAML in WIWI_CONFIG: {e}"
+        raise ConfigError(msg) from e
     if not isinstance(raw, dict):
-        raise ConfigError("WIWI_CONFIG must contain a YAML mapping at top level")
+        msg = "WIWI_CONFIG must contain a YAML mapping at top level"
+        raise ConfigError(msg)
     return _validate(raw)
 
 
@@ -983,4 +1008,5 @@ def _validate(raw: dict) -> WiwiConfig:
         loc = getattr(e, "errors", list)()
         first = loc[0] if loc else {}
         where = ".".join(str(x) for x in first.get("loc", []))
-        raise ConfigError(f"invalid config at '{where or '<root>'}': {first.get('msg', e)}") from e
+        msg = f"invalid config at '{where or '<root>'}': {first.get('msg', e)}"
+        raise ConfigError(msg) from e

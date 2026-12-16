@@ -137,8 +137,7 @@ class CostEngine:
         # "openrouter/anthropic/claude-sonnet-4-20250514" this tries:
         #   "anthropic/claude-sonnet-4-20250514", then "claude-sonnet-4-20250514".
         parts = model_id.split("/")
-        for i in range(1, len(parts)):
-            candidates.append("/".join(parts[i:]))
+        candidates.extend("/".join(parts[i:]) for i in range(1, len(parts)))
         for key in candidates:
             entry = self.prices.get(key)
             if entry is None:
@@ -317,6 +316,7 @@ def _get_tiktoken_encoding(model: str) -> object | None:
         import tiktoken
         enc = tiktoken.get_encoding(enc_name)
         _tiktoken_encodings[enc_name] = enc
-        return enc
     except Exception:  # noqa: BLE001
         return None
+    else:
+        return enc

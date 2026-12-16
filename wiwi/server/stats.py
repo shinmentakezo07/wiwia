@@ -151,9 +151,11 @@ def timeseries(events: list[LogEvent], bucket: str, metric: str, minutes: int,
     zero-filling a grid, mirroring the DB path.
     """
     if bucket not in BUCKET_SECONDS:
-        raise ValueError(f"unsupported bucket {bucket!r}")
+        msg = f"unsupported bucket {bucket!r}"
+        raise ValueError(msg)
     if metric not in VALID_METRICS:
-        raise ValueError(f"unsupported metric {metric!r}")
+        msg = f"unsupported metric {metric!r}"
+        raise ValueError(msg)
     now = time.time() if now is None else now
     size = bucket_size_for(minutes)
     win = window_events(events, minutes, now)

@@ -163,9 +163,8 @@ def make_router(state, *, authenticate, run_chat_like, json_body, _err):
         _, err_resp = await authenticate(request, model="*")
         if err_resp:
             return err_resp
-        data = []
-        for name in sorted(state.router.groups.keys()):
-            data.append({"id": name, "object": "model", "owned_by": "wiwi"})
+        data = [{"id": name, "object": "model", "owned_by": "wiwi"}
+                for name in sorted(state.router.groups.keys())]
         return ORJSONResponse({"object": "list", "data": data})
 
     return api

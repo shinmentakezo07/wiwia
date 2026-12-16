@@ -23,6 +23,7 @@ provider permanently dead (AUDIT #169).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import weakref
 from typing import TYPE_CHECKING, Any
@@ -81,10 +82,8 @@ class ClineAutoRefresh:
         self._stop.set()
         if self._task is not None:
             self._task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-            except asyncio.CancelledError:
-                pass
             self._task = None
 
     async def _run(self) -> None:
@@ -95,10 +94,8 @@ class ClineAutoRefresh:
                     await self._sweep()
                 except Exception:
                     log.exception("cline_auto_refresh_sweep_error")
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=TICK_S)
-                except TimeoutError:
-                    pass
         except asyncio.CancelledError:
             pass
 
@@ -164,9 +161,9 @@ class ClineAutoRefresh:
             return None
         try:
             await cs.set_setting(f"cline_oauth:{name}", pending["record"])
-        except Exception as e:  # noqa: BLE001 — retried on the next tick
-            log.error("cline_auto_refresh_record_persist_retry_failed",
-                      provider=name, error=str(e))
+        except Exception as e:  # retried on the next tick
+            log.exception("cline_auto_refresh_record_persist_retry_failed",
+                          provider=name, error=str(e))
             return None
         # Durable now, so the grant is safe: drop the pending entry before the
         # pool-key write, which a later refresh can redo from the record.
@@ -174,9 +171,9 @@ class ClineAutoRefresh:
         try:
             await self.store_access_token(name, pending["access_token"],
                                           owned=pending.get("owned"))
-        except Exception as e:  # noqa: BLE001 — the record is already good
-            log.error("cline_auto_refresh_key_persist_failed", provider=name,
-                      error=str(e))
+        except Exception as e:  # the record is already good
+            log.exception("cline_auto_refresh_key_persist_failed", provider=name,
+                          error=str(e))
             return None
         self._generations[name] = self._generations.get(name, 0) + 1
         self._circuit.clear(name)
@@ -306,9 +303,9 @@ class ClineAutoRefresh:
         try:
             await self._state.config_store.set_setting(
                 f"cline_oauth:{name}", record)
-        except Exception as e:  # noqa: BLE001 — never break the 401 hook path
-            log.error("cline_auto_refresh_record_persist_failed", provider=name,
-                      error=str(e))
+        except Exception as e:  # never break the 401 hook path
+            log.exception("cline_auto_refresh_record_persist_failed", provider=name,
+                          error=str(e))
             # Keep the replacement grant: the upstream has already consumed the
             # old one, so this in-memory copy is the only surviving proof of the
             # login. The next tick (or the next on-demand refresh) re-persists
@@ -326,9 +323,9 @@ class ClineAutoRefresh:
         try:
             await self.store_access_token(name, result["access_token"],
                                           owned=owned)
-        except Exception as e:  # noqa: BLE001 — same: the record is now good
-            log.error("cline_auto_refresh_key_persist_failed", provider=name,
-                      error=str(e))
+        except Exception as e:  # same: the record is now good
+            log.exception("cline_auto_refresh_key_persist_failed", provider=name,
+                          error=str(e))
             return False
         self._generations[name] = self._generations.get(name, 0) + 1
         self._circuit.clear(name)

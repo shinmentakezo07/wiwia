@@ -18,6 +18,7 @@ request never blocks a gateway request.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from typing import Any
 
@@ -183,10 +184,8 @@ class ClineVersionRefresh:
         self._stop.set()
         if self._task is not None:
             self._task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-            except asyncio.CancelledError:
-                pass
             self._task = None
 
     async def _run(self) -> None:
@@ -197,9 +196,7 @@ class ClineVersionRefresh:
                     await refresh_version()
                 except Exception:
                     log.exception("cline_version_sweep_error")
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=TICK_S)
-                except TimeoutError:
-                    pass
         except asyncio.CancelledError:
             pass

@@ -411,9 +411,10 @@ class ConfigStore:
                 sa.text(f"UPDATE providers SET {', '.join(sets)} WHERE name = :name"),
                 params)
             if res.rowcount != 1:
-                raise ConfigStoreNotFound(
+                msg = (
                     f"no persisted provider {name!r} (YAML-defined accounts"
                     " have no DB row; admin edits to them cannot persist)")
+                raise ConfigStoreNotFound(msg)
 
     async def delete_provider(self, name: str) -> None:
         async with self.engine.begin() as conn:
@@ -573,8 +574,9 @@ class ConfigStore:
             if res.rowcount == 1:
                 return
             if secret is None:
-                raise ConfigStoreNotFound(
+                msg = (
                     f"no persisted key {provider_name!r}/{label!r}")
+                raise ConfigStoreNotFound(msg)
             await conn.execute(sa.text(
                 "INSERT INTO provider_keys"
                 " (provider_name, label, secret, weight, enabled, detached)"
@@ -613,7 +615,7 @@ class ConfigStore:
     async def add_deployment(self, group_name: str, provider_name: str,
                              model_id: str, weight: int = 1, *,
                              rpm: Any = _UNSET, tpm: Any = _UNSET,
-                             timeout: Any = _UNSET, max_tokens: Any = _UNSET,
+                             timeout_s: Any = _UNSET, max_tokens: Any = _UNSET,
                              prompt_cache: Any = _UNSET) -> None:
         """Upsert one deployment row, re-attaching it (``detached=0``).
 
@@ -622,7 +624,7 @@ class ConfigStore:
         — cannot wipe limits an earlier import or restore persisted. Passing an
         explicit ``None`` clears a stored limit (AUDIT #461).
         """
-        supplied = {"rpm": rpm, "tpm": tpm, "timeout": timeout,
+        supplied = {"rpm": rpm, "tpm": tpm, "timeout": timeout_s,
                     "max_tokens": max_tokens, "prompt_cache": prompt_cache}
         async with self.engine.begin() as conn:
             row = (await conn.execute(sa.text(
@@ -630,7 +632,7 @@ class ConfigStore:
                 " FROM deployments WHERE group_name=:g AND provider_name=:p"
                 " AND model_id=:m"),
                 {"g": group_name, "p": provider_name, "m": model_id})).first()
-            stored = (dict(zip(DEPLOYMENT_LIMIT_FIELDS, row))
+            stored = (dict(zip(DEPLOYMENT_LIMIT_FIELDS, row, strict=True))
                       if row is not None else {})
             values = {c: (stored.get(c) if v is _UNSET else v)
                       for c, v in supplied.items()}

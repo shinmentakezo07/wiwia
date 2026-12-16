@@ -1399,7 +1399,7 @@ class DBSink:
                 " ORDER BY ts DESC, id DESC LIMIT :l"), {"l": int(limit)})).all()
         out: list[dict] = []
         for r in result:
-            d = dict(zip(cols, r))
+            d = dict(zip(cols, r, strict=True))
             raw = d.pop("diff", None)
             try:
                 diff = orjson.loads(raw) if raw else {}
@@ -1487,10 +1487,8 @@ class DBSink:
             stmt = stmt.bindparams(sa.bindparam("kids", expanding=True))
         async with self.engine.connect() as conn:
             rows = (await conn.execute(stmt, params)).all()
-        out: list[dict] = []
-        for r in rows:
-            out.append(self._request_row(dict(zip(_COLS, r))))
-        return out
+        return [self._request_row(dict(zip(_COLS, r, strict=True)))
+                for r in rows]
 
     async def read_request_by_id(
         self,
@@ -1522,7 +1520,7 @@ class DBSink:
             row = (await conn.execute(stmt, params)).first()
         if row is None:
             return None
-        result = self._request_row(dict(zip(_COLS, row)))
+        result = self._request_row(dict(zip(_COLS, row, strict=True)))
         result["usage_estimated"] = bool(result["usage_estimated"])
         return result
 
@@ -1886,7 +1884,8 @@ class DBSink:
           every other user's timeseries buckets.
         """
         if metric not in VALID_METRICS:
-            raise ValueError(f"unsupported metric {metric!r}")
+            msg = f"unsupported metric {metric!r}"
+            raise ValueError(msg)
         if key_ids is not None and not key_ids:
             # Zero-row timeseries: match the bucket loop below exactly. A
             # bounded window (minutes > 0) always zero-fills the fixed grid,

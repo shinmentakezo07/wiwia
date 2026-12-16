@@ -144,12 +144,12 @@ class SpendBuffer:
             for kid, p in batch.items():
                 try:
                     await self.auth.settle_spend(kid, p.cost, p.reserved)
-                except Exception as e:  # noqa: BLE001 — retry on the next tick
+                except Exception as e:  # retry on the next tick
                     self.flush_failures += 1
                     failed[kid] = p
-                    log.error("spend_flush_failed", key_id=kid,
-                              cost=p.cost, error=type(e).__name__,
-                              detail=str(e))
+                    log.exception("spend_flush_failed", key_id=kid,
+                                  cost=p.cost, error=type(e).__name__,
+                                  detail=str(e))
             if failed:
                 # Merge back rather than overwrite: charges that arrived
                 # during the await must survive.
@@ -185,10 +185,9 @@ class SpendBuffer:
 
     async def _run(self) -> None:
         while not self._stop.is_set():
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
-            except TimeoutError:
-                pass
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(),
+                                       timeout=self.interval_s)
             with contextlib.suppress(Exception):
                 await self.flush()
 

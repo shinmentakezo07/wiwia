@@ -234,9 +234,10 @@ class Tracer:
             state = getattr(ctx, "trace_state", None)
             if state:
                 out["tracestate"] = str(state)
-            return out
         except Exception:  # noqa: BLE001 — a foreign span must not fail a request
             return {}
+        else:
+            return out
 
     def trace_id_of(self, span: Any) -> str | None:
         """Hex trace id of *span*, or None when inactive/invalid."""
@@ -244,9 +245,10 @@ class Tracer:
             return None
         try:
             ctx = span.get_span_context()
-            return f"{ctx.trace_id:032x}" if ctx.is_valid else None
         except Exception:  # noqa: BLE001 — a foreign span must not fail a request
             return None
+        else:
+            return f"{ctx.trace_id:032x}" if ctx.is_valid else None
 
     def force_flush(self, timeout_millis: int = 5000) -> bool:
         """Flush pending spans now. True when there was nothing to flush or it

@@ -312,12 +312,14 @@ def decode_request(body: dict[str, Any],
                    previous_output: list[dict[str, Any]] | None = None) -> ir.Request:
     model = body.get("model")
     if not isinstance(model, str) or not model:
-        raise DialectError("'model' is required")
+        msg = "'model' is required"
+        raise DialectError(msg)
     if body.get("previous_response_id") and previous_output is None:
         # Reachable only when the caller bypasses the store (state disabled, or a
         # direct codec call). The surface loads and key-checks the row first and
         # hands the items in as ``previous_output``.
-        raise DialectError("previous_response_id is unknown or expired; send full input")
+        msg = "previous_response_id is unknown or expired; send full input"
+        raise DialectError(msg)
 
     messages: list[ir.Message] = []
     instructions = body.get("instructions")
@@ -340,7 +342,8 @@ def decode_request(body: dict[str, Any],
         # openai_chat.py:77 and anthropic_messages.py:53 raise
         # DialectError("'messages' must be a list"). A missing `input` still
         # means empty (that is how the two shapes above agree).
-        raise DialectError("'input' must be a string or a list")
+        msg = "'input' must be a string or a list"
+        raise DialectError(msg)
 
     # Stored history first: the caller's own input is the continuation.
     if previous_output:
@@ -426,7 +429,8 @@ def decode_request(body: dict[str, Any],
                 # Mirror the function_call_output guard (AUDIT #331): a call with
                 # no id can never be paired with a result, and the client is
                 # left holding an unanswerable turn (AUDIT #368).
-                raise DialectError("function_call is missing 'call_id'")
+                msg = "function_call is missing 'call_id'"
+                raise DialectError(msg)
             messages.append(ir.Message(role="assistant", parts=[
                 ir.ToolUsePart(id=call_id,
                                name=_str_or_empty(item.get("name")),
@@ -439,7 +443,8 @@ def decode_request(body: dict[str, Any],
             # call. Reject it here (AUDIT #331) rather than an empty id.
             raw_call_id = item.get("call_id")
             if not isinstance(raw_call_id, str) or not raw_call_id:
-                raise DialectError("function_call_output is missing 'call_id'")
+                msg = "function_call_output is missing 'call_id'"
+                raise DialectError(msg)
             messages.append(ir.Message(role="tool", parts=[
                 ir.ToolResultPart(tool_use_id=raw_call_id,
                                   content=_item_text(item),
@@ -503,7 +508,8 @@ def decode_request(body: dict[str, Any],
 
     raw_tools = body.get("tools")
     if raw_tools is not None and not isinstance(raw_tools, list):
-        raise DialectError("'tools' must be a list")  # non-iterable -> 500
+        msg = "'tools' must be a list"
+        raise DialectError(msg)  # non-iterable -> 500
     tools = [_decode_tool(t) for t in raw_tools or [] if isinstance(t, dict)]
     tool_choice = _decode_tool_choice(body.get("tool_choice"))
 
@@ -781,7 +787,7 @@ def encode_response(ctx: RequestContext, turn: ir.AssistantTurn, model: str,
         if turn.refusal:
             # Responses spells a refusal as its own content part (AUDIT #618).
             parts = [] if turn.text == turn.refusal else item["content"]
-            item["content"] = parts + [{"type": "refusal", "refusal": turn.refusal}]
+            item["content"] = [*parts, {"type": "refusal", "refusal": turn.refusal}]
         output.append(item)
         out_id += 1
     for t in turn.tool_calls:

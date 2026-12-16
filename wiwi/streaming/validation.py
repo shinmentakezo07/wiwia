@@ -59,10 +59,7 @@ def validate_tool_args(
     # later use sees the documented type. (A dict still fingerprint/logs as
     # its JSON text rather than being silently dropped.)
     if not isinstance(raw_args, str):
-        if isinstance(raw_args, dict):
-            raw_args = json.dumps(raw_args)
-        else:
-            raw_args = ""
+        raw_args = json.dumps(raw_args) if isinstance(raw_args, dict) else ""
     # Reject oversize payloads up front so a hostile/malformed model cannot
     # push megabytes of args into a JSON parse. We never log the payload
     # itself — just length and a short fingerprint.

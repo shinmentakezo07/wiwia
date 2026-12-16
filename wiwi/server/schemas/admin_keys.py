@@ -80,7 +80,8 @@ class KeyGenerateRequest(AdminModel):
             return None
         if not isinstance(value, list) or not all(
                 isinstance(item, str) for item in value):
-            raise ValueError("'models' must be a list of strings")
+            msg = "'models' must be a list of strings"
+            raise ValueError(msg)
         return value
 
     @field_validator("priority", mode="before")
@@ -96,7 +97,8 @@ class KeyGenerateRequest(AdminModel):
         if value is None:
             return None
         if not isinstance(value, str):
-            raise ValueError("'priority' must be a string")  # noqa: TRY004
+            msg = "'priority' must be a string"
+            raise ValueError(msg)  # noqa: TRY004
         return value.strip() or None
 
 
@@ -124,7 +126,8 @@ class KeyPatchRequest(AdminModel):
             return None
         if not isinstance(value, list) or not all(
                 isinstance(item, str) for item in value):
-            raise ValueError("'models' must be a list of strings")
+            msg = "'models' must be a list of strings"
+            raise ValueError(msg)
         return value
 
     @field_validator("priority", mode="before")
@@ -133,7 +136,8 @@ class KeyPatchRequest(AdminModel):
         if value is None:
             return None
         if not isinstance(value, str):
-            raise ValueError("'priority' must be a string")  # noqa: TRY004
+            msg = "'priority' must be a string"
+            raise ValueError(msg)  # noqa: TRY004
         return value.strip() or None
 
 
@@ -152,7 +156,8 @@ class KeyDisableRequest(AdminModel):
     @classmethod
     def _disabled_is_a_bool(cls, value: Any) -> Any:
         if not isinstance(value, bool):
-            raise ValueError("disabled must be a boolean")  # noqa: TRY004
+            msg = "disabled must be a boolean"
+            raise ValueError(msg)  # noqa: TRY004
         return value
 
 

@@ -171,10 +171,7 @@ def percentile(hist: dict[int, int], p: float = 0.95) -> float:
     total = sum(hist.values())
     if total <= 0:
         return 0.0
-    if p <= 0:
-        target = 1
-    else:
-        target = max(1, min(total, math.ceil(total * p)))
+    target = 1 if p <= 0 else max(1, min(total, math.ceil(total * p)))
     seen = 0
     for idx in sorted(hist):
         seen += hist[idx]

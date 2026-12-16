@@ -280,7 +280,7 @@ class ProviderAccount:
             weights = [k.weight * (probation_weight if k.status == "probation" else 1.0)
                        for k in avail]
             total = sum(weights)
-            for k, w in zip(avail, weights):
+            for k, w in zip(avail, weights, strict=True):
                 k.current_weight += w
             best = max(avail, key=lambda k: k.current_weight)
             best.current_weight -= total
@@ -543,6 +543,31 @@ class Deployment:
         if self._rpm_window is None:
             self._rpm_window = _DepWindow()
         return self._rpm_window
+
+    def admissible_at(self, now: float, est_tokens: int = 0) -> bool:
+        """Would admission accept a request for *est_tokens* at *now*?
+
+        The non-mutating counterpart of :meth:`rate_limited` and
+        :meth:`available_at`, used by the retry loop to decide whether a
+        backoff is worth sleeping through. It asks the windows as they would
+        be at *now* (events older than the window drop out) without pruning
+        them, so a negative answer leaves the live state untouched.
+        """
+        if not self.available_at(now):
+            return False
+        if self.limited:
+            cutoff = now - _WINDOW_S
+            if self.rpm:
+                lived = sum(e.tokens for e in self._window(False).events
+                            if e.ts >= cutoff)
+                if lived + 1 > self.rpm:
+                    return False
+            if self.tpm:
+                lived = sum(e.tokens for e in self._window(True).events
+                            if e.ts >= cutoff)
+                if lived + max(0, est_tokens) > self.tpm:
+                    return False
+        return True
 
     def rate_limited(self, now: float | None = None, est_tokens: int = 0) -> bool:
         """Whether admitting *est_tokens* would cross an rpm/tpm cap.
@@ -874,8 +899,9 @@ class Router:
             wp = entry.wiwi_params
             acct = self.providers.get(wp.provider)
             if acct is None:
-                raise ValueError(f"model {entry.model_name!r} references unknown provider"
-                                 f" {wp.provider!r}")
+                msg = (f"model {entry.model_name!r} references unknown provider"
+                       f" {wp.provider!r}")
+                raise ValueError(msg)
             dep = Deployment(group=entry.model_name, provider=acct, model_id=wp.model,
                              weight=wp.weight, rpm=wp.rpm, tpm=wp.tpm,
                              max_inflight=wp.max_inflight,
@@ -1071,9 +1097,7 @@ class Router:
         for m in req.messages:
             if m.role != "system":
                 break
-            for p in m.parts:
-                if isinstance(p, ir.TextPart):
-                    system.append(p.text)
+            system.extend(p.text for p in m.parts if isinstance(p, ir.TextPart))
         tools = [{"name": t.name, "description": t.description,
                   "parameters": t.parameters_json_schema,
                   "builtin": t.builtin} for t in req.tools]
@@ -1171,7 +1195,8 @@ class Router:
         """
         acct = self.providers.get(name)
         if acct is None:
-            raise ValueError(f"unknown provider {name!r}")
+            msg = f"unknown provider {name!r}"
+            raise ValueError(msg)
         # Remove any prior mapping pointing at this provider so a rename
         # of just the alias is a clean swap.
         for k, v in list(self.alias_to_provider.items()):
@@ -1180,8 +1205,9 @@ class Router:
         if alias_id:
             prior = self.alias_to_provider.get(alias_id)
             if prior is not None and prior != name:
-                raise ValueError(
+                msg = (
                     f"alias_id {alias_id!r} already used by provider {prior!r}")
+                raise ValueError(msg)
             self.alias_to_provider[alias_id] = name
         acct.alias_id = alias_id
 
@@ -1771,7 +1797,6 @@ async def execute_with_retries(router: Router, ctx: RequestContext,
                 # one is already excluded/cooldown and must not become the
                 # preferred target for the next turn.
                 router._pin_prefix(ctx, dep)
-                return result
             except WiwiError as e:
                 # The attempt failed before pricing could reconcile the
                 # deployment's admission estimate: refund the rpm/tpm slot so
@@ -1882,7 +1907,8 @@ async def execute_with_retries(router: Router, ctx: RequestContext,
                         # backoff it merely delayed the error the request
                         # already had — by the 5 s cap for a refusal carrying a
                         # long Retry-After (AUDIT #628).
-                        if _pickable_within(deps, delay):
+                        if _pickable_within(deps, delay,
+                                            getattr(ctx, "est_tokens", 0)):
                             await asyncio.sleep(delay)
             except BaseException:
                 # Cancellation (client gone) or an unexpected non-WiwiError
@@ -1892,6 +1918,8 @@ async def execute_with_retries(router: Router, ctx: RequestContext,
                 # `release_slot` refunds estimated events only.
                 _refund_deployment_slot(dep, ctx)
                 raise
+            else:
+                return result
         if first_error is None:
             first_error = group_first_err or last_err
         # enqueue fallbacks for this group
@@ -1937,14 +1965,16 @@ def deployment_scoped_failure(status: int | None,
     return status == 429 and not (retry_after and retry_after > 0)
 
 
-def _pickable_within(deps: list[Deployment], delay: float) -> bool:
+def _pickable_within(deps: list[Deployment], delay: float,
+                     est_tokens: int = 0) -> bool:
     """True when a deployment in *deps* can be picked after *delay* seconds.
 
     Nothing is dispatched during a backoff, so availability only improves
-    while it lasts (cooldowns expire; nothing new is marked): asking about its
-    end answers for the whole window.
+    while it lasts (cooldowns and rpm/tpm windows expire; nothing new is
+    marked): asking about its end answers for the whole window.
     """
-    return any(d.available_at(time.monotonic() + delay) for d in deps)
+    future = time.monotonic() + delay
+    return any(d.admissible_at(future, est_tokens) for d in deps)
 
 
 def entitlement_refusal(e: WiwiError) -> bool:

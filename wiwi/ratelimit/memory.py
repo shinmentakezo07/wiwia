@@ -181,7 +181,7 @@ class RateLimiter:
                         retry_after = 60
                     return False, min(retry_after, 60)
             # reserve: one event per rpm scope; an estimated-cost event per tpm scope
-            for w, limit in checks:
+            for w, _limit in checks:
                 if w.is_token:
                     w.events.append(_Event(ts=now, tokens=max(0, est_tokens),
                                            estimated=True, request_id=request_id))

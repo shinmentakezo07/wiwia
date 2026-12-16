@@ -60,7 +60,7 @@ from wiwi.streaming import deltas as dl
 # NIM-hosted models typically have smaller context windows than OpenAI
 # or Anthropic reasoning models, so we use conservative budgets matching
 # the NVIDIA NIM reference implementation rather than wiwi's global
-# effort→budget map (which targets 32K–64K tokens for Anthropic).
+# effort->budget map (which targets 32K-64K tokens for Anthropic).
 _NIM_EFFORT_BUDGETS: dict[str, int] = {
     "minimal": 512,
     "low": 512,
@@ -167,7 +167,7 @@ class NimAdapter(OpenAIAdapter):
         # NIM models typically have smaller context windows than Anthropic
         # or OpenAI reasoning models, so we use conservative budgets matching
         # the NVIDIA NIM reference implementation rather than wiwi's global
-        # effort→budget map (which targets 32K–64K tokens for Anthropic).
+        # effort->budget map (which targets 32K-64K tokens for Anthropic).
         g = req.gen_params
         # ``effective_reasoning_effort`` reconciles reasoning_effort,
         # thinking_budget and Anthropic's output_config.effort; reading the raw

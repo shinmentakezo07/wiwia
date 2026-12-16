@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
@@ -156,7 +157,7 @@ def _with_response_format_instruction(
         return system + "\n" + instruction
     # Block form: don't mutate the caller's blocks (that would invalidate the
     # cache prefix); append a separate uncached block.
-    return list(system) + [{"type": "text", "text": instruction}]
+    return [*system, {"type": "text", "text": instruction}]
 
 
 def _prefix_token_estimate(req: ir.Request) -> int:
@@ -175,10 +176,8 @@ def _prefix_token_estimate(req: ir.Request) -> int:
     for t in req.tools:
         chars += len(t.name or "")
         chars += len(t.description or "")
-        try:
+        with contextlib.suppress(TypeError, ValueError):
             chars += len(orjson.dumps(t.parameters_json_schema or {}))
-        except (TypeError, ValueError):
-            pass
     for m in req.messages:
         if m.role != "system":
             continue
@@ -524,8 +523,8 @@ class AnthropicAdapter(WarningMixin):
                         if p.content and p.content != _flatten_extra_blocks(p):
                             content_blocks.append({"type": "text",
                                                    "text": p.content})
-                        for img in p.images:
-                            content_blocks.append(_image_block(img))
+                        content_blocks.extend(_image_block(img)
+                                              for img in p.images)
                         content_blocks.extend(p.extra_blocks)
                         tr["content"] = content_blocks
                     blocks.append(tr)
@@ -952,9 +951,8 @@ class AnthropicAdapter(WarningMixin):
         Returns ``[]`` when nothing is open, so the plain-text ``[DONE]``
         path stays byte-identical to the native-terminator path.
         """
-        out: list[dl.IRStreamDelta] = []
-        for open_idx in sorted(self._tool_indices):
-            out.append(dl.ToolCallClose(index=open_idx))
+        out = [dl.ToolCallClose(index=open_idx)
+               for open_idx in sorted(self._tool_indices)]
         self._tool_indices.clear()
         return out
 

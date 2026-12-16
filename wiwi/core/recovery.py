@@ -352,11 +352,9 @@ class HealthHealer:
                     await self._sweep()
                 except Exception:
                     log.exception("healer_sweep_error")
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(),
                                            timeout=self._s.tick_s)
-                except TimeoutError:
-                    pass
         except asyncio.CancelledError:
             pass
 

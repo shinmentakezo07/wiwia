@@ -855,11 +855,11 @@ class OpencodeAdapter(WarningMixin):
                 # (AUDIT #133 class). ``_resp_ended`` makes every later event a
                 # no-op, so those entries could never be drained afterwards.
                 # Mirrors the completed/incomplete branch below.
-                out: list[dl.IRStreamDelta] = []
-                for entry in sorted(self._resp_tools.values(),
-                                    key=lambda e: e["index"]):
-                    if not entry.get("closed"):
-                        out.append(dl.ToolCallClose(index=entry["index"]))
+                out: list[dl.IRStreamDelta] = [
+                    dl.ToolCallClose(index=entry["index"])
+                    for entry in sorted(self._resp_tools.values(),
+                                        key=lambda e: e["index"])
+                    if not entry.get("closed")]
                 self._resp_tools.clear()
                 had_calls = self._resp_next_index > 0
                 self._resp_next_index = 0
@@ -1064,9 +1064,10 @@ class OpencodeAdapter(WarningMixin):
                 # Responses-wire convention: input_tokens INCLUDES cached
                 # (mirrors the base OpenAI adapter's record).
                 cached_in_prompt=True))
-            for entry in sorted(self._resp_tools.values(), key=lambda e: e["index"]):
-                if not entry.get("closed"):
-                    out.append(dl.ToolCallClose(index=entry["index"]))
+            out.extend(dl.ToolCallClose(index=entry["index"])
+                       for entry in sorted(self._resp_tools.values(),
+                                           key=lambda e: e["index"])
+                       if not entry.get("closed"))
             self._resp_tools.clear()
             incomplete = etype == "response.incomplete" or resp.get("status") == "incomplete"
             if incomplete:
@@ -1095,7 +1096,7 @@ class OpencodeAdapter(WarningMixin):
             vendor_type = err_obj.get("type")
             type_body = (orjson.dumps({"error": {"type": vendor_type}})
                          if isinstance(vendor_type, str) and vendor_type else "")
-            return out + [_stream_error(msg, type_body)]
+            return [*out, _stream_error(msg, type_body)]
         return out
 
 

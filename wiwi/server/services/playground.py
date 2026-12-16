@@ -103,7 +103,8 @@ async def playground_bearer(state, actor: UserInfo) -> str:
     """
     service = state.auth
     if service is None:  # guarded by the caller, kept for type-checking
-        raise RuntimeError("gateway not initialized")
+        msg = "gateway not initialized"
+        raise RuntimeError(msg)
     plaintext = state.pg_bearers.get(actor.id)
     if plaintext and playground_key_usable(
             await service.authenticate(plaintext)):

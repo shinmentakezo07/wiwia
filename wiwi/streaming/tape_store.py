@@ -504,8 +504,8 @@ class JournalStore:
                 try:
                     await asyncio.to_thread(_touch, j.path)
                 except OSError as e:
-                    log.error("journal_touch_failed", request_id=request_id,
-                              error=f"{type(e).__name__}: {e}")
+                    log.exception("journal_touch_failed", request_id=request_id,
+                                  error=f"{type(e).__name__}: {e}")
                 if key_id is not None:
                     # Recorded first, and unconditionally: this is what makes a
                     # lost write distinguishable from a legacy journal.
@@ -527,9 +527,9 @@ class JournalStore:
                         # gate still fails closed via _owner_intent, and the
                         # durable re-persist before the first data frame
                         # (AUDIT #320) writes the line again with fsync.
-                        log.error("journal_owner_write_failed",
-                                  request_id=request_id, key_id=key_id,
-                                  error=f"{type(e).__name__}: {e}")
+                        log.exception("journal_owner_write_failed",
+                                      request_id=request_id, key_id=key_id,
+                                      error=f"{type(e).__name__}: {e}")
                 self._active[request_id] = j
             return j
 
@@ -722,7 +722,7 @@ class JournalStore:
         if journal is not None and journal._buf:
             records = records + self._parse_records(
                 bytes(journal._buf), last_seq)
-        for seq, chunk, done, first_seq, _owner in records:
+        for _seq, chunk, done, first_seq, _owner in records:
             if not done:
                 out.extend(_frames_after(chunk, first_seq, last_seq))
         return out

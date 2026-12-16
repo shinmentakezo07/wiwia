@@ -510,11 +510,11 @@ class PartialJSONParser:
         repaired = _repair_truncated_json(self._buf.strip(), self._scanned())
         try:
             result = json.loads(repaired)
-            if isinstance(result, dict):
-                return result
-            return {"value": result}
         except json.JSONDecodeError:
             return {}
+        if isinstance(result, dict):
+            return result
+        return {"value": result}
 
     @property
     def raw(self) -> str:

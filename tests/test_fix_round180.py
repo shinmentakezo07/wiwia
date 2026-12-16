@@ -264,7 +264,7 @@ async def test_deployment_limits_round_trip_and_survive_a_weight_edit():
     await cs.startup()
     try:
         await cs.add_deployment("g", "p", "m", 1, rpm=11, tpm=2200,
-                                timeout=9.5, max_tokens=1234,
+                                timeout_s=9.5, max_tokens=1234,
                                 prompt_cache=True)
         stored = await cs.load_all()
         row = next(d for d in stored["deployments"] if d["model_id"] == "m")

@@ -94,7 +94,8 @@ class MiniMaxFramer:
 
     def feed(self, text: str) -> str:
         if self._mode is _FramingMode.FINISHED:
-            raise NimToolProtocolError("framer already finished")
+            msg = "framer already finished"
+            raise NimToolProtocolError(msg)
         if not text:
             return ""
         if self._mode is _FramingMode.TOOL_BLOCK:
@@ -114,7 +115,8 @@ class MiniMaxFramer:
         )
         ns_idx = candidate.find(_NAMESPACE)
         if ns_idx >= 0 and ns_idx != protected_ns:
-            raise NimToolProtocolError("unexpected NIM namespace in text")
+            msg = "unexpected NIM namespace in text"
+            raise NimToolProtocolError(msg)
 
         if marker_idx >= 0:
             visible = candidate[:marker_idx]
@@ -172,13 +174,15 @@ class MiniMaxFramer:
             return
         self._tool_length += len(fragment)
         if self._tool_length > _MAX_TOOL_BLOCK_CHARS:
-            raise NimToolProtocolError("oversized native tool block")
+            msg = "oversized native tool block"
+            raise NimToolProtocolError(msg)
         self._tool_parts.append(fragment)
 
     @staticmethod
     def _validate_trailing(text: str) -> None:
         if text.strip():
-            raise NimToolProtocolError("content after native tool block")
+            msg = "content after native tool block"
+            raise NimToolProtocolError(msg)
 
 
 # -- parser: XML-like tool block -> NativeToolCall[] --------------------------
@@ -212,47 +216,57 @@ def parse_tool_block(
             arguments = unalias_nim_tool_args(arguments, tool_aliases)
         calls.append(NativeToolCall(index=len(calls), name=name, arguments=arguments))
     if not calls:
-        raise NimToolProtocolError("empty native tool block")
+        msg = "empty native tool block"
+        raise NimToolProtocolError(msg)
     return tuple(calls)
 
 
 def _parse_invoke(text: str, cursor: int) -> tuple[str, str, int]:
     if not text.startswith(_INVOKE_START, cursor):
-        raise NimToolProtocolError("malformed invoke tag")
+        msg = "malformed invoke tag"
+        raise NimToolProtocolError(msg)
     tag_end = text.find(">", cursor + len(_INVOKE_START))
     if tag_end < 0:
-        raise NimToolProtocolError("incomplete invoke tag")
+        msg = "incomplete invoke tag"
+        raise NimToolProtocolError(msg)
     attrs = text[cursor + len(_INVOKE_START):tag_end]
     name = _parse_invoke_name(attrs)
     body_start = tag_end + 1
     body_end = text.find(_INVOKE_END, body_start)
     if body_end < 0:
-        raise NimToolProtocolError("incomplete invoke block")
+        msg = "incomplete invoke block"
+        raise NimToolProtocolError(msg)
     return name, text[body_start:body_end], body_end + len(_INVOKE_END)
 
 
 def _parse_invoke_name(attrs: str) -> str:
     value = attrs.strip()
     if not value.startswith("name"):
-        raise NimToolProtocolError("invoke without name attribute")
+        msg = "invoke without name attribute"
+        raise NimToolProtocolError(msg)
     rest = value[len("name"):].lstrip()
     if not rest.startswith("="):
-        raise NimToolProtocolError("malformed name attribute")
+        msg = "malformed name attribute"
+        raise NimToolProtocolError(msg)
     rest = rest[1:].strip()
     if not rest:
-        raise NimToolProtocolError("empty tool name")
+        msg = "empty tool name"
+        raise NimToolProtocolError(msg)
     quote = rest[0]
     if quote in {'"', "'"}:
         if len(rest) < 2 or not rest.endswith(quote):
-            raise NimToolProtocolError("unterminated tool name")
+            msg = "unterminated tool name"
+            raise NimToolProtocolError(msg)
         name = rest[1:-1]
     else:
         if any(c.isspace() for c in rest):
-            raise NimToolProtocolError("malformed invoke attributes")
+            msg = "malformed invoke attributes"
+            raise NimToolProtocolError(msg)
         name = rest
     name = name.strip()
     if not name:
-        raise NimToolProtocolError("empty tool name")
+        msg = "empty tool name"
+        raise NimToolProtocolError(msg)
     return name
 
 
@@ -270,17 +284,21 @@ def _parse_arguments(body: str, schema: dict[str, Any]) -> dict[str, Any]:
 
 def _parse_element(text: str, cursor: int, *, depth: int) -> tuple[_Element, int]:
     if depth > _MAX_ARG_DEPTH:
-        raise NimToolProtocolError("excessively nested arguments")
+        msg = "excessively nested arguments"
+        raise NimToolProtocolError(msg)
     if (not text.startswith(_ELEMENT_START, cursor)
             or text.startswith(_ELEMENT_END_START, cursor)):
-        raise NimToolProtocolError("malformed argument tag")
+        msg = "malformed argument tag"
+        raise NimToolProtocolError(msg)
     name_start = cursor + len(_ELEMENT_START)
     tag_end = text.find(">", name_start)
     if tag_end < 0:
-        raise NimToolProtocolError("incomplete argument tag")
+        msg = "incomplete argument tag"
+        raise NimToolProtocolError(msg)
     name = text[name_start:tag_end]
     if not name or name.strip() != name or any(c.isspace() for c in name):
-        raise NimToolProtocolError("invalid argument name")
+        msg = "invalid argument name"
+        raise NimToolProtocolError(msg)
     close_tag = f"{_ELEMENT_END_START}{name}>"
     cursor = tag_end + 1
     text_parts: list[str] = []
@@ -288,7 +306,8 @@ def _parse_element(text: str, cursor: int, *, depth: int) -> tuple[_Element, int
     while True:
         marker = text.find(_NAMESPACE, cursor)
         if marker < 0:
-            raise NimToolProtocolError("incomplete argument")
+            msg = "incomplete argument"
+            raise NimToolProtocolError(msg)
         text_parts.append(text[cursor:marker])
         if text.startswith(close_tag, marker):
             cursor = marker + len(close_tag)
@@ -298,7 +317,8 @@ def _parse_element(text: str, cursor: int, *, depth: int) -> tuple[_Element, int
             child, cursor = _parse_element(text, marker, depth=depth + 1)
             children.append(child)
             continue
-        raise NimToolProtocolError("mismatched argument tags")
+        msg = "mismatched argument tags"
+        raise NimToolProtocolError(msg)
     return _Element(name=name, text="".join(text_parts), children=tuple(children)), cursor
 
 
@@ -368,8 +388,9 @@ def _coerce_text(value: str, schema: dict[str, Any]) -> Any:
     try:
         return _coerce_text_inner(value, schema)
     except (ValueError, json.JSONDecodeError) as exc:
-        raise NimToolProtocolError(
-            f"invalid tool argument value: {value!r}") from exc
+        msg = (
+            f"invalid tool argument value: {value!r}")
+        raise NimToolProtocolError(msg) from exc
 
 
 def _coerce_text_inner(value: str, schema: dict[str, Any]) -> Any:

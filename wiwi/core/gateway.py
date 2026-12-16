@@ -1069,6 +1069,103 @@ class Gateway:
         # fragments, stalling the event loop for every concurrent request
         # (AUDIT #228). The pump path only tracks a length, and resume.py
         # already uses this pattern (#104).
+        def _apply_event(evt: SSEEvent) -> bool:
+            """Fold one event into the turn; True if it carried content.
+
+            The return value drives the read loop's choice of idle budget —
+            the pre-content phase is allowed to be far longer than a gap
+            between content chunks (AUDIT #356).
+            """
+            nonlocal usage, stop_reason, saw_terminal, stop_sequence
+            nonlocal logprobs, loop_tripped
+            content = False
+            for d in adapter.decode_stream_event(evt.event, evt.data):
+                if isinstance(d, dl.StreamStart):
+                    # Providers that report prompt/cache usage up front
+                    # (Anthropic's ``message_start``) put it here, and a
+                    # closing frame may never arrive. ``usage_fallback``
+                    # reads this when the usage frame carries no prompt
+                    # count — the pump records it for the same reason.
+                    ctx._stream_start_usage = d  # type: ignore[attr-defined]
+                elif isinstance(d, dl.TextDelta):
+                    text_parts.append(d.text)
+                    think_stream.append(None)
+                    content = True
+                    if loop_detector.feed(d.text):
+                        loop_tripped = True
+                elif isinstance(d, dl.ThinkingDelta):
+                    think_stream.append(d)
+                    content = True
+                    # Reasoning text is fed too: a model can run away inside
+                    # its thinking trace (AUDIT #280).
+                    if loop_detector.feed(d.text):
+                        loop_tripped = True
+                elif isinstance(d, dl.ToolCallOpen):
+                    open_calls[d.index] = ir.ToolUsePart(
+                        id=d.id, name=d.name, args={}, raw_args="",
+                        builtin=d.builtin,
+                        block_type=d.block_type)
+                    arg_bufs[d.index] = []
+                    think_stream.append(None)
+                    content = True
+                elif isinstance(d, dl.ToolCallArgsDelta):
+                    if d.index in arg_bufs:
+                        arg_bufs[d.index].append(d.args_fragment)
+                elif isinstance(d, dl.ToolCallClose):
+                    tc = open_calls.pop(d.index, None)
+                    raw = "".join(arg_bufs.pop(d.index, []))
+                    if tc is not None:
+                        if raw:
+                            try:
+                                tc.args = json.loads(_repair_truncated_json(raw))
+                            except (json.JSONDecodeError, ValueError):
+                                tc.raw_args = raw
+                        else:
+                            tc.raw_args = raw
+                        tool_calls.append(tc)
+                        # Advisory, never stream-failing — the same check
+                        # the pump runs at every Close (AUDIT #534).
+                        self._check_tool_args(ctx, tc.name, raw,
+                                              tool_schemas.get(tc.name))
+                elif isinstance(d, dl.ServerToolResultDelta):
+                    # A provider-hosted tool's result block, carried
+                    # verbatim onto the turn so the sync encoders can
+                    # re-emit it (AUDIT #534). Dropping it lost the search
+                    # hits the model reasoned over.
+                    if isinstance(d.block, dict):
+                        server_blocks.append(d.block)
+                    content = True
+                    think_stream.append(None)
+                elif isinstance(d, dl.LogprobsDelta):
+                    # Per-token logprobs: concatenated, because a
+                    # non-streaming response reports the whole turn in one
+                    # ``content`` list (AUDIT #534).
+                    logprobs = dl.merge_logprobs(logprobs, d.logprobs)
+                elif isinstance(d, dl.UsageFinal):
+                    usage = ir.Usage(
+                        prompt_tokens=d.prompt,
+                        completion_tokens=d.output,
+                        cached_tokens=d.cached,
+                        reasoning_tokens=d.reasoning,
+                        cache_creation_tokens=d.cache_creation,
+                        cached_in_prompt=d.cached_in_prompt,
+                    )
+                elif isinstance(d, dl.Finish):
+                    stop_reason = d.stop_reason
+                    stop_sequence = d.stop_sequence
+                    saw_terminal = True
+                elif isinstance(d, dl.StreamEnd):
+                    saw_terminal = True
+                elif isinstance(d, dl.StreamError):
+                    raise WiwiError(502, "api_error", d.message,
+                                    retryable=d.kind != "status")
+            return content
+
+        def _raise_loop_detected() -> None:
+            raise WiwiError(
+                400, "api_error",
+                f"model loop detected ({loop_limit} repeating chunks)")
+
         try:
             # `allow_unframed`: envelope providers (Cline) answer a
             # "streaming" request with one whole JSON object per line rather
@@ -1080,97 +1177,6 @@ class Gateway:
                 allow_unframed=_allow_unframed_for(dep.provider.provider_type))
 
 
-            def _apply_event(evt: SSEEvent) -> bool:
-                """Fold one event into the turn; True if it carried content.
-
-                The return value drives the read loop's choice of idle budget —
-                the pre-content phase is allowed to be far longer than a gap
-                between content chunks (AUDIT #356).
-                """
-                nonlocal usage, stop_reason, saw_terminal, stop_sequence
-                nonlocal logprobs, loop_tripped
-                content = False
-                for d in adapter.decode_stream_event(evt.event, evt.data):
-                    if isinstance(d, dl.StreamStart):
-                        # Providers that report prompt/cache usage up front
-                        # (Anthropic's ``message_start``) put it here, and a
-                        # closing frame may never arrive. ``usage_fallback``
-                        # reads this when the usage frame carries no prompt
-                        # count — the pump records it for the same reason.
-                        ctx._stream_start_usage = d  # type: ignore[attr-defined]
-                    elif isinstance(d, dl.TextDelta):
-                        text_parts.append(d.text)
-                        think_stream.append(None)
-                        content = True
-                        if loop_detector.feed(d.text):
-                            loop_tripped = True
-                    elif isinstance(d, dl.ThinkingDelta):
-                        think_stream.append(d)
-                        content = True
-                        # Reasoning text is fed too: a model can run away inside
-                        # its thinking trace (AUDIT #280).
-                        if loop_detector.feed(d.text):
-                            loop_tripped = True
-                    elif isinstance(d, dl.ToolCallOpen):
-                        open_calls[d.index] = ir.ToolUsePart(
-                            id=d.id, name=d.name, args={}, raw_args="",
-                            builtin=d.builtin,
-                            block_type=d.block_type)
-                        arg_bufs[d.index] = []
-                        think_stream.append(None)
-                        content = True
-                    elif isinstance(d, dl.ToolCallArgsDelta):
-                        if d.index in arg_bufs:
-                            arg_bufs[d.index].append(d.args_fragment)
-                    elif isinstance(d, dl.ToolCallClose):
-                        tc = open_calls.pop(d.index, None)
-                        raw = "".join(arg_bufs.pop(d.index, []))
-                        if tc is not None:
-                            if raw:
-                                try:
-                                    tc.args = json.loads(_repair_truncated_json(raw))
-                                except (json.JSONDecodeError, ValueError):
-                                    tc.raw_args = raw
-                            else:
-                                tc.raw_args = raw
-                            tool_calls.append(tc)
-                            # Advisory, never stream-failing — the same check
-                            # the pump runs at every Close (AUDIT #534).
-                            self._check_tool_args(ctx, tc.name, raw,
-                                                  tool_schemas.get(tc.name))
-                    elif isinstance(d, dl.ServerToolResultDelta):
-                        # A provider-hosted tool's result block, carried
-                        # verbatim onto the turn so the sync encoders can
-                        # re-emit it (AUDIT #534). Dropping it lost the search
-                        # hits the model reasoned over.
-                        if isinstance(d.block, dict):
-                            server_blocks.append(d.block)
-                        content = True
-                        think_stream.append(None)
-                    elif isinstance(d, dl.LogprobsDelta):
-                        # Per-token logprobs: concatenated, because a
-                        # non-streaming response reports the whole turn in one
-                        # ``content`` list (AUDIT #534).
-                        logprobs = dl.merge_logprobs(logprobs, d.logprobs)
-                    elif isinstance(d, dl.UsageFinal):
-                        usage = ir.Usage(
-                            prompt_tokens=d.prompt,
-                            completion_tokens=d.output,
-                            cached_tokens=d.cached,
-                            reasoning_tokens=d.reasoning,
-                            cache_creation_tokens=d.cache_creation,
-                            cached_in_prompt=d.cached_in_prompt,
-                        )
-                    elif isinstance(d, dl.Finish):
-                        stop_reason = d.stop_reason
-                        stop_sequence = d.stop_sequence
-                        saw_terminal = True
-                    elif isinstance(d, dl.StreamEnd):
-                        saw_terminal = True
-                    elif isinstance(d, dl.StreamError):
-                        raise WiwiError(502, "api_error", d.message,
-                                        retryable=d.kind != "status")
-                return content
 
             # ``iter_sse_lines``, NOT ``resp.aiter_lines()``: httpx splits on the
             # Unicode newline family (``str.splitlines``), and U+2028/U+2029/
@@ -1200,7 +1206,7 @@ class Gateway:
                          f"{_fmt_secs(budget)}s"
                          if not via_stream_saw_content
                          else f"upstream idle >{_fmt_secs(budget)}s between chunks"),
-                        retryable=True)
+                        retryable=True) from None
                 except StopAsyncIteration:
                     break
                 except httpx.TransportError as e:
@@ -1232,9 +1238,7 @@ class Gateway:
                     # re-burning the same prompt on another deployment — both
                     # required by AUDIT #108. The outer handler bills what was
                     # delivered before this raises (AUDIT #534).
-                    raise WiwiError(
-                        400, "api_error",
-                        f"model loop detected ({loop_limit} repeating chunks)")
+                    _raise_loop_detected()
             # Flush any frame buffered without a trailing blank line
             # (DeepSeek/B.A.I close with "data: [DONE]\n"). Without this the
             # final content delta is silently dropped.
@@ -1242,9 +1246,7 @@ class Gateway:
             if _flushed is not None:
                 _apply_event(_flushed)
                 if loop_tripped:
-                    raise WiwiError(
-                        400, "api_error",
-                        f"model loop detected ({loop_limit} repeating chunks)")
+                    _raise_loop_detected()
             # Flush still-open tool calls (stream ended mid-tool-call).
             for idx in sorted(open_calls):
                 tc = open_calls[idx]
@@ -2121,15 +2123,15 @@ class Gateway:
                 # learning the stream ended.
                 try:
                     queue.put_nowait(d)
-                    return
                 except asyncio.QueueFull:
                     await queue.put(d)
-                    return
+                return
             try:
                 queue.put_nowait(d)
-                return
             except asyncio.QueueFull:
                 pass
+            else:
+                return
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(queue.put(d),
                                        timeout=_QUEUE_PUT_TIMEOUT_S)
@@ -2904,8 +2906,7 @@ def flatten_request_text(ctx: RequestContext) -> str:
                 out.append(p.content)
                 # Multimodal tool results (screenshots etc.) carry no text of
                 # their own; their payload is counted by media_tokens.
-                for img in p.images:
-                    out.append(img.url or img.file_id or "")
+                out.extend(img.url or img.file_id or "" for img in p.images)
             elif isinstance(p, ir.ThinkingPart):
                 out.append(p.text)
             elif isinstance(p, ir.ToolUsePart):

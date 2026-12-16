@@ -26,6 +26,7 @@ stale-while-revalidate fallback in :func:`get_cached_version` so
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import time
 from typing import Any
@@ -176,10 +177,8 @@ class OpencodeVersionRefresh:
         self._stop.set()
         if self._task is not None:
             self._task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-            except asyncio.CancelledError:
-                pass
             self._task = None
 
     async def _run(self) -> None:
@@ -190,9 +189,7 @@ class OpencodeVersionRefresh:
                     await refresh_version()
                 except Exception:
                     log.exception("opencode_version_sweep_error")
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=TICK_S)
-                except TimeoutError:
-                    pass
         except asyncio.CancelledError:
             pass

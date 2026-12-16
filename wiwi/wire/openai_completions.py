@@ -67,28 +67,34 @@ def _prompt_text(body: dict[str, Any]) -> str:
     """
     prompt = body.get("prompt")
     if prompt is None:
-        raise DialectError("'prompt' is required")
+        msg = "'prompt' is required"
+        raise DialectError(msg)
     if isinstance(prompt, str):
         return prompt
     if isinstance(prompt, list):
         if not prompt:
             return ""
         if not all(isinstance(p, str) for p in prompt):
-            raise DialectError(
+            msg = (
                 "token-id prompts are not supported; send 'prompt' as a string")
+            raise DialectError(msg)
         if len(prompt) > 1:
-            raise DialectError(
+            msg = (
                 "'prompt' may hold at most one string (multi-prompt is unsupported)")
+            raise DialectError(msg)
         return prompt[0]
-    raise DialectError("'prompt' must be a string")
+    msg = "'prompt' must be a string"
+    raise DialectError(msg)
 
 
 def decode_request(body: dict[str, Any]) -> ir.Request:
     model = body.get("model")
     if not isinstance(model, str) or not model:
-        raise DialectError("'model' is required")
+        msg = "'model' is required"
+        raise DialectError(msg)
     if body.get("n") not in (None, 1):
-        raise DialectError("'n' must be 1 (multiple choices unsupported)")
+        msg = "'n' must be 1 (multiple choices unsupported)"
+        raise DialectError(msg)
     for key in ("logprobs", "echo"):
         # ``false`` is the DEFAULT for both fields. A client that shares one
         # parameter template across surfaces sends them explicitly, and the
@@ -97,23 +103,27 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         # genuinely unsupported (we cannot render logprobs, and echo would
         # have to return the prompt).
         if body.get(key) not in (None, False):
-            raise DialectError(f"'{key}' is not supported on this surface")
+            msg = f"'{key}' is not supported on this surface"
+            raise DialectError(msg)
     raw_best_of = body.get("best_of")
     best_of = ir.coerce_int(raw_best_of)
     if best_of is not None and best_of > 1:
-        raise DialectError("'best_of' must be 1 (unsupported on this surface)")
+        msg = "'best_of' must be 1 (unsupported on this surface)"
+        raise DialectError(msg)
     if best_of is None and raw_best_of is not None:
         # A non-integer ``best_of`` ("2", [2], 1.5) has no IR spelling, so the
         # old code left it in the body, ``carry_extras`` forwarded it, and the
         # upstream answered a question the caller never asked.
-        raise DialectError("'best_of' must be an integer")
+        msg = "'best_of' must be an integer"
+        raise DialectError(msg)
 
     text = _prompt_text(body)
     suffix = body.get("suffix")
     if isinstance(suffix, str) and suffix:
         # Infill inserts generated text BEFORE the suffix. Concatenating it to
         # the prompt instead asks for a continuation AFTER the suffix.
-        raise DialectError("'suffix' is not supported on this surface")
+        msg = "'suffix' is not supported on this surface"
+        raise DialectError(msg)
 
     g = ir.GenParams(
         temperature=tr.coerce_float(body.get("temperature")),

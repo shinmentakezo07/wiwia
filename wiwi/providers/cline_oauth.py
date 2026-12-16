@@ -102,7 +102,8 @@ def _b64_decode(raw: str) -> bytes:
             return base64.b64decode(encoded, altchars=altchars)
         except (ValueError, base64.binascii.Error):
             continue
-    raise ValueError("not a base64 token blob")
+    msg = "not a base64 token blob"
+    raise ValueError(msg)
 
 
 # Regex to extract JSON fields from decoded bytes, robust against trailing
@@ -225,12 +226,14 @@ def exchange_code(code: str) -> dict[str, Any]:
     try:
         decoded = _b64_decode(raw)
     except ValueError:
-        raise ValueError("code is not a base64 token blob") from None
+        msg = "code is not a base64 token blob"
+        raise ValueError(msg) from None
 
     data = _extract_fields(decoded)
     access = data.get("accessToken")
     if not access:
-        raise ValueError("code payload missing accessToken")
+        msg = "code payload missing accessToken"
+        raise ValueError(msg)
     refresh = data.get("refreshToken")
     return {
         "access_token": access,
@@ -288,9 +291,10 @@ async def refresh_token(
                 result["expires_at"] = expires_at
             except ValueError:
                 pass
-        return result
     except (httpx.HTTPError, orjson.JSONDecodeError, ValueError):
         return None
+    else:
+        return result
     finally:
         if owned:
             await c.aclose()
