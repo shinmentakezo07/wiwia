@@ -731,9 +731,9 @@ def test_nim_native_calls_closed_exactly_once_with_finish_reason():
 _M8_USAGE = '{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}'
 
 
-async def _m8_stream(last_frames: list[str]) -> tuple[list, object]:
+async def _m8_stream(last_frames: list[str]) -> tuple[list, object, object]:
     """Drive one gateway stream whose body is a content chunk, a usage chunk,
-    then *last_frames*. Returns (deltas, the provider key used)."""
+    then *last_frames*. Returns (deltas, the provider key used, the deployment)."""
     body = f"data: {_text_chunk('hello')}\n\n".encode()
     body += f"data: {_M8_USAGE}\n\n".encode()
     for f in last_frames:
@@ -748,7 +748,7 @@ async def _m8_stream(last_frames: list[str]) -> tuple[list, object]:
             out.append(d)
         acct = gw.router.providers["p1"]
         key = next(k for k in acct.keys if k.label == ctx.provider_key.label)
-        return out, key
+        return out, key, ctx.deployment
     finally:
         await gw.aclose()
 
@@ -759,7 +759,7 @@ async def test_usage_without_finish_is_failure():
     ``finish_reason`` and no ``[DONE]``. That is a truncated response, not a
     clean completion — the client gets billed tokens but no finish_reason, and
     the router never learns the key dropped the stream."""
-    out, _ = await _m8_stream([])
+    out, _, _dep = await _m8_stream([])
     errs = [d for d in out if isinstance(d, dl.StreamError)]
     assert errs, \
         f"usage-with-no-finish was treated as a clean completion: " \
@@ -772,21 +772,29 @@ async def test_usage_without_finish_is_failure():
 
 
 @respx.mock
-async def test_usage_without_finish_cools_the_key():
-    """The drop must be recorded against the key, so routing stops sending
-    traffic to a deployment that truncates streams."""
-    out, key = await _m8_stream([])
+async def test_usage_without_finish_is_charged_to_the_deployment():
+    """The drop must be recorded, so routing stops sending traffic to a
+    deployment that truncates streams.
+
+    It used to be charged to the *key*. This fixture's key is the pool's only
+    live one, so that removed the credential for every model on the account
+    for the cooling window (AUDIT #627). A deployment fault on the only live
+    key is left to ``Deployment.record_fail`` — the streak that cools a
+    deployment which keeps truncating — and the key stays in rotation.
+    """
+    out, key, dep = await _m8_stream([])
     assert any(isinstance(d, dl.StreamError) for d in out)
-    assert key.status != "active", \
-        f"key left {key.status!r} after a truncated stream — retries will " \
-        "keep picking the deployment that drops mid-stream"
+    assert not dep.available, \
+        "a truncated stream did not take the deployment out of rotation — " \
+        "retries will keep picking the deployment that drops mid-stream"
+    assert key.status == "active"
 
 
 @respx.mock
 async def test_done_terminated_usage_without_finish_is_clean():
     """The round-15 DeepSeek path must survive: ``[DONE]`` after usage with no
     ``finish_reason`` is an explicit, clean end-of-stream."""
-    out, key = await _m8_stream(["[DONE]"])
+    out, key, _dep = await _m8_stream(["[DONE]"])
     assert not any(isinstance(d, dl.StreamError) for d in out), \
         f"[DONE]-terminated stream regressed to an error: {out}"
     finishes = [d for d in out if isinstance(d, dl.Finish)]
@@ -799,7 +807,7 @@ async def test_done_terminated_usage_without_finish_is_clean():
 async def test_finish_reason_after_usage_is_clean():
     """The normal ordering — usage chunk, then a ``finish_reason`` chunk — is
     untouched: one Finish, one StreamEnd, key stays active."""
-    out, key = await _m8_stream([
+    out, key, _dep = await _m8_stream([
         '{"choices":[{"delta":{},"finish_reason":"stop"}]}'])
     assert not any(isinstance(d, dl.StreamError) for d in out), out
     finishes = [d for d in out if isinstance(d, dl.Finish)]

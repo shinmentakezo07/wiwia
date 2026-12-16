@@ -9,7 +9,7 @@
 //! contexts back at the end — the same fold the Python already performs for
 //! mid-stream resume attempts (`merge_resume_context`, AUDIT #106).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -1413,6 +1413,60 @@ impl Gateway {
         }
     }
 
+    /// The deployments a mid-stream resume may use, in order: the fallback
+    /// groups first, then the siblings in this group (excluding the
+    /// deployment that just failed).
+    ///
+    /// A resume is a change of credential. A deployment that holds no key
+    /// that is still clean for this stream is not a candidate: not the one
+    /// that just dropped, and not one an earlier resume failed on either.
+    /// `dep.available` used to say that by accident — the drop cooled the
+    /// key. A fault on the pool's only live key no longer does (AUDIT #627),
+    /// so a same-group fallback ("the same model on another account") put the
+    /// dropped deployment first and the resume went straight back to it.
+    /// Where a sibling key is live the deployment is still a candidate — on
+    /// that key, never the one that dropped.
+    fn resume_candidates(&self, ctx: &RequestContext) -> Vec<Arc<Deployment>> {
+        let group = ctx
+            .group
+            .clone()
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| ctx.ir_req.model.clone());
+        let (_, deps) = self.router.resolve_group(&group);
+        let mut candidates: Vec<Arc<Deployment>> = Vec::new();
+        for fb in self.router.fallback_targets(&group, "fallbacks") {
+            let (_, fb_deps) = self.router.resolve_group(&fb);
+            candidates.extend(fb_deps);
+        }
+        let failed_dep = wiwi_context::downcast::<Deployment>(&ctx.deployment);
+        for d in &deps {
+            match &failed_dep {
+                Some(f) if f.id == d.id => {}
+                _ => candidates.push(d.clone()),
+            }
+        }
+        candidates
+            .into_iter()
+            .filter(|dep| {
+                if !dep.available() {
+                    return false;
+                }
+                let tried = ctx.stream_failed_labels_for(&dep.provider.name);
+                if !dep
+                    .provider
+                    .keys()
+                    .iter()
+                    .any(|k| k.available() && !tried.contains(&k.label))
+                {
+                    return false;
+                }
+                // Respect the per-deployment rpm/tpm cap on resume too
+                // (AUDIT #101).
+                !dep.rate_limited(None, ctx.est_tokens)
+            })
+            .collect()
+    }
+
     /// Port of `_attempt_resume`.
     ///
     /// Appends the partial assistant output as a continuation message and
@@ -1447,37 +1501,14 @@ impl Gateway {
             stream_options_include_usage: ctx.ir_req.stream_options_include_usage,
             extras: ctx.ir_req.extras.clone(),
         };
-        // Find candidate deployments: the fallback groups first, then the
-        // siblings in this group (excluding the deployment that just failed).
-        let group = ctx
-            .group
-            .clone()
-            .filter(|g| !g.is_empty())
-            .unwrap_or_else(|| ctx.ir_req.model.clone());
-        let (_, deps) = self.router.resolve_group(&group);
-        let mut candidates: Vec<Arc<Deployment>> = Vec::new();
-        for fb in self.router.fallback_targets(&group, "fallbacks") {
-            let (_, fb_deps) = self.router.resolve_group(&fb);
-            candidates.extend(fb_deps);
-        }
-        let failed = wiwi_context::downcast::<Deployment>(&ctx.deployment);
-        for d in &deps {
-            match &failed {
-                Some(f) if f.id == d.id => {}
-                _ => candidates.push(d.clone()),
-            }
-        }
-        for dep in candidates {
-            if !dep.available() {
-                continue;
-            }
-            // Respect the per-deployment rpm/tpm cap on resume too (AUDIT #101).
-            if dep.rate_limited(None, ctx.est_tokens) {
-                continue;
-            }
-            let (key, _) = dep
-                .provider
-                .pick_key(&HashSet::new(), self.router.probation_weight);
+        // One stream, one record of its failed credentials: every resume
+        // shares the originating context's set, and a pre-connect failure or
+        // a dropped stream has already recorded the credential it used
+        // (AUDIT #627).
+        let failed = ctx.stream_failed_keys.clone();
+        for dep in self.resume_candidates(ctx) {
+            let tried = ctx.stream_failed_labels_for(&dep.provider.name);
+            let (key, _) = dep.provider.pick_key(&tried, self.router.probation_weight);
             let Some(key) = key else { continue };
             // A fresh context: the client's forwardable headers and session
             // ride along so beta-gated body fields keep their authorizing
@@ -1490,6 +1521,8 @@ impl Gateway {
             resume_ctx.session_id = ctx.session_id.clone();
             resume_ctx.est_tokens = ctx.est_tokens;
             resume_ctx.set_cancel_handle(ctx.cancel_handle());
+            // One stream, one record of its failed credentials.
+            resume_ctx.stream_failed_keys = failed.clone();
             // Reserve under the *resume* context's id: the pump prices into
             // `resume_ctx`, so its `settle_tokens` matches this reservation.
             dep.reserve_slot(&resume_ctx.request_id, ctx.est_tokens);
@@ -1506,7 +1539,10 @@ impl Gateway {
                 Ok(handle) => return Some(handle),
                 Err(err) => {
                     // Feed the key pool and deployment cooldown so a provider
-                    // that keeps failing on resume cools off.
+                    // that keeps failing on resume cools off. Record the
+                    // credential first: a later resume of this stream must not
+                    // return to it either (AUDIT #627).
+                    ctx.record_stream_failure(&dep.provider.name, &key.label);
                     let status = status_for_key_pool(&err);
                     dep.provider.on_result_locked(
                         Some(&key.label),
@@ -2034,6 +2070,11 @@ impl Gateway {
         status: Option<i64>,
         etype: Option<&str>,
     ) {
+        // First, before anything that can raise: the resume path reads this
+        // to keep the dropped credential out of its next pick (AUDIT #627).
+        if let Some(key) = real_key {
+            ctx.record_stream_failure(&dep.provider.name, &key.label);
+        }
         let health_status: u16 = match status {
             Some(s) if (400..=599).contains(&s) => s as u16,
             _ => match etype.unwrap_or("") {
@@ -2662,6 +2703,57 @@ mod tests {
         assert_eq!((total.prompt, total.output), (10, 3));
         assert!((total.cost - 0.3).abs() < 1e-12);
         assert!(accumulated_stream_usage(&ctx(false), &[]).is_none());
+    }
+
+    fn router_with_keys(labels: &[&str]) -> Arc<Router> {
+        let cfg = wiwi_config::models::WiwiConfig {
+            providers: vec![wiwi_config::models::ProviderDef {
+                name: "p0".into(),
+                provider: wiwi_config::models::ProviderType::Openai,
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                timeout_s: Some(5.0),
+                extra_headers: Default::default(),
+                round_robin: true,
+                enabled: true,
+                keys: labels.iter().map(|l| key_def(l)).collect(),
+                alias_id: None,
+            }],
+            model_list: vec![wiwi_config::models::ModelEntry {
+                model_name: "g".into(),
+                wiwi_params: serde_json::from_value(json!({
+                    "provider": "p0",
+                    "model": "gpt-test",
+                }))
+                .unwrap(),
+            }],
+            router_settings: wiwi_config::models::RouterSettings::default(),
+            general_settings: GeneralSettings::default(),
+            wiwi_settings: WiwiSettings::default(),
+            cache_settings: CacheSettings::default(),
+            healer: HealerSettings::default(),
+            telemetry: TelemetrySettings::default(),
+            realtime: RealtimeSettings::default(),
+        };
+        Arc::new(Router::new(&cfg).unwrap())
+    }
+
+    #[test]
+    fn resume_needs_a_deployment_with_a_clean_key() {
+        let gw = Gateway::new(router_with_keys(&["k0", "k1"]), cost_engine(), true);
+        let ctx = ctx(true);
+        assert_eq!(gw.resume_candidates(&ctx).len(), 1);
+        // A pre-connect failure or a dropped stream records its credential;
+        // the deployment is still a candidate on its sibling key.
+        ctx.record_stream_failure("p0", "k0");
+        let candidates = gw.resume_candidates(&ctx);
+        assert_eq!(candidates.len(), 1);
+        let (key, _) = candidates[0]
+            .provider
+            .pick_key(&ctx.stream_failed_labels_for("p0"), 1.0);
+        assert_eq!(key.unwrap().label, "k1");
+        // Every key burnt: the deployment must not be resumed on a repeat.
+        ctx.record_stream_failure("p0", "k1");
+        assert!(gw.resume_candidates(&ctx).is_empty());
     }
 
     #[test]

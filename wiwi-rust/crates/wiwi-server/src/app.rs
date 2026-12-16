@@ -475,37 +475,51 @@ pub async fn run_chat_like(
     // Server-held Responses history (key-scoped; an id is never a capability).
     let mut body = body;
     if let Some(history) = codec.history {
-        if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str) {
-            if !prev_id.is_empty() {
-                let info0 = authenticate(
-                    state,
-                    headers,
-                    body.get("model").and_then(Value::as_str).unwrap_or(""),
+        // Presence, not truthiness: a falsy non-string (`0`, `false`, `[]`,
+        // `{}`) is still a typed-wrong value and must take the 400 below
+        // rather than falling through as though the field were absent
+        // (AUDIT #626). An explicit `null` is the absent value.
+        let prev_raw = body.get("previous_response_id").cloned();
+        if let Some(prev_val) = prev_raw.filter(|v| !v.is_null()) {
+            let info0 = authenticate(
+                state,
+                headers,
+                body.get("model").and_then(Value::as_str).unwrap_or(""),
+                surf,
+                bearer_override.as_deref(),
+            )
+            .await?;
+            // An id is a string. A list or object used to escape as a driver
+            // error (a 500), and a number was looked up as though it named a
+            // response (AUDIT #626).
+            let Some(prev_id) = prev_val.as_str() else {
+                return Err(APIError::new(
+                    400,
+                    "invalid_request_error",
+                    "'previous_response_id' must be a string",
                     surf,
-                    bearer_override.as_deref(),
-                )
-                .await?;
-                let store = state.response_store().await;
-                let prev = match store {
-                    Some(s) => s.get(prev_id, &info0.key_id).await.ok().flatten(),
-                    None => None,
-                };
-                let Some(prev) = prev else {
-                    return Err(APIError::new(
-                        404,
-                        "not_found_error",
-                        format!("response '{prev_id}' not found"),
-                        surf,
-                    ));
-                };
-                let output_items: Vec<Value> = prev
-                    .output
-                    .get("output")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                body = history(&body, &output_items, Some(&prev.input));
-            }
+                ));
+            };
+            let store = state.response_store().await;
+            let prev = match store {
+                Some(s) => s.get(prev_id, &info0.key_id).await.ok().flatten(),
+                None => None,
+            };
+            let Some(prev) = prev else {
+                return Err(APIError::new(
+                    404,
+                    "not_found_error",
+                    format!("response '{prev_id}' not found"),
+                    surf,
+                ));
+            };
+            let output_items: Vec<Value> = prev
+                .output
+                .get("output")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            body = history(&body, &output_items, Some(&prev.input));
         }
     }
     let ir_req = (codec.decode)(&body).map_err(|e| {

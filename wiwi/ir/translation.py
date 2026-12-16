@@ -20,6 +20,7 @@ Two families of helper:
   layer is ``None``. These helpers make both operations total.
 """
 import math
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import structlog
@@ -246,6 +247,151 @@ def wire_bool_opt(value: Any) -> bool | None:
             or (isinstance(value, int) and value in (0, 1))):
         return None
     return wire_bool(value)
+
+
+# ---------------------------------------------------------------------------
+# Typed passthrough
+# ---------------------------------------------------------------------------
+# Predicates for wire fields a surface knows and forwards without modelling.
+# Every one is total: any value yields a boolean, never an exception. Each
+# states the OUTER type its wire defines and nothing more — a stricter inner
+# shape is a guess about a provider's schema, and a wrong guess drops a
+# legitimate value silently (AUDIT #629).
+
+def wire_str(value: Any) -> bool:
+    """A wire string (``user``, ``service_tier``, ``truncation``, ...)."""
+    return isinstance(value, str)
+
+
+def wire_int(value: Any) -> bool:
+    """A wire integer by the house rule (``ir.coerce_int``): ``5.0`` is one and
+    ``5.5`` is not. A ``bool`` never is — ``isinstance(True, int)`` is True,
+    and ``top_logprobs: true`` is a client bug, not ``1``."""
+    return ir.coerce_int(value) is not None
+
+
+def wire_number(value: Any) -> bool:
+    """A finite wire number (the penalties)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+def wire_bool_ok(value: Any) -> bool:
+    """A wire boolean: a real ``bool``, or the integer ``0``/``1``."""
+    return wire_bool_opt(value) is not None
+
+
+def wire_str_map(value: Any) -> bool:
+    """An object whose values are all strings (``metadata``)."""
+    return (isinstance(value, dict)
+            and all(isinstance(k, str) and isinstance(v, str)
+                    for k, v in value.items()))
+
+
+def wire_number_map(value: Any) -> bool:
+    """An object whose values are all finite numbers (``logit_bias``)."""
+    return (isinstance(value, dict)
+            and all(isinstance(k, str) and wire_number(v) for k, v in value.items()))
+
+
+def wire_str_list(value: Any) -> bool:
+    """An array of strings (``modalities``)."""
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def wire_object(value: Any) -> bool:
+    """An object whose inner shape this gateway does not model (``prediction``,
+    ``cache_control``, ...)."""
+    return isinstance(value, dict)
+
+
+def wire_array(value: Any) -> bool:
+    """An array whose element shape this gateway does not model
+    (``mcp_servers``)."""
+    return isinstance(value, list)
+
+
+def wire_str_or_object(value: Any) -> bool:
+    """An id, or an object of parameters (Anthropic's ``container``)."""
+    return isinstance(value, (str, dict))
+
+
+def wire_array_or_str(value: Any) -> bool:
+    """An array, or the one string the wire also defines for the field:
+    Anthropic's ``fallbacks`` takes a list of request objects *or* the literal
+    ``"default"``."""
+    return isinstance(value, (list, str))
+
+
+def drop_malformed(extras: dict[str, Any],
+                   typed: Mapping[str, Callable[[Any], bool]]) -> dict[str, Any]:
+    """Drop the entries of ``extras`` whose value fails its type predicate.
+
+    ``typed`` names the fields a surface knows but does not model — OpenAI's
+    ``user``, ``frequency_penalty``, ``logit_bias``, ... — and carries
+    verbatim. Forwarded as sent, a typed-wrong value either 400s upstream
+    naming nothing the caller can find, or a lenient server ignores it
+    silently: the defect AUDIT #83 closed for the modelled sampling params. It
+    gets the same treatment — None-drop: treated as unset, never forwarded
+    (AUDIT #629). A well-typed value is carried exactly as before; a key with
+    no predicate is not touched.
+
+    A table may hold only fields for which *absent* is the wire's documented
+    default, so that is what a malformed value falls back to. A cap or an
+    output selector (``max_tool_calls``, ``include``) does not belong here:
+    dropping it silently changes what the caller gets, which is why the
+    output-token cap below is refused instead.
+    """
+    kept: dict[str, Any] = {}
+    dropped: list[str] = []
+    for k, v in extras.items():
+        check = typed.get(k) if isinstance(k, str) else None
+        if check is not None and not check(v):
+            dropped.append(k)
+            continue
+        kept[k] = v
+    if dropped:
+        log.debug("passthrough_dropped", keys=sorted(dropped))
+    return kept
+
+
+# ---------------------------------------------------------------------------
+# Output-token cap
+# ---------------------------------------------------------------------------
+
+#: The largest output-token cap any wire can carry. The JSON type is only
+#: "integer", but the lowest common denominator across providers is a 32-bit
+#: one (protobuf ``int32`` on Gemini, an ``int`` on several OpenAI-compatible
+#: servers), and no model's context comes within three orders of magnitude.
+MAX_OUTPUT_TOKENS = 2 ** 31 - 1
+
+
+def check_output_cap(cap: int | None, field: str) -> int | None:
+    """Range-check an already-resolved output-token cap.
+
+    ``None`` (unset) passes unchanged. An integer out of range raises
+    ``ValueError`` — the surfaces turn it into a dialect-correct 400 — rather
+    than being None-dropped: dropping a cap silently uncaps the completion, and
+    forwarding one no backend can represent only moved the rejection upstream
+    (AUDIT #629). ``0`` is in range on purpose: an explicit zero cap must
+    survive provider encoding (UPDATE.md Round 198, AUDIT #584) — on Anthropic
+    it is the documented cache pre-warm signal.
+    """
+    if cap is None:
+        return None
+    if cap < 0:
+        raise ValueError(f"'{field}' must not be negative (got {cap})")
+    if cap > MAX_OUTPUT_TOKENS:
+        raise ValueError(
+            f"'{field}' must be no greater than {MAX_OUTPUT_TOKENS} (got {cap})")
+    return cap
+
+
+def wire_output_cap(value: Any, field: str) -> int | None:
+    """The output-token cap: ``ir.coerce_int`` (None-drop when malformed),
+    then :func:`check_output_cap`."""
+    return check_output_cap(ir.coerce_int(value), field)
 
 
 def inclusive_prompt(prompt: int, cached: int,

@@ -14,7 +14,7 @@ use wiwi_streaming::deltas as dl;
 use wiwi_streaming::machine::explain_encoder;
 use wiwi_streaming::sse::sse_frame;
 
-use crate::common::DialectError;
+use crate::common::{max_token_cap, DialectError};
 
 const KNOWN_KEYS: &[&str] = &[
     "model",
@@ -31,11 +31,16 @@ const KNOWN_KEYS: &[&str] = &[
     "stream_options",
 ];
 
-/// Resolve the output-token cap, preferring a usable `max_tokens`.
-pub fn max_token_cap(body: &Map<String, Value>) -> Option<i64> {
-    ir::coerce_int(body.get("max_tokens").unwrap_or(&Value::Null))
-        .or_else(|| ir::coerce_int(body.get("max_completion_tokens").unwrap_or(&Value::Null)))
-}
+/// The legacy wire's own passthrough scalars. Deliberately NOT the Chat
+/// table: the two surfaces spell some names with different types —
+/// `logprobs` is an integer 0-5 here and a boolean on Chat — and a shared
+/// table would have typed a legitimate value wrong (AUDIT #629).
+pub const TYPED_PASSTHROUGH: tr::TypedPassthroughTable = &[
+    ("user", tr::wire_str),
+    ("frequency_penalty", tr::wire_number),
+    ("presence_penalty", tr::wire_number),
+    ("logit_bias", tr::wire_number_map),
+];
 
 /// Resolve the wire `prompt` to the text of one user turn.
 pub fn prompt_text(body: &Map<String, Value>) -> Result<String, DialectError> {
@@ -112,7 +117,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     let gen_params = ir::GenParams {
         temperature: tr::coerce_float(body.get("temperature").unwrap_or(&Value::Null)),
         top_p: tr::coerce_float(body.get("top_p").unwrap_or(&Value::Null)),
-        max_tokens: max_token_cap(body),
+        max_tokens: max_token_cap(body)?,
         stop: crate::common::stop_list(body.get("stop").unwrap_or(&Value::Null)),
         seed: ir::coerce_int(body.get("seed").unwrap_or(&Value::Null)),
         ..Default::default()
@@ -130,7 +135,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         gen_params,
         stream: tr::wire_bool(body.get("stream").unwrap_or(&Value::Null)),
         stream_options_include_usage: stream_options_include_usage(stream_opts),
-        extras: tr::carry_extras(body, KNOWN_KEYS),
+        extras: tr::drop_malformed(tr::carry_extras(body, KNOWN_KEYS), TYPED_PASSTHROUGH),
         ..Default::default()
     })
 }
@@ -407,5 +412,53 @@ mod tests {
         let mut quiet = CompletionStreamEncoder::new("m", "r", false);
         let tail = String::from_utf8(quiet.final_frame(None, None)).unwrap();
         assert!(!tail.contains("usage"), "{tail}");
+    }
+
+    #[test]
+    fn typed_passthrough_is_filtered_and_valid_values_ride() {
+        let req = decode_request(&body(json!({
+            "model": "g",
+            "prompt": "hi",
+            "user": 7,
+            "frequency_penalty": "x",
+            "logit_bias": {"1": "x"},
+            "zqx": 3
+        })))
+        .unwrap();
+        for field in ["user", "frequency_penalty", "logit_bias"] {
+            assert!(!req.extras.contains_key(field), "{field}");
+        }
+        assert_eq!(req.extras.get("zqx"), Some(&json!(3)));
+
+        let req = decode_request(&body(json!({
+            "model": "g",
+            "prompt": "hi",
+            "user": "u",
+            "frequency_penalty": 0.5,
+            "logit_bias": {"1": -2}
+        })))
+        .unwrap();
+        for field in ["user", "frequency_penalty", "logit_bias"] {
+            assert!(req.extras.contains_key(field), "{field}");
+        }
+    }
+
+    #[test]
+    fn output_token_cap_has_a_range() {
+        let err = decode_request(&body(json!({
+            "model": "g", "prompt": "x", "max_tokens": -1
+        })))
+        .unwrap_err();
+        assert!(err.0.contains("must not be negative"), "{}", err.0);
+        let err = decode_request(&body(json!({
+            "model": "g", "prompt": "x", "max_completion_tokens": 2147483648i64
+        })))
+        .unwrap_err();
+        assert!(err.0.contains("must be no greater than"), "{}", err.0);
+        let req = decode_request(&body(json!({
+            "model": "g", "prompt": "x", "max_tokens": 0
+        })))
+        .unwrap();
+        assert_eq!(req.gen_params.max_tokens, Some(0));
     }
 }

@@ -502,10 +502,15 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         thinking_type = None;
     }
 
-    let max_tokens = body
-        .get("max_tokens")
-        .filter(|v| !v.is_null())
-        .and_then(coerce_int_ladder);
+    // An integer out of range is refused here rather than riding to the
+    // upstream (`check_output_cap`, AUDIT #629); `0` stays the pre-warm signal.
+    let max_tokens = tr::check_output_cap(
+        body.get("max_tokens")
+            .filter(|v| !v.is_null())
+            .and_then(coerce_int_ladder),
+        "max_tokens",
+    )
+    .map_err(DialectError::new)?;
 
     // stop_sequences: the spec says list[str], but a bare string is a common
     // client mistake — treat it as ONE sequence, not one per character.
@@ -553,6 +558,11 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     // remainder so the next such gap is visible in a proxy log rather than in
     // a behaviour difference.
     note_unmodelled_params(body, &extras);
+    // A typed-wrong passthrough value is dropped (None-drop) instead of
+    // riding to the upstream verbatim (AUDIT #629). Note the report above
+    // runs on the carried set BEFORE the drop, so a known param with a bad
+    // value is not misreported as one this codec never heard of.
+    let extras = tr::drop_malformed(extras, TYPED_PASSTHROUGH);
 
     Ok(ir::Request {
         model: model.to_string(),
@@ -1079,6 +1089,23 @@ pub const PASSTHROUGH_KEYS: &[&str] = &[
     "context_management",
     "fallbacks",
     "cache_control",
+];
+
+/// Passthrough params with the type the Messages wire defines for them. A
+/// typed-wrong value is dropped (None-drop) instead of riding to the upstream
+/// verbatim (AUDIT #629). The outer type is all that is claimed: `fallbacks`
+/// takes a list of request objects OR the literal `"default"`, and
+/// `container` an id or a parameters object, so a guess at the element shape
+/// would have dropped legitimate values.
+pub const TYPED_PASSTHROUGH: tr::TypedPassthroughTable = &[
+    ("service_tier", tr::wire_str),
+    ("speed", tr::wire_str),
+    ("metadata", tr::wire_str_map),
+    ("cache_control", tr::wire_object),
+    ("container", tr::wire_str_or_object),
+    ("context_management", tr::wire_object),
+    ("mcp_servers", tr::wire_array),
+    ("fallbacks", tr::wire_array_or_str),
 ];
 
 /// Top-level keys this codec reads. Anything in the inbound body that is in
@@ -5179,5 +5206,72 @@ mod tests {
             "a minus sign is not a digit string"
         );
         assert_eq!(coerce_int_ladder(&json!(null)), None);
+    }
+
+    #[test]
+    fn typed_passthrough_is_filtered_and_valid_values_ride() {
+        let req = decode(json!({
+            "model": "m",
+            "messages": [],
+            "max_tokens": 16,
+            "service_tier": 1,
+            "speed": 2,
+            "metadata": {"a": 1},
+            "cache_control": [],
+            "container": 7,
+            "context_management": [],
+            "mcp_servers": {},
+            "fallbacks": {}
+        }))
+        .unwrap();
+        assert!(req.extras.is_empty(), "{:?}", req.extras);
+
+        let req = decode(json!({
+            "model": "m",
+            "messages": [],
+            "max_tokens": 16,
+            "service_tier": "standard",
+            "speed": "fast",
+            "metadata": {"a": "b"},
+            "cache_control": {},
+            "container": {"id": "c1"},
+            "context_management": {},
+            "mcp_servers": [],
+            "fallbacks": ["default"]
+        }))
+        .unwrap();
+        for field in [
+            "service_tier",
+            "speed",
+            "metadata",
+            "cache_control",
+            "container",
+            "context_management",
+            "mcp_servers",
+            "fallbacks",
+        ] {
+            assert!(req.extras.contains_key(field), "{field}");
+        }
+        // The two alternative spellings the wire also defines.
+        let req = decode(json!({
+            "model": "m", "messages": [], "max_tokens": 16,
+            "container": "c1", "fallbacks": "default"
+        }))
+        .unwrap();
+        assert_eq!(req.extras.get("container"), Some(&json!("c1")));
+        assert_eq!(req.extras.get("fallbacks"), Some(&json!("default")));
+    }
+
+    #[test]
+    fn output_token_cap_has_a_range() {
+        let err = decode(json!({"model": "m", "messages": [], "max_tokens": -1})).unwrap_err();
+        assert!(err.0.contains("must not be negative"), "{}", err.0);
+        let err = decode(json!({
+            "model": "m", "messages": [], "max_tokens": 2147483648i64
+        }))
+        .unwrap_err();
+        assert!(err.0.contains("must be no greater than"), "{}", err.0);
+        let req = decode(json!({"model": "m", "messages": [], "max_tokens": 0})).unwrap();
+        assert_eq!(req.gen_params.max_tokens, Some(0));
     }
 }

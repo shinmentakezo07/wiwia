@@ -8,6 +8,102 @@
 
 Each entry below records the before→after state, the exact files and lines changed, and the tests that cover it. When extending or modifying any of those areas, check this file for existing invariants before writing new code. When a new fix lands in one of these areas, add an entry to this file so a later agent does not rediscover and re-fix the same thing.
 
+## Round 218 — typed-wrong passthrough scalars are None-dropped, and the output-token cap is range-checked (AUDIT #629) (2026-12-14)
+
+The AUDIT #83 rule ("a malformed sampling param is treated as unset, never
+forwarded verbatim") covered only the params a codec *models*. The fields a
+surface forwards without modelling rode `Request.extras` as sent:
+`user: 7`, `frequency_penalty: "zzqx"`, `logit_bias: "x"`, `store: "zzqx"`,
+`metadata: 5`. The provider either 400'd naming nothing the caller could find
+in its own request or silently ignored the value. Measured on the
+malformed-body sweep: 40 mutated bodies across the four request routes carried
+such a value upstream under a 200; none does now.
+
+- **One helper, per-surface tables** (`wiwi/ir/translation.py`).
+  `drop_malformed(extras, typed)` removes an entry whose value fails its
+  predicate; the `wire_*` predicates (`wire_str`, `wire_int`, `wire_number`,
+  `wire_bool_ok`, `wire_str_map`, `wire_number_map`, `wire_str_list`,
+  `wire_object`, `wire_array`, `wire_str_or_object`, `wire_array_or_str`) are
+  total. Each codec declares what it forwards in `_TYPED_PASSTHROUGH`:
+  - `openai_chat.py`: `user`, `service_tier`, `safety_identifier`,
+    `prompt_cache_key`, `prompt_cache_retention`, `verbosity`, `store`,
+    `logprobs`, `top_logprobs`, `frequency_penalty`, `presence_penalty`,
+    `logit_bias`, `metadata`, `modalities`, `prediction`, `audio`,
+    `moderation`, `prompt_cache_options`, `web_search_options`.
+  - `openai_completions.py`: `user`, `frequency_penalty`, `presence_penalty`,
+    `logit_bias` — **its own table, not Chat's** (first trap below). `logprobs`,
+    `echo` and `best_of` need no entry: anything but their no-op spelling is
+    refused in `decode_request`.
+  - `openai_responses.py`: `user`, `service_tier`, `truncation`,
+    `prompt_cache_key`, `prompt_cache_retention`, `safety_identifier`, `store`,
+    `background`, `top_logprobs`, `metadata`, `context_management`,
+    `background_options`, `image`, `moderation`, `prompt_cache_options`,
+    `storage_routing`, `stream_options`, `access_programs`. Its hand-rolled
+    extras comprehension is gone; it uses `tr.carry_extras` like the other
+    OpenAI codecs.
+  - `anthropic_messages.py`: every param in `_PASSTHROUGH_KEYS` —
+    `service_tier`, `speed`, `metadata`, `cache_control`, `container`,
+    `context_management`, `mcp_servers`, `fallbacks`. `_note_unmodelled_params`
+    runs on the carried set **before** the drop.
+- **The types are the providers', read from their request definitions**
+  (openai-python `completion_create_params` / `response_create_params`;
+  anthropic-sdk-python `beta/message_create_params`). Three types remembered
+  from documentation were wrong while this was written, and each would have
+  dropped a legitimate value silently:
+  - `logprobs` is an **integer 0–5** on the legacy Completions API and a
+    **boolean** on Chat.
+  - Anthropic's `fallbacks` takes a list of request objects **or the literal
+    `"default"`**; `container` is an id **or** a parameters object.
+  - Chat's `prediction.content` is a string **or an array of text parts**, so
+    `prediction` is typed as an object and nothing more.
+
+  **Take a type from the provider's definition, never from memory.** When a
+  wire moves, re-read it.
+- **A predicate states the outer type its wire defines and nothing more.**
+  Scalars and flat collections (`logit_bias`, `metadata`) are typed down to
+  their values: one bad entry unsets the whole field. A structured param
+  (`prediction`, `audio`, `cache_control`, ...) is typed at its outer shape
+  only, so a mutation *inside* `prediction` is still forwarded for the
+  provider to name — `prediction.content` is a path the caller can find in its
+  own request.
+- **A table holds only fields whose *absent* form is the wire's documented
+  default**, which is what a malformed value falls back to. A cap
+  (`max_tool_calls`) or an output selector (`include`) is deliberately in no
+  table: dropping it silently changes what the caller gets. Content- and
+  state-bearing params (`prompt`, `conversation`) are not typed either.
+- **A well-typed value is carried exactly as before. A key with no predicate
+  is not touched** — the tables are a ratchet, not a gate. `wire_int` follows
+  `ir.coerce_int`: `5.0` is an integer, `5.5` is not, and a `bool` never is.
+- **The output-token cap is range-checked** (`tr.wire_output_cap` /
+  `tr.check_output_cap`, `MAX_OUTPUT_TOKENS = 2**31 - 1`) on every surface:
+  `max_tokens`, the `max_completion_tokens` alias, Responses' `max_output_tokens`,
+  and the Messages codec's digit-string ladder. Negative or larger is a 400 naming
+  the field. It is the one place a bad value is **refused, not dropped** —
+  dropping a cap silently uncaps the completion. **`0` is still a real cap**
+  (Round 198, AUDIT #584: an explicit zero must survive provider encoding; on
+  Anthropic it is the documented cache pre-warm signal), so the range starts
+  at zero.
+- **Not changed:** out-of-range but well-typed numbers (a penalty outside −2…2,
+  `top_logprobs: 10**9`) are still the provider's call. The gateway does not
+  invent range limits the wire does not define.
+
+Invariants to keep:
+
+- `None`-drop for a malformed cap value (`max_tokens: "50"`, `1.5`, `true`) is
+  unchanged — only an *integer out of range* raises.
+- A field added to a `_TYPED_PASSTHROUGH` table must add a real value to `REAL`
+  in `tests/test_fix_round218.py`: that test decodes every entry against the
+  value the wire accepts, and it is what a wrong type fails. Where a wire allows
+  a field two spellings, `REAL` holds the one a naive guess gets wrong
+  (`fallbacks: "default"`, `container: "c_1"`) and a named test holds the other.
+
+Coverage: `tests/test_fix_round218.py` — predicate totality over junk,
+`drop_malformed`, every table entry against a real value and against junk, the
+three traps by name, the cap's accept/reject table, and through the real app:
+six out-of-range caps as a 400 that never reaches the upstream, `max_tokens: 0`
+forwarded, and typed-wrong scalars absent from the upstream body while
+well-typed ones are present.
+
 ## Round 208 — the opencode adapter tracks the current Console endpoints (2026-11-19)
 
 The Console endpoints moved: the docs (https://opencode.ai/v2/docs/console/models/,

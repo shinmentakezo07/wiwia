@@ -2397,22 +2397,32 @@ def create_app(config: WiwiConfig) -> FastAPI:
         # same ``authenticate`` the request would run anyway; the object it
         # resolves is reused by the call below.
         merged_history = False
-        if (codec_history is not None and isinstance(body, dict)
-                and body.get("previous_response_id")):
+        prev_id = body.get("previous_response_id") if isinstance(body, dict) else None
+        # ``is not None`` (not truthiness): a falsy non-string (0, false, [],
+        # {}) is still a typed-wrong value and must take the 400 below rather
+        # than falling through as though the field were absent (AUDIT #626).
+        if codec_history is not None and prev_id is not None:
             info0, err0 = await authenticate(request, str(body.get("model") or ""),
                                              surface, bearer_token=bearer_token)
             if err0:
                 return err0
+            # An id is a string. The field used to be tested for truthiness
+            # only, and the value went straight into the store's SELECT: a list
+            # or object escaped as a driver error (a 500), and a number was
+            # looked up as though it named a response (AUDIT #626).
+            if not isinstance(prev_id, str):
+                return _err(400, "invalid_request_error",
+                            "'previous_response_id' must be a string",
+                            request, surface, span=req_span)
             store = state_.response_store
             with tracer.span("wiwi.retrieve", context=context_of(req_span),
-                             **{"wiwi.previous_response_id":
-                                body["previous_response_id"]}) as _rspan:
-                prev = (await store.get(body["previous_response_id"], info0.key_id)
+                             **{"wiwi.previous_response_id": prev_id}) as _rspan:
+                prev = (await store.get(prev_id, info0.key_id)
                         if store is not None else None)
                 _rspan.set_attribute("wiwi.found", prev is not None)
             if prev is None:
                 return _err(404, "not_found_error",
-                            f"response '{body['previous_response_id']}' not found",
+                            f"response '{prev_id}' not found",
                             request, surface, span=req_span)
             # BOTH halves of the stored turn are replayed: the previous
             # turn's OUTPUT (the assistant's answer) and its INPUT (the

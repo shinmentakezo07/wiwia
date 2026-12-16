@@ -86,6 +86,17 @@ fn refund_deployment_slot(dep: &Deployment, ctx: &RequestContext) {
     dep.release_slot(&ctx.request_id);
 }
 
+/// Port of `_pickable_within` — true when a deployment in *deps* can be
+/// picked after *delay* seconds.
+///
+/// Nothing is dispatched during a backoff, so availability only improves
+/// while it lasts (cooldowns expire; nothing new is marked): asking about its
+/// end answers for the whole window (AUDIT #628).
+fn pickable_within(deps: &[Arc<Deployment>], delay: f64) -> bool {
+    let at = monotonic() + delay;
+    deps.iter().any(|d| d.available_at(at))
+}
+
 /// Port of `execute_with_retries`.
 pub async fn execute_with_retries<T, C: CallOne<T>>(
     router: &Router,
@@ -264,6 +275,19 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                 attempt += 1;
                 continue; // siblings may have live keys
             };
+            if attempt > num_retries
+                && tried_key_labels.contains(&(dep.provider.name.clone(), key.label.clone()))
+            {
+                // The clamp's extra attempt (`num_retries: 0`) is a
+                // credential failover, not a retry (AUDIT #597): it must land
+                // on a key that has not already failed this request. With no
+                // sibling key the relaxed pick hands the same one back, and
+                // dispatching again would contact it twice. The sole key's
+                // own cooling used to hide that; the rule is stated here
+                // instead (AUDIT #627).
+                refund_deployment_slot(&dep, ctx);
+                break;
+            }
             tried_key_labels.insert((dep.provider.name.clone(), key.label.clone()));
 
             match call_one
@@ -324,6 +348,13 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                 }
                 Err(e) => {
                     refund_deployment_slot(&dep, ctx);
+                    // Record the credential that failed before the stream
+                    // connected too: a later mid-stream resume must not go
+                    // back to it (AUDIT #627). `note_stream_failure` owns
+                    // this set for failures after content; the shared set
+                    // rides on the originating context, so a resume sees
+                    // both halves of the stream's history.
+                    ctx.record_stream_failure(&dep.provider.name, &key.label);
                     let status = status_for_key_pool(&e);
                     // A 429 carrying an explicit Retry-After is a statement
                     // about the credential's quota; the deployment is not spent
@@ -432,7 +463,16 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                             break;
                         }
                         if attempt < num_retries {
-                            sleep_seconds(retry_backoff(attempt, e.retry_after)).await;
+                            let delay = retry_backoff(attempt, e.retry_after);
+                            // The sleep is worth taking only when something
+                            // can be picked when it ends. With every key
+                            // cooling past the backoff it merely delayed the
+                            // error the request already had — by the 5 s cap
+                            // for a refusal carrying a long Retry-After
+                            // (AUDIT #628).
+                            if pickable_within(&deps, delay) {
+                                sleep_seconds(delay).await;
+                            }
                         }
                     }
                 }
@@ -487,6 +527,135 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use wiwi_config::models::{
+        CacheSettings, GeneralSettings, HealerSettings, ModelEntry, ProviderDef, ProviderType,
+        RealtimeSettings, RouterSettings, TelemetrySettings, WiwiConfig, WiwiSettings,
+    };
+    use wiwi_context::Surface;
+
+    use crate::key::{ProviderAccount, ProviderKey};
+
+    fn account(keys: Vec<ProviderKey>) -> Arc<ProviderAccount> {
+        Arc::new(ProviderAccount::new(
+            "p",
+            "openai",
+            "https://x/v1",
+            120.0,
+            Default::default(),
+            true,
+            true,
+            keys,
+            None,
+        ))
+    }
+
+    fn deployment(keys: Vec<ProviderKey>) -> Arc<Deployment> {
+        Arc::new(Deployment::new(
+            "g",
+            account(keys),
+            "m",
+            1,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+            false,
+            None,
+            true,
+            None,
+        ))
+    }
+
+    fn router_for(keys: &[&str], num_retries: i64) -> Router {
+        let settings = RouterSettings {
+            num_retries,
+            ..Default::default()
+        };
+        let cfg = WiwiConfig {
+            providers: vec![ProviderDef {
+                name: "p".into(),
+                provider: ProviderType::Openai,
+                base_url: Some("https://x/v1".into()),
+                timeout_s: Some(5.0),
+                extra_headers: Default::default(),
+                round_robin: true,
+                enabled: true,
+                keys: keys
+                    .iter()
+                    .map(|label| wiwi_config::models::KeyDef {
+                        label: (*label).to_string(),
+                        key: format!("sk-{label}"),
+                        weight: 1,
+                        enabled: true,
+                    })
+                    .collect(),
+                alias_id: None,
+            }],
+            model_list: vec![ModelEntry {
+                model_name: "g".into(),
+                wiwi_params: serde_json::from_value(serde_json::json!({
+                    "provider": "p",
+                    "model": "m",
+                }))
+                .unwrap(),
+            }],
+            router_settings: settings,
+            general_settings: GeneralSettings::default(),
+            wiwi_settings: WiwiSettings::default(),
+            cache_settings: CacheSettings::default(),
+            healer: HealerSettings::default(),
+            telemetry: TelemetrySettings::default(),
+            realtime: RealtimeSettings::default(),
+        };
+        Router::new(&cfg).unwrap()
+    }
+
+    struct CountingCall(Arc<AtomicUsize>);
+
+    impl CallOne<()> for CountingCall {
+        fn call<'a>(
+            &'a self,
+            _dep: Arc<Deployment>,
+            _key: ProviderKeyRef,
+            _ctx: &'a mut RequestContext,
+        ) -> BoxCallFut<'a, ()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(WiwiError::retryable(503, "api_error", "boom")) })
+        }
+    }
+
+    #[test]
+    fn pickable_within_looks_past_the_backoff() {
+        let dep = deployment(vec![ProviderKey::new("k", "sk", 1, true)]);
+        assert!(pickable_within(std::slice::from_ref(&dep), 0.0));
+        dep.provider.update_key("k", |k| k.mark_cooling(30.0));
+        assert!(!pickable_within(std::slice::from_ref(&dep), 1.0));
+        assert!(pickable_within(std::slice::from_ref(&dep), 31.0));
+    }
+
+    #[tokio::test]
+    async fn the_clamped_extra_attempt_never_recontacts_the_same_key() {
+        // `num_retries: 0` still gets the AUDIT #597 credential-failover
+        // attempt (`(0 + 1).max(2)`). On a one-key pool the relaxed pick
+        // hands back the key that just failed, and the clamp must refuse to
+        // dispatch it twice (AUDIT #627).
+        let router = router_for(&["k"], 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ctx = RequestContext::new(Surface::Chat, wiwi_ir::Request::new("g"));
+        ctx.group = Some("g".into());
+        let err = execute_with_retries(&router, &mut ctx, &CountingCall(calls.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The failure was recorded for the stream, so a later resume cannot
+        // return to the same credential (AUDIT #627).
+        assert!(ctx.stream_failed_labels_for("p").contains("k"));
+    }
 
     #[test]
     fn backoff_matches_the_python_inline_math() {

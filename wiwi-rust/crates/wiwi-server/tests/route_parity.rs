@@ -184,3 +184,81 @@ async fn connect_time_stream_failure_is_a_json_502() {
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(json["error"]["message"].is_string());
 }
+
+/// AUDIT #626: a present-but-non-string `previous_response_id` is a 400 in the
+/// Responses dialect, not a driver 500 or a lookup of a number. Presence, not
+/// truthiness, is the trigger — `0`, `false`, `[]` and `{}` are all typed
+/// wrong.
+#[tokio::test]
+async fn responses_rejects_a_non_string_previous_response_id() {
+    let app = live_app("prev-id-type").await;
+    for bad in [
+        serde_json::json!(0),
+        serde_json::json!(false),
+        serde_json::json!([]),
+        serde_json::json!({}),
+    ] {
+        let body = serde_json::json!({
+            "model": "gpt-4o",
+            "input": "hi",
+            "previous_response_id": bad,
+        })
+        .to_string();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer sk-master-route-parity")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["type"], "invalid_request_error", "{bad}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("must be a string"),
+            "{bad}: {json}"
+        );
+    }
+}
+
+/// The empty string is a string: it reaches the store and names no response
+/// (404). JSON `null` is the absent value and the request runs.
+#[tokio::test]
+async fn responses_empty_id_is_a_lookup_and_null_is_absent() {
+    let app = live_app("prev-id-empty-null").await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer sk-master-route-parity")
+        .body(Body::from(
+            r#"{"model":"gpt-4o","input":"hi","previous_response_id":""}"#,
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer sk-master-route-parity")
+        .body(Body::from(
+            r#"{"model":"gpt-4o","input":"hi","previous_response_id":null}"#,
+        ))
+        .unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(20), app.oneshot(req))
+        .await
+        .expect("a null id must not hang")
+        .unwrap();
+    // It passed the id gate and reached the unreachable upstream instead of
+    // answering 400/404.
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}

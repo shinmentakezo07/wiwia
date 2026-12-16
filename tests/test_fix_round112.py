@@ -478,13 +478,24 @@ async def test_failed_upstream_call_releases_the_reservation():
             up = respx.post("https://api.openai.com/v1/chat/completions")
             # A healthy first call warms the router's cooldown state, so the
             # 500 then surfaces as 502 from the request under test instead of
-            # "no healthy deployment" (a 503 about nothing).
-            up.side_effect = [httpx.Response(200, json=OPENAI_BODY),
-                              httpx.Response(500, json={"error": {"message": "boom"}})]
+            # "no healthy deployment" (a 503 about nothing). The upstream must
+            # keep failing rather than run out of scripted responses: since
+            # AUDIT #627 a 5xx no longer cools the pool's only key, so the
+            # request takes its configured retries on it.
+            calls = {"n": 0}
+
+            def _upstream(request: httpx.Request) -> httpx.Response:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return httpx.Response(200, json=OPENAI_BODY)
+                return httpx.Response(500, json={"error": {"message": "boom"}})
+
+            up.side_effect = _upstream
             warm = await c.post("/v1/chat/completions", json=_body(), headers=vk)
             assert warm.status_code == 200, warm.text
             r = await c.post("/v1/chat/completions", json=_body(), headers=vk)
             assert r.status_code == 502, r.text
+            assert calls["n"] == 4, "warm-up, then one call per attempt: no more"
             info = await app.state.wiwi.auth.authenticate(plain)
             assert info.budget_reserved == 0.0, (
                 "the reservation leaked: the failed request keeps headroom "
@@ -493,10 +504,12 @@ async def test_failed_upstream_call_releases_the_reservation():
             up.side_effect = [httpx.Response(200, json=OPENAI_BODY)]
             for dep in app.state.wiwi.router.groups["gpt-4o"]:
                 dep.cooldown_until = 0.0
-                dep.fails.clear()  # the 500 cooled the deployment off
+                dep.fails.clear()  # the three 500s cooled the deployment off
             for acct in app.state.wiwi.router.providers.values():
                 for k in acct.keys:
-                    k.recover(force=True)  # and the provider key with it
+                    # A 5xx leaves the pool's only key alone (AUDIT #627); the
+                    # reset stays so the test does not depend on that.
+                    k.recover(force=True)
             app.state.wiwi.cost.prices["openai/gpt-4o"] = {
                 "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}
             r2 = await c.post("/v1/chat/completions", json=_body(), headers=vk)

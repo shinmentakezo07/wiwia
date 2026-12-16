@@ -101,6 +101,11 @@ class ResponseStore:
         RESPONSE.fire("put", instance=resp_id)
 
     async def get(self, resp_id: str, key_id: str) -> StoredResponse | None:
+        # The surface rejects a non-string id before the lookup (AUDIT #626),
+        # but the store must not depend on that: a list or object bound into
+        # the SELECT is a driver error, which reaches the caller as a 500.
+        if not isinstance(resp_id, str):
+            return None
         async with self.engine.begin() as conn:
             row = (await conn.execute(sa.text(
                 "SELECT id, created_at, key_id, model_group, input_json, output_json"

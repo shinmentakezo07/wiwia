@@ -211,15 +211,22 @@ def test_any_error_mode_rotates_on_5xx_without_retiring_key():
 
 def test_any_error_mode_retires_key_after_max_consecutive_fails():
     """After key_max_consecutive_fails consecutive errors, the key is
-    permanently retired (status=invalid)."""
+    permanently retired (status=invalid).
+
+    A live sibling keeps the pool on the rotation path the streak belongs to:
+    since AUDIT #627 a 5xx on the pool's *only* live key is not charged to
+    the key at all, because there is nothing to rotate to
+    (``tests/test_fix_round217.py``)."""
     key = ProviderKey(label="a", secret="k")
+    sibling = ProviderKey(label="b", secret="k2")
     acct = ProviderAccount(name="p", provider_type="openai",
-                           base_url="https://x/v1", keys=[key])
+                           base_url="https://x/v1", keys=[key, sibling])
     for _ in range(5):
         acct.on_result(key, 500, None, failover_mode="any_error",
                        key_max_consecutive_fails=5)
     assert key.status == "invalid"
     assert key.err_count == 5
+    assert sibling.status == "active"
 
 
 def test_any_error_mode_auth_failure_counts_double():

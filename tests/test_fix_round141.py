@@ -136,19 +136,27 @@ async def _rows_in(client, *, wait_for: int = 0) -> list[dict]:
 async def _drive_one_ok_one_failed(client) -> str:
     """Two logged requests: one 200, one upstream 500. Returns the error text."""
     route = respx.post("https://api.openai.com/v1/chat/completions")
-    # Success first: a 500 cools the only deployment, and the second request
-    # would 503 on "no healthy deployment" instead of hitting the mock.
-    route.side_effect = [
-        httpx.Response(200, json={
-            "id": "c1", "object": "chat.completion", "created": 1,
-            "model": "gpt-4o",
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": "hi"}}],
-            "usage": {"prompt_tokens": 5, "completion_tokens": 2,
-                      "total_tokens": 7}}),
-        httpx.Response(500, json={"error": {
-            "message": UPSTREAM_ERROR, "type": "server_error"}}),
-    ]
+    # Success first: the 500s cool the only deployment, and a later request
+    # would 503 on "no healthy deployment" instead of hitting the mock. The
+    # upstream keeps failing after that first success: the failed request
+    # takes its configured retries on the pool's only key (AUDIT #627), so a
+    # single scripted 500 would run the mock out of responses.
+    calls = {"n": 0}
+
+    def _upstream(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json={
+                "id": "c1", "object": "chat.completion", "created": 1,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": "hi"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2,
+                          "total_tokens": 7}})
+        return httpx.Response(500, json={"error": {
+            "message": UPSTREAM_ERROR, "type": "server_error"}})
+
+    route.side_effect = _upstream
     key = (await client.post("/admin/keys/generate", headers=H,
                              json={"alias": "ci"})).json()["key"]
     auth = {"Authorization": f"Bearer {key}"}

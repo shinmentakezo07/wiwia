@@ -6,6 +6,7 @@
 //! `use crate::common::*`.
 
 use serde_json::Value;
+use wiwi_ir::translation as tr;
 
 /// Port of `DialectError` — a decode failure caused by a malformed caller
 /// body (maps to HTTP 400, not a gateway 500).
@@ -32,15 +33,27 @@ pub fn legacy_call_id(name: &str) -> String {
     format!("call_legacy_{name}")
 }
 
-/// Port of `_max_token_cap` — resolve the output-token cap, preferring
-/// `max_tokens` (a usable value — including `0` — wins; UPDATE.md §6.2).
-pub fn max_token_cap(body: &serde_json::Map<String, Value>) -> Option<i64> {
-    let primary = body.get("max_tokens").and_then(wiwi_ir::coerce_int);
+/// Port of `_max_token_cap` — resolve the output-token cap, preferring a
+/// usable `max_tokens` (a usable value — including `0` — wins; UPDATE.md
+/// §6.2).
+///
+/// `max_completion_tokens` is the newer alias. Presence and usability
+/// differ: selecting on presence would pick `max_tokens` first and then let a
+/// non-numeric value coerce to `None`, discarding a good alias beside it.
+/// Resolve to an int first, and only consult the alias when that is genuinely
+/// `None`. An integer out of range is an error here (`check_output_cap`,
+/// AUDIT #629).
+pub fn max_token_cap(body: &serde_json::Map<String, Value>) -> Result<Option<i64>, DialectError> {
+    let primary = tr::wire_output_cap(body.get("max_tokens").unwrap_or(&Value::Null), "max_tokens")
+        .map_err(DialectError::new)?;
     if primary.is_some() {
-        return primary;
+        return Ok(primary);
     }
-    body.get("max_completion_tokens")
-        .and_then(wiwi_ir::coerce_int)
+    tr::wire_output_cap(
+        body.get("max_completion_tokens").unwrap_or(&Value::Null),
+        "max_completion_tokens",
+    )
+    .map_err(DialectError::new)
 }
 
 /// Port of `_stop_list` — normalize a decoded `stop` field to the
@@ -74,13 +87,19 @@ mod tests {
     fn token_cap_prefers_usable_primary() {
         let body: serde_json::Map<String, Value> =
             serde_json::from_value(json!({"max_tokens": 0, "max_completion_tokens": 512})).unwrap();
-        assert_eq!(max_token_cap(&body), Some(0));
+        assert_eq!(max_token_cap(&body).unwrap(), Some(0));
         let body: serde_json::Map<String, Value> =
             serde_json::from_value(json!({"max_tokens": "junk", "max_completion_tokens": 512}))
                 .unwrap();
-        assert_eq!(max_token_cap(&body), Some(512));
+        assert_eq!(max_token_cap(&body).unwrap(), Some(512));
         let body: serde_json::Map<String, Value> = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(max_token_cap(&body), None);
+        assert_eq!(max_token_cap(&body).unwrap(), None);
+        let body: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"max_tokens": -1})).unwrap();
+        assert!(max_token_cap(&body).is_err());
+        let body: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"max_completion_tokens": 2147483648i64})).unwrap();
+        assert!(max_token_cap(&body).is_err());
     }
 
     #[test]

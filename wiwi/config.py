@@ -430,8 +430,10 @@ class RouterSettings(BaseModel):
           first deployment's own pool still has a usable key: a ``429`
           with a ``Retry-After`` cools the credential, not the
           deployment, so failing over to a sibling key is part of the
-          first try, not a retry. No fallback group is entered and no
-          deployment is hit twice. This is the common test
+          first try, not a retry. No fallback group is entered, and no
+          key is contacted twice: the extra attempt is dropped when the
+          only pick is a key that already failed this request
+          (AUDIT #627). This is the common test
           configuration and a sane production choice.
         * ``allowed_fails: 0`` / ``key_max_consecutive_fails: 0`` retire on
           the first failure, which is a coherent (if strict) policy.
@@ -488,7 +490,10 @@ class RouterSettings(BaseModel):
     # Failover policy: "any_error" rotates to the next key on any non-200
     # (counting consecutive fails so we can still permanently retire a key
     # after a sustained auth failure); "standard" keeps the historical
-    # 429/5xx-only cooldown behaviour.
+    # 429/5xx-only cooldown behaviour. With no other live key to rotate to,
+    # "any_error" leaves the failed key alone for a deployment fault
+    # (408/5xx/529): that is charged to the deployment, as in "standard"
+    # (AUDIT #627).
     failover_mode: Literal["any_error", "standard"] = "any_error"
     # Consecutive failures before a key is permanently retired.  Only
     # relevant in "any_error" mode.  401/403 count twice.

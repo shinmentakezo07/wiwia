@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 Agent guide for **wiwi** — a self-hosted unified LLM gateway proxy (FastAPI; `requires-python
->=3.11`, ambient interpreter is 3.13).
+>=3.11`, on the ambient `python3` — see Runtime/Tooling Preferences).
 Three inbound API dialects route through one canonical internal representation (IR) to twelve
 outbound provider types; responses are always re-encoded in the caller's inbound dialect. Two
 further inbound routes reuse that same pipeline rather than adding a fourth dialect: legacy
@@ -57,7 +57,7 @@ stage (carries `surface`, params, auth, and the chosen dialect encoder).
 `GET /public/models`, `GET /health`, a configurable Prometheus path (`server/metrics.py`),
 `/admin/*` (master key), `/auth/*` (user sessions), `/cline/oauth/callback`.
 
-That is **9 routes under `/v1` and 54 under `/admin`** (measured; the parity
+That is **9 routes under `/v1` and 55 under `/admin`** (measured; the parity
 script below is truth, not this number). Every route handler lives in
 `wiwi/server/routers/` — one module per surface — and `create_app` mounts each
 with `include_router`, so a grep over `app.py` under-counts them. Count them
@@ -120,7 +120,7 @@ with no `Finish`. All delta variants are `@dataclass(frozen=True)`.
 | `wiwi/config.py` | Pydantic v2 config models + `load_config`; `PROVIDER_TYPES` is the single source of truth |
 | `wiwi/main.py` | CLI entrypoint (`wiwi.main:cli`) |
 | `web/` | Admin SPA + public site (React 19, TS strict, Vite 6, Tailwind 4) — 52 components in `src/pages/`, builds to `wiwi/server/static/` |
-| `tests/` | pytest suite — 251 files collecting ~4,300 tests; bugfix regressions in `test_fix_roundN.py` |
+| `tests/` | pytest suite — 253 files collecting ~4,400 tests; bugfix regressions in `test_fix_roundN.py` |
 | `docs/` | Design specs (see **Important Files**) |
 
 ## Development Commands
@@ -261,10 +261,13 @@ python3 scripts/bench.py -n 10 -c 1,4,16 --max-tokens 100               # TTFT, 
 
 ## Runtime/Tooling Preferences
 
-- **Use the ambient `python3` (3.13.5 at time of writing — *not* 3.12) /
-  `python3 -m pytest` (9.1.1) / `ruff` (0.17.1)** — the
-  project is installed on PATH and `import wiwi` resolves to this checkout. **There is no
-  usable `.venv`**; never invoke `.venv/bin/python`.
+- **Use the ambient `python3` on PATH (3.12.11 on the mount where this was
+  last measured, 3.13.5 on an earlier one — the pinned version moves between
+  mounts, so trust `python3 --version`) / `python3 -m pytest` (9.1.1) /
+  `ruff`** — the project is installed on PATH and `import wiwi` resolves to
+  this checkout. Never invoke `.venv/bin/python`: on some mounts it is an
+  empty uv-venv symlink with no site-packages, and where a populated one
+  exists it is not the interpreter the suite is verified on.
 - `requires-python = ">=3.11"`; ruff `line-length = 100`, `target-version = "py311"`,
   `ignore = ["EXE002"]` (meaningless +x bits on this mount). Ruff only — no black/isort/mypy.
 - **npm is authoritative for `web/`.** `web/package-lock.json` and `start.sh` use npm; do not
@@ -310,9 +313,10 @@ python3 scripts/bench.py -n 10 -c 1,4,16 --max-tokens 100               # TTFT, 
 - **Property tests:** `hypothesis` (`test_property_roundtrip.py`) for IR/codec round-trips and
   stream-SSE legality invariants.
 - **Regression convention:** new bugfix regressions go in the next unused
-  `tests/test_fix_roundN.py`. Latest present: `test_fix_round205.py` → next is `round206`
+  `tests/test_fix_roundN.py`. Latest present: `test_fix_round218.py` → next is `round219`
   (confirm numerically, never with a plain `ls` — it sorts lexicographically, so `round9.py`
-  looks newest). 201 such files exist; gaps at 1, 102, 147 and 188 (`test_bugfix_round5.py` is
+  looks newest). 205 such files exist, numbered 2–218 with gaps (1, 21, 22, 44, 46, 53, 84, 102,
+  144, 147, 159, 160, 188 when last measured; `test_bugfix_round5.py` is
   the legacy filename for 5).
 - **Subsystem map (rough):** `test_codecs.py` / `test_extra_body.py` — wire unit; `test_router.py`,
   `test_round_robin.py`, `test_fix_cycle_failover.py` — routing; `test_admin_api.py`,
@@ -321,8 +325,8 @@ python3 scripts/bench.py -n 10 -c 1,4,16 --max-tokens 100               # TTFT, 
   `test_recovery.py`, `test_cache_and_journal.py` — streaming/recovery; `test_<provider>_adapter.py`
   — per-adapter.
 - **Coverage expectation:** none configured; the bare gate is the full suite green. Don't trust a
-  pinned pass-count in docs/README badges — run the suite. Measured baseline 2026-11-09:
-  `4303 passed, 13 skipped, 2 warnings in ~260s` (4,316 collected, 251 files). Some
+  pinned pass-count in docs/README badges — run the suite. Measured baseline 2026-12-14:
+  `4406 passed, 12 skipped, 3 warnings in ~334s` (4,418 collected, 253 files). Some
   warnings are `aiosqlite` worker threads outliving their event loop (`AUDIT.md` #475) — harmless, but escalating that
   warning class to an error charges the failure to an unrelated test, so don't.
 - **Verification gate before claiming done:** `python3 -m pytest tests/ -q && ruff check wiwi/ tests/ scripts/`

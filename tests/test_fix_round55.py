@@ -453,14 +453,25 @@ def test_force_stream_transport_error_becomes_a_retryable_wiwi_error():
     from wiwi.providers.base import WiwiError
     from wiwi.router.router import Router
 
+    accepted = []
+
     def serve(sock):
-        conn, _ = sock.accept()
-        conn.recv(65536)
-        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                     b"Transfer-Encoding: chunked\r\n\r\n")
-        body = b'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
-        conn.sendall(b"%x\r\n" % len(body) + body + b"\r\n")
-        conn.close()  # close WITHOUT the terminating 0-length chunk
+        # Every attempt gets its own connection. Since AUDIT #627 a transport
+        # drop no longer cools the pool's only key, so the retry loop really
+        # does come back — and a one-shot server left each retry waiting on a
+        # connection nothing would ever accept, for the whole upstream timeout.
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return  # listening socket closed: the test is over
+            accepted.append(1)
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\n")
+            body = b'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
+            conn.sendall(b"%x\r\n" % len(body) + body + b"\r\n")
+            conn.close()  # close WITHOUT the terminating 0-length chunk
 
     sock = socket.socket()
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -488,14 +499,26 @@ def test_force_stream_transport_error_becomes_a_retryable_wiwi_error():
             with pytest.raises(WiwiError):
                 await gw.complete(ctx)
 
-            key = router.groups["m"][0].provider.keys[0]
-            assert key.err_count > 0 or key.status != "active", (
-                "a transport failure must be accounted against the key by the "
-                f"retry loop (err_count={key.err_count}, status={key.status})")
+            assert 2 <= len(accepted) <= 3, (
+                f"the retry loop did not come back for the same dead peer: "
+                f"{len(accepted)} attempt(s)")
+            dep = router.groups["m"][0]
+            key = dep.provider.keys[0]
+            # The drop is a deployment fault, and this key is the pool's only
+            # live one: it is charged to the deployment (AUDIT #627), which is
+            # what takes a peer that keeps dropping out of rotation.
+            assert dep.fails or dep.cooldown_until > 0, (
+                "a transport failure must be accounted against the deployment "
+                f"by the retry loop (fails={len(dep.fails)}, "
+                f"cooling={dep.cooldown_until > 0})")
+            assert key.status == "active"
         finally:
             await gw.aclose()
 
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    finally:
+        sock.close()
 
 
 def test_force_stream_prices_estimated_usage_when_upstream_omits_it():

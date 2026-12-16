@@ -48,6 +48,12 @@ class RequestContext:
     # stream state
     first_token_at: float | None = None
     last_token_at: float | None = None
+    # Credentials that already failed this one stream, as ``(provider name,
+    # key label)``. A mid-stream resume must not go back to one while another
+    # candidate exists — a role the key's cooling used to play by accident
+    # (AUDIT #627). Shared by reference with every resume context of the same
+    # stream, so a resumed attempt that drops records onto the same set.
+    stream_failed_keys: set[tuple[str, str]] = field(default_factory=set)
 
     usage: Usage | None = None
     cost: float = 0.0

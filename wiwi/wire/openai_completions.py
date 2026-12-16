@@ -28,6 +28,19 @@ from wiwi.wire.openai_chat import DialectError, _stop_list
 _KNOWN_KEYS = {"model", "prompt", "suffix", "max_tokens", "max_completion_tokens",
                "temperature", "top_p", "stop", "seed", "n", "stream", "stream_options"}
 
+# The legacy wire's own passthrough scalars (openai-python:
+# ``completion_create_params``). Deliberately NOT the Chat table: the two
+# surfaces spell some names with different types — ``logprobs`` is an integer
+# 0-5 here and a boolean on Chat — and a shared table would have typed a
+# legitimate value wrong. ``logprobs``, ``echo`` and ``best_of`` need no entry:
+# anything but their no-op spelling is refused in ``decode_request``.
+_TYPED_PASSTHROUGH = {
+    "user": tr.wire_str,
+    "frequency_penalty": tr.wire_number,
+    "presence_penalty": tr.wire_number,
+    "logit_bias": tr.wire_number_map,
+}
+
 
 def _max_token_cap(body: dict[str, Any]) -> int | None:
     """Resolve the output-token cap, preferring a usable ``max_tokens``.
@@ -36,12 +49,13 @@ def _max_token_cap(body: dict[str, Any]) -> int | None:
     selecting on ``is not None`` would pick ``max_tokens`` first and then let a
     non-numeric value coerce to ``None``, discarding a good alias beside it.
     Resolve to an int first, and only consult the alias when that is genuinely
-    ``None`` (so ``max_tokens: 0`` remains a real cap).
+    ``None`` (so ``max_tokens: 0`` remains a real cap). An integer out of
+    range raises here (``tr.check_output_cap``, AUDIT #629).
     """
-    primary = ir.coerce_int(body.get("max_tokens"))
+    primary = tr.wire_output_cap(body.get("max_tokens"), "max_tokens")
     if primary is not None:
         return primary
-    return ir.coerce_int(body.get("max_completion_tokens"))
+    return tr.wire_output_cap(body.get("max_completion_tokens"), "max_completion_tokens")
 
 
 def _prompt_text(body: dict[str, Any]) -> str:
@@ -117,7 +131,9 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         gen_params=g,
         stream=tr.wire_bool(body.get("stream")),
         stream_options_include_usage=tr.wire_bool(stream_opts.get("include_usage")),
-        extras=tr.carry_extras(body, _KNOWN_KEYS),
+        # A typed-wrong passthrough value is dropped, as on every surface.
+        extras=tr.drop_malformed(tr.carry_extras(body, _KNOWN_KEYS),
+                                 _TYPED_PASSTHROUGH),
     )
 
 

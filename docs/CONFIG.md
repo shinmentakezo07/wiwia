@@ -177,7 +177,7 @@ Streaming resilience and journal knobs live here too — see the tables below.
 | `model_group_alias` | `{}` | Client-facing alias → `model_name`, or a `{model, weight}` entry. Aliases live here, **not** on the model entry. |
 | `global_rpm` / `global_tpm` | `None` | Gateway-wide ceilings. `null` = unset. |
 | `cycle_every_n` | `3` | Force the WRR cursor forward every N requests served by the same provider or key, so traffic actually rotates. `0` keeps weight-driven WRR only. |
-| `failover_mode` | `any_error` | `any_error` rotates to the next key on any non-200 while still counting consecutive fails; `standard` keeps 429/5xx-only cooldown behaviour. |
+| `failover_mode` | `any_error` | `any_error` rotates to the next key on any non-200 while still counting consecutive fails; `standard` keeps 429/5xx-only cooldown behaviour. With no other live key to rotate to, a deployment fault (408/5xx/529) is charged to the deployment, not the key: the request takes its `num_retries` on that key, and the account's other models stay up (AUDIT #627). |
 | `key_max_consecutive_fails` | `5` | Consecutive failures before a key is permanently retired. Only relevant in `any_error`; 401/403 count twice. |
 | `prometheus_enabled` | `false` | Enables the `/metrics` endpoint. |
 | `prometheus_path` | `/metrics` | Must be a literal path starting with `/` and contain no `{}` — `create_app` registers it with `@app.get(...)`, so a non-literal path fails the whole gateway at boot. |
@@ -194,7 +194,7 @@ Streaming resilience and journal knobs live here too — see the tables below.
 | `stream_coalesce` | `false` | Coalesce `TextDelta`s under backpressure. |
 | `stream_coalesce_max_bytes` | `8192` | Byte ceiling per coalesced flush. |
 | `stream_coalesce_max_ms` | `50.0` | Time ceiling per coalesced flush. |
-| `stream_resume` | `"off"` | `off`, `content_only`, or `enabled`. Mid-stream failover retries on a fallback deployment with partial output prepended. |
+| `stream_resume` | `"off"` | `off`, `content_only`, or `enabled`. Mid-stream failover retries on a fallback deployment with partial output prepended. A resume never goes back to a credential that already failed this stream while another is available, so with one key and no other deployment the drop is reported at once. |
 | `stream_resume_max_retries` | `1` | Mid-stream resume attempts. |
 | `stream_event_ids` | `true` | Assign monotonic SSE event ids for `Last-Event-ID` resumption. On by default: the stream journal is on by default too, and a reconnecting client can only name the frame it stopped at if the frames carry an id. |
 | `stream_grace_drain_s` | `0.0` | On client disconnect, keep pumping upstream for accurate billing. `0` cancels immediately. |

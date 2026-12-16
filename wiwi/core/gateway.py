@@ -1796,8 +1796,21 @@ class Gateway:
             candidates.extend(deps)
         if not candidates:
             return False, None
+        # A resume is a change of credential. A deployment that holds no key
+        # that is still clean for this stream is not a candidate: not the one
+        # that just dropped, and not one an earlier resume failed on either.
+        # `dep.available` used to say that by accident — the drop cooled the
+        # key. A fault on the pool's only live key no longer does (AUDIT #627),
+        # so a same-group fallback (`fallbacks: {m: [m]}`, "the same model on
+        # another account") put the dropped deployment first and the resume
+        # went straight back to it. Where a sibling key is live, the deployment
+        # is still a candidate — on that key, never on the one that dropped.
+        failed = ctx.stream_failed_keys
         for dep in candidates:
             if not dep.available:
+                continue
+            tried = {k_label for name, k_label in failed if name == dep.provider.name}
+            if not any(k.available and k.label not in tried for k in dep.provider.keys):
                 continue
             # Respect the per-deployment rpm/tpm cap on resume too (AUDIT #101):
             # this path picks a deployment directly instead of going through
@@ -1808,7 +1821,7 @@ class Gateway:
             # output), and the pump settles it against real usage.
             if dep.rate_limited(est_tokens=getattr(ctx, "est_tokens", 0)):
                 continue
-            key, _ = await dep.provider.pick_key()
+            key, _ = await dep.provider.pick_key(exclude_labels=tried)
             if key is None:
                 continue
             # Create a fresh context for the resume attempt. The client's
@@ -1834,6 +1847,8 @@ class Gateway:
                 # property of the client's session, and a failover is the
                 # moment it matters most.
                 span=ctx.span, session_id=ctx.session_id)
+            # One stream, one record of its failed credentials.
+            resume_ctx.stream_failed_keys = failed
             resume_ctx.est_tokens = getattr(ctx, "est_tokens", 0)
             # Reserve under the *resume* context's id: the pump prices into
             # `resume_ctx`, so its `settle_tokens` matches this reservation.
@@ -1865,8 +1880,13 @@ class Gateway:
                 return True, new_pump_task
             # Connection failed — feed the key pool and deployment cooldown
             # so a provider that keeps failing on resume cools off.
+            failed.add((dep.provider.name, key.label))
             status = status_for_key_pool(err_box[0])
-            await dep.provider.on_result_locked(key, status, err_box[0].retry_after)
+            await dep.provider.on_result_locked(
+                key, status, err_box[0].retry_after,
+                failover_mode=self.router.settings.failover_mode,
+                key_max_consecutive_fails=(
+                    self.router.settings.key_max_consecutive_fails))
             if deployment_scoped_failure(status, err_box[0].retry_after):
                 dep.record_fail(self.router.settings.allowed_fails,
                                 self.router.settings.cooldown_time)
@@ -2635,6 +2655,15 @@ class Gateway:
         anything about key health at all (for example, entitlement/policy errors
         must leave the credential alone).
         """
+        # First, before anything that can raise: the resume path reads this to
+        # keep the dropped credential out of its next pick (AUDIT #627). Read
+        # defensively, like ``request_id`` below — this runs under
+        # ``suppress``, so a raise here would silently skip the accounting and
+        # the proxy event that follow it.
+        failed_keys = getattr(ctx, "stream_failed_keys", None)
+        label = getattr(real_key, "label", None)
+        if failed_keys is not None and label is not None:
+            failed_keys.add((dep.provider.name, label))
         if (isinstance(status, int) and not isinstance(status, bool)
                 and 400 <= status <= 599):
             health_status = status

@@ -52,6 +52,188 @@ is not fixed in the same change.
 
 ## Archive index (fixed, newest first)
 
+## ✅ Fixed — a typed-wrong response id, and the pool's only key charged for a deployment fault (2026-12-14)
+
+**Section status:** fixed — #626/#627/#628 (round 217), #629 (round 218).
+
+### 626. A non-string `previous_response_id` was bound straight into the store's SELECT and escaped as a 500
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 217 (`tests/test_fix_round217.py`)
+**Files:** `wiwi/server/app.py` (`_chat_like`, the stored-Responses lookup), `wiwi/server/response_store.py` (`ResponseStore.get`)
+
+**Trigger:** `POST /v1/responses` with `"previous_response_id": {"a": 1}` — any
+truthy list or object. Found by mutating every node of a valid body on each
+inbound route, streaming and non-streaming; this was the only escaped
+exception in about 10,000 requests.
+
+**Consequence:** the surface tested the field for truthiness only and handed
+the raw value to `ResponseStore.get`, so the driver refused the bind
+(`sqlite3.ProgrammingError: type 'list' is not supported`) and the caller got a
+500. A number bound cleanly, was looked up as though it named a response, and
+answered 404.
+
+**Fix:** the surface tests the field for presence (`is not None`) rather than
+truthiness and rejects a non-string with a dialect-correct 400
+(`'previous_response_id' must be a string`) after authentication and before
+the lookup — so falsy non-strings (`0`, `false`, `[]`, `{}`) are 400s too,
+while an explicit `null` stays absent. `ResponseStore.get` answers `None` for a
+non-string, so the store never depends on that gate. A well-typed unknown id —
+including the empty string — is still looked up and a 404.
+
+### 627. `any_error` cooled the pool's only key on a deployment fault, so one transient 5xx removed the credential for every model on the account
+
+**Severity:** 🟠 High · **Status: fixed** — round 217 (`tests/test_fix_round217.py`)
+**Files:** `wiwi/router/router.py` (`ProviderAccount.on_result`,
+`_has_live_sibling`, `execute_with_retries`), `wiwi/config.py` (the
+`failover_mode` and `num_retries: 0` notes), `wiwi/core/context.py`
+(`RequestContext.stream_failed_keys`), `wiwi/core/gateway.py`
+(`_attempt_resume`, `_note_stream_failure`), `docs/CONFIG.md`
+
+**Trigger:** the default `failover_mode: any_error` with a provider that has
+one live key — the most common shape. One upstream `500`/`502`, or a stream
+dying mid-flight (the pump charges the pool through the same `on_result`).
+
+**Consequence:** reproduced end-to-end against the real app:
+
+- The request that hit the blip was not retried, although `num_retries` is 2.
+  The key was cooling, so the provider read `unhealthy`, the deployment was
+  filtered out, and the next attempt had nothing to pick. In `standard` mode
+  the same 500 is absorbed by the retry and the caller gets a 200.
+- For the cooling window (`min(retry_after or 5, 30)` s) every deployment
+  sharing the key answered `503 no healthy deployment`: one 502 on `model-a`
+  failed `model-b` and `model-c` immediately.
+- An upstream status with no classifier of its own (404, 413, 422) is rendered
+  `WiwiError(502, "api_error")`, so it cooled the only key the same way.
+- The "all keys cooling, wait for a key to recover" branch of the retry loop
+  was unreachable in the state it names: all-keys-cooling makes the provider
+  `unhealthy`, and `pick_deployment` drops the deployment before `pick_key`
+  can report it.
+
+**Fix:** the cooling exists to move the next pick to another key. When the
+failed key has no live sibling, a deployment fault
+(`deployment_scoped_failure`: 408/5xx/529) is not charged to the key at all —
+`Deployment.record_fail` owns it, exactly as `standard` charges it. A
+credential or quota signal still cools the only key, because every model on it
+would fail the same way; `test_single_key_429_cools_and_stops` and #469 are
+unchanged.
+
+The trade, measured on one provider with one key and the shipped
+`num_retries: 2` / `allowed_fails: 3` / `cooldown_time: 30`:
+
+| Upstream | Before | After |
+|---|---|---|
+| one blip, then healthy | `502` after 1 attempt; every model on the account `503` for ~5 s | `200` after the retry; nothing cooled |
+| every attempt fails | `502` in 0.6 s after 1 attempt; key cooled ~5 s, every model `503` | `502` in 1.7 s after 3 attempts; *this* deployment cooled 30 s, the account's other models up |
+| every attempt fails, `Retry-After: 7` | `502` in 5.1 s after 1 attempt | `502` in 10.2 s after 3 attempts (each wait capped at 5 s) |
+
+A request whose every attempt fails now reaches `allowed_fails` on its own,
+which is the behaviour `standard` always had. To shorten that outage, lower
+`cooldown_time`; to fail faster, lower `num_retries`.
+
+`num_retries: 0` needed one rule to keep #597's wording — "no deployment is
+contacted twice on the same key". The clamp's extra attempt is now dropped
+when the only pick is a key that already failed this request. Until now the
+sole key's cooling enforced that in `any_error`, and nothing did in
+`standard` (measured: two upstream hits).
+
+The stream-resume path leaned on the same cooling. A mid-stream resume skipped
+the deployment that dropped the stream only because the drop had cooled its
+key; with the only key no longer cooled, `fallbacks: {m: [m]}` ("the same
+model on another account") made the dropped deployment the *first* resume
+candidate, and the resume went straight back to it — measured: three attempts
+on the key that had just dropped, the other account never reached. A resume
+now skips any deployment that holds no key that has not already failed this
+stream (`RequestContext.stream_failed_keys`, one set shared by every resume of
+the stream). A credential that failed the initial connect before any content
+is recorded there as well (`execute_with_retries`), and a resume whose connect
+fails records its key and feeds `on_result_locked` with the configured
+`failover_mode`/`key_max_consecutive_fails`. Where a sibling key is live the
+deployment is still a candidate — on that key, never the dropped one — so a
+multi-key account resumes exactly as before.
+
+### 628. The retry backoff slept even when nothing could be picked when it ended, holding a refusal for the 5 s cap
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 217 (`tests/test_fix_round217.py`)
+**Files:** `wiwi/router/router.py` (`_pickable_within`, `ProviderKey.available_at`,
+`ProviderAccount.healthy_at`, `Deployment.available_at`)
+
+**Trigger:** every key cooling past the backoff — a `401`, or a quota `429`
+carrying `Retry-After: 7` or longer, on a single-key provider.
+
+**Consequence:** with no fresh deployment the loop slept
+`Backoff.delay(attempt, retry_after)`, capped at 5 s, and then found nothing to
+pick. Measured: `401` + `Retry-After: 7` answered in 5.1 s and `429` +
+`Retry-After: 30` in 5.3 s. The sleep only delayed the error the request
+already had.
+
+**Fix:** the sleep is taken only when a deployment can be picked when it would
+end (`_pickable_within`, built on the new `available_at`). A short window is
+still waited out: `429` + `Retry-After: 1` is retried and succeeds.
+
+### 629. Typed-wrong passthrough scalars rode to the upstream verbatim, and the output-token cap had no range
+
+**Severity:** 🟡 Low · **Status: fixed** — round 218 (`tests/test_fix_round218.py`)
+**Files:** `wiwi/ir/translation.py` (`drop_malformed`, the `wire_*` predicates,
+`check_output_cap` / `wire_output_cap`, `MAX_OUTPUT_TOKENS`), the four codecs
+in `wiwi/wire/` (`_TYPED_PASSTHROUGH` each), `UPDATE.md`
+
+**Trigger:** the same malformed-body sweep as #626, reading the *upstream*
+request instead of the client's status. A modelled sampling param is coerced
+and a malformed value treated as unset (AUDIT #83), but the fields each surface
+forwards without modelling escaped that and rode `Request.extras` as sent:
+`user: 7`, `frequency_penalty: "zzqx"`, `logit_bias: "x"`, `store: "zzqx"`,
+`metadata: 5` on Chat/Completions, `store`/`truncation`/`metadata` on
+Responses, `metadata`/`service_tier` on Messages. Measured: 40 mutated bodies
+across the four request routes — 23 of the 1,245 Chat bodies — carried such a
+value upstream under a 200.
+
+**Consequence:** the provider either 400'd naming a field the caller could
+not connect to its own request, or a lenient OpenAI-compatible server ignored
+it silently. `max_tokens: 10**18` (and `max_output_tokens`, the
+`max_completion_tokens` alias) was forwarded the same way — the cap was an
+integer with no range at all — and a negative one too.
+
+**Fix:** one helper. Each codec declares, in `_TYPED_PASSTHROUGH`, the
+passthrough fields it knows and the type its wire defines; `drop_malformed`
+removes a value that fails its predicate, so it is treated as unset like any
+modelled param. A well-typed value is carried exactly as before, and a key with
+no entry is not touched. The same sweep now forwards no typed-wrong value on
+any route, with the one deliberate exception below.
+
+The types come from the providers' own request definitions (openai-python
+`completion_create_params` / `response_create_params`, anthropic-sdk-python
+`beta/message_create_params`), not from memory. Three remembered types were
+wrong, and each would have dropped a legitimate value silently:
+
+- `logprobs` is an integer 0–5 on the legacy Completions API and a boolean on
+  Chat — the two surfaces cannot share a table.
+- Anthropic's `fallbacks` takes a list of request objects *or* the literal
+  `"default"`; `container` an id *or* a parameters object.
+- Chat's `prediction.content` is a string *or* an array of text parts.
+
+`tests/test_fix_round218.py` therefore pins every table entry against a real
+value for that field.
+
+What a table may hold: only fields whose *absent* form is the wire's
+documented default, which is what a malformed value falls back to. A cap
+(`max_tool_calls`) or an output selector (`include`) is deliberately in no
+table — dropping it silently changes what the caller gets. Structured params
+are typed at their outer shape only, so the four swept bodies that mutate a
+field *inside* `prediction` are still forwarded.
+
+The Anthropic codec notes its unmodelled params on the carried set *before* the
+drop, so a known param with a bad value is not misreported as an unheard-of one.
+
+The output-token cap is the one place a bad value is refused rather than
+dropped: dropping a cap silently uncaps the completion. `0` through
+`MAX_OUTPUT_TOKENS` (2³¹−1, the lowest common denominator across providers)
+passes; negative or larger is a 400 naming the field, on every surface. `0`
+stays a real cap (UPDATE.md Round 198).
+
+Out-of-range but well-typed numbers (a penalty outside −2…2) are still the
+provider's call: the gateway does not invent range limits the wire does not
+define.
+
 ## ✅ Fixed — Playground minted a fresh API key on every login and exposed it (2026-11-24)
 
 **Section status:** fixed — #606 (round 212).

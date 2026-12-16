@@ -57,6 +57,35 @@ pub const KNOWN_KEYS: &[&str] = &[
     "reasoning_effort",
 ];
 
+/// Fields the surface knows and forwards without modelling, each with the
+/// type the OpenAI wire defines for it. A value of the wrong type is dropped
+/// like a malformed modelled param (None-drop) instead of riding to the
+/// upstream verbatim (AUDIT #629). Only fields whose *absent* form is the
+/// wire's documented default are listed.
+pub const TYPED_PASSTHROUGH: tr::TypedPassthroughTable = &[
+    ("user", tr::wire_str),
+    ("service_tier", tr::wire_str),
+    ("safety_identifier", tr::wire_str),
+    ("prompt_cache_key", tr::wire_str),
+    ("prompt_cache_retention", tr::wire_str),
+    ("verbosity", tr::wire_str),
+    ("store", tr::wire_bool_ok),
+    ("logprobs", tr::wire_bool_ok),
+    ("top_logprobs", tr::wire_int),
+    ("frequency_penalty", tr::wire_number),
+    ("presence_penalty", tr::wire_number),
+    ("logit_bias", tr::wire_number_map),
+    ("metadata", tr::wire_str_map),
+    ("modalities", tr::wire_str_list),
+    // `prediction.content` is a string OR an array of text parts, so only
+    // the outer type is claimed.
+    ("prediction", tr::wire_object),
+    ("audio", tr::wire_object),
+    ("moderation", tr::wire_object),
+    ("prompt_cache_options", tr::wire_object),
+    ("web_search_options", tr::wire_object),
+];
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -582,7 +611,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     let mut g = ir::GenParams {
         temperature: body.get("temperature").and_then(tr::coerce_float),
         top_p: body.get("top_p").and_then(tr::coerce_float),
-        max_tokens: max_token_cap(body),
+        max_tokens: max_token_cap(body)?,
         stop: stop_list(body.get("stop").unwrap_or(&Value::Null)),
         seed: body.get("seed").and_then(ir::coerce_int),
         n: body.get("n").and_then(ir::coerce_int).unwrap_or(1),
@@ -648,7 +677,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 .and_then(|o| o.get("include_usage"))
                 .unwrap_or(&Value::Null),
         ),
-        extras: tr::carry_extras(body, KNOWN_KEYS),
+        extras: tr::drop_malformed(tr::carry_extras(body, KNOWN_KEYS), TYPED_PASSTHROUGH),
     })
 }
 
@@ -1663,5 +1692,83 @@ mod tests {
         let e = enc.explain();
         assert!(e.contains("open_tools=[0]"), "{e}");
         assert!(e.contains("tool_calls=1"), "{e}");
+    }
+
+    #[test]
+    fn typed_passthrough_is_filtered_and_valid_values_ride() {
+        let req = decode_request(&m(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user": 7,
+            "store": "yes",
+            "top_logprobs": true,
+            "frequency_penalty": "x",
+            "logit_bias": {"1": "x"},
+            "metadata": {"a": 1},
+            "modalities": ["text", 2],
+            "prediction": "x",
+            "zqx": {"kept": true}
+        })))
+        .unwrap();
+        for field in [
+            "user",
+            "store",
+            "top_logprobs",
+            "frequency_penalty",
+            "logit_bias",
+            "metadata",
+            "modalities",
+            "prediction",
+        ] {
+            assert!(!req.extras.contains_key(field), "{field}");
+        }
+        // An unlisted key is never touched.
+        assert_eq!(req.extras.get("zqx"), Some(&json!({"kept": true})));
+
+        let req = decode_request(&m(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user": "u",
+            "store": false,
+            "top_logprobs": 2,
+            "frequency_penalty": 0.5,
+            "logit_bias": {"1": -2},
+            "metadata": {"a": "b"},
+            "modalities": ["text"],
+            "prediction": {"type": "content", "content": "x"}
+        })))
+        .unwrap();
+        for field in [
+            "user",
+            "store",
+            "top_logprobs",
+            "frequency_penalty",
+            "logit_bias",
+            "metadata",
+            "modalities",
+            "prediction",
+        ] {
+            assert!(req.extras.contains_key(field), "{field}");
+        }
+    }
+
+    #[test]
+    fn output_token_cap_has_a_range() {
+        let err = decode_request(&m(json!({
+            "model": "m", "messages": [], "max_tokens": -1
+        })))
+        .unwrap_err();
+        assert!(err.0.contains("must not be negative"), "{}", err.0);
+        let err = decode_request(&m(json!({
+            "model": "m", "messages": [], "max_tokens": 2147483648i64
+        })))
+        .unwrap_err();
+        assert!(err.0.contains("must be no greater than"), "{}", err.0);
+        // An explicit zero stays a real cap.
+        let req = decode_request(&m(json!({
+            "model": "m", "messages": [], "max_tokens": 0
+        })))
+        .unwrap();
+        assert_eq!(req.gen_params.max_tokens, Some(0));
     }
 }

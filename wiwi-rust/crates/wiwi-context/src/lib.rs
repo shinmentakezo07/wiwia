@@ -10,8 +10,9 @@
 //! in the dependency graph so none of them cycle.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -134,6 +135,12 @@ pub struct RequestContext {
     /// reads it for an attempt that dies before its closing usage frame
     /// (port of `ctx._stream_start_usage`).
     pub stream_start_usage: Option<UsageFinal>,
+    /// Credentials that have failed somewhere on this stream, as
+    /// `(provider name, key label)`. One set shared by every context of the
+    /// stream (the retry driver, its pumps, and every resume) so a mid-stream
+    /// resume never picks a credential that already failed before or after
+    /// connect (AUDIT #627; port of `ctx.stream_failed_keys`).
+    pub stream_failed_keys: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
 impl RequestContext {
@@ -168,7 +175,27 @@ impl RequestContext {
             defer_key_credit: false,
             stream_usage: None,
             stream_start_usage: None,
+            stream_failed_keys: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Record that `(provider, key_label)` failed during this stream.
+    pub fn record_stream_failure(&self, provider: &str, key_label: &str) {
+        self.stream_failed_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((provider.to_string(), key_label.to_string()));
+    }
+
+    /// The failed key labels recorded for `provider` on this stream.
+    pub fn stream_failed_labels_for(&self, provider: &str) -> HashSet<String> {
+        self.stream_failed_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(name, _)| name == provider)
+            .map(|(_, label)| label.clone())
+            .collect()
     }
 
     /// Port of `note_attempt`.
@@ -284,6 +311,9 @@ impl RequestContext {
         out.forward_headers = self.forward_headers.clone();
         out.span = self.span.clone();
         out.set_cancel_handle(self.cancel_handle());
+        // One stream, one record of its failed credentials: every fork (pump,
+        // retry, resume) shares the same set (AUDIT #627).
+        out.stream_failed_keys = self.stream_failed_keys.clone();
         // Metadata starts empty: the Python's resume/pump contexts are fresh
         // objects, and the consumer merges their advisory channels back.
         out.metadata = Map::new();
@@ -338,6 +368,18 @@ mod tests {
             .expect("waiter resolves")
             .expect("join ok");
         assert!(ctx.is_cancelled());
+    }
+
+    #[test]
+    fn stream_failed_keys_are_shared_across_forks() {
+        let req = Request::new("m");
+        let ctx = RequestContext::new(Surface::Chat, req);
+        let fork = ctx.fork();
+        fork.record_stream_failure("p", "k1");
+        assert!(ctx.stream_failed_labels_for("p").contains("k1"));
+        ctx.record_stream_failure("p", "k2");
+        assert!(fork.stream_failed_labels_for("p").contains("k2"));
+        assert!(!ctx.stream_failed_labels_for("other").contains("k1"));
     }
 
     #[test]

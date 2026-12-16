@@ -208,6 +208,166 @@ fn is_strict_bool(value: &Value) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Typed passthrough
+// ---------------------------------------------------------------------------
+// Predicates for wire fields a surface knows and forwards without modelling.
+// Every one is total: any value yields a boolean, never an exception. Each
+// states the OUTER type its wire defines and nothing more — a stricter inner
+// shape is a guess about a provider's schema, and a wrong guess drops a
+// legitimate value silently (AUDIT #629).
+
+/// A wire string (`user`, `service_tier`, `truncation`, ...).
+pub fn wire_str(value: &Value) -> bool {
+    matches!(value, Value::String(_))
+}
+
+/// A wire integer by the house rule (`ir::coerce_int`): `5.0` is one and
+/// `5.5` is not. A bool never is — `top_logprobs: true` is a client bug, not
+/// `1`.
+pub fn wire_int(value: &Value) -> bool {
+    crate::types::coerce_int(value).is_some()
+}
+
+/// A finite wire number (the penalties).
+pub fn wire_number(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => false,
+        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+        _ => false,
+    }
+}
+
+/// A wire boolean: a real `bool`, or the integer `0`/`1`.
+pub fn wire_bool_ok(value: &Value) -> bool {
+    wire_bool_opt(value).is_some()
+}
+
+/// An object whose values are all strings (`metadata`). JSON object keys are
+/// always strings, so only the values need checking.
+pub fn wire_str_map(value: &Value) -> bool {
+    match value {
+        Value::Object(m) => m.values().all(Value::is_string),
+        _ => false,
+    }
+}
+
+/// An object whose values are all finite numbers (`logit_bias`).
+pub fn wire_number_map(value: &Value) -> bool {
+    match value {
+        Value::Object(m) => m.values().all(wire_number),
+        _ => false,
+    }
+}
+
+/// An array of strings (`modalities`).
+pub fn wire_str_list(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(Value::is_string),
+        _ => false,
+    }
+}
+
+/// An object whose inner shape this gateway does not model (`prediction`,
+/// `cache_control`, ...).
+pub fn wire_object(value: &Value) -> bool {
+    matches!(value, Value::Object(_))
+}
+
+/// An array whose element shape this gateway does not model (`mcp_servers`).
+pub fn wire_array(value: &Value) -> bool {
+    matches!(value, Value::Array(_))
+}
+
+/// An id, or an object of parameters (Anthropic's `container`).
+pub fn wire_str_or_object(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Object(_))
+}
+
+/// An array, or the one string the wire also defines for the field:
+/// Anthropic's `fallbacks` takes a list of request objects *or* the literal
+/// `"default"`.
+pub fn wire_array_or_str(value: &Value) -> bool {
+    matches!(value, Value::Array(_) | Value::String(_))
+}
+
+/// A typed-passthrough predicate table: `(field name, predicate)`.
+pub type TypedPredicate = fn(&Value) -> bool;
+pub type TypedPassthroughTable = &'static [(&'static str, TypedPredicate)];
+
+/// Port of `drop_malformed` — drop entries of `extras` whose value fails its
+/// type predicate.
+///
+/// `typed` names fields a surface knows but does not model and carries
+/// verbatim. Forwarded as sent, a typed-wrong value either 400s upstream
+/// naming nothing the caller can find, or a lenient server ignores it
+/// silently: the defect AUDIT #83 closed for the modelled sampling params.
+/// It gets the same treatment — None-drop, never forwarded (AUDIT #629). A
+/// well-typed value is carried exactly as before; a key with no predicate is
+/// not touched.
+pub fn drop_malformed(
+    extras: Map<String, Value>,
+    typed: TypedPassthroughTable,
+) -> Map<String, Value> {
+    let mut kept = Map::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for (k, v) in extras {
+        let check = typed
+            .iter()
+            .find(|(name, _)| *name == k.as_str())
+            .map(|(_, check)| check);
+        if let Some(check) = check {
+            if !check(&v) {
+                dropped.push(k);
+                continue;
+            }
+        }
+        kept.insert(k, v);
+    }
+    if !dropped.is_empty() {
+        dropped.sort();
+        tracing::debug!(keys = ?dropped, "passthrough_dropped");
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// Output-token cap
+// ---------------------------------------------------------------------------
+
+/// The largest output-token cap any wire can carry. The JSON type is only
+/// "integer", but the lowest common denominator across providers is a 32-bit
+/// one, and no model's context comes within three orders of magnitude.
+pub const MAX_OUTPUT_TOKENS: i64 = (i32::MAX) as i64;
+
+/// Port of `check_output_cap` — range-check an already-resolved output-token
+/// cap.
+///
+/// `None` (unset) passes unchanged. An integer out of range returns an error
+/// message — the surfaces turn it into a dialect-correct 400 — rather than
+/// being None-dropped: dropping a cap silently uncaps the completion, and
+/// forwarding one no backend can represent only moved the rejection upstream
+/// (AUDIT #629). `0` is in range on purpose: an explicit zero cap must
+/// survive provider encoding (UPDATE.md Round 198, AUDIT #584).
+pub fn check_output_cap(cap: Option<i64>, field: &str) -> Result<Option<i64>, String> {
+    let Some(cap) = cap else { return Ok(None) };
+    if cap < 0 {
+        return Err(format!("'{field}' must not be negative (got {cap})"));
+    }
+    if cap > MAX_OUTPUT_TOKENS {
+        return Err(format!(
+            "'{field}' must be no greater than {MAX_OUTPUT_TOKENS} (got {cap})"
+        ));
+    }
+    Ok(Some(cap))
+}
+
+/// Port of `wire_output_cap` — the output-token cap: `ir::coerce_int`
+/// (None-drop when malformed), then [`check_output_cap`].
+pub fn wire_output_cap(value: &Value, field: &str) -> Result<Option<i64>, String> {
+    check_output_cap(crate::types::coerce_int(value), field)
+}
+
 /// Port of `inclusive_prompt` — prompt count in the OpenAI convention: cache
 /// reads INCLUDED in the total. `cached_in_prompt=false` (an Anthropic-shaped
 /// upstream) means prompt excludes them, so the cached count is added. None —
@@ -337,6 +497,89 @@ mod tests {
         assert_eq!(wire_bool_opt(&json!(true)), Some(true));
         assert_eq!(wire_bool_opt(&json!(1)), Some(true));
         assert_eq!(wire_bool_opt(&json!(0)), Some(false));
+    }
+
+    #[test]
+    fn typed_passthrough_predicates() {
+        assert!(wire_str(&json!("x")));
+        assert!(!wire_str(&json!(1)));
+        assert!(wire_int(&json!(5)));
+        assert!(wire_int(&json!(5.0)));
+        assert!(!wire_int(&json!(5.5)));
+        assert!(!wire_int(&json!(true)));
+        assert!(wire_number(&json!(0.5)));
+        assert!(wire_number(&json!(2)));
+        assert!(!wire_number(&json!(true)));
+        assert!(!wire_number(&json!("0.5")));
+        assert!(wire_bool_ok(&json!(true)));
+        assert!(wire_bool_ok(&json!(0)));
+        assert!(wire_bool_ok(&json!(1)));
+        assert!(!wire_bool_ok(&json!(2)));
+        assert!(!wire_bool_ok(&json!("true")));
+        assert!(wire_str_map(&json!({"a": "b"})));
+        assert!(!wire_str_map(&json!({"a": 1})));
+        assert!(!wire_str_map(&json!(["a"])));
+        assert!(wire_number_map(&json!({"k": 1, "j": -2.5})));
+        assert!(!wire_number_map(&json!({"k": "x"})));
+        assert!(!wire_number_map(&json!({"k": true})));
+        assert!(wire_str_list(&json!(["text", "audio"])));
+        assert!(!wire_str_list(&json!(["text", 1])));
+        assert!(wire_object(&json!({})));
+        assert!(!wire_object(&json!([])));
+        assert!(wire_array(&json!([])));
+        assert!(!wire_array(&json!({})));
+        assert!(wire_str_or_object(&json!("c1")));
+        assert!(wire_str_or_object(&json!({})));
+        assert!(!wire_str_or_object(&json!(1)));
+        assert!(wire_array_or_str(&json!([])));
+        assert!(wire_array_or_str(&json!("default")));
+        assert!(!wire_array_or_str(&json!({})));
+    }
+
+    #[test]
+    fn drop_malformed_filters_only_bad_typed_keys() {
+        let src = serde_json::from_value::<Map<String, Value>>(json!({
+            "user": 7,
+            "store": false,
+            "extra": 3,
+            "metadata": {"a": "b"},
+        }))
+        .unwrap();
+        let table: TypedPassthroughTable = &[
+            ("user", wire_str),
+            ("store", wire_bool_ok),
+            ("metadata", wire_str_map),
+        ];
+        let out = drop_malformed(src, table);
+        assert!(!out.contains_key("user"));
+        assert_eq!(out.get("store"), Some(&json!(false)));
+        assert_eq!(out.get("extra"), Some(&json!(3)));
+        assert_eq!(out.get("metadata"), Some(&json!({"a": "b"})));
+    }
+
+    #[test]
+    fn output_cap_range() {
+        assert_eq!(check_output_cap(None, "max_tokens"), Ok(None));
+        assert_eq!(check_output_cap(Some(0), "max_tokens"), Ok(Some(0)));
+        assert_eq!(
+            check_output_cap(Some(MAX_OUTPUT_TOKENS), "max_tokens"),
+            Ok(Some(MAX_OUTPUT_TOKENS))
+        );
+        let err = check_output_cap(Some(-1), "max_tokens").unwrap_err();
+        assert!(err.contains("must not be negative"), "{err}");
+        let err = check_output_cap(Some(MAX_OUTPUT_TOKENS + 1), "max_tokens").unwrap_err();
+        assert!(err.contains("must be no greater than"), "{err}");
+        assert_eq!(
+            wire_output_cap(&json!(128), "max_output_tokens"),
+            Ok(Some(128))
+        );
+        // Malformed cap is None-dropped, not an error.
+        assert_eq!(
+            wire_output_cap(&json!("junk"), "max_output_tokens"),
+            Ok(None)
+        );
+        // Out of range is an error.
+        assert!(wire_output_cap(&json!(1e18), "max_output_tokens").is_err());
     }
 
     #[test]

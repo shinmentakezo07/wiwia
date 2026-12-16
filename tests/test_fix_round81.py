@@ -458,7 +458,7 @@ async def test_reset_status_clears_the_error_streak(tmp_path):
     and re-retired the key — the operator's "retry this key" silently reverted
     (AUDIT #199). ``ProviderKey.recover(force=True)`` resets the streak.
     """
-    respx.post(OPENAI_URL).respond(500, json={"error": {"message": "upstream broke"}})
+    respx.post(OPENAI_URL).respond(401, json={"error": {"message": "invalid api key"}})
     # num_retries=0 so each request costs the key exactly one consecutive fail.
     app = create_app(_config(tmp_path / "s.db", num_retries=0))
     async with LifespanManager(app):
@@ -468,14 +468,16 @@ async def test_reset_status_clears_the_error_streak(tmp_path):
             hdr = {"Authorization": f"Bearer {sk}"}
             body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
 
-            # Drive the key to retirement the way a 5xx storm does. The
-            # request path cannot do this on its own here: the key cools after
-            # its first failure, so no second request is dispatched to it and
-            # the streak never grows.
+            # Drive the key to retirement the way an auth-failure streak does.
+            # The request path cannot do this on its own here: the key cools
+            # after its first failure, so no second request is dispatched to
+            # it and the streak never grows. A credential rejection is a
+            # statement about the key, so it still charges the pool's only
+            # key — a 5xx does not (AUDIT #627).
             acct = state.router.providers["p1"]
             key = acct.keys[0]
-            for _ in range(5):
-                acct.on_result(key, 500, None, failover_mode="any_error",
+            for _ in range(3):  # 401 counts double: 6 >= 5
+                acct.on_result(key, 401, None, failover_mode="any_error",
                                key_max_consecutive_fails=5)
             assert key.status == "invalid", (
                 f"the key was not retired by the failure streak: {key.status!r}")
@@ -493,7 +495,7 @@ async def test_reset_status_clears_the_error_streak(tmp_path):
     k = after["providers"][0]["keys"][0]
     assert k["status"] != "invalid", (
         f"one failure after the admin reset re-retired the key: {k}")
-    assert k["err_count"] == 1, (
+    assert k["err_count"] == 2, (
         f"the fail streak was not cleared by reset_status: {k}")
 
 

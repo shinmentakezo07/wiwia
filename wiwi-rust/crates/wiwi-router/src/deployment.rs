@@ -380,11 +380,18 @@ impl Deployment {
 
     /// `provider.healthy() and now >= cooldown_until`.
     pub fn available(&self) -> bool {
-        if !self.provider.healthy() {
+        self.available_at(monotonic())
+    }
+
+    /// `available` as of the monotonic time *now* — used by the retry loop to
+    /// decide whether a backoff would end with anything pickable (AUDIT
+    /// #628; port of `Deployment.available_at`).
+    pub fn available_at(&self, now: f64) -> bool {
+        if !self.provider.healthy_at(now) {
             return false;
         }
         let cooldown = self.state.lock().cooldown_until;
-        monotonic() >= cooldown
+        now >= cooldown
     }
 
     /// Port of `record_fail`.

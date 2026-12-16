@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use std::collections::HashSet;
 
 use crate::clock::{monotonic, sleep_ms};
+use crate::retries::deployment_scoped_failure;
 use serde_json::json;
 
 /// Port of `KEY_STATUSES`.
@@ -57,6 +58,15 @@ impl ProviderKey {
     /// import deliberately creates; they must stay out of rotation until an
     /// operator supplies the secret.
     pub fn available(&self) -> bool {
+        self.available_at(monotonic())
+    }
+
+    /// `available` as of the monotonic time *now*.
+    ///
+    /// Split out so the retry loop can ask whether a cooling key has revived
+    /// by the time a backoff would end (AUDIT #628) instead of sleeping and
+    /// then finding nothing to pick.
+    pub fn available_at(&self, now: f64) -> bool {
         if self.secret.trim().is_empty() {
             return false;
         }
@@ -72,7 +82,7 @@ impl ProviderKey {
             // A timed cooldown revives itself once the window elapses. A
             // terminal `invalid` has `cooldown_until == 0.0` and stays out of
             // rotation until the healer or an admin resets it (AUDIT #115).
-            return self.cooldown_until > 0.0 && monotonic() >= self.cooldown_until;
+            return self.cooldown_until > 0.0 && now >= self.cooldown_until;
         }
         true
     }
@@ -242,10 +252,26 @@ impl ProviderAccount {
 
     /// Port of the `healthy` property: an account-level disable is a hard stop.
     pub fn healthy(&self) -> bool {
+        self.healthy_at(monotonic())
+    }
+
+    /// `healthy` as of the monotonic time *now* (AUDIT #628).
+    pub fn healthy_at(&self, now: f64) -> bool {
         if !self.enabled {
             return false;
         }
-        self.pool.lock().keys.iter().any(|k| k.available())
+        self.pool.lock().keys.iter().any(|k| k.available_at(now))
+    }
+
+    /// Port of `_has_live_sibling` — true when a key other than *key* could
+    /// take the next pick. Keys are cloned snapshots in Rust, so identity is
+    /// the label.
+    pub fn has_live_sibling(&self, key: &ProviderKey) -> bool {
+        self.pool
+            .lock()
+            .keys
+            .iter()
+            .any(|k| k.label != key.label && k.available())
     }
 
     /// Port of `get_key` — resolve the live pool entry (by label).
@@ -417,6 +443,9 @@ impl ProviderAccount {
             return;
         };
         let mut pool = self.pool.lock();
+        // Computed before the mutable borrow below: whether cooling this key
+        // would actually move the next pick somewhere else (AUDIT #627).
+        let live_sibling = pool.keys.iter().any(|k| k.label != label && k.available());
         let Some(key) = pool.keys.iter_mut().find(|k| k.label == label) else {
             return;
         };
@@ -442,6 +471,17 @@ impl ProviderAccount {
             return;
         }
         if failover_mode == FailoverMode::AnyError {
+            // The cooling window exists to move the next pick to another key.
+            // When this is the pool's only live key there is nothing to move
+            // to, and cooling it merely removes the credential: the request
+            // loses its retry and every deployment sharing the key answers
+            // 503 for the window. A deployment fault is what `standard`
+            // charges to `Deployment::record_fail` instead, so the key is
+            // left alone. A credential or quota signal is different: it says
+            // every model on this key would fail the same way (AUDIT #627).
+            if deployment_scoped_failure(Some(status), retry_after) && !live_sibling {
+                return;
+            }
             key.err_count += if status == 401 || status == 403 { 2 } else { 1 };
             if key.err_count >= key_max_consecutive_fails {
                 // Retire for a bounded window rather than forever (AUDIT #69).
@@ -637,7 +677,9 @@ mod tests {
 
     #[test]
     fn any_error_cools_then_retires() {
-        let acc = account(vec![key("a", 1)], true);
+        // A sibling key makes the cooling meaningful (AUDIT #627); the sole
+        // key case is pinned below.
+        let acc = account(vec![key("a", 1), key("b", 1)], true);
         acc.on_result(Some("a"), Some(500), None, FailoverMode::AnyError, 5);
         let k = acc.get_key("a").unwrap();
         assert_eq!((k.status.as_str(), k.err_count), ("cooling", 1));
@@ -658,6 +700,44 @@ mod tests {
         assert_eq!((k.status.as_str(), k.err_count), ("active", 0));
         // A 429 WITH a window is a quota statement and cools the key.
         acc.on_result(Some("a"), Some(429), Some(12.0), FailoverMode::Standard, 5);
+        assert_eq!(acc.get_key("a").unwrap().status, "cooling");
+    }
+
+    #[test]
+    fn available_at_looks_past_a_cooldown() {
+        let acc = account(vec![key("a", 1)], true);
+        acc.update_key("a", |k| k.mark_cooling(30.0));
+        let now = monotonic();
+        assert!(!acc.healthy());
+        assert!(!acc.healthy_at(now + 5.0));
+        assert!(acc.healthy_at(now + 31.0));
+    }
+
+    #[test]
+    fn a_deployment_fault_leaves_the_only_live_key_active() {
+        // Cooling exists to move the next pick to another key. With none
+        // there is nothing to move to, and cooling the sole credential would
+        // turn a deployment fault into a gateway-wide 503 (AUDIT #627).
+        let acc = account(vec![key("a", 1)], true);
+        acc.on_result(Some("a"), Some(500), None, FailoverMode::AnyError, 5);
+        let k = acc.get_key("a").unwrap();
+        assert_eq!((k.status.as_str(), k.err_count), ("active", 0));
+        // A credential or quota signal is still the key's problem.
+        acc.on_result(Some("a"), Some(401), None, FailoverMode::AnyError, 5);
+        assert_eq!(acc.get_key("a").unwrap().status, "cooling");
+    }
+
+    #[test]
+    fn a_deployment_fault_still_cools_a_key_with_a_live_sibling() {
+        let acc = account(vec![key("a", 1), key("b", 1)], true);
+        acc.on_result(Some("a"), Some(503), None, FailoverMode::AnyError, 5);
+        assert_eq!(acc.get_key("a").unwrap().status, "cooling");
+    }
+
+    #[test]
+    fn a_quota_window_still_cools_the_only_key() {
+        let acc = account(vec![key("a", 1)], true);
+        acc.on_result(Some("a"), Some(429), Some(12.0), FailoverMode::AnyError, 5);
         assert_eq!(acc.get_key("a").unwrap().status, "cooling");
     }
 

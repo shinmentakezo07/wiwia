@@ -538,7 +538,8 @@ pub fn decode_request(
     let g = ir::GenParams {
         temperature: get(body, "temperature").pipe(tr::coerce_float),
         top_p: get(body, "top_p").pipe(tr::coerce_float),
-        max_tokens: get(body, "max_output_tokens").pipe(ir::coerce_int),
+        max_tokens: tr::wire_output_cap(get(body, "max_output_tokens"), "max_output_tokens")
+            .map_err(DialectError::new)?,
         stop: stop_list(get(body, "stop")),
         seed: get(body, "seed").pipe(ir::coerce_int),
         top_k: get(body, "top_k").pipe(ir::coerce_int),
@@ -556,13 +557,15 @@ pub fn decode_request(
 
     // Params decode_request maps onto the IR; everything else rides
     // Request.extras so adapters that forward standard OpenAI fields still
-    // see them.
+    // see them. A typed-wrong passthrough value is dropped (None-drop)
+    // instead of riding to the upstream verbatim (AUDIT #629).
     let mut extras = Map::new();
     for (k, v) in body {
         if !KNOWN_KEYS.contains(&k.as_str()) {
             extras.insert(k.clone(), v.clone());
         }
     }
+    let mut extras = tr::drop_malformed(extras, TYPED_PASSTHROUGH);
     // `text` is denylisted above so the whole object could not ride extras,
     // but only `text.format` is read into the IR. `text.verbosity` is on the
     // adapters' explicit forward list — the decoder was discarding it before
@@ -1118,6 +1121,33 @@ pub fn builtin_query(arguments: &str) -> Value {
         _ => Value::String(String::new()),
     }
 }
+
+/// Params the surface knows and forwards without modelling, each with the
+/// type the Responses wire defines for it. A typed-wrong value is dropped
+/// (None-drop) instead of riding to the upstream verbatim (AUDIT #629). Only
+/// fields whose *absent* form is the wire's documented default are listed —
+/// so `include` (an output selector) and `max_tool_calls` (a cap) are not
+/// here.
+pub const TYPED_PASSTHROUGH: tr::TypedPassthroughTable = &[
+    ("user", tr::wire_str),
+    ("service_tier", tr::wire_str),
+    ("truncation", tr::wire_str),
+    ("prompt_cache_key", tr::wire_str),
+    ("prompt_cache_retention", tr::wire_str),
+    ("safety_identifier", tr::wire_str),
+    ("store", tr::wire_bool_ok),
+    ("background", tr::wire_bool_ok),
+    ("top_logprobs", tr::wire_int),
+    ("metadata", tr::wire_str_map),
+    ("context_management", tr::wire_array),
+    ("background_options", tr::wire_object),
+    ("image", tr::wire_object),
+    ("moderation", tr::wire_object),
+    ("prompt_cache_options", tr::wire_object),
+    ("storage_routing", tr::wire_object),
+    ("stream_options", tr::wire_object),
+    ("access_programs", tr::wire_object),
+];
 
 /// Params [`decode_request`] maps onto the IR; everything else rides
 /// Request.extras so adapters that forward standard OpenAI fields still see
@@ -3175,13 +3205,22 @@ mod tests {
         // ride extras so the openai adapter can forward them upstream.
         let req = decode_request(
             &m(json!({"model": "m", "input": "hi", "prompt_cache_key": "k",
-                       "store": false, "metadata": {"a": 1}})),
+                       "store": false, "metadata": {"a": "b"}})),
             None,
         )
         .unwrap();
         assert_eq!(req.extras.get("prompt_cache_key"), Some(&json!("k")));
         assert_eq!(req.extras.get("store"), Some(&json!(false)));
-        assert_eq!(req.extras.get("metadata"), Some(&json!({"a": 1})));
+        assert_eq!(req.extras.get("metadata"), Some(&json!({"a": "b"})));
+        // A typed-wrong value is None-dropped (AUDIT #629).
+        let req = decode_request(
+            &m(json!({"model": "m", "input": "hi",
+                       "prompt_cache_key": "k", "metadata": {"a": 1}})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(req.extras.get("prompt_cache_key"), Some(&json!("k")));
+        assert!(!req.extras.contains_key("metadata"));
         for known in ["model", "input", "tools", "text", "reasoning", "stream"] {
             assert!(
                 !req.extras.contains_key(known),
@@ -4694,5 +4733,89 @@ mod tests {
         enc.feed(&td("text"));
         enc.feed(&th("think-b"));
         assert_eq!(enc.think_buf.concat(), "think-b");
+    }
+
+    #[test]
+    fn typed_passthrough_is_filtered_and_valid_values_ride() {
+        let req = decode_request(
+            &m(json!({
+                "model": "m", "input": "hi",
+                "user": 7,
+                "store": "yes",
+                "top_logprobs": true,
+                "metadata": {"a": 1},
+                "context_management": {},
+                "background_options": [],
+                "zqx": 3
+            })),
+            None,
+        )
+        .unwrap();
+        for field in [
+            "user",
+            "store",
+            "top_logprobs",
+            "metadata",
+            "context_management",
+            "background_options",
+        ] {
+            assert!(!req.extras.contains_key(field), "{field}");
+        }
+        assert_eq!(req.extras.get("zqx"), Some(&json!(3)));
+
+        let req = decode_request(
+            &m(json!({
+                "model": "m", "input": "hi",
+                "user": "u",
+                "store": false,
+                "top_logprobs": 2,
+                "metadata": {"a": "b"},
+                "context_management": [],
+                "background_options": {}
+            })),
+            None,
+        )
+        .unwrap();
+        for field in [
+            "user",
+            "store",
+            "top_logprobs",
+            "metadata",
+            "context_management",
+            "background_options",
+        ] {
+            assert!(req.extras.contains_key(field), "{field}");
+        }
+        // The flattened forms are added after the drop, and only for strings.
+        let req = decode_request(
+            &m(json!({"model": "m", "input": "hi", "text": {"verbosity": 7}})),
+            None,
+        )
+        .unwrap();
+        assert!(!req.extras.contains_key("verbosity"));
+    }
+
+    #[test]
+    fn output_token_cap_has_a_range() {
+        let err = decode_request(
+            &m(json!({"model": "m", "input": "hi", "max_output_tokens": -1})),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("must not be negative"), "{}", err.0);
+        let err = decode_request(
+            &m(json!({
+                "model": "m", "input": "hi", "max_output_tokens": 2147483648i64
+            })),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("must be no greater than"), "{}", err.0);
+        let req = decode_request(
+            &m(json!({"model": "m", "input": "hi", "max_output_tokens": 0})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(req.gen_params.max_tokens, Some(0));
     }
 }

@@ -532,6 +532,9 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         max_tokens = int(mt_raw)
     else:
         max_tokens = None
+    # An integer out of range raises here rather than riding to the upstream
+    # (``tr.check_output_cap``, AUDIT #629); ``0`` stays the pre-warm signal.
+    max_tokens = tr.check_output_cap(max_tokens, "max_tokens")
     # stop_sequences: the spec says list[str], but a bare string is a common
     # client mistake — treat it as ONE sequence, not one per character.
     stop_raw = body.get("stop_sequences")
@@ -561,14 +564,17 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         disable_parallel_tool_use=disable_parallel,
         response_format=response_format,
     )
-    extras = {k: v for k, v in body.items() if k in _PASSTHROUGH_KEYS}
+    carried = {k: v for k, v in body.items() if k in _PASSTHROUGH_KEYS}
     # The allowlist is deliberate — these are the request params the Messages
     # API accepts — but a *modelled* key missing from it was a silent drop: the
     # caller's param vanished with no trace, which is how ``output_config``
     # went missing (see the note at the request_params block above). Log the
     # unmodelled remainder so the next such gap is visible in a proxy log
-    # rather than in a behaviour difference.
-    _note_unmodelled_params(body, extras)
+    # rather than in a behaviour difference. Noted on the carried set BEFORE
+    # the typed drop, so a known param with a bad value is not misreported as
+    # one this codec never heard of.
+    _note_unmodelled_params(body, carried)
+    extras = tr.drop_malformed(carried, _TYPED_PASSTHROUGH)
     return ir.Request(model=body["model"], messages=messages, tools=tools,
                       tool_choice=tool_choice, gen_params=g,
                       stream=tr.wire_bool(body.get("stream")),
@@ -581,6 +587,24 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
 _PASSTHROUGH_KEYS = {
     "service_tier", "speed", "metadata", "mcp_servers", "container",
     "context_management", "fallbacks", "cache_control",
+}
+
+# Passthrough params with the type the Messages wire defines for them
+# (anthropic-sdk-python: ``types/beta/message_create_params``). A typed-wrong
+# value is dropped (None-drop) instead of riding to the upstream verbatim
+# (AUDIT #629). The outer type is all that is claimed: ``fallbacks`` takes a
+# list of request objects OR the literal ``"default"``, and ``container`` an
+# id or a parameters object, so a guess at the element shape would have dropped
+# legitimate values.
+_TYPED_PASSTHROUGH = {
+    "service_tier": tr.wire_str,
+    "speed": tr.wire_str,
+    "metadata": tr.wire_str_map,
+    "cache_control": tr.wire_object,
+    "container": tr.wire_str_or_object,
+    "context_management": tr.wire_object,
+    "mcp_servers": tr.wire_array,
+    "fallbacks": tr.wire_array_or_str,
 }
 
 # Top-level keys this codec reads. Anything in the inbound body that is in

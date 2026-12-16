@@ -63,6 +63,15 @@ class ProviderKey:
 
     @property
     def available(self) -> bool:
+        return self.available_at(time.monotonic())
+
+    def available_at(self, now: float) -> bool:
+        """``available`` as of the monotonic time *now*.
+
+        Split out so the retry loop can ask whether a cooling key has revived
+        by the time a backoff would end (AUDIT #628) instead of sleeping and
+        then finding nothing to pick.
+        """
         # A credential-less key cannot build an outbound request at all:
         # ``Authorization: Bearer `` is rejected by httpx *before* connect
         # (``LocalProtocolError``), which surfaced as a generic 502 on the
@@ -84,7 +93,7 @@ class ProviderKey:
             # expired bounded retirement was never available and
             # ``pick_key``/``recover()`` was unreachable: the revival the #69
             # fix documented could not fire on the live path.
-            return self.cooldown_until > 0.0 and time.monotonic() >= self.cooldown_until
+            return self.cooldown_until > 0.0 and now >= self.cooldown_until
         return True
 
     def mark_cooling(self, seconds: float) -> None:
@@ -197,9 +206,16 @@ class ProviderAccount:
 
     @property
     def healthy(self) -> bool:
+        return self.healthy_at(time.monotonic())
+
+    def healthy_at(self, now: float) -> bool:
         # An account-level disable is a hard stop: even a pool full of live
         # keys must not make the provider routable while the switch is off.
-        return self.enabled and any(k.available for k in self.keys)
+        return self.enabled and any(k.available_at(now) for k in self.keys)
+
+    def _has_live_sibling(self, key: ProviderKey) -> bool:
+        """True when a key other than *key* could take the next pick."""
+        return any(k is not key and k.available for k in self.keys)
 
     def get_key(self, label: str) -> ProviderKey | None:
         """Resolve the live pool entry for a key reference (by label)."""
@@ -287,9 +303,14 @@ class ProviderAccount:
         - "standard": historical behaviour: 429 -> cooldown, 5xx -> let
           ``Deployment.record_fail`` handle it, 401/403 -> mark_invalid.
         - "any_error": every non-200 applies a short cooling window so the
-          next pick rotates to a different key.  Auth errors (401/403)
-          count as 2 consecutive failures; only when err_count reaches
-          ``key_max_consecutive_fails`` is the key permanently retired.
+          next pick rotates to a different key. When the failed key is the
+          pool's only live key there is nothing to rotate to, so a deployment
+          fault (``deployment_scoped_failure``: 408/5xx/529) is left to
+          ``Deployment.record_fail``, exactly as "standard" charges it
+          (AUDIT #627). A credential or quota signal still cools the key: every
+          model on it would fail the same way. Auth errors (401/403) count as
+          2 consecutive failures; when err_count reaches
+          ``key_max_consecutive_fails`` the key is retired for a bounded window.
         """
         if key is None or status is None:
             return
@@ -314,6 +335,17 @@ class ProviderAccount:
             # statement and still cools the key, below.
             return
         if failover_mode == "any_error":
+            # The cooling window exists to move the next pick to another key.
+            # When this is the pool's only live key there is nothing to move
+            # to, and cooling it merely removed the credential: the request
+            # lost its retry, and every deployment sharing the key — every
+            # model on the account — answered ``503 no healthy deployment``
+            # for the window (AUDIT #627). A deployment fault is what
+            # "standard" charges to ``Deployment.record_fail`` instead, so the
+            # key is left alone. A credential or quota signal is different: it
+            # says every model on this key would fail the same way.
+            if deployment_scoped_failure(status, retry_after) and not self._has_live_sibling(key):
+                return
             key.err_count += 2 if status in (401, 403) else 1
             if key.err_count >= key_max_consecutive_fails:
                 # Retire for a bounded window rather than forever: a transient
@@ -661,7 +693,12 @@ class Deployment:
 
     @property
     def available(self) -> bool:
-        return self.provider.healthy and time.monotonic() >= self.cooldown_until
+        return self.available_at(time.monotonic())
+
+    def available_at(self, now: float) -> bool:
+        """``available`` as of the monotonic time *now* (see
+        ``ProviderKey.available_at``)."""
+        return self.provider.healthy_at(now) and now >= self.cooldown_until
 
     def record_fail(self, allowed_fails: int, cooldown_time: float) -> None:
         self.probation = False  # demoted: the cooldown path re-arms from here
@@ -1511,9 +1548,11 @@ async def execute_with_retries(router: Router, ctx: RequestContext,
     cross-provider cursor: after a provider has served N consecutive
     requests the next pick prefers a different provider.  When
     ``failover_mode == "any_error"`` (default), any non-200 applies a short
-    cooldown so the next pick rotates to a different key — keys are only
-    permanently retired after ``key_max_consecutive_fails`` consecutive
-    failures (auth errors count double).
+    cooldown so the next pick rotates to a different key — unless the failed
+    key is the pool's only live key, in which case a deployment fault is left
+    to ``Deployment.record_fail`` (AUDIT #627).  Keys are retired for a
+    bounded window after ``key_max_consecutive_fails`` consecutive failures
+    (auth errors count double).
     """
     cycle_n = max(0, router.settings.cycle_every_n)
     failover_mode = router.settings.failover_mode
@@ -1556,7 +1595,9 @@ async def execute_with_retries(router: Router, ctx: RequestContext,
         # the setting is advertised to provide. A 429 from one credential now
         # leaves the pool untouched (AUDIT #469), so without the second attempt
         # ``num_retries: 0`` would report a 429 for a key the pool still had
-        # while a sibling served fine (AUDIT #597).
+        # while a sibling served fine (AUDIT #597). The extra attempt is
+        # skipped when the only pick is a key that already failed this
+        # request, so ``0`` still never contacts a key twice (AUDIT #627).
         for attempt in range(max(router.settings.num_retries + 1, 2)):
             # cycle-3: if the chosen provider has served N consecutive
             # requests already, prefer a different one this round.
@@ -1680,6 +1721,17 @@ async def execute_with_retries(router: Router, ctx: RequestContext,
                         tried_key_labels.clear()
                     continue
                 continue  # siblings may have live keys
+            if (attempt > router.settings.num_retries
+                    and (dep.provider.name, key.label) in tried_key_labels):
+                # The clamp's extra attempt (``num_retries: 0``) is a
+                # credential failover, not a retry (AUDIT #597): it must land
+                # on a key that has not already failed this request. With no
+                # sibling key the relaxed pick hands the same one back, and
+                # dispatching again would contact it twice. The sole key's own
+                # cooling used to hide that; the rule is stated here instead
+                # (AUDIT #627).
+                _refund_deployment_slot(dep, ctx)
+                break
             tried_key_labels.add((dep.provider.name, key.label))
             # inflight/latency accounting lives in the gateway: for streams the
             # request stays in flight until the pump finishes, not until
@@ -1726,6 +1778,14 @@ async def execute_with_retries(router: Router, ctx: RequestContext,
                 # one 5xx does not throttle this deployment for the window.
                 _refund_deployment_slot(dep, ctx)
                 status = _status_of(e)
+                # Record the credential that failed before the stream connected
+                # too: a later mid-stream resume must not go back to it (AUDIT
+                # #627). ``_note_stream_failure`` owns this set for failures
+                # after content; the shared set rides on the originating ctx,
+                # so a resume sees both halves of the stream's history.
+                failed_keys = getattr(ctx, "stream_failed_keys", None)
+                if failed_keys is not None:
+                    failed_keys.add((dep.provider.name, key.label))
                 # A 429 carrying an explicit Retry-After is the upstream naming
                 # a window: it is a statement about the *credential's quota*,
                 # and the pool cools the key for it (AUDIT #469). The deployment
@@ -1816,7 +1876,14 @@ async def execute_with_retries(router: Router, ctx: RequestContext,
                                f"after an entitlement refusal — not retrying")
                         break
                     if attempt < router.settings.num_retries:
-                        await asyncio.sleep(_RETRY_BACKOFF.delay(attempt, e.retry_after))
+                        delay = _RETRY_BACKOFF.delay(attempt, e.retry_after)
+                        # The sleep is worth taking only when something can be
+                        # picked when it ends. With every key cooling past the
+                        # backoff it merely delayed the error the request
+                        # already had — by the 5 s cap for a refusal carrying a
+                        # long Retry-After (AUDIT #628).
+                        if _pickable_within(deps, delay):
+                            await asyncio.sleep(delay)
             except BaseException:
                 # Cancellation (client gone) or an unexpected non-WiwiError
                 # failure: refund the admission reservation so an aborted
@@ -1868,6 +1935,16 @@ def deployment_scoped_failure(status: int | None,
     if status in (408, 500, 502, 503, 504, 529):
         return True
     return status == 429 and not (retry_after and retry_after > 0)
+
+
+def _pickable_within(deps: list[Deployment], delay: float) -> bool:
+    """True when a deployment in *deps* can be picked after *delay* seconds.
+
+    Nothing is dispatched during a backoff, so availability only improves
+    while it lasts (cooldowns expire; nothing new is marked): asking about its
+    end answers for the whole window.
+    """
+    return any(d.available_at(time.monotonic() + delay) for d in deps)
 
 
 def entitlement_refusal(e: WiwiError) -> bool:

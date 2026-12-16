@@ -513,7 +513,8 @@ def decode_request(body: dict[str, Any],
     g = ir.GenParams(
         temperature=tr.coerce_float(body.get("temperature")),
         top_p=tr.coerce_float(body.get("top_p")),
-        max_tokens=ir.coerce_int(body.get("max_output_tokens")),
+        max_tokens=tr.wire_output_cap(body.get("max_output_tokens"),
+                                      "max_output_tokens"),
         # stop is not a documented Responses param, but clients that send it
         # mean the same thing; accept a bare string or a list. Anything else
         # (true, 7, {"a": 1}) is not a stop sequence — `(stop_raw or [])`
@@ -531,7 +532,7 @@ def decode_request(body: dict[str, Any],
                                      if isinstance(raw_reasoning, dict) else None),
     )
     g.response_format = _decode_response_format(body.get("text"))
-    extras = {k: v for k, v in body.items() if k not in _KNOWN_KEYS}
+    extras = tr.drop_malformed(tr.carry_extras(body, _KNOWN_KEYS), _TYPED_PASSTHROUGH)
     # `text` is denylisted above so the whole object could not ride extras, but
     # only `text.format` is read into the IR. `text.verbosity` is on the
     # openai/nim adapters' explicit forward list, so the plumbing to carry it
@@ -727,6 +728,33 @@ _KNOWN_KEYS = {
     "model", "input", "instructions", "previous_response_id", "tools",
     "tool_choice", "parallel_tool_calls", "reasoning", "text", "stream",
     "temperature", "top_p", "max_output_tokens", "stop", "seed", "top_k",
+}
+
+# Params the surface knows and forwards without modelling, each with the type
+# the Responses wire defines for it (openai-python: ``response_create_params``).
+# A typed-wrong value is dropped (None-drop) instead of riding to the upstream
+# verbatim (AUDIT #629). Only fields whose *absent* form is the wire's
+# documented default are listed — see ``tr.drop_malformed``; so ``include``
+# (an output selector) and ``max_tool_calls`` (a cap) are not here.
+_TYPED_PASSTHROUGH = {
+    "user": tr.wire_str,
+    "service_tier": tr.wire_str,
+    "truncation": tr.wire_str,
+    "prompt_cache_key": tr.wire_str,
+    "prompt_cache_retention": tr.wire_str,
+    "safety_identifier": tr.wire_str,
+    "store": tr.wire_bool_ok,
+    "background": tr.wire_bool_ok,
+    "top_logprobs": tr.wire_int,
+    "metadata": tr.wire_str_map,
+    "context_management": tr.wire_array,
+    "background_options": tr.wire_object,
+    "image": tr.wire_object,
+    "moderation": tr.wire_object,
+    "prompt_cache_options": tr.wire_object,
+    "storage_routing": tr.wire_object,
+    "stream_options": tr.wire_object,
+    "access_programs": tr.wire_object,
 }
 
 

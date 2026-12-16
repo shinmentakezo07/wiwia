@@ -60,12 +60,13 @@ def _max_token_cap(body: dict) -> int | None:
     ``is not None`` picks the key first and then lets ``coerce_int`` return
     ``None`` for a non-numeric value, which used to discard a perfectly good
     ``max_completion_tokens`` sitting right beside it. Resolve to an int first,
-    and only consult the alias when the result is genuinely ``None``.
+    and only consult the alias when the result is genuinely ``None``. An
+    integer out of range raises here (``tr.check_output_cap``, AUDIT #629).
     """
-    primary = ir.coerce_int(body.get("max_tokens"))
+    primary = tr.wire_output_cap(body.get("max_tokens"), "max_tokens")
     if primary is not None:
         return primary
-    return ir.coerce_int(body.get("max_completion_tokens"))
+    return tr.wire_output_cap(body.get("max_completion_tokens"), "max_completion_tokens")
 
 
 def _stop_list(raw: Any) -> list[str]:
@@ -499,7 +500,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         model=body["model"], messages=messages, tools=tools, tool_choice=tool_choice,
         gen_params=g, stream=tr.wire_bool(body.get("stream")),
         stream_options_include_usage=tr.wire_bool(stream_opts.get("include_usage")),
-        extras=tr.carry_extras(body, _KNOWN_KEYS),
+        extras=tr.drop_malformed(tr.carry_extras(body, _KNOWN_KEYS),
+                                 _TYPED_PASSTHROUGH),
     )
 
 
@@ -512,6 +514,37 @@ _KNOWN_KEYS = {"model", "messages", "tools", "functions", "function_call",
                "max_completion_tokens", "stop", "seed", "n", "stream",
                "stream_options", "response_format", "parallel_tool_calls",
                "reasoning_effort"}
+
+# Fields the surface knows and forwards without modelling, each with the type
+# the OpenAI wire defines for it (openai-python: ``chat.completion_create_params``).
+# A value of the wrong type is dropped like a malformed modelled param
+# (None-drop) instead of riding to the upstream verbatim, where it 400'd naming
+# nothing the caller could find or was ignored by a lenient server (AUDIT
+# #629). A well-typed value is carried as before. Only fields whose *absent*
+# form is the wire's documented default are listed — see ``tr.drop_malformed``.
+_TYPED_PASSTHROUGH = {
+    "user": tr.wire_str,
+    "service_tier": tr.wire_str,
+    "safety_identifier": tr.wire_str,
+    "prompt_cache_key": tr.wire_str,
+    "prompt_cache_retention": tr.wire_str,
+    "verbosity": tr.wire_str,
+    "store": tr.wire_bool_ok,
+    "logprobs": tr.wire_bool_ok,
+    "top_logprobs": tr.wire_int,
+    "frequency_penalty": tr.wire_number,
+    "presence_penalty": tr.wire_number,
+    "logit_bias": tr.wire_number_map,
+    "metadata": tr.wire_str_map,
+    "modalities": tr.wire_str_list,
+    # ``prediction.content`` is a string OR an array of text parts, so only the
+    # outer type is claimed.
+    "prediction": tr.wire_object,
+    "audio": tr.wire_object,
+    "moderation": tr.wire_object,
+    "prompt_cache_options": tr.wire_object,
+    "web_search_options": tr.wire_object,
+}
 
 
 def encode_response(ctx: RequestContext, turn: ir.AssistantTurn, model: str,
