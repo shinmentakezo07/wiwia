@@ -25,6 +25,7 @@ import { GraphSection, OpenAIIcon, AnthropicIcon, GeminiIcon, OpenRouterIcon, Mo
 import { EnterpriseShowcase } from "@/components/landing/EnterpriseShowcase";
 import { QuickstartBand } from "@/components/landing/QuickstartBand";
 import { HERO_BEAMS_FULL, HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HeroConsole } from "@/components/landing/HeroConsole";
 
 const MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
 
@@ -544,20 +545,31 @@ export function LandingPage() {
       {/* ══ hero ══ */}
       <section className="full-bleed relative flex min-h-[calc(100vh-64px)] items-center justify-center overflow-hidden bg-[var(--admin-bg)] px-6 sm:px-12">
         {/* Animated beam backdrop — the sole ambient effect on pure black */}
+        <div className="hero-orb-1 pointer-events-none absolute left-[8%] top-[6%] h-[380px] w-[380px] rounded-full bg-brand-500/20 blur-[110px]" aria-hidden />
+        <div className="hero-orb-2 pointer-events-none absolute right-[6%] top-[18%] h-[340px] w-[340px] rounded-full bg-cyan-500/15 blur-[110px]" aria-hidden />
+        <div className="hero-orb-3 pointer-events-none absolute bottom-[4%] left-[38%] h-[300px] w-[300px] rounded-full bg-fuchsia-500/10 blur-[110px]" aria-hidden />
+        <div className="hero-grid pointer-events-none absolute inset-0" aria-hidden />
         <HeroBeamBackdrop beams={HERO_BEAMS_FULL} />
+        <div className="hero-vignette pointer-events-none absolute inset-0" aria-hidden />
 
-        <div className="animate-hero-enter relative mx-auto -mt-8 max-w-4xl text-center">
-          <h1 className="text-5xl font-semibold tracking-[-0.02em] text-[var(--admin-text)] sm:text-6xl lg:text-7xl">
+        <div className="relative mx-auto -mt-8 grid w-full max-w-7xl items-center gap-14 lg:grid-cols-[1.05fr_0.95fr]">
+        <div className="animate-hero-enter text-center lg:text-left">
+          <Link to="/changelog" className="hero-badge group mb-7 inline-flex items-center gap-2.5 rounded-full px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--admin-text-muted)] hover:text-[var(--admin-text)]">
+            <span className="hero-live-dot text-emerald-400" aria-hidden />
+            <span>Open-source LLM gateway · one binary, every dialect</span>
+            <ArrowRight size={13} className="transition-transform duration-150 group-hover:translate-x-0.5" />
+          </Link>
+          <h1 className="text-5xl font-semibold leading-[1.04] tracking-[-0.03em] text-[var(--admin-text)] sm:text-6xl lg:text-[4.75rem]">
             One gateway,
             <br />
             <span className="hero-gradient-text">every model</span>
           </h1>
-          <p className="mx-auto mt-5 max-w-2xl text-[15px] leading-relaxed text-[var(--admin-text-muted)] sm:text-base">
+          <p className="mx-auto mt-5 max-w-xl text-[15px] leading-relaxed lg:mx-0 text-[var(--admin-text-muted)] sm:text-base">
             wiwi speaks every inbound dialect — OpenAI, Anthropic, Codex CLI — and routes
             through one canonical IR to any provider. Virtual keys, budgets, key pools,
             retries, and live observability, all in one binary.
           </p>
-          <div className="mt-9 flex flex-wrap items-center justify-center gap-3">
+          <div className="mt-9 flex flex-wrap items-center justify-center gap-3 lg:justify-start">
             <div className="relative">
               <div className="hero-cta-ring" aria-hidden />
               <Link to="/signup" className="wiwi-shimmer group inline-flex h-11 items-center justify-center gap-2 rounded-full bg-gradient-to-b from-brand-400 to-brand-700 px-7 text-sm font-medium text-white shadow-lg shadow-brand-600/25 transition-[transform,filter] duration-150 hover:brightness-110 active:scale-[0.98]">
@@ -573,7 +585,7 @@ export function LandingPage() {
             </Link>
           </div>
           {/* trust indicators */}
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-[13px] text-[var(--admin-text-muted)]">
+          <div className="mt-6 flex flex-wrap items-center justify-center lg:justify-start gap-x-6 gap-y-2 text-[13px] text-[var(--admin-text-muted)]">
             <span className="flex items-center gap-1.5">
               <Check size={14} className="text-emerald-400" /> Bring your own keys — free forever
             </span>
@@ -585,7 +597,7 @@ export function LandingPage() {
             </span>
           </div>
           {/* provider badges */}
-          <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5">
+          <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5 lg:justify-start">
             <div className="flex items-center gap-2 rounded-full border border-white/[0.06] bg-white/[0.02] px-3.5 py-1.5 transition-colors hover:border-white/[0.12] hover:bg-white/[0.04]">
               <OpenAIIcon className="h-4 w-4" />
               <span className="text-[13px] font-medium text-[var(--admin-text)]">OpenAI</span>
@@ -611,6 +623,8 @@ export function LandingPage() {
               <span className="text-[13px] font-medium text-[var(--admin-text)]">Moonshot AI</span>
             </div>
           </div>
+        </div>
+        <HeroConsole />
         </div>
       </section>
 
