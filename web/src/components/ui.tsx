@@ -1,7 +1,7 @@
 // Shared UI kit — cloned from the Dra admin design system: admin-card
 // surfaces, hairline borders, uppercase micro-labels, mono tabular values.
 
-import { useEffect, useId, useRef, useState } from "react";
+import { cloneElement, isValidElement, useEffect, useId, useRef, useState } from "react";
 import type {
   AnchorHTMLAttributes,
   ButtonHTMLAttributes,
@@ -271,11 +271,14 @@ export function Select(props: {
   onChange: (v: string) => void;
   options: { value: string; label: string }[];
   className?: string;
+  /** Wired by Field's aria-labelledby; accepted for direct use too. */
+  "aria-labelledby"?: string;
 }) {
   return (
     <select
       value={props.value}
       onChange={(e) => props.onChange(e.target.value)}
+      aria-labelledby={props["aria-labelledby"]}
       className={`admin-input w-auto ${props.className ?? ""}`}
     >
       {props.options.map((o) => (
@@ -287,17 +290,40 @@ export function Select(props: {
   );
 }
 
+// Component *function* references plus the host tags Field wires directly:
+// a React element's "type" is the component function for <Input/>, not the
+// string "Input" — strings appear only for host elements (Backup's raw
+// <input>, oauth-shared's <textarea>).
+const FORM_CONTROLS: ReadonlySet<unknown> = new Set<unknown>([
+  Input, Select, NumberInput, "input", "textarea",
+]);
+
+/**
+ * Field labels its control with aria-labelledby wired onto the direct
+ * form-control child. It must not wrap the children in a <label>: a label
+ * adopts every descendant into the labelled control's accessible name, so a
+ * Field holding quick-select buttons or a toggle row misnames them — the
+ * general half of AUDIT #470. Callers that nest the control inside their
+ * own markup (a div) name it themselves.
+ */
 export function Field(props: { label: string; children: ReactNode; hint?: string }) {
+  const id = useId();
+  // isValidElement() alone narrows children to ReactElement<unknown>, whose
+  // cloneElement partial-props accept nothing; the type argument states the
+  // wiring contract every Field control honors.
+  const child = isValidElement<{ "aria-labelledby"?: string }>(props.children) && FORM_CONTROLS.has(props.children.type)
+    ? cloneElement(props.children, { "aria-labelledby": id })
+    : props.children;
   return (
-    <label className="block">
-      <span className="admin-label mb-1.5 block">{props.label}</span>
-      {props.children}
+    <div className="block">
+      <span id={id} className="admin-label mb-1.5 block">{props.label}</span>
+      {child}
       {props.hint && (
         <span className="mt-1 block text-[11px] text-[var(--admin-text-dim)]">
           {props.hint}
         </span>
       )}
-    </label>
+    </div>
   );
 }
 

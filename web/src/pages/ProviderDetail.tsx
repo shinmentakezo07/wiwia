@@ -233,10 +233,12 @@ function KeyRow(props: { provider: string; k: PoolKey; models: string[]; onError
             </span>
             {props.k.has_secret && (
               <IconButton
+                // Shrink only for fine pointers (AUDIT #261): sm:h-8 also
+                // shrank touch tablets >=640px below the 44px floor.
                 label={revealed ? "Hide key" : "Reveal key"}
                 onClick={toggleReveal}
                 disabled={reveal.isPending}
-                className="shrink-0 disabled:opacity-50 sm:h-8 sm:w-8"
+                className="shrink-0 disabled:opacity-50 pointer-fine:h-8 pointer-fine:w-8"
               >
                 {reveal.isPending ? <Loader2 size={12} className="animate-spin" /> : revealed ? <EyeOff size={12} /> : <Eye size={12} />}
               </IconButton>
@@ -245,7 +247,7 @@ function KeyRow(props: { provider: string; k: PoolKey; models: string[]; onError
               label={props.k.has_secret ? "Replace key" : "Set key"}
               title={props.k.has_secret ? "Replace key" : "Set key — this key has no credential and is disabled"}
               onClick={() => setEditingSecret(true)}
-              className="shrink-0 sm:h-8 sm:w-8"
+              className="shrink-0 pointer-fine:h-8 pointer-fine:w-8"
             >
               <KeyRound size={12} />
             </IconButton>
@@ -301,7 +303,7 @@ function KeyRow(props: { provider: string; k: PoolKey; models: string[]; onError
             title="Put this key back in rotation: clears the cooldown or retirement and the fail streak"
             disabled={patch.isPending}
             onClick={() => patch.mutate({ reset_status: true })}
-            className="sm:h-8 sm:w-8"
+              className="pointer-fine:h-8 pointer-fine:w-8"
           >
             <RotateCcw size={14} />
           </IconButton>

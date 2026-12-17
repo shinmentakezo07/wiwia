@@ -497,7 +497,8 @@ function InlineCopy(props: { text: string }) {
         setCopied(true);
         setTimeout(() => setCopied(false), 1500);
       }}
-      className="shrink-0 rounded-md p-1 text-[var(--admin-text-dim)] transition-colors hover:bg-white/[0.04] hover:text-[var(--admin-text)]"
+      // 44px touch floor (AUDIT #261): the bare p-1 icon landed at ~30px.
+      className="inline-flex shrink-0 items-center justify-center rounded-md p-1 text-[var(--admin-text-dim)] transition-colors hover:bg-white/[0.04] hover:text-[var(--admin-text)] pointer-coarse:min-h-11 pointer-coarse:min-w-11"
       aria-label="Copy"
     >
       {copied ? <Check size={13} /> : <Copy size={13} />}

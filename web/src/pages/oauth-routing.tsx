@@ -235,6 +235,9 @@ export function DefaultModelsCard(props: {
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Filter by model id"
+                  // Nested inside the icon wrapper, so Field cannot wire its
+                  // label onto it (AUDIT #470) — name it directly.
+                  aria-label="Search models"
                   className="pl-8"
                 />
               </div>

@@ -54,7 +54,7 @@ function SwapCopy(props: { text: string }) {
       type="button"
       onClick={() => void navigator.clipboard?.writeText(props.text).then(() => setCopied(true))}
       aria-label="Copy"
-      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-[var(--admin-text-dim)] transition-colors hover:text-[var(--admin-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50 sm:h-8 sm:w-8"
+      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-[var(--admin-text-dim)] transition-colors hover:text-[var(--admin-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50 pointer-fine:h-8 pointer-fine:w-8"
     >
       {copied ? <Check size={14} className="text-emerald-300" /> : <Copy size={14} aria-hidden />}
     </button>

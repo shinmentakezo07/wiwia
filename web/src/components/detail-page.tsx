@@ -38,7 +38,7 @@ export function DetailCodeBlock(props: { code: string; label?: string }) {
             timer.current = setTimeout(() => setCopied(false), 1500);
           }}
           aria-label="Copy code"
-          className="absolute right-2 flex h-11 w-11 items-center justify-center rounded-md text-[var(--admin-text-dim)] opacity-100 transition-colors hover:text-[var(--admin-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50 sm:right-2.5 sm:top-2.5 sm:h-8 sm:w-8 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+          className="absolute right-2 flex h-11 w-11 items-center justify-center rounded-md text-[var(--admin-text-dim)] opacity-100 transition-colors hover:text-[var(--admin-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50 sm:right-2.5 sm:top-2.5 pointer-fine:h-8 pointer-fine:w-8 sm:pointer-fine:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
         >
           {copied ? <Check size={14} /> : <Copy size={14} />}
         </button>

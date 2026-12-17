@@ -5,7 +5,7 @@
 // numbered section intros, divided FAQ, ClosingCta) matches the Open Source
 // page so the public pages read as one system.
 
-import { useId, useMemo, useState } from "react";
+import { cloneElement, isValidElement, useId, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Calculator, RotateCcw } from "lucide-react";
@@ -96,19 +96,24 @@ function SectionIntro(props: { index: string; title: string; body?: string }) {
   );
 }
 
-/** Wrapping in <label> associates the text with the input inside NumberInput
- *  without needing an id prop on it. */
+/** Same contract as the console's Field (components/ui.tsx): the label is a
+ *  span wired by aria-labelledby, never a <label> ancestor — a label adopts
+ *  this text into every focusable descendant's accessible name (AUDIT #470).
+ *  NumberInput forwards the wiring onto its inner <input> via {...rest}. */
 function Field(props: { label: string; hint?: string; children: ReactNode }) {
+  const id = useId();
   return (
-    <label className="block">
-      <span className="admin-label mb-2 flex items-baseline justify-between gap-2">
+    <div className="block">
+      <span id={id} className="admin-label mb-2 flex items-baseline justify-between gap-2">
         {props.label}
         {props.hint && (
           <span className="font-mono text-[10px] normal-case tracking-normal text-[var(--admin-text-dim)]">{props.hint}</span>
         )}
       </span>
-      {props.children}
-    </label>
+      {isValidElement<{ "aria-labelledby"?: string }>(props.children)
+        ? cloneElement(props.children, { "aria-labelledby": id })
+        : props.children}
+    </div>
   );
 }
 
