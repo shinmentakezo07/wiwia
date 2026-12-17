@@ -3,7 +3,7 @@
 Moved out of [`AUDIT.md`](../../AUDIT.md) on 2026-10-30 so the live register
 stays readable (AUDIT #340). Everything in this file is closed: each section is
 the round that fixed it, and most entries name the regression test that pins the
-fix. The content is preserved verbatim.
+fix. The content is preserved verbatim — with one exception, corrected 2026-12-17: the 2026-11-09 split dropped 200 entries this file never received; they are recovered in the backfill Addendum at the end, and the seven citations that named numbers the register never held were reconstructed in the section after it (AUDIT.md #631/#632).
 
 Entry numbers are historical: the register reused a few of them across sweeps
 before #340, so a number here may not match the same number in `AUDIT.md`.
@@ -2090,10 +2090,10 @@ fallback rather than a cache bug.
 
 ### 470. A control placed inside `Field` takes the whole field's text as its accessible name
 
-**Severity:** 🟡 Medium (screen-reader users hear a paragraph where a button label belongs; WCAG 2.4.6 / 4.1.2) · **Status: fixed for the new Backup controls** — 2026-10-15; the `Field` primitive itself is unchanged, so every other caller still has it.
+**Severity:** 🟡 Medium (screen-reader users hear a paragraph where a button label belongs; WCAG 2.4.6 / 4.1.2) · **Status: fixed** — Backup controls 2026-10-15; the `Field` primitive itself closed round 220 (`web/src/components/ui.tsx`, regression `web/src/components/Field.test.tsx`).
 **Files:** `web/src/components/ui.tsx:197-209` (`Field` renders `<label className="block">` around `children` and `hint`), `web/src/pages/Backup.tsx` (the "All data — usage & stats" / "Configuration only" buttons, which now sit beside the `Field` rather than inside it)
 **Trigger:** render any focusable control inside `Field`. A `<label>` is an ancestor of the control, so it contributes to that control's accessible name — for the backup picker, Playwright computed the button's name as `"Sections Configuration only Providers Provider keys … Usage and stats are NOT in this file: …"`. Focus it with a screen reader (or `getByRole("button", {name: /All data/})`, which returns **0** matches) and the label is unreadable even though the visible text is short. Found by driving the real console, not by reading the module: the button looked right in a screenshot.
-**Fix (local):** the quick-select buttons render as siblings of the `Field`, so their accessible names are their own text again — `getByRole("button", {name: /All data/})` now resolves. **The general fix is still open:** `Field` should not wrap arbitrary children in a `<label>` — a `<div>` with `<span id>` + `aria-labelledby` gives the same visual and label semantics without adopting whatever the caller puts inside. Left open deliberately: `Field` is used across the console, and changing it is a sweep of its own, not a rider on this one.
+**Fix (local):** the quick-select buttons render as siblings of the `Field`, so their accessible names are their own text again — `getByRole("button", {name: /All data/})` now resolves. **The general fix is still open:** `Field` should not wrap arbitrary children in a `<label>` — a `<div>` with `<span id>` + `aria-labelledby` gives the same visual and label semantics without adopting whatever the caller puts inside. Left open deliberately: `Field` is used across the console, and changing it is a sweep of its own, not a rider on this one. **Closed round 220:** as sketched — `Field` renders a `div` with a `<span id>` label and wires `aria-labelledby` onto the direct form-control child (`Input`/`Select`/`NumberInput` and raw host `input`/`textarea`); callers that nest the control inside their own markup name it themselves (oauth-routing's search input carries its own `aria-label`).
 
 ---
 
@@ -2501,6 +2501,7 @@ came with it.
 Found while redesigning the console's connected-accounts page. Entries #399-#410 were
 new (verified against source, not present in this register); #411 is **still open** and
 needs backend work that was deliberately out of scope for the UI change.
+*(Correction 2026-12-17: fixed — re-verified 2026-10-29; see `### 411` in this file.)*
 
 The page was rewritten across `web/src/pages/OAuthProviders.tsx` (page shell, account
 cards, add-account dialog), two new modules `web/src/pages/oauth-shared.tsx` (connect
@@ -2750,7 +2751,8 @@ Python `playwright`/`selenium` are absent. The acceptance criteria below are the
 
 - horizontal overflow at 375px
 - every tap target ≥44×44 (statically: this page's own buttons pass `min-h-11`, but
-  `.admin-btn` itself is ~30px and #261's other 7 call sites are still open)
+  `.admin-btn` itself is ~30px and #261's other 7 call sites are still open —
+  corrected 2026-12-17: `.admin-btn` was raised by #486 and #261's remaining sites closed round 220; see the backfill Addendum)
 - the focus ring actually painting (the `styles.css` placement fix is reasoned, not seen)
 - dialog focus trap / Escape / focus restoration at runtime
 - reduced-motion rendering
@@ -2760,6 +2762,7 @@ Also still open and relevant to this page's components: **#257** (Dialog/Drawer 
 focus-restoration code all exists and was reviewed by reading; what is missing is a way to
 *run* it. Someone with a browser should walk the remaining steps of the redesign's
 verification plan before this page is considered done.
+*(Correction 2026-12-17: #377 closed round 180; #257's trap, Escape and focus-restoration exist in `web/src/components/ui.tsx` and the entry is backfilled as fixed — still verified by reading, since the tree has no browser-driven UI tests.)*
 
 ---
 
@@ -6739,7 +6742,7 @@ removed with the WorkBuddy provider in commit e97ce21, so only the Cline halves'
 regressions (in the surviving `tests/test_fix_round143.py`) remain in the tree.
 Two are fixed only in part — #458's
 config-section half is still open as #460, and #456's honest fix left per-deployment
-limits YAML-owned, still open as #461. Full gate green at the time of writing:
+limits YAML-owned, still open as #461 — both since closed (see the backfill Addendum: #460 2026-10-19, #461 round 180). Full gate green at the time of writing:
 3218 passed, 11 skipped, ruff clean.
 
 ### 443. The Cline admin refresh bypasses the shared lock and the circuit — one grant, two rotations
@@ -7315,10 +7318,10 @@ The chosen fix is the lossy-but-honest one: `_export_deployments` no
 longer emits `rpm`/`tpm`/`timeout`/`max_tokens`/`prompt_cache`, and
 import leaves a target deployment's limits alone rather than writing
 values the table cannot persist. A backup therefore never claims a
-limit it cannot restore. **The underlying gap is still open** — the
-`deployments` table still has no columns for those five fields, so
-per-deployment limits remain YAML-owned and do not survive a
-backup/restore round trip. See #461.
+limit it cannot restore. **The underlying gap was open when written and is closed since** — round 180 gave
+`deployments` all five limit columns (`wiwi/server/config_store.py`,
+`DEPLOYMENT_LIMIT_FIELDS`) and the backup export/apply carries them, so they survive
+the round trip. See the backfilled #461.
 
 **Files:** `wiwi/server/backup.py:1395-1401` (the `Deployment(...)` constructor
 with `rpm`/`tpm`/`timeout`/`max_tokens`/`prompt_cache`), `:1403-1409` (the
@@ -8393,4 +8396,6105 @@ itself is left in `CircuitBreaker` for its other callers, and the comment on
 `MODEL_BAD_DEAD_STREAK` now says what the constant actually gates.
 
 ---
+
+## ✅ Fixed — backfill Addendum: entries recovered from the #340 archive split (restored 2026-12-17)
+
+**Section status:** fixed — every entry below was dropped by the 2026-11-09 archive split (commit `8fba8c1`, AUDIT #340) while still cited from a live file: a code comment, a test, or the register itself said `AUDIT #N` and nothing resolved. Bodies are verbatim from the pre-split register; entry numbers are historical and may repeat elsewhere in this file.
+
+### 9. Anthropic cost double-subtracts cached tokens
+
+**Status: fixed** — re-verified 2026-10-11 (round 127 sweep). `wiwi/cost/pricing.py` now takes `prompt_includes_cached`, and `wiwi/core/gateway.py` derives it from the WIRE shape via `prompt_includes_cached(dep)` → `not _speaks_messages(dep)` rather than keying on `provider_type`. That is the documented #227 generalization. Body preserved unchanged.
+
+**Superseded in part (round 170, #513):** the wire-shape derivation is now only the FALLBACK. `ir.Usage.cached_in_prompt` / `dl.UsageFinal.cached_in_prompt` let the decoding adapter record the convention, and `_price`/`_price_stream` prefer it over the inference — so a deployment whose wire shape and usage convention disagree no longer depends on `_speaks_messages`.
+
+**File:** `wiwi/cost/pricing.py:49` + `wiwi/providers/anthropic_adapter.py:213`
+**Trigger:** any Anthropic response using prompt caching.
+
+Anthropic's `input_tokens` **already excludes** `cache_read_input_tokens`. The adapter maps `input_tokens` → `prompt_tokens` (line 213) and `cache_read_input_tokens` → `cached_tokens` (line 215). Then `cost_with_status` does `uncached_prompt = max(0, prompt_tokens - cached_tokens)` — double-subtracting. When `cache_read > input_tokens`, fresh input is zeroed and billed at **$0**. For OpenAI/Gemini/NIM (where `prompt_tokens` includes cached) the formula is correct.
+
+**Fix:** Anthropic should price `prompt_tokens` at full input rate (not minus cached) + `cached_tokens` at cache-read rate.
+
+---
+
+### 10. Anthropic cache-creation (cache-write) tokens billed at $0
+
+**Status: fixed** — re-verified 2026-10-11 (round 127 sweep). `wiwi/cost/pricing.py` now accepts `cache_creation_tokens` and prices them at `cache_creation_input_cost_per_token` (falling back to the input rate), so cache-write tokens are no longer billed at $0. Body preserved unchanged.
+
+**File:** `wiwi/cost/pricing.py` (no `cache_creation` field) + `wiwi/core/gateway.py:490-491, 515`
+
+`cache_creation_tokens` (Anthropic cache-write, populated at `anthropic_adapter.py:216`) is tracked in the IR and `UsageFinal`, but **never passed to `cost_with_status`** (gateway calls it with only `prompt/completion/cached`). There is no pricing field for it (`admin_put_pricing` only accepts `cache_read_per_1m`). Anthropic charges cache writes at ~1.25× input — these tokens are billed at **$0** (undercharge).
+
+---
+
+### 31. Redis TPM limiter uses `zcard` (count) instead of token sum — dormant (Redis not wired)
+**File:** `wiwi/ratelimit/redis.py:108-131` (original lines)
+
+`zcard` returns member count, not sum of token values. A TPM limit of 10000 is enforced as "10000 requests". `record_tokens` never updates Redis sorted sets (only memory fallback). `zadd` member collisions silently lose reservations. *Currently dormant* — `app.py:170` always uses the memory limiter; `redis_url` is read but unused.
+
+**Status: fixed** (register entry was stale) — re-verified 2026-09-12 against round 48.
+The counting half is already fixed: the limiter encodes each reservation's cost in the
+sorted-set member string (`"{ts}:{cost}:{uid}"`) and sums it rather than counting members
+— `redis.py:127` reads `total = sum(int(m.split(":")[1]) for m in live)` over
+`zrange(scope, 0, -1)`, and the uid suffix means `zadd` collisions no longer lose
+reservations. Pinned by
+`tests/test_fix_round17.py::test_redis_tpm_enforces_token_sum_not_request_count`.
+
+The *dormant* half still holds and is the reason no code changed here:
+`wiwi/server/app.py` constructs the memory `RateLimiter`, so `RedisRateLimiter` has no
+production caller. Two real gaps remain if it is ever wired — it has **no `release()`**
+(the memory limiter's refund path added by #70/#121 has no Redis counterpart, so a failed
+request would leak its reservation) and no `record_tokens()` reconciliation. Left as-is
+deliberately: writing an untested Redis path against a dormant backend trades a
+documented gap for an unverified one. Whoever wires Redis must port both.
+
+**Follow-up (round 192, 2026-11-02): wired, and both gaps closed.** `AppState` now selects
+`RedisRateLimiter` when `general_settings.redis_url` or `REDIS_URL` is set (otherwise the
+memory limiter), and `shutdown()` closes it. `release(key_id, request_id)` removes only
+members still present in the per-scope reservation hash, `record_tokens` reconciles and
+`hdel`s the reservation members, and `check` writes reservations into that hash. The
+pipeline result slice (`results[3 * n:]`) was also corrected so the limiter reads its own
+`zrange` results rather than pruning output. Covered by
+`tests/test_fix_round192.py::test_sharded_limiter_keeps_per_key_isolation` and the fake
+Redis in `tests/test_fix_round17.py`.
+
+---
+
+### 33. `estimate_tokens` runs blocking tiktoken inside async stream-pump coroutines
+**File:** `wiwi/cost/pricing.py:82-93` (called from `gateway.py:425, 481`)
+
+`import tiktoken` + `get_encoding` (disk load) + `encode` (CPU-bound) are all synchronous, blocking the event loop. First-request latency spike + large-prompt stalls.
+
+**Status: fixed** — re-verified 2026-09-18. `estimate_tokens_async`
+(`wiwi/cost/pricing.py:192-203`) wraps the call in `asyncio.to_thread`, and it is
+the form actually used on the hot path: `wiwi/core/gateway.py:615, 1247, 1412,
+1554`. The register had simply not been updated when the code was. Note this is
+a *different* defect from #214: #33 was the call blocking the loop, #214 was the
+dependency being undeclared so the accurate path silently vanished.
+
+**Fix:** `asyncio.to_thread` or pre-import + cache encodings at startup.
+
+---
+
+### 63. `ResponsesStreamEncoder` leaks builtin-tool args as phantom `function_call_arguments.delta` frames
+**Severity:** 🟠 High (client-visible protocol corruption on a default-on path)
+**File:** `wiwi/wire/openai_responses.py:577-590` (`ToolCallArgsDelta` arm)
+
+**Status: fixed** — round 38 (2026-09-09). The `ToolCallArgsDelta` arm now
+accumulates into the tool's buffer and returns `None` for builtin-tagged
+entries, so no `fc_*` frame is emitted; `_close_tool`'s `_builtin_query`
+still reads the accumulated args. Pinned by
+`tests/test_fix_round38.py::test_responses_builtin_args_emit_no_phantom_function_frames`.
+*(Original finding preserved: the `ToolCallArgsDelta` arm emitted
+`function_call_arguments.delta` frames for builtin-tagged opens, whose
+`fc_<req>_<n>` item ids never had an `output_item.added` — Codex CLI
+accumulated fragments against a nonexistent function item. Verified by
+execution pre-fix.)*
+
+---
+
+### 64. `_repair_truncated_json` produces invalid JSON on odd backslash runs ≥ 3
+**Severity:** 🟡 Medium (silent total loss of tool args — falls to `{}`)
+**File:** `wiwi/streaming/partial_json.py:74` (the escaped-state check)
+
+**Status: fixed** — round 38 (2026-09-09). The endswith heuristic is replaced
+by a trailing-backslash **run count**: an odd run strips its final (dangling)
+backslash, and the `\uXXXX` strip is now escape-aware — it only fires when the
+backslash run before the `u` is odd (a fresh escape opener), so `"C:\\u0f`
+(complete pair + literal `u0f`) is left intact while pair + fresh `\u0f` strips
+only the fresh tail. Pinned in `tests/test_streaming_improvements.py`
+(`test_repair_odd_backslash_run_ge_3`,
+`test_repair_escaped_backslash_then_partial_unicode`,
+`test_repair_partial_unicode_after_odd_run`,
+`test_repair_complete_unicode_escape_not_stripped`).
+
+*(Original finding preserved: the `endswith` guard handled only a single
+trailing backslash; odd runs ≥ 3 fell through and produced invalid JSON —
+the whole args object silently fell to `{}`. Verified by execution pre-fix,
+including the escaped-backslash + partial `\u` case that defeated the
+round-14 strip.)*
+
+---
+
+### 65. Mid-tool-args TextDelta silently truncates the tool call (Responses surface)
+**Severity:** 🟠 High (args loss; wrong-but-valid-looking call delivered)
+**File:** `wiwi/wire/openai_responses.py:511-531` (`TextDelta` arm closing an open tool item)
+
+**Status: fixed** — round 38 (2026-09-09), by the clean-fix route the finding
+recommended: the `TextDelta` (and `ThinkingDelta`) arms now suppress the
+interleave while `_item_open == "tool"` — mirroring the Anthropic encoder —
+so the tool stays open, its args keep streaming on their own output_index,
+and no mid-stream `output_item.done` fires. Pinned by
+`tests/test_fix_round38.py::test_responses_interleave_preserves_tool_output_index_routing`
+(asserts full post-interleave args on the right index, one done per tool, no
+message item synthesized after the fact).
+
+*(Original finding preserved: `_close_item()` popped the tool on interleave,
+so later args fragments were dropped and the client received
+`{"city": "Tok` as the final call. Verified by execution pre-fix.)*
+
+---
+
+### 66. Reconnect to an empty journal double-dispatches the request (double billing)
+**Severity:** 🟡 Medium (duplicate upstream call + spend for one logical request)
+**File:** `wiwi/server/app.py:1084-1087` (replay gate) + `wiwi/streaming/tape_store.py:120` (eager touch)
+
+**Status: fixed** — round 39 (2026-09-10). `JournalStore.is_active()` exposes
+same-process liveness; the replay gate is now `replay or complete or ACTIVE`,
+so a sub-second reconnect to an open-but-empty journal tails the same journal
+instead of dispatching and billing a second upstream call. Pinned by
+`tests/test_fix_round39.py::test_reconnect_to_active_journal_tails_not_redispatches`
+(e2e: reconnect while the journal file is empty; asserts exactly one upstream
+call total).
+*(Original finding preserved: the gate `if replay or is_complete(...)` missed
+the empty-but-active case — `read_after → []`, `is_complete → False` — so a
+reconnect in the sub-second TTFT window fell through to a fresh upstream
+dispatch. Verified by execution against the real `JournalStore` pre-fix.)*
+
+---
+
+### 67. Stream journals are replayable by any authenticated caller (no per-key scoping)
+**Severity:** 🟡 Medium (cross-tenant content disclosure within one gateway)
+**File:** `wiwi/server/app.py:1078-1114` (replay branch); `wiwi/streaming/tape_store.py:105-107`
+
+**Status: fixed** — round 39 (2026-09-10), by the record-the-originating-key
+route the finding recommended: `JournalStore.open()` writes an internal
+ownership record (``seq: 0`` + ``owner: <key_id>``) as the journal's first
+line — invisible to `read_after`/`is_complete`, which filter or ignore it —
+and `owner_of()` reads it back (survives restarts, since it lives in the
+file). The replay branch compares `owner_of(replay_id)` against the caller's
+`key_id` before serving; mismatched callers get no replay (they fall through
+to their own dispatch, never see the other key's content). Journals written
+by pre-scoping versions have no owner record and stay readable (restart-
+replay back-compat). Pinned by
+`tests/test_fix_round39.py::test_cross_key_replay_blocked_same_key_allowed`
+plus the `owner_of`/`is_active` unit tests; verified live with two minted
+virtual keys against a real app instance.
+
+*(Original finding preserved: the replay branch looked the journal up by id
+alone, so any authenticated caller holding another user's stream id could
+replay the entire response body.)*
+
+---
+
+### 68. Tape eviction can desynchronize resume replay (`replay(last_seq)` assumes contiguous availability)
+**Severity:** ⚪ Low (resume is off by default; bounded by 256 KiB tape)
+**File:** `wiwi/streaming/resume.py:68-70, 134-137`
+
+**Status: fixed** — round 39 (2026-09-10). `StreamTape.head_evicted(last_seq)`
+detects a non-contiguous replay head (first surviving seq > last_seq + 1) and
+`gateway._attempt_resume` refuses the resume in that case, so the caller
+falls back to a fresh attempt instead of silently building a partial
+continuation (the evicted-tool-Open case). Pinned by the `head_evicted` unit
+tests in `tests/test_fix_round39.py` (gap, contiguous, and empty-replay
+cases).
+
+*(Original finding preserved: `replay(last_seq)` filtered survivors only, so
+an evicted head produced continuation messages missing the tool call —
+verified: `replay_tool_calls` returned `[]` while Args/Close survived.)*
+
+### Coverage gaps found while auditing (no defect — missing pins)
+
+- **No production caller of `PartialJSONParser`/`parse_partial`.** The incremental
+  partial-JSON machinery exists (with its own tests) but every production fold
+  uses raw `_repair_truncated_json` + `json.loads` directly
+  (`core/gateway.py:313/360`, `resume.py:114`, `openai_adapter.py` non-streaming).
+  The "render tool arguments as they arrive" feature is unwired. Either wire it
+  (e.g. into an admin/SSE preview surface) or note it as deliberately dormant —
+  today it is dead code with maintenance cost. *(Disposition 2026-09-10:
+  deliberately kept — tested public API of the streaming layer; deleting
+  exported, test-pinned API is a product call, not a bugfix. Revisit only if a
+  linter/strict-dead-code policy is adopted.)*
+- **`iter_sse_events` (sse.py) has zero production callers** — gateway uses
+  `LineSSEParser` directly (with the flush fix). Dead convenience wrapper.
+  *(Disposition 2026-09-10: kept for the same reason — exported, tested, 8 lines;
+  it is a convenience wrapper, not a second convention in the hot path.)*
+- **`DeltaCoalescer` default `threshold=100` is unreachable in production** —
+  gateway.py wires `max_bytes`/`max_ms` from config but hardcodes the default
+  threshold (`DeltaCoalescer(max_bytes=…, max_ms=…)`), and `stream_coalesce`
+  defaults to `false` — the entire coalescing feature is off by default with an
+  unconfigurable trigger point. `stream_coalesce` has no threshold knob.
+- **No runtime journal sweep.** **Status: fixed** — round 40 (2026-09-10).
+  `JournalStore.sweep_forever()` / `start()` / `stop()` implement the periodic
+  background TTL sweeper; the lifespan in `server/app.py` starts it when
+  journaling is enabled (interval = `min(60, max(1, ttl/4))` s) and stops it at
+  shutdown. The tape_store docstring no longer overstates the mechanism. Pinned
+  by `tests/test_fix_round40.py` (sweeper expiry, start/stop lifecycle, lifespan
+  integration, disabled-journaling skip). *(Original gap preserved: `sweep()`
+  ran only at startup — `app.py:763` — so a gateway up for > TTL (600 s)
+  accumulated dead journals for the process lifetime.)*
+- **Two stale register entries** — #18 and #30 were live in the register but
+  fixed in code; both now marked fixed in place above. (Found per the
+  do-not-re-report rule: neither re-verified state was recorded.)
+
+### Verification method
+
+All five primary findings (#63–#67) reproduced by direct execution against the
+real classes (`python3 - <<'EOF'` harness driving the actual encoders, the real
+`JournalStore` on a temp dir, and `LoopDetector` runs); reachability confirmed by
+reading the producing adapters (`anthropic_adapter.py` `server_tool_use` tagging,
+`openai_adapter.py` same-chunk Text+Args emission) and the consuming paths.
+No code changes made — findings only, per the report-what-we-missed scope.
+Subsequent fix rounds verified the fixes end-to-end: round 38 pins #63–#65,
+round 39 pins #66–#68 (`tests/test_fix_round39.py`, 12/12), round 40 pins the
+journal-sweep gap (`tests/test_fix_round40.py`). Full suite 1473 passed +
+ruff clean after each round.
+
+---
+
+### 101. Deployment `rpm`/`tpm` are parsed but never enforced
+**File:** `wiwi/router/router.py:339` (stored), `wiwi/config.py:122-123`; docs
+`README.md:507-509`, `detailed.md:92-93`, `:726-727`
+**Trigger:** a config with `wiwi_params: {..., tpm: 100000}` (shown in README and detailed.md as
+a per-deployment override).
+
+`Deployment.rpm`/`Deployment.tpm` are populated from config but never read anywhere; the only
+`.rpm`/`.tpm` uses are the virtual-key limiter in `app.py`. There is no per-deployment rate
+check in `pick_deployment`/`execute_with_retries`, so a documented per-deployment cap silently
+does nothing.
+
+**Fix:** enforce `dep.rpm`/`dep.tpm` at deployment selection, or reject the fields in config
+validation so the no-op is not silent.
+
+**Status: fixed** — round 62 (2026-09-16). Both caps are now enforced as 60-second sliding
+windows on the `Deployment` itself, mirroring the virtual-key limiter's window semantics
+(`wiwi/ratelimit/memory.py`) so "per minute" means the same interval at both layers. The
+resolution followed the finding's first option (enforce, not reject), with the second applied
+only to *nonsensical* values:
+
+- `Deployment` gained `_rpm_window`/`_tpm_window` (`_DepWindow`: a deque plus an O(1) running
+  total, pruned on access) and `rate_limited` / `reserve_slot` / `settle_tokens` /
+  `release_slot` / `retry_after_s`. Windows are created lazily, so an uncapped deployment
+  pays nothing and the routing hot path is byte-for-byte unchanged unless an operator sets a
+  cap.
+- `pick_deployment` filters saturated candidates out, so traffic diverts to a sibling
+  deployment instead of failing. The reservation happens at the method's single exit point
+  (via the new `_choose` helper) — the first cut reserved inside individual strategy branches
+  and silently left `simple-shuffle` and the cross-provider pool uncapped.
+- When *every* candidate is saturated, `execute_with_retries` answers **429**
+  (`rate_limit_error`, carrying `retry_after` from `retry_after_s`) rather than the previous
+  503 — a per-deployment cap is a rate limit, not an outage, and 503 told the client to give
+  up on a deployment that is serving fine.
+- Admission charges the request's *estimated* tokens (`RequestContext.est_tokens`, seeded from
+  the same body-size estimate that feeds the virtual-key limiter in `run_chat_like`).
+  `Gateway._price`/`_price_stream` reconcile that estimate to provider-reported usage, so one
+  request is charged once against the cap, not estimate + actual. `settle_tokens` is
+  idempotent: the pump can price a completed stream and then be cancelled while blocked on the
+  output queue, and its cancellation handler prices the same request again — an append there
+  would double-charge the window.
+- `_refund_deployment_slot` returns the slot when the request never reaches pricing (no live
+  key, a `WiwiError` before usage is known, cancellation, or any other abort), preventing the
+  #70/#121 phantom-reservation class one layer up. Only still-*estimated* events are
+  refundable, so a request that completed — or a stream that delivered tokens and then died —
+  keeps its slot and stays billed.
+- `DeploymentParams` now rejects `rpm <= 0` / `tpm <= 0` at config validation. A stored `0`
+  read as "no requests allowed" but was treated by enforcement as falsy, i.e. "no cap" — the
+  exact silent no-op this finding is about.
+
+Verified: `tests/test_fix_round62.py` (14 tests; 13 fail against the pre-fix tree — the
+fourteenth is a refund guard that passes pre-fix by construction, documented as such). Full
+suite 1822 passed, `ruff check wiwi/ tests/` clean.
+
+Docs note: `README.md:149` and `detailed.md` already advertised these fields as working
+overrides; they now describe real behaviour, so no doc change was needed.
+
+---
+
+### 120. Journal-replay path never reconciles the admission-time TPM reservation and is invisible to request logs
+**File:** `wiwi/server/app.py:1122` (reserve), `:1161-1188` (replay return)
+**Trigger:** reconnect served from the journal, virtual key with `tpm` set.
+`enforce_rate_limit` reserves an estimated TPM slot for every request; a replay serves zero upstream tokens but the replay branch returns without `_release_tpm_reservation` or `log_request` — the cache-hit path states the exact rule ("served locally: the upstream consumed zero tokens, so the estimated reservation taken at admission must be refunded") and follows it. Each reconnect permanently consumes `len(body)/4` estimated TPM for the 60s window and an RPM slot, and replays never appear in `/admin/stats`. Fix: refund (and log) on the replay branch, mirroring the cache-hit path.
+
+**Status: fixed** — round 69 (2026-09-17). The replay branch now logs and refunds
+before returning its `StreamingResponse`:
+
+```python
+state_.logs.log_request(build_log_event(ctx))
+await _release_tpm_reservation(info, ctx)
+return StreamingResponse(_replay_iter(), ...)
+```
+
+The refund is taken **eagerly** (before the response object is built, not inside
+`_replay_iter`) because the reservation was taken eagerly at admission, and a
+journal replay consumes no tokens at any later point — the generator only reads
+from disk. `build_log_event(ctx)` is called with `ctx.usage` unset and `ctx.cost`
+0, so the row records a real request with zero tokens and zero cost: the replay
+consumed nothing upstream and billing the caller would be the opposite error.
+`ctx.status` keeps its `200` default, which is the status actually returned.
+
+**Why this was still live, and why round 66 sharpened it.** #120 predates the
+round-66 refund work (AUDIT #174), which made `release()` strictly
+identity-matched and removed the "pop the newest estimated event" fallback. That
+fallback was the only thing that could incidentally reclaim a leaked replay
+reservation, so #174 — correct in itself — turned a recoverable leak into a
+permanent one for the window. Verified against the limiter directly: after a
+leaked replay reservation, a later `release()` for a *different* request of the
+same key leaves the window total unchanged (`k1:tpm` stays at 150). The fix is
+the missing refund, not a looser finder.
+
+**Reachable without any upstream failure**, which is what makes it worth the
+severity bump: a client reconnecting after a dropped stream is the ordinary case
+(Claude Code re-POSTs with `x-wiwi-stream-id` + `Last-Event-ID`), so each
+reconnect silently burns a slot. With `global_rpm` set, the leaked slot is
+shared — three reconnects against `global_rpm=3` deny *every other key* for 60 s.
+
+Pinned by `tests/test_fix_round69.py` (4 tests, all failing on the pre-fix code
+by reverting `wiwi/server/app.py`): `test_replay_does_not_consume_a_global_rpm_slot`
+(behavioral — a later request still finds room), `test_replay_does_not_consume_global_tpm`
+(window total ≤ the original stream's real usage), `test_replay_appears_in_the_request_log`,
+and `test_replay_log_row_records_zero_upstream_cost` (the control: the added
+refund/log must not fabricate usage or cost for a replay).
+
+---
+
+### 121. `release()` refunds the key's RPM reservation but leaks the global RPM reservation
+**File:** `wiwi/ratelimit/memory.py:171-188`; caller `wiwi/server/app.py:1000`
+**Trigger:** `global_rpm` configured; any request failing upstream after admission.
+`check()` reserves one event in both `global:rpm` and `{key_id}:rpm`; `release()` pops only `f"{key_id}:rpm"`. Verified: `RateLimiter(global_rpm=2)`, one admitted-then-released request leaves a phantom event; the next real request at the cap 429s. Each failed request burns one global-RPM slot for the window. Residual of the #70 fix. Fix: drop the newest RPM event from `"global:rpm"` too.
+
+**Status: fixed** — round 48 (2026-09-12). `release()` now refunds both RPM scopes:
+
+```python
+# RPM reservations carry no request id: drop the newest one so the
+# failed request does not permanently consume an rpm slot. Admission
+# takes a slot in *both* the key window and the global one, so both
+# must be refunded (AUDIT #121, residual of the #70 fix).
+for scope in (f"{key_id}:rpm", "global:rpm"):
+    w = self._windows.get(scope)
+    if w is None:
+        continue
+    self._prune(w, now)
+    if w.events:
+        w.total = max(0, w.total - w.events.pop().tokens)
+```
+
+Two preconditions were verified before widening the refund. (a) Every path that reaches
+`release()` is strictly post-admission. The wrapper `_release_tpm_reservation`
+(`app.py:982`) is its only caller, from four sites (`app.py:1246, 1279, 1346, 1354`) —
+all of them error/cache-hit exits that run after `enforce_rate_limit` returned, and
+`enforce_rate_limit`'s denial arm returns at `app.py:1137-1138` *before* a
+`RequestContext` exists, so a rejected request cannot reach any of them. (b) `key_id` is
+`"k" + secrets.token_hex()` (`auth/service.py:225`) or the literal `"master"`
+(`auth/service.py:163`), so no real key can produce a `f"{key_id}:rpm"` equal to
+`"global:rpm"` — the loop cannot refund the same window twice.
+
+The pop is deliberately identity-blind (RPM events carry no `request_id`), so under
+concurrency it may remove a *different* admitted request's event. That is safe because
+attribution is irrelevant to the invariant that matters: admission takes exactly one
+event per RPM scope and a failed admitted request refunds exactly one, so the window
+tracks the number of *failed* requests and errs permissive — never leaky. Verified
+directly: two admissions then two releases leave `global:rpm` at 0 events.
+
+Pinned by `tests/test_fix_round48.py` (`test_release_refunds_global_rpm_reservation`),
+with two controls: `test_release_still_refunds_the_key_rpm_reservation` (the #70 refund
+must survive) and `test_release_does_not_refund_confirmed_usage` (release must still
+never remove reconciled `record_tokens` usage — it refunds estimates only).
+
+> **Register hygiene:** this finding was independently rediscovered during round 48 and
+> filed here instead of under a new number, per the do-not-re-report rule. It was briefly
+> referred to as "#132" while being worked; **no entry numbered 132 exists**, and the two
+> citations that used it (`wiwi/ratelimit/memory.py`, `tests/test_fix_round48.py`) were
+> repointed to #121 rather than left as dangling references.
+
+---
+
+### 122. System-list `text` blocks are never coerced — `system: [{"type":"text","text":null}]` 500s every adapter's encode
+
+**Status: fixed** — re-verified 2026-10-11 (round 127 sweep). `system: [{"type":"text","text":null}]` now decodes to `TextPart(text='')`, and the round-trip through `AnthropicAdapter.encode_request` succeeds. Body preserved unchanged.
+
+**File:** `wiwi/wire/anthropic_messages.py:26`
+The message-block path coerces (`raw_text if isinstance(raw_text, str) else ""`, line 53 — UPDATE.md §39.1) but the system branch stores the raw scalar. Verified: decode yields `TextPart(text=None)`; `OpenAIAdapter.encode_request` and `AnthropicAdapter.encode_request` both raise `TypeError` in `" ".join(...)`. `run_chat_like` catches only `(DialectError, ValueError)` at decode, so the sync path is an unhandled 500. Fix: same coercion as line 53.
+
+---
+
+### 123. Non-string `text` scalars inside list-form content crash decode — one root cause, four sites, all three surfaces 500 on replayed history
+
+**Status: fixed** — re-verified 2026-10-11 (round 127 sweep). `{"type":"text","text":5}` decodes to `TextPart(text='')` on all three surfaces and encodes cleanly. Body preserved unchanged.
+
+**Files:** `wiwi/wire/anthropic_messages.py:93-95` (tool_result content list), `wiwi/wire/openai_chat.py:127-129` (tool message content), `wiwi/wire/openai_responses.py:88-92` (`_item_text`), `:270` (reasoning summary)
+Each builds a text list via `b.get("text", "")` without an isinstance filter and joins it; `{"type":"text","text":5}` (or a dict) → `TypeError` out of `decode_request` → 500. Every sibling text scalar in these files is guarded; these four were missed. Fix: filter to `isinstance(t, str)` at each site (mirror of anthropic_messages.py:53).
+
+---
+
+### 124. Chat codec: scalar-truthy `tool_calls[].function.arguments` (`true`, `5`) → TypeError → 500
+**File:** `wiwi/wire/openai_chat.py:96-99`
+UPDATE.md §39.1 fixed the dict case (`isinstance(raw_args, dict)`); a truthy scalar falls through `raw_args or "{}"` and `json.loads(True)` raises `TypeError`, which `except json.JSONDecodeError` does not catch. The Responses surface already defends this exact case (`_load_args` catches `TypeError` with a docstring explaining the 500). Fix: `isinstance(raw_args, str)` check or add `TypeError` to the except clause. Same unguarded pattern exists in the provider decoders (`openai_adapter.py:302-304`, `openrouter_adapter.py:186+`) where #92's wrapper downgrades it to a retryable failure; the wire path has no such wrapper.
+
+**Status: fixed** — round 54, with the residual. The wire fix is the `isinstance(raw_args, str)` guard; the provider decoders turned out to be a *worse* variant than the entry assumed (see the residual note below), and all live sites are fixed. `tests/test_fix_round54.py`.
+
+**Residual found while fixing.** The entry called the provider-decoder sites "the same unguarded pattern … where #92's wrapper downgrades it to a retryable failure". That is true of the *non-streaming* path (`openai_adapter.py:295-316`, verified: `TypeError` out of `decode_response`). On the **streaming** path it is worse: `args_fragment` is typed `str`, the scalar was placed on the delta unchecked, the gateway buffered it, and the Chat encoder's frame serialization raised mid-stream — the client received **HTTP 200, a partial `tool_calls` frame, then a synthetic `{"error": …}` frame**. Reproduced live, pre-fix:
+
+```
+HTTP 200
+data: {…"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":""}}]…}
+data: {…"tool_calls":[{"index":0,"function":{"arguments":true}}]…}
+data: {"error":{"message":"sequence item 0: expected str instance, bool found","type":"api_error"}}
+```
+
+Live sites fixed with a shared `coerce_args_fragment` (`wiwi/providers/base.py`): `openai_adapter.py` (both stream sites + the non-stream parse), `openrouter_adapter.py` (both stream sites + the non-stream parse, which already caught `TypeError` but still failed the response), `nim_adapter.py` (both stream sites, including the aliased-tool buffer that concatenates fragments — `str + bool` raised there too).
+
+---
+
+### 125. Sync `/v1/messages` encode drops `redacted_thinking` data
+**File:** `wiwi/wire/anthropic_messages.py:285-289` (`encode_response`)
+Verified output for an upstream turn containing a redacted block: `[{'type': 'thinking', 'thinking': ''}, ...]` — the encrypted blob is silently dropped and the emitted thinking block has no signature, i.e. the next turn's history replay is 400-bait. The streaming encoder got a redacted branch in the #103 fix (feed(), lines 448-463) and the upstream direction honors it (`anthropic_adapter.py:337-341`); the client-facing sync encode never got the mirror branch. Fix: add a `t.block_type == "redacted_thinking"` branch emitting `{"type": "redacted_thinking", "data": t.data}`.
+
+**Status: fixed** — round 54. The mirror branch is in place; verified end-to-end (encode → client echoes history → `AnthropicAdapter.encode_request`) that the blob and the `redacted_thinking` type both survive to the upstream body. `tests/test_fix_round54.py` (`test_sync_anthropic_encode_preserves_redacted_thinking`, `test_redacted_thinking_survives_client_replay_round_trip`), with an ordinary-signed-thinking control.
+
+---
+
+### 126. ⚪ Tools loop lacks the `isinstance(ttype, str)` guard — non-string `type` crashes in `builtin_tools.canonical_for`
+
+**Status: fixed** — re-verified 2026-10-11 (round 127 sweep). `anthropic_messages.py` now guards `ttype` with `isinstance(ttype, str)` before `bt.canonical_for`, so `tools:[{"type":5}]` decodes to `tools=[]` instead of raising. Note: the *helper-level* guard this entry also suggested — making `canonical_for` itself total — was NOT done; both real callers pre-guard, so it remains unreachable rather than fixed at the source. See the ⚪ note under #418.
+
+**File:** `wiwi/wire/anthropic_messages.py:157` (crash at `wiwi/ir/builtin_tools.py:92`)
+`{"type": 5}` (or any non-str truthy type) in a tool entry passes `if not wire_type: return None`, misses both reverse maps, reaches the Anthropic family-prefix loop, and `5.startswith(...)` raises `AttributeError` → 500. The message-block loop got exactly this guard in the round-30 fix (line 44, with a comment explaining the 500 it prevents); the tools loop never did. Fix: skip non-string `ttype` like the block loop, or make `canonical_for` return None for non-str input.
+
+---
+
+### 133. `[DONE]`-terminated streams leave every tool call open and report the wrong stop reason
+
+**Severity:** 🟠 High (client-visible corruption on the DeepSeek/B.A.I path round 15 added)
+**File:** `wiwi/providers/openai_adapter.py:364-365` (the `[DONE]` early return),
+`wiwi/core/gateway.py:1029-1035` (the synthesized `Finish`)
+
+**Trigger:** an OpenAI-compatible upstream that closes with a bare `[DONE]` — no trailing
+`finish_reason` chunk — *and* delivered tool calls. That is the exact provider class
+round 15 added `saw_terminal` handling for (DeepSeek, B.A.I, and other OpenAI-compatible
+servers).
+
+`decode_stream_event` returns `[dl.StreamEnd()]` on `[DONE]` without flushing
+`_open_tool_indices`/`_pending_opens`, so the stream ends with tool calls still open. The
+gateway then takes the round-15 branch (`finish is None` → `dl.Finish("stop")`) and
+synthesizes a **`stop`** stop reason for a turn that actually produced tool calls.
+
+Reproduced — two parallel tool calls then `[DONE]`, driven through the real adapter:
+
+```
+adapter deltas:    ToolCallOpen, ToolCallArgsDelta, ToolCallOpen, ToolCallArgsDelta, StreamEnd
+open at StreamEnd: {0, 1}
+```
+
+Client-visible consequence per surface:
+
+| Surface | Result |
+|---|---|
+| Anthropic (Claude Code) | `message_delta` carries `stop_reason: "end_turn"` while two `tool_use` blocks were delivered — Claude Code concludes the turn ended **without** tool use and stops the agent loop |
+| Chat | `finish_reason: "stop"` on a chunk set containing `tool_calls` |
+| Responses (Codex CLI) | terminal payload carries the `function_call` items while the stop reason disagrees |
+
+This is the **root cause #111's encoder fix only masked**: the encoders now close the blocks
+the adapter left open, but the stop reason is still wrong, and the encoder's A1 guard
+(`anthropic_messages.py:549-551`) cannot help — it only downgrades `tool_use` → `end_turn`,
+never the reverse.
+
+**Fix sketch:** in the `[DONE]` arm, flush open tool state before `StreamEnd` exactly as the
+`finish_reason` arm already does (`openai_adapter.py:470-486`) — emit deferred
+`ToolCallOpen`s, then a `ToolCallClose` per open index, then `StreamEnd`. The gateway then
+receives a content-derived `Finish` and the synthesized `"stop"` branch is not taken.
+The same early return exists at `openrouter_adapter.py:228` and `opencode_adapter.py:208`;
+OpenRouter overrides `decode_stream_event` and needs the same treatment — its
+`error`-finish arm at `:249-254` already performs this flush and is the pattern to copy.
+
+**Status: fixed** — round 49 (2026-09-13). `OpenAIAdapter` gained a private
+`_flush_open_tools()` helper (`openai_adapter.py:359-379`) that emits deferred `ToolCallOpen`s
+and then one `ToolCallClose` per open index, clearing all four per-stream state dicts. The
+`[DONE]` arm (`:382-395`) now calls it and appends `Finish("tool_call")` when it returned
+anything, then `StreamEnd`. The `[DONE]`-after-`finish_reason` shape is unaffected: the finish
+sweep at `:504-519` already cleared the state, so the flush returns `[]` and the arm degrades
+to a bare `StreamEnd` — no duplicate `Finish`, no orphan `Close`. `OpenRouterAdapter`'s own
+`[DONE]` arm (`openrouter_adapter.py:227-237`) calls the same inherited helper.
+`OpencodeAdapter` needed no change: its `[DONE]` arm delegates to `self._sub()` for the chat
+and messages routes (`opencode_adapter.py:203-209`), so it inherits the fix.
+Pinned by `tests/test_fix_round49.py::test_openai_done_flushes_open_tool_calls`,
+`::test_openai_done_emits_finish_tool_call_when_tools_were_delivered`,
+`::test_openrouter_done_flushes_open_tool_calls`,
+`::test_opencode_done_flushes_open_tool_calls_on_chat_route`, with controls
+`::test_openai_done_without_tools_still_emits_bare_stream_end` (the plain-text path must stay
+byte-identical so the gateway's round-15 synthesis still owns it) and
+`::test_openai_done_after_finish_reason_does_not_double_close`.
+
+Note on scope: the finding's fix sketch said to emit `StreamEnd` only and let the gateway
+derive the `Finish`. That is insufficient — the gateway's `finish is None` branch synthesizes
+`"stop"`, which is exactly the wrong stop reason this finding is about. The flush must be
+accompanied by a content-derived `Finish("tool_call")`, which is why the arm emits it directly.
+
+---
+
+### 134. Gemini: a `usageMetadata`-bearing non-terminal chunk emits a full terminal tail, truncating the stream
+
+**Severity:** 🔴 Critical (silent truncation, HTTP 200, no error signal)
+**File:** `wiwi/providers/gemini_adapter.py:229-268` (the `elif u:` arm at `:252`, tail at `:267-268`)
+
+**Trigger:** any Gemini stream whose **non-terminal** chunk carries `usageMetadata`. The
+`elif u:` arm emits `UsageFinal` + `Finish("stop")` + `StreamEnd` for *any* frame carrying
+usage, not just the terminal one.
+
+Reproduced against the real adapter:
+
+```
+chunk0  {"candidates":[{"content":{"parts":[{"text":"Hel"}]}}],
+         "usageMetadata":{"promptTokenCount":5,"totalTokenCount":5}}   (no finishReason)
+     -> ['StreamStart','TextDelta','UsageFinal','Finish','StreamEnd']   <-- terminal!
+chunk1  {"candidates":[{"content":{"parts":[{"text":"lo!"}]}}]}        -> ['TextDelta']
+chunk2  {"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}],
+         "usageMetadata":{...}}                                        -> ['UsageFinal','Finish','StreamEnd']
+```
+
+The consumer breaks on the first `StreamEnd` (`wiwi/core/gateway.py:601-602`), so chunks 1
+and 2 are never read: the client gets `"Hel"` with `finish_reason: "stop"` and `[DONE]` on
+an HTTP 200. A full-length answer is silently cut to its first chunk, with no error and no
+truncation signal.
+
+This is the #76 fix firing on the wrong frame — #76's entry scopes it to "a Gemini SSE
+response whose **terminal** candidate omits `finishReason`", and both
+`tests/test_fix_round41.py:627` and `tests/test_providers.py:80` place usage on the *last*
+frame, so no test covers the intermediate case. `usageMetadata` on intermediate chunks is
+observed behaviour for Gemini 2.5 / Vertex: googleapis/go-genai#15 reports it on the first
+chunk (empty values) and again on the last; google-gemini-php#72 reports it on every chunk
+with only the final one fully populated.
+
+**Fix sketch:** gate the arm on the frame carrying no content parts —
+`elif u and not (cand.get("content") or {}).get("parts"):` — or, more robustly, buffer the
+`UsageFinal` and emit the tail only at true upstream EOF.
+
+**Status: fixed** — round 49 (2026-09-13), by the first of the two sketched routes:
+`gemini_adapter.py:259` is now `elif u and not (cand.get("content") or {}).get("parts"):`, so
+only a usage-bearing frame that carries **no content parts** terminates. A genuine terminal
+frame (usage, empty `parts`, no `finishReason`) still emits the full tail, preserving #76.
+Pinned by `tests/test_fix_round49.py::test_gemini_intermediate_usage_does_not_terminate_the_stream`,
+with controls `::test_gemini_terminal_usage_still_completes_cleanly` (pins #76),
+`::test_gemini_finish_reason_with_usage_still_completes`, and
+`::test_gemini_usage_without_parts_but_with_candidate_text_still_continues`.
+
+---
+
+### 135. OpenRouter: `ToolCallArgsDelta` with no preceding `ToolCallOpen` when a tool chunk carries args but no `id`
+
+**Severity:** 🟠 High (the tool call disappears entirely from every dialect)
+**File:** `wiwi/providers/openrouter_adapter.py:333-339` (the `if fn.get("arguments")` arm);
+the finish sweep at `:341-350` iterates only `_open_tool_indices`
+
+Unlike `openai_adapter.py:450-461` and `nim_adapter.py:317-325`, the OpenRouter adapter has
+no `elif idx not in self._open_tool_indices:` synthesize branch, so args arriving for an
+index that was never opened are emitted bare.
+
+Reproduced — same three chunks through both adapters:
+
+```
+openai      ['ToolCallOpen','ToolCallArgsDelta','ToolCallArgsDelta','ToolCallClose','Finish']
+openrouter  ['ToolCallArgsDelta','ToolCallArgsDelta','Finish']
+```
+
+Traced through both encoders: `ChatStreamEncoder` emits **0 frames** (it drops args whose
+index is not registered) and `AnthropicStreamEncoder` emits **0 frames**, with
+`final_frame` reporting `stop_reason: "end_turn"` and no `tool_use` block. The tool call
+vanishes from every dialect while the upstream still bills for it, and
+`finish_reason: "tool_calls"` is downgraded to `stop`.
+
+**De-duplication:** #74 covers only the reused-index flush (fixed); #88 covers NIM's
+adoption path; #129 covers the *OpenAI* adapter's stale `_synthesized_opens` after finish.
+None covers this. Git history confirms the gap: the branch was added to
+`openai_adapter.py` by `f1b7cc0` and ported to `nim_adapter.py`, while
+`openrouter_adapter.py`'s `if fn.get("arguments")` block dates from `2cf107a` and never
+received it. `tests/test_openrouter_adapter.py` has no tool-call streaming test at all.
+
+**Fix sketch:** port the `elif idx not in self._open_tool_indices:` synthesize branch from
+`openai_adapter.py:450-461`, including `_synthesized_opens` and its `.clear()` in the
+finish sweep at `:348-350`.
+
+**Status: fixed** — round 49 (2026-09-13). `OpenRouterAdapter`'s args arm
+(`openrouter_adapter.py:362-380`) gained the synthesize branch the base adapter has
+(`openai_adapter.py:479-495`), and the id-first arm gained the matching adopt branch
+(`openrouter_adapter.py:324-334`) so a real id arriving after a synthesized `Open` is adopted
+rather than closing and re-opening the same index. Both adapters now produce identical delta
+kind sequences for the same three frames. Pinned by
+`tests/test_fix_round49.py::test_openrouter_args_without_id_synthesizes_open`,
+`::test_openrouter_args_without_id_matches_openai_adapter` (drives both adapters with one
+frame list and asserts equal kind sequences), and
+`::test_openrouter_late_id_after_synthesized_open_is_adopted`, with control
+`::test_openrouter_id_first_then_args_unchanged`.
+
+**Second defect found while fixing this one, same entry:** the synthesize branch stored the
+name fragment in `_tool_names[idx]` but emitted the Open with `name=""`. The first write-up
+said "in *both* adapters" — that was a claim about the search, not about the codebase: a third
+copy-derived site existed at `nim_adapter.py:332` and was missed because the write-up scoped
+itself to the two adapters that had been opened. See **#143** (fixed round 51). The three
+synthesize branches are copy-derived, so "fixed one" is a prompt to check the others. The unit tests passed anyway (they
+asserted the Open existed and was correctly nested, not what it carried); the real-TCP harness
+caught it, because `AnthropicStreamEncoder` renders the Open as a `tool_use` block and a block
+with `name: ""` cannot be dispatched by the client. Fixed to emit
+`name=self._tool_names[idx]` (`openai_adapter.py:487-495`, `openrouter_adapter.py:370-378`),
+the emit sites being `openai_adapter.py:494-495` and `openrouter_adapter.py:378-379`,
+and the unit tests tightened to assert the name
+(`::test_openrouter_args_without_id_synthesizes_open`,
+`::test_openai_synthesized_open_carries_the_tool_name`). Verified over TCP by
+`.verify/e2e/run_e2e.py` → "args-without-id synthesizes the tool_use block (#135)".
+
+**Why the unit test missed it, and why "add an encoder assertion" is the wrong lesson:** the
+round-49 unit tests assert *delta shape* (which kinds, in what order, correctly nested) and
+that is what the finding was about. The tempting conclusion is "assert on the encoded output
+instead" — but the e2e file **already had** exactly that assertion
+(`run_e2e.py` "tools: tool_use block opens with the upstream tool name" decodes the Anthropic
+SSE and checks the rendered `tool_use` block's name), and it still passed against the broken
+code. Verified by reverting the fix: the `fake-tools` assertion stays green while the
+`fake-argsnoid` one goes red.
+
+The reason is that `fake-tools` sends a real `id` on its first chunk, so it takes the
+*id-first* arm and never enters the synthesize branch at all. So the discriminating question is
+not "how strong the assertion is" but **"does any fixture drive the specific branch"**. An
+encoder-and-back assertion is only as good as the arm its fixture reaches; assertion strength
+and branch coverage are independent axes, and it is the second one that failed here.
+
+The cheapest technique of the three, and the one that would have caught the #143 site in the
+same breath: **grep for the shape of the bug you just fixed.** `grep -n 'name=""'
+wiwi/providers/*.py` returns every copy-derived instance at once, at no cost, where both
+running tests and strengthening assertions depend on a fixture reaching the arm. Worth running
+over the `synthesize` / `adopt` / `_synthesized_opens` families whenever one of them changes.
+
+Applying that to this file: `fake-tools` covers the id-first arm and `fake-argsnoid` the
+synthesize arm, so the pair is complete — but any *third* tools fixture must pick its arm
+deliberately rather than assuming the "tools" path is covered by the one that exists.
+
+---
+
+### 136. Gemini and NIM: a non-dict SSE frame raises `AttributeError` out of the decoder
+
+**Severity:** 🟡 Medium (junk frame cools a healthy key and feeds the retirement ladder)
+**File:** `wiwi/providers/gemini_adapter.py:199` (`payload.get("error")`, parsed at `:194-197`
+with only a `JSONDecodeError` guard) and `wiwi/providers/nim_adapter.py:237` (`chunk.get("usage")`,
+parsed at `:229-232`)
+
+**Trigger:** any non-dict JSON frame — `null`, a number, a string, an array.
+
+Reproduced — `decode_stream_event("", junk)` for each:
+
+```
+GeminiAdapter   null / 42 / "hi" / [1,2,3]  -> RAISED AttributeError
+NimAdapter      null / 42 / "hi" / [1,2,3]  -> RAISED AttributeError
+OpenRouterAdapter, OpenAIAdapter            -> []          (control: #110 guard)
+```
+
+The exception lands in `_pump_once`'s generic handler (`gateway.py:1071-1089`) →
+`_note_stream_failure` (deployment cooldown + key `err_count`, feeding the #69 retirement
+ladder) plus a `StreamError` to the client — for a frame carrying no semantic content.
+Reachable for Gemini directly and via `OpencodeAdapter`'s gemini route
+(`opencode_adapter.py:211` → `GeminiAdapter`), which raises identically.
+
+**De-duplication:** #110's file list names only `openai_adapter.py`,
+`openrouter_adapter.py`, and `openai_responses.py`; `tests/test_fix_round43.py:825-839`
+covers only openrouter and openai. No gemini or nim junk-frame test exists.
+
+**Fix sketch:** `if not isinstance(payload, dict): return []` after the parse at
+`gemini_adapter.py:197`; `if not isinstance(chunk, dict): return []` after the parse at
+`nim_adapter.py:232`.
+
+**Status: fixed** — round 49 (2026-09-13). Both decoders gained the `isinstance(x, dict)`
+guard their `OpenAIAdapter` counterpart already had (`openai_adapter.py:400-403`):
+`gemini_adapter.py:198-203` and `nim_adapter.py:233-238`. A non-dict frame now yields `[]`
+instead of raising `AttributeError` into the pump's generic handler. `OpencodeAdapter`'s
+gemini route inherits the fix through `self._gem`. Pinned by
+`tests/test_fix_round49.py::test_gemini_non_dict_frame_is_ignored`,
+`::test_nim_non_dict_frame_is_ignored`, and
+`::test_opencode_gemini_route_non_dict_frame_is_ignored`, each parametrized over
+`null` / `42` / `"hi"` / `[1,2,3]`.
+
+---
+
+### 137. `OpenAIAdapter._emitted_opens` is write-only state that no code reads
+
+**Severity:** ⚪ Low (dead state plus a comment that misdirects a future fixer)
+**File:** `wiwi/providers/openai_adapter.py:348` (init), `:361` (reset), `:416` (write),
+`:486` (clear)
+
+The dict is written once, in the "adopt the real id" branch, under a comment stating the id
+is recorded "for later frames (tool_result correlation)". Nothing ever reads it:
+`grep -rn "_emitted_opens"` returns only the four sites above — one write and two clears
+(the fourth is the init). The `ToolCallOpen` that branch suppresses was already emitted with
+`id=""`, so the real id never reaches any encoder by this path; the chat encoder emits
+`"id":""` to the client (verified by execution).
+
+Either the correlation feature is genuinely wanted — in which case the id has to be
+surfaced, since the plumbing is missing, not just the reader — or the field should be
+deleted and the comment corrected so a later agent does not trust it. Same disposition class
+as the `partial_json` / `iter_sse_events` items at the end of the streaming addendum:
+deliberately kept, or removed, but not left as an unmarked write-only field.
+
+**Status: fixed** — round 49 (2026-09-13), by the **delete** route. The field was removed
+outright (`openai_adapter.py` — dropped from `__init__`, `reset`, the adopt-the-real-id branch,
+and the finish sweep). It was never read anywhere in the tree (`grep -rn _emitted_opens`
+returns only its own four references), so "surface the id" would have meant inventing a
+consumer, not restoring one: the correlation the comment described is already served by
+`_tool_names` plus the emitted `ToolCallOpen` deltas the caller sees. Deleting is the smaller
+change and leaves no unmarked dead state. Pinned by
+`tests/test_fix_round49.py::test_emitted_opens_is_not_write_only_dead_state`, which parses the
+module AST and fails if any `Load`-context reference to the name reappears.
+
+### Sweep coverage — checked, no defect found
+
+- **`bai_adapter.py`** — overrides only `encode_request`; `decode_stream_event` is inherited
+  from `OpenAIAdapter` with its #110 guards intact.
+- **`cline_adapter.py`**, **`workbuddy_adapter.py`** — the `{success,data}` unwrap and
+  `{"error":{...}}` branches `isinstance`-guard; `null`/`42`/`"hi"`/`[1,2,3]` all return
+  `[]` without raising. (A suspected `_HDR_RE` corruption was chased and **ruled out** — a
+  byte dump confirmed the regex is correct and it behaves on multi-line/code-block input.)
+- **`opencode_adapter.py`** — its own Responses route guards with `isinstance`; no new
+  defect.
+- **Reasoning/CoT leakage** — clean on all routes; no path emits reasoning as `TextDelta`.
+- **Usage field mapping** — consistent across gemini/nim/openrouter/openai.
+- **Terminating with a tool open** — every terminal path closes open indices *except* the
+  `[DONE]` family in #133.
+
+### Verification method
+
+Every finding above was reproduced by direct execution against the real adapter and encoder
+classes, with the checkout pinned (`.verify/` scripts put their own directory on
+`sys.path[0]`, and the editable install resolves `wiwi` to a *different* checkout — a probe
+run that way silently tests the wrong tree; see the note below). The round-47 fixes are
+pinned by `tests/test_fix_round47.py` (3 tests, RED against pre-fix source, GREEN after).
+
+**Harness hazard worth recording:** `python3 path/to/script.py` sets `sys.path[0]` to the
+*script's* directory, not the cwd. With the ambient editable install resolving `wiwi` to
+another checkout, a probe under `.verify/` imports the wrong tree and its output is
+meaningless — this produced a false "the fix doesn't work" reading during round 47. Run
+scratch probes as `PYTHONPATH=<repo> python3 -B script.py`, or via stdin (`python3 - <<PY`),
+which puts the cwd on `sys.path[0]`.
+
+---
+
+### 138. A legal JSON Schema `type` array crashes the stream pump mid-response
+
+**Severity:** 🟠 High (client-visible truncation + raw Python exception text; a healthy key
+accumulates failures because of a client-controlled schema shape)
+**File:** `wiwi/streaming/validation.py:127` (`_check_type`, `python_type = type_map.get(expected)`),
+reached from `:63` (top-level type) and `:87` (per-property type); called at
+`wiwi/core/gateway.py:1159` inside `_validate_closed_tool_args`, invoked from `_apply_delta`
+at `gateway.py:950-951`
+
+**Trigger:** a request whose tool schema uses the union/nullable form — `{"type":
+["object","null"], ...}`, or any property `{"type": ["string","null"]}`. That is the
+canonical nullable encoding emitted by OpenAI structured outputs, Pydantic v2, and Claude
+Code's own tool definitions. Upstream returns a tool call; at `ToolCallClose` the `list` is
+hashed by the `type_map.get(...)` lookup.
+
+Reproduced against the real validator:
+
+```
+union prop      -> RAISED TypeError: unhashable type: 'list'
+top-level union -> RAISED TypeError: unhashable type: 'list'
+```
+
+Reached end-to-end through the real app with a respx-mocked upstream: HTTP 200 plus three
+SSE frames, then `data: {"error":{"message":"unhashable type: 'list'","type":"api_error"}}`
+— no `finish_reason`, no `[DONE]`, and the tool-call `arguments` truncated mid-string. The
+non-streaming path raises the same `TypeError` → 500.
+
+The enclosing `except Exception` at `gateway.py:1071-1082` classifies it as a mid-stream
+*provider* failure: `_note_stream_failure` runs `dep.record_fail(...)` and
+`on_result_locked(key, 502, ...)`, so a healthy deployment and provider key accumulate
+failure counts and can be retired — because of a shape in the caller's own schema.
+`_price_partial` bills the partial delivery. The schema is entirely caller-controlled, so
+any authenticated caller can force this at will.
+
+**Fix sketch:** in `_check_type`, treat a non-str `expected` as a union —
+`if not isinstance(expected, str): return True`, or
+`any(_check_type(value, e) for e in expected)`.
+
+**Status: fixed** — round 49 (2026-09-13). `_check_type` (`validation.py:122-152`) now
+branches on the expected type's *shape* before hashing it: a `list` is treated as a union
+(`return any(_check_type(value, member) for member in expected)`), a non-`str` is
+unconstrained, and only a `str` reaches the `type_map` lookup. This also covers the
+top-level `type` (`validation.py:63`), which had the same crash for
+`{"type": ["object","null"]}`. Pinned
+by `tests/test_fix_round49.py::test_union_type_array_in_property_does_not_crash`,
+`::test_union_type_array_at_top_level_does_not_crash`,
+`::test_union_type_array_accepts_null_for_nullable_property`, with control
+`::test_union_type_array_still_rejects_a_real_mismatch` (treating a list as a union must not
+disable checking).
+
+---
+
+### 139. `_repair_truncated_json` emits a lone surrogate, producing args that cannot be serialized
+
+**Severity:** 🟡 Medium (dialect-incorrect 500; the user's turn is lost)
+**File:** `wiwi/streaming/partial_json.py:89` (`suffix += _QUOTE`), in `_repair_truncated_json` (`:37`)
+**Consumers:** `gateway.py:428`, `:475`, `streaming/resume.py:181,193`,
+`providers/openai_adapter.py:309`, `providers/openrouter_adapter.py:201`,
+`wire/openai_chat.py:103`, `wire/openai_responses.py:44`
+
+**Trigger A (live):** the upstream truncates a tool-args fragment mid-surrogate-pair —
+`{"emoji": "\ud83d` — the exact shape a token-limit cut of a non-ASCII string produces. The
+repair closes the string and `json.loads` accepts it, but the value is a lone surrogate.
+Reproduced for a high-surrogate cut, a mid-low-surrogate cut, and a bare low surrogate:
+
+```
+'{"emoji": "\ud83d'      -> '{"emoji": "\ud83d"}'      -> orjson TypeError
+'{"emoji": "\ud83d\ude'  -> '{"emoji": "\ud83d"}'      -> orjson TypeError
+'{"emoji": "\ude00'      -> '{"emoji": "\ude00"}'      -> orjson TypeError
+```
+
+**Trigger B (fully reproducible today, no upstream cooperation needed):** a client replays
+that same truncated `arguments` string in its next-turn history — which is exactly what a
+client that received the truncated call does. `wire/openai_chat.py:103` repairs it to a lone
+surrogate, the IR keeps it in `ToolUsePart.args`, and on an Anthropic-routed model
+`providers/anthropic_adapter.py:307` puts `p.args` into the outbound body where httpx
+`encode_json` (`ensure_ascii=False`) raises before the request is sent. Verified end-to-end:
+`/v1/chat/completions` → HTTP 500 `{"error":{"message":"internal gateway error",...}}`, with
+the traceback through `httpx/_content.py:179 encode_json`. The openai/openrouter adapters
+survive only because they prefer `raw_args`; the Anthropic path does not, and neither would
+the resume/continuation path. A surrogate reaching `_serialize_turn` (`app.py:1088-1104`)
+would also break the response-cache write (`orjson.dumps`, `app.py:1323`).
+
+**Fix sketch:** normalize in the block that already strips a partial `\uXXXX` tail
+(`partial_json.py:86-88`) — drop a trailing high/low-surrogate escape, or
+`text.encode("utf-8","surrogatepass").decode("utf-8","replace")`.
+
+**Status: fixed** — round 49 (2026-09-13), by the **strip** route rather than the sketched
+`surrogatepass` re-encode. `_repair_truncated_json` (`partial_json.py:89-110`) now inspects a
+*complete* `\uXXXX` escape at the tail: a high surrogate (`U+D800`–`U+DBFF`) is always dangling
+and is removed, and a low surrogate (`U+DC00`–`U+DFFF`) is removed unless a high surrogate
+escape immediately precedes it. The `surrogatepass` re-encode would have replaced the lone
+half with `U+FFFD` *inside* the value; stripping removes the unusable partial pair entirely,
+which is what a truncated escape deserves — the emoji never arrived, so no replacement
+character is owed. Complete pairs and escaped backslashes are untouched. Pinned by
+`tests/test_fix_round49.py::test_repaired_truncated_json_is_serializable` (parametrized over
+the high-half, mid-low-half, and bare-low-half cuts, asserting `json.loads` then
+`orjson.dumps` both succeed), `::test_lone_surrogate_is_actually_removed_not_merely_escaped`,
+with control `::test_valid_escapes_are_not_mangled_by_the_surrogate_fix`.
+
+---
+
+### 140. The #68 eviction guard is dead at its only call site
+
+**Severity:** 🟡 Medium (silent resume-prefix corruption; latent — `stream_resume` defaults to `"off"`)
+**File:** `wiwi/core/gateway.py:652` (`if tape.head_evicted(tape.seq - 1):`);
+`wiwi/streaming/resume.py:48-51` (`seq`), `:88` (`head_evicted`)
+
+`tape.seq` is the **next** sequence number to assign, and the tape only evicts from the head,
+so `_entries[0].seq <= tape.seq` always holds. `head_evicted(last_seq)` returns
+`first > last_seq + 1`, i.e. the call site tests `first > tape.seq` — **structurally always
+False**. Reproduced: a 60-byte tape fed 20 deltas keeps entries `[13..20]`, so
+`head_evicted(0)` is `True` while the call site's `head_evicted(tape.seq - 1)` is `False`,
+and `replay_text()` returns 56 of 140 chars. Brute-forced across 995 evicting tapes
+(1–199 deltas × 5 byte caps): **0 fires**.
+
+**Trigger:** `stream_resume != "off"` (default `"off"`, so latent today), a mid-stream
+upstream failure after output exceeds the 256 KiB tape, and a tool call opened before the
+evicted range. `build_continuation_messages` then produces a text-only continuation with
+`replay_tool_calls() == []` — the tool call is dropped from the assistant prefix, so the
+resumed model is asked to continue without a call the client already saw and executed
+(duplicate side effects, or a continuation disjoint from the delivered prefix). No billing
+effect.
+
+**Fix sketch:** track the last seq the consumer actually yielded and pass that (or pass `0`);
+`head_evicted(last_consumed)` is the check the function's own comment describes.
+
+**De-duplication:** #68 is marked fixed (round 39) and #84 is a declared false positive
+(`AUDIT.md:124-129`, `1243-1258`) — both address the *function*; neither records that its
+sole caller passes an argument that can never trip it. `tests/test_fix_round39.py:139-190`
+and `tests/test_fix_round41.py:506-528` call the function directly and never exercise
+`_attempt_resume`'s argument.
+
+**Status: fixed** — round 49 (2026-09-13). `gateway.py:660` now passes `0` — "replay from the
+very beginning" — which is the question the guard actually asks: whether anything *before* the
+first surviving seq was dropped. `tape.seq` is the **next** number to assign, so the old
+`tape.seq - 1` was by construction `>=` the first surviving seq and the predicate could never
+be true. Verified discriminating: reverting the argument alone turns
+`tests/test_fix_round49.py::test_attempt_resume_refuses_when_the_tape_head_was_evicted` red
+(`assert True is False`). Pinned alongside
+`::test_head_evicted_guard_fires_for_the_last_consumed_seq` and control
+`::test_attempt_resume_still_proceeds_when_the_tape_is_intact` (the guard must not refuse every
+resume).
+
+---
+
+### 141. Typeless properties are always rejected (validation false positives)
+
+**Severity:** ⚪ Low (advisory only today; becomes client-visible if the check is promoted)
+**File:** `wiwi/streaming/validation.py:87` (`if not want or not _check_type(value, want):`)
+
+**Trigger:** any property schema with no top-level `type` — description-only, enum-only,
+anyOf-only, `$ref`-only, or const-only. Reproduced for all five shapes:
+
+```
+validate_tool_args('t', '{"a": "x"}',
+    {"type":"object","properties":{"a":{"description":"a path"}}})
+-> (False, "tool 't': property 'a' expected None, got string")
+```
+
+Absent `type` means *unconstrained*, not "must be null" — `_check_type(value, None)` returns
+`True`, but the `not want` short-circuit rejects before that is ever consulted.
+
+**Impact today:** advisory only. The message goes to `ctx.metadata["tool_args_violations"]`
+via `_flag` (`gateway.py:39-41`) and never reaches `build_log_event`
+(`gateway.py:1276-1310`) or any DB/SSE/metric surface — so it is one misleading
+`tool_args_property_type_mismatch` proxy-log line per call, plus a flag nothing reads. It
+becomes client-visible the moment that metadata is surfaced or the check is promoted to a
+hard failure, and `validation.py:78-80` records that the per-property check was itself added
+as a correctness fix — so promotion is a plausible next step.
+
+**Fix sketch:** `if want and not _check_type(value, want):` — absent `type` is unconstrained.
+
+**Status: fixed** — round 49 (2026-09-13), by dropping the short-circuit entirely rather than
+adding `want and`: `validation.py:94` is now `if not _check_type(value, want):`. The sketch
+would have fixed typeless properties but still mis-handled a union, which `_check_type` now
+resolves (#138) — and `_check_type(value, None)` already returns `True` for an unknown type,
+so the `not want` clause only ever served to reject first. A declared-type mismatch is still
+rejected. Pinned by `tests/test_fix_round49.py::test_typeless_property_is_not_rejected`,
+`::test_all_typeless_property_shapes_pass` (parametrized over description-only, enum-only,
+anyOf-only, `$ref`-only, and const-only specs), with control
+`::test_declared_property_type_is_still_enforced`.
+
+### Support-module sweep coverage — verified clean
+
+- **`streaming/tape_store.py`** — seq numbering (`_last_seq` advances only for non-`done`
+  records), `_read_records`'s `seq <= last_seq` filter, `is_complete` (uses `0`, correct since
+  data starts at seq 1), `_overflow` byte-cap semantics, torn-line tolerance, sweep lifecycle.
+  (Blocking FS I/O on the request path is already #105.)
+- **`streaming/coalesce.py`** — no drop and no reorder is possible: buffered text is emitted
+  only when a later delta arrives, and both the fast path (`:52-56`) and the non-mergeable
+  branch (`:69-73`) call `_flush()` *before* appending the control delta; `drain()` runs in
+  the generator's post-loop (`gateway.py:603-606`) before any terminal frame.
+- **`streaming/loopdetect.py`** — fires at exactly `limit` chunks for periods 1–8; the
+  period-9+ misses are the documented deliberate cap. No false positive on repeated
+  whitespace/newlines/markdown-table/code-indentation text at the shipped limit of 100.
+- **`server/app.py` streaming plumbing** — terminal-frame logic at `_stream_response`
+  (`:1444-1469`) is correct on every path: error path emits only `message_stop` for the
+  Anthropic style (no `final_frame()`, no `[DONE]`); chat emits `final_frame()` then `[DONE]`;
+  responses emits `_completed()`. No double terminal frame, no `[DONE]` after an error, and
+  `final_frame()` is reached on every success path.
+- **`_apply_delta` forwarding** (`gateway.py:909-953`) — forwards every non-control delta;
+  no delta type is dropped or reordered.
+
+---
+
+### 153. `AnthropicAdapter.decode_stream_event` crashes on null/typed-wrong payload fields — seven sites, none guarded
+**File:** `wiwi/providers/anthropic_adapter.py:536-618`
+**Trigger:** any Anthropic-shaped upstream (or the proxy in front of one) that
+emits a syntactically-valid-but-empty SSE frame. Reproduced against
+`fresh_adapter("anthropic")`:
+
+- `data: null` / `[]` / `5` / `"s"` / `true` → `AttributeError` at `:541`
+  (`payload.get`) — the adapter never got the `isinstance(payload, dict)`
+  guard that `openai_adapter.py:407` (#110) and `gemini_adapter.py:199-204`
+  (#136) received for exactly this frame class.
+- `{"type":"message_start","message":null}` → crash at `:545` (`m.get`) —
+  `payload.get("message", {})` only defaults a *missing* key, not `null`.
+- `{"type":"message_start","message":{"usage":"x"}}` → crash at `:547` —
+  `m.get("usage") or {}` passes a truthy non-dict through.
+- `{"type":"content_block_start","content_block":null}` → crash at `:553`.
+- `{"type":"content_block_delta","delta":null}` → crash at `:576`.
+- `{"type":"message_delta","delta":null}` → crash at `:598`.
+
+**Consequence (reproduced end-to-end through `Gateway.stream` with a mocked
+upstream):** the `AttributeError` escapes into the pump's mid-stream handler
+(`gateway.py:1188-1207`): the client is streamed `StreamError("'NoneType'
+object has no attribute 'get'")` after `StreamStart`, the partial output is
+billed, `dep.record_fail` fires, and `on_result_locked(key, 502)` cools the
+key (`err_count` 0→1, status `active`→`cooling`). A frame carrying *zero*
+semantic content penalizes a healthy credential and deployment — the exact
+failure mode #110/#136 registered, still open on this adapter.
+
+**Fix sketch:** at `:541` add `if not isinstance(payload, dict): return []`
+(mirror `gemini_adapter.py:198-204`); coerce each nested read:
+`m = payload.get("message"); m = m if isinstance(m, dict) else {}`, likewise
+`usage`/`content_block`/`delta`/`error`. Apply the same pattern at the crash
+lines above, not only the entry guard.
+
+**Status: fixed** — the entry guard mirrors `gemini_adapter.py:198-204`
+(`non-dict frame → []`) and every nested read is type-coerced to its empty
+shape: `message`, `usage`, `content_block`, `delta`, `error`,
+`output_tokens_details`. Control test `test_anthropic_happy_path_unharmed`
+pins unchanged normal-stream behavior.
+
+Covered by `tests/test_fix_round61.py` (Anthropic: junk frames, null
+message/usage/content_block/delta/error, happy-path control) and the
+end-to-end `test_anthropic_stream_survives_poison_frames_end_to_end`, which
+drives a Claude-Code-shaped streaming request through `create_app` with an
+upstream injecting every poison frame mid-stream and asserts the client
+still receives the completion with no error event.
+**File:** `wiwi/providers/openai_adapter.py:431-442` (+ inherited/forwarded by
+`openai-compatible`, `gmicloud`, `bai`, `cline`, `workbuddy`, `openrouter`,
+`opencode` chat route); `wiwi/providers/nim_adapter.py:303-310` +
+`wiwi/providers/nim_native_tools.py:106`; `wiwi/providers/gemini_adapter.py:264-269,277-283`
+**Trigger (each reproduced against `fresh_adapter`):**
+
+- `{"choices":[{"delta":5}]}` → `delta = c.get("delta") or {}` keeps the
+  truthy int; `AttributeError` at `openai_adapter.py:432`. Same frame crashes
+  openrouter, opencode, gmicloud, bai, cline, workbuddy (inherited path).
+- `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":"x"}]}}]}` →
+  `fn.get` crash (`:441`); a `null` tool_calls entry crashes at `:440`.
+- `{"choices":[{"delta":{"content":5}}]}` → **no crash in the adapter**:
+  `if delta.get("content")` admits the int and the decoder emits
+  `TextDelta(text=5)`. `TextDelta.text` is contractually `str`
+  (`streaming/deltas.py`), so the fault lands downstream: the pump's
+  `text_len += len(d.text)` (`gateway.py:1039`) raises `TypeError`, or the
+  wire encoder serializes `"content": 5` to the client — an invalid OpenAI
+  chunk. Adapters guarantee contract legality; this one does not. NIM's
+  variant is worse: the int reaches `MiniMaxFramer.feed` and raises
+  `TypeError` at `nim_native_tools.py:106`, escaping `_feed_safely`
+  (`nim_adapter.py:411-429`), which catches only `NimToolProtocolError`.
+- `{"candidates":[{"content":{"parts":[{"functionCall":null}]}}]}` →
+  `AttributeError` at `gemini_adapter.py:269`; `{"candidates":[{"finishReason
+  ":"STOP"}],"usageMetadata":"x"}` → crash at `:279` (truthy non-dict passes
+  `if u:`). Gemini's *entry* guard (#136) exists but its nested reads do not.
+
+**Consequence:** identical to #153 — mid-stream `StreamError` to the client,
+partial billing, deployment `record_fail`, key cooldown/retirement ladder,
+for frames carrying no usable content. Reachable from ordinary
+compatible-gateway glitches (truncated chunk bodies serialize to scalars).
+
+**Fix sketch:** type-guard per read, not per frame: `delta =
+c.get("delta") if isinstance(c.get("delta"), dict) else {}`;
+`if not isinstance(tc, dict): continue` in the tool loop and likewise for
+`fn`; coerce content/reasoning: `out.append(dl.TextDelta(txt))` only when
+`isinstance(txt, str)` (drop otherwise — mirrors `anthropic_adapter.py:578-579`
+which already does `raw if isinstance(raw, str) else ""`); NIM: guard
+`content` to `str` before the framer (or widen `_feed_safely`'s except to
+`Exception`); Gemini: `fc = part["functionCall"]; if not isinstance(fc, dict):
+continue`, and `u if isinstance(u, dict) else None` at the two usage reads.
+
+**Status: fixed** — type-guarded per read, not per frame, in all three
+decoder implementations (the pure-inheritance adapters — `openai-compatible`,
+`gmicloud`, `bai`, `cline`, `workbuddy`, `opencode` chat route — get it from
+the OpenAI base): `delta` non-dict decodes as empty (a finish-only chunk
+carries no `delta` key and must still reach finish handling); `tool_calls`
+non-list becomes empty, null/scalar entries are skipped, `function` is
+dict-coerced; `content`/`reasoning` are emitted as deltas only when `str`
+(truthy non-str dropped, mirroring `anthropic_adapter.py:578-579`); NIM
+str-gates `content`/`reasoning` *before* the framer (better than widening
+`_feed_safely`'s except: the framer never sees garbage); `usage` is
+dict-gated in both OpenAI-wire adapters; Gemini skips typed-wrong
+`functionCall` parts and treats a truthy non-dict `usageMetadata` as absent.
+The plain OpenAI-side OpenRouter copy (`openrouter_adapter.py:300-334`)
+received the identical patch.
+
+Covered by `tests/test_fix_round61.py` (35 tests: per-adapter poison frames,
+drop-not-forward contract tests with real-text controls, and the end-to-end
+Anthropic smoke).
+
+---
+
+### 154. Live Neon Postgres credential committed in `.env.example`
+
+**Severity:** 🔴 Critical (live secret in a public repo)
+**Files:** `.env.example:14` (pre-fix) — introduced by `8da5440`
+
+**Trigger:** none required. `.env.example` is **tracked**, and
+`shinmentakezo07/wiwia` is **public**, so the owner password for the Neon
+database was world-readable from the moment `8da5440` was pushed. The string is
+not a placeholder: `neondb_owner:npg_cr25hgtaFOmp@ep-wandering-math-…`.
+
+A tracked template is exactly where the repo's own "never commit" rule does not
+look — `.env` is gitignored, so copying a real value into `.env.example`
+during debugging survives every `git status` check. `git log -S` confirms the
+credential is in committed history on `origin/main`, not just the working tree.
+
+**Fix:** replaced the value with a placeholder
+(`postgresql://user:password@ep-xxx-pooler.…`) and added `HF_TOKEN=` to the
+template as a documented-but-empty entry.
+
+**Status: fixed** — `.env.example:14`.
+
+**Operator action still required.** The fix stops *future* exposure; it does not
+revoke the credential, which remains in `origin/main` history and must be
+treated as compromised:
+
+1. Roll the Neon role password (Neon console → Roles → Reset password).
+2. Put the new value in the gitignored `.env` and a Space secret — never in a
+   tracked file.
+3. Purge history only if the old value is unacceptable to keep readable; the
+   password is public either way, so rotation is the load-bearing step.
+
+**Blast radius:** the credential grants direct database access to whatever the
+Neon project holds — request logs, virtual keys, budgets, provider
+configurations. No gateway auth is involved, so `WIWI_MASTER_KEY` does not gate
+it.
+
+---
+
+### 159. Mid-stream resume emits a second `StreamStart` → a second `message_start` mid-stream
+
+**Severity:** 🟠 High (streaming-contract violation on the Anthropic surface)
+**Files:** `wiwi/core/gateway.py:725-727` (the `StreamStart` arm), `:690`
+(`started` is a local of `stream()`), `:762-764` (resume `continue`)
+
+`started` is initialised once before the consumer loop and the resume branch
+`continue`s back into it without resetting the flag. `_attempt_resume` starts a
+**new** pump on a **new** adapter instance, and the Anthropic adapter emits its
+own `StreamStart` from `message_start` (`providers/anthropic_adapter.py:673`),
+so the second one is yielded verbatim.
+
+**Trigger:** `stream_resume="enabled"`, an Anthropic upstream that dies after
+content, and a fallback that connects.
+
+**Reproduced** — the consumer observes two `StreamStart`s with the *primary's*
+and the *resume's* prompt counts (`prompt=11`, then `prompt=99`), and rendered
+through the real `AnthropicStreamEncoder` the client receives:
+
+```
+event: message_start      <- original
+event: content_block_start
+event: content_block_delta
+event: message_start      <- resume attempt, mid-stream
+event: content_block_delta
+```
+
+**Consequence:** `streaming/deltas.py` requires exactly one `StreamStart` first.
+Anthropic clients treat `message_start` as the start of a new message, so Claude
+Code re-initialises its context meter and accumulator and the turn is split
+across two message objects; the resume attempt's usage also *replaces* the
+opening usage rather than being summed.
+
+**Why the existing test missed it:** `tests/test_fix_round20.py:481`
+(`_assert_single_logical_stream`) asserts exactly one `StreamStart`, but its
+harness (`_h2_config`) uses **OpenAI** providers, whose adapter emits no
+`StreamStart` — the gateway synthesizes one, and the synthetic branch is
+guarded. Only the Anthropic adapter emits one, which is the unguarded path.
+
+**Fix sketch:** reset `started` in the resume branch (or fold the resumed
+attempt's `StreamStart` into the existing one instead of re-emitting).
+
+**Status: fixed** — round 68 (2026-09-18). The guard is now `if not started:`
+around the yield, with the resumed attempt's counts folded into the single
+opening frame instead of re-emitted (`wiwi/core/gateway.py`).
+
+**Coverage added in the same round.** The reason this slipped through is that
+the existing guard (`tests/test_fix_round20.py:481`,
+`_assert_single_logical_stream`) drives **OpenAI** providers — whose adapter
+emits no `StreamStart` at all, so the gateway synthesizes the one and only
+frame and the duplicate path is never reached. There was no test on the
+Anthropic path. `tests/test_fix_round68.py::test_anthropic_resume_emits_exactly_one_stream_start`
+now drives a real Anthropic primary dying mid-stream with a resume onto a
+second Anthropic deployment. Verified to fail against the pre-fix code with the
+entry's own signature — two `StreamStart`s carrying `prompt=11` then
+`prompt=99`.
+
+**Tests:** tests/test_fix_round75.py.
+
+---
+
+### 160. Anthropic adapter emits `ToolCallArgsDelta(args_fragment=None)` — the gateway's `"".join()` raises
+
+**Severity:** 🟠 High (500 mid-stream)
+**Files:** `wiwi/providers/anthropic_adapter.py:730-732`; consumers
+`wiwi/core/gateway.py:527` and `:583`
+
+`d.get("partial_json", "")` defaults only a *missing* key; a `null` (or any
+non-string) value passes through, unlike every sibling arm in the same method
+and every other adapter, which gate with `isinstance(..., str)`.
+`streaming/deltas.py` types `args_fragment: str`.
+
+**Reproduced:** frame
+`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":null}}`
+→ `ToolCallArgsDelta(args_fragment=None)`; folding it raises
+`TypeError: sequence item 0: expected str instance, NoneType found`.
+
+**Fix sketch:** `frag = d.get("partial_json"); args_fragment=frag if isinstance(frag, str) else ""`.
+
+**Status: fixed** — round 78 — `tests/test_fix_round78.py`.
+
+---
+
+### 161. Gemini can emit two `UsageFinal` / `Finish` / `StreamEnd` for one stream
+
+**Severity:** 🟠 High (billed on the wrong frame; contract violation)
+**Files:** `wiwi/providers/gemini_adapter.py:346-396` — both the `if finish:`
+arm and the `elif u and not parts:` arm emit a full terminal tail.
+
+**Reproduced:** a parts-less usage-bearing frame followed by a finish frame
+yields `[StreamStart, UsageFinal, Finish, StreamEnd, UsageFinal, Finish,
+StreamEnd]`. Gemini 2.5 / Vertex attach `usageMetadata` to every chunk, so the
+`elif` fires on an intermediate frame and the later finish frame fires the
+`if`. Every consumer keeps the last value, so the stream is billed on the
+intermediate frame's counts.
+
+**Fix sketch:** a `self._saw_tail` flag set on first emission, checked in the
+`elif`.
+
+**Status: fixed** — round 78 — `tests/test_fix_round78.py`.
+
+---
+
+### 162. Revoking a credential is undone by an in-flight `authenticate()` re-caching its stale `AuthInfo`
+
+**Severity:** 🟠 High (revocation silently ineffective for up to the 60 s TTL)
+**Files:** `wiwi/auth/service.py:201` (DB read), `:210-211` (`_sweep_cache` +
+store); eviction sites `:304`, `:367`, `:386`, `:526`
+
+`authenticate()` has no lock and does read-modify-write on `self._cache`. Every
+revocation path works by *evicting* the entry, which is a no-op while it is
+absent — i.e. exactly during the window between the read at `:201` and the
+store at `:211`. An admin revoking in that window is overwritten by the late
+store.
+
+**Reproduced** with a faithful single-threaded interleaving at the only await
+point: after `revoke()`, the in-flight `authenticate()` still returns live info,
+re-inserts it into the cache, and a subsequent `authenticate()` also succeeds.
+
+**Consequence:** `DELETE /admin/keys/{id}`, `POST /admin/keys/{id}/disable` and
+the owner-revocation `expire_keys` all leave the credential authenticating for
+the rest of the TTL. Keys with `max_budget=None` and no expiry are only
+revocable by deletion, so this is their only revocation path.
+
+**Fix sketch:** a per-service `asyncio.Lock` around the `_lookup_db`→store pair,
+or re-validate liveness after any eviction generation change.
+
+**Status: fixed** — round 80 — `tests/test_fix_round80.py`.
+
+---
+
+### 163. `rpm: 0` / `tpm: 0` on a virtual key means *unlimited*, not *blocked*
+
+**Severity:** 🟡 Medium (an operator parking a key silently grants it unlimited throughput)
+**Files:** `wiwi/auth/service.py:41-43` (`_coerce_limit` rejects only `< 0`),
+`wiwi/ratelimit/memory.py:125-128` (`if key_rpm:` / `if key_tpm:`)
+
+**Reproduced:** `check(key_rpm=0, key_tpm=0)` returns allowed five times and
+creates no windows at all — the falsy guard skips the scope entirely.
+
+`DeploymentParams` rejects `rpm <= 0` for exactly this semantic (AUDIT #101),
+so the two boundaries disagree and the looser one is the one reachable through
+the admin API.
+
+**Fix sketch:** reject `<= 0` in `_coerce_limit` for `rpm`/`tpm`, mirroring
+`DeploymentParams`.
+
+**Status: fixed** — round 80 — `tests/test_fix_round80.py`.
+
+---
+
+### 164. Live OAuth credentials in `code.md` at the repo root are untracked but **not** gitignored
+
+**Severity:** 🟠 High (secret exposure risk — same class as #154)
+**File:** `code.md` (repo root; `.gitignore` covers `key.md` but not this)
+
+Holds four live WorkBuddy/CodeBuddy JWTs (two `accessToken`, two
+`refreshToken`, ~1.4 KB and 700 B each) for two accounts. `.gitignore:13`
+protects the sibling `key.md`, and the file's own section documents the same
+class of file (`wiwi-providers-*.json`, `workbuddy-auths-*.json`) — but
+`code.md` was not added, so a `git add -A` / `git add .` commits it. Confirmed
+never committed (`git log --all -- code.md` is empty) and confirmed
+`git check-ignore code.md` does not match.
+
+**Fix:** add `code.md` to `.gitignore` beside `key.md`; rotate the tokens if the
+file was ever staged.
+
+**Status: fixed** — `.gitignore:18` now lists `code.md` beside `key.md` (verified: `git check-ignore code.md` matches).
+
+---
+
+### 165. Responses encoder crashes on a hosted `web_search` call whose args aren't a JSON object
+
+**Severity:** 🟠 High (500 mid-stream, after content already sent)
+**File:** `wiwi/wire/openai_responses.py:409` (`_builtin_query`, reached from
+`:507`)
+
+`args = orjson.loads(arguments) if arguments else {}` then `args.get("query", "")`
+with no `isinstance(args, dict)` guard. The sibling path at `:441` is guarded.
+
+**Reproduced:** `ToolCallOpen(index=0, id=..., name="web_search",
+builtin="web_search")` + `ToolCallArgsDelta(args_fragment="[1]")` +
+`ToolCallClose(0)` raises `AttributeError: 'list' object has no attribute 'get'`
+— likewise for `5`, `"abc"`, `null`, `true`.
+
+**Fix sketch:** `return args.get("query", "") if isinstance(args, dict) else ""`.
+
+**Status: fixed** — round 77 — `tests/test_fix_round77.py`.
+
+---
+
+### 166. Chat codec forwards a non-string `role` to the upstream verbatim
+
+**Severity:** 🟡 Medium (upstream 400 misattributed far from its cause)
+**File:** `wiwi/wire/openai_chat.py:177` (`# type: ignore[arg-type]` is the tell)
+
+The Anthropic codec normalizes the role and the Responses codec normalizes it;
+Chat does not.
+
+**Reproduced:** `{"role": 7, "content": "hi"}` decodes to `role=7` and the
+OpenAI adapter emits `{"role": 7, ...}`; same for `["user"]`, `{"a":1}`, `null`.
+
+**Fix sketch:** coerce to the known role set, defaulting to `"user"` (the
+Anthropic codec's `normalized` line).
+
+**Status: fixed** — round 77 — `tests/test_fix_round77.py`.
+
+---
+
+### 167. Anthropic codec silently drops an assistant turn whose `content` is `null`
+
+**Severity:** 🟡 Medium (turn alternation corrupted on replayed history)
+**File:** `wiwi/wire/anthropic_messages.py:212-221` — `if parts:` guards the
+append with no `elif role == "assistant"` arm.
+
+**Reproduced:** `[{"role":"assistant","content":None},{"role":"user","content":"hi"}]`
+decodes to a single `user` turn on `/v1/messages`, while the Chat codec keeps
+the assistant turn (`openai_chat.py:175-176`). `content: null` is legal
+Anthropic input — it is what the API emits for a tool-use-only turn.
+
+**Fix sketch:** append an empty-parts assistant message, as the Chat codec does.
+
+**Status: fixed** — round 76 — `tests/test_fix_round76.py`.
+
+---
+
+### 168. A malformed image block is forwarded upstream as a bogus image instead of being dropped
+
+**Severity:** 🟡 Medium (upstream 400 with no indication of which block was junk)
+**Files:** `wiwi/wire/openai_responses.py:247` (`_decode_image(c.get("image_url") or "")`
+— the empty string passes the None guard), `wiwi/wire/anthropic_messages.py:69-72`
+(`source.type == "base64"` with no `data` → `b64=None`)
+
+**Reproduced** end to end through the real adapters:
+
+```
+POST /v1/responses  {"type":"input_image"}                       (no image_url)
+  -> outbound {"type":"image_url","image_url":{"url":"data:image/png;base64,None"}}
+
+POST /v1/messages   {"type":"image","source":{"type":"base64"}}   (no data)
+  -> outbound {"type":"image","source":{"type":"base64","data":null}}
+```
+
+`_decode_image` already returns `None` for non-string input; it just does not for
+the empty/absent case, so the malformed block survives as a 4-byte "image" or an
+upstream 400 that names no offending block. Note this is the opposite failure
+direction from this repo's usual crash-on-malformed.
+
+**Fix sketch:** return `None` from `_decode_image` when the url is empty, and skip
+the Anthropic base64/url arm when `data`/`url` is falsy.
+
+**Status: fixed** — rounds 76/77 — `tests/test_fix_round76.py`, `test_fix_round77.py`.
+
+**Tests:** tests/test_fix_round76.py, tests/test_fix_round77.py.
+
+---
+
+### 169. Cline's on-demand 401 refresh bypasses the sweeper's lock and circuit — a rotating refresh token can be burned twice
+
+**Severity:** 🟠 High (provider permanently marked dead until a human re-authenticates)
+**Files:** `wiwi/providers/cline_auto_refresh.py:191-218` (the on-demand hook,
+which builds its **own** `ClineAutoRefresh` worker at `:191`) vs `:112-121`
+(the sweeper, which takes a per-provider `asyncio.Lock` and re-reads the record
+under it); wiring at `wiwi/server/app.py:811-820`
+
+`_do_refresh` is lock-guarded and re-reads the record under the lock. The hook
+performs the identical refresh with **neither the lock nor the shared circuit**:
+it constructs a fresh worker, so `worker._circuit` is a different object from
+the sweeper's.
+
+`cline_oauth.py:12` states the hazard in its own module docstring — *"Refresh
+tokens rotate. Each refresh consumes the old refresh_token"* — and
+`_UNRECOVERABLE_CODES = {"invalid_grant", "invalid_request"}` (`:39`) maps the
+resulting error to `mark_dead(provider)`, which `CircuitBreaker.blocked` treats
+as permanent.
+
+**Trigger:** the access token is inside the refresh lead window (the documented
+steady state), and a sweeper tick and a client 401 land in the same window.
+Both read the same `refresh_token` from the config store and both POST
+`/auth/refresh`; the second presents a consumed token.
+
+**Consequence:** the provider stops refreshing until an operator
+re-authenticates. The hook path has no lock, so N concurrent 401s make it
+N-way. `workbuddy_auto_refresh._worker_for` already routes through the shared
+worker — the Cline path is the one that does not.
+
+**Fix sketch:** route the hook through the shared `state.cline_refresh` worker
+so both paths share one lock and one circuit (mirroring WorkBuddy).
+
+**Status: fixed** — round 84 — `tests/test_fix_round84.py`.
+
+---
+
+### 171. A failed request-log DB write silently discards the batch and leaves the drop counter at 0
+
+**Severity:** 🟠 High (unrecoverable accounting loss reported as "healthy")
+**Files:** `wiwi/logging_core/subsystem.py:121` (the only increment of
+`dropped_request_logs`), `:208-215` (`_emit`, whose `except Exception` logs but
+never counts); surfaced at `wiwi/server/app.py:1653`, `:1669` and
+`wiwi/server/metrics.py:65`
+
+`_emit` awaits `write_requests(batch)`; on failure the exception is caught and
+logged, and the batch is discarded. Nothing counts it — `dropped_request_logs`
+is incremented **only** on `asyncio.QueueFull`.
+
+**Trigger:** the database is unavailable, locked, or rejecting writes (SQLite
+`database is locked`, Postgres failover, disk full).
+
+**Reproduced** against the real `_emit` with a failing sink:
+
+```
+request_log_db_write_failed    count=1 error='database is locked'
+dropped_request_logs before: 0
+dropped_request_logs after : 0
+```
+
+**Consequence:** `/health` reports `"dropped_request_logs": 0` and `/metrics`
+exports `wiwi_request_logs_dropped_total 0` while every request row is lost —
+and `request_logs` is the only durable copy (the SSE ring is capped and dies
+with the process). A spend audit during a DB outage reads as "everything is
+fine" and under-reports cost, tokens and per-key budget consumption with no
+signal on any operator surface.
+
+**Fix sketch:** increment the counter (or a sibling
+`failed_request_log_writes`) in the `except` by `len(batch)`, and expose it
+beside the queue-full counter in `/health` and `render_metrics`.
+
+**Status: fixed** — round 82 — `tests/test_fix_round82.py`.
+
+---
+
+### 172. An invalid `prometheus_path` crashes the gateway at startup instead of degrading metrics
+
+**Severity:** 🟡 Medium (a config typo is a total outage, not a lost feature)
+**Files:** `wiwi/config.py:218-220`, `wiwi/server/app.py:1657-1670`
+
+`@app.get(metrics_path)` runs inside `create_app`, so a non-literal path (e.g.
+`/metrics/{job}`, or `metrics` with no leading slash) makes FastAPI raise at
+route registration and the process fails to boot. Nothing validates the value
+against the mounted routes.
+
+**Fix sketch:** validate at config-parse time (`startswith("/")`, no `{`/`}`),
+or catch the registration error, warn, and leave metrics disabled.
+
+**Status: fixed** — round 83 — `tests/test_fix_round83.py`.
+
+---
+
+### 173. Audit and proxy log losses are never counted at all
+
+**Severity:** 🟡 Medium (an admin mutation can succeed while its audit row is lost)
+**Files:** `wiwi/logging_core/subsystem.py:128-129` (`log_proxy`'s
+`except QueueFull: pass`), `:141-148` (`log_audit`)
+
+`write_audit` is awaited on the request path, so a DB failure there can lose the
+audit row while the mutation succeeds; the ring copy is the only trace and is
+capped. Proxy-log drops are silent by design but invisible to `/health` and
+`/metrics`. #38 covered the missing audit *ring* (fixed); this is the uncounted
+loss.
+
+**Fix sketch:** one shared `dropped_log_events` counter across the three
+streams, exposed like #171's.
+
+**Status: fixed** — round 82 — `tests/test_fix_round82.py`.
+
+---
+
+### 177. The Anthropic `ping` keep-alive is yielded as raw `bytes` into a pipeline that only accepts deltas — it never reaches the client
+
+**Severity:** 🟠 High (the round-64 fix for this is inert; idle proxies still reap long turns)
+**Files:** `wiwi/core/gateway.py:710-723` (emits), `wiwi/server/app.py:1518` and `:1530` (consumes)
+
+AUDIT #156 item 14 recorded "`ping` documented but never emitted" as **fixed**
+in round 64 by adding `ping_frame` to the gateway pump. The frame is emitted —
+but as raw `bytes`, while every consumer treats each yielded item as an
+`IRStreamDelta`:
+
+```python
+# gateway.py:710
+ping_frame = (b'event: ping\ndata: {"type": "ping"}\n\n'
+              if ctx.surface == "messages" and ping_s > 0 else None)
+...
+# app.py:1530 — every item goes through the encoder, and a falsy result is dropped
+chunk = encoder.feed(d)
+if chunk:
+    async for t in _emit(chunk):
+        yield t
+```
+
+`AnthropicStreamEncoder.feed(d: dl.IRStreamDelta)` type-checks on delta classes
+only; a `bytes` argument falls through every `isinstance` branch and returns
+`None`, so the chunk is discarded. Verified against the real encoder:
+
+```
+gateway yielded ping frames: 2
+client received 'event: ping' occurrences: 0
+client received message_start: 2
+```
+
+All three stream encoders (`AnthropicStreamEncoder`, `ChatStreamEncoder`,
+`ResponsesStreamEncoder`) declare `feed(self, d: dl.IRStreamDelta)` and none
+has an `isinstance(d, bytes)` branch, so the seam cannot work by construction.
+
+**Consequence:** `stream_ping_interval_s` (default 15 s) is a no-op. A long
+thinking turn that produces no upstream bytes for >30 s is still reaped by an
+idle proxy/ALB — the exact failure #156 item 14 was raised to fix. No test in
+`tests/` asserts the client receives a ping frame (`grep -rn 'event: ping'
+tests/` is empty), which is why the round-64 fix shipped unverified.
+
+**Fix sketch:** have the pump yield a typed keep-alive delta and let each
+encoder render it (only Anthropic emits a named event), or special-case
+`bytes` in `_stream_response` and pass it straight to `_emit` instead of
+through `encoder.feed`.
+
+**Status: fixed** — round 81 — `tests/test_fix_round81.py`.
+
+---
+
+### 178. `_emit_server_call` closes the wrong content block — duplicate `content_block_stop` and a block that never closes
+
+**Severity:** 🟠 High (malformed SSE on the Anthropic surface; prose and signature lost)
+**File:** `wiwi/wire/anthropic_messages.py:608-636` (`_emit_server_call`), `:556-590` (`_flush_deferred`)
+
+When a client tool block is open and interleaved text/thinking has been
+deferred, a provider-hosted call arriving with its result runs this sequence:
+
+1. `_close_block()` closes the open tool block (correct).
+2. `_flush_deferred()` emits the deferred text and **sets `self._open_block =
+   "text"`** and bumps `_block_idx`.
+3. `_emit_server_call` then emits `content_block_start` for the server call and
+   its `content_block_stop` using `self._block_idx` — the index of the *text
+   block that is still open* — and increments, leaving `_open_block` set.
+
+Verified against the real encoder (frames shown per `feed`):
+
+```
+ToolCallOpen(1, Grep)        -> content_block_start index=0 type=tool_use
+TextDelta('Searching now.')  -> (no bytes — deferred)
+ToolCallOpen(3, web_search)  -> (no bytes)
+ToolCallClose(3)             -> (no bytes)
+ServerToolResultDelta(3)     -> content_block_stop  index=0
+                                content_block_start index=1 type=text
+                                content_block_delta index=1 text_delta
+                                content_block_start index=2 type=tool_use
+                                content_block_stop  index=2
+                                content_block_stop  index=2   <-- DUPLICATE
+                                content_block_start index=3 type=web_search_tool_result
+                                content_block_stop  index=3
+```
+
+Block 1 (the text) is opened and never stopped; block 2 receives two stops.
+With thinking instead of text, a later `signature_delta` is stamped onto the
+*result* block.
+
+**Consequence:** Claude Code's SDK sees a `content_block_stop` for a block that
+is not open and a text/thinking block with no stop. The message fails to parse
+or the block is dropped, so the model's prose (and its signature) are lost from
+the turn and from replayed history. Reachable only via the client-tool variant
+(a single upstream `server_tool_use` plus text closes its own block correctly).
+
+**Fix sketch:** `_flush_deferred()` already returns its frames — have
+`_emit_server_call` capture them and call `_close_block()` afterwards (or set
+`self._open_block = None` whenever the deferred buffer is drained).
+
+**Status: fixed** — round 76 — `tests/test_fix_round76.py`.
+
+---
+
+### 179. A failed spend charge is reported to the caller as success — the budget cap silently stops being enforced
+
+**Severity:** 🟠 High (fail-open accounting: unlimited spend while the write path is down)
+**File:** `wiwi/server/app.py:1032-1035` (`record_spend`), consumed at `:1403` (non-streaming) and `:1599` (streaming)
+
+```python
+try:
+    recorded = await state.auth.update_spend(key_id, cost)
+except Exception:  # noqa: BLE001
+    return True          # exception == "charge succeeded"
+```
+
+On any `UPDATE vkeys SET spend_to_date …` failure (SQLite `database is
+locked`, Postgres failover, pool exhaustion) the charge is discarded and the
+caller is told it succeeded. `apply_spend_trueup` on the same path is wrapped
+in `contextlib.suppress`, so the true-up is lost too.
+
+**Reproduced** with a failing `update_spend` sink: three requests each costing
+2.0 against a `max_budget=1.0` key all return **HTTP 200** and `spend_to_date`
+stays `0.0` — the cap is never crossed.
+
+**Consequence:** a hard budget cap is unenforced for as long as the write path
+fails, with no counter, no `/health` field and no metric. This is the fail-open
+mirror of AUDIT #24 (which covers the *old* behaviour where an un-suppressed
+failure produced a 500 after a successful completion); #52 covers the `False`
+return path, not this exception path.
+
+**Fix sketch:** on exception, log at `error` with the `key_id`/cost, increment
+a `spend_charge_failures` counter surfaced in `/health` and `render_metrics`,
+and never return `True` silently.
+
+**Status: fixed** — round 81 — `tests/test_fix_round81.py`.
+
+---
+
+### 180. Prometheus series declared `counter` are recomputed from a 500-event ring each scrape — they decrease
+
+**Severity:** 🟡 Medium (breaks `rate()`/`increase()` for every operator dashboard)
+**Files:** `wiwi/server/app.py:1687-1691` (scrape reads the ring), `wiwi/server/metrics.py:92`, `:102`, `:136-149`
+
+`render_metrics(events, …)` sums over the in-memory LogEvent ring
+(`deque(maxlen=500)`), but the exposition declares these as counters:
+
+```
+wiwi_requests_total 500          # TYPE wiwi_requests_total counter
+wiwi_cost_total 0.500000         # TYPE wiwi_cost_total counter
+```
+
+**Reproduced** by scraping three times with a rotating workload:
+
+```
+scrape1 cheap        wiwi_requests_total 500 / wiwi_cost_total 0.500000
+scrape2 EXPENSIVE    wiwi_requests_total 500 / wiwi_cost_total 500.000000
+scrape3 cheap        wiwi_requests_total 500 / wiwi_cost_total 0.500000
+```
+
+`wiwi_cost_total` goes 0.5 → 500 → 0.5 while the gateway only ever serves more
+traffic; `wiwi_requests_total` is pinned at the ring size forever. The same
+applies to `wiwi_tokens_total`, `wiwi_prompt_cache_hits_total`,
+`wiwi_response_cache_hits_total` and `wiwi_usage_estimated_requests_total`.
+
+**Consequence:** PromQL reading a counter reset treats each eviction as a
+process restart, so `rate()` produces negative or wildly wrong values.
+`docs/API_REFERENCE.md:79` documents the ring as the data source; what is wrong
+is the `# TYPE … counter` declaration. AUDIT #39 covers label escaping in the
+same file and #12 the route's auth gap — neither covers this.
+
+**Fix sketch:** either declare them `gauge` with a `_window` suffix, or keep
+process-lifetime monotonic counters in `LoggingSubsystem` (as
+`dropped_request_logs` already is) and pass them into `render_metrics`.
+
+**Status: fixed** — round 82 — `tests/test_fix_round82.py`.
+
+---
+
+### 181. Admin provider delete/rename mutates in-memory routing before the DB write, with no rollback
+
+**Severity:** 🟡 Medium (process state and DB disagree in both directions; no audit row)
+**Files:** `wiwi/server/app.py:2217-2221` (`DELETE`), `:2300` + `:2343-2344` (`PATCH` rename); contrast `:2169-2172` (`POST`, which persists first)
+
+```python
+del state.router.providers[name]                      # in-memory first
+if state.config_store:
+    await state.config_store.delete_provider(name)    # DB second — can raise
+await state.logs.log_audit(...)                       # never reached on failure
+```
+
+**Reproduced** with all DB writes failing: `DELETE /admin/providers/ghost`
+returns **500** (so the operator retries) but *did* take effect in memory and
+not in the DB — the provider and its plaintext key come back after a restart.
+The rename path is the mirror image: `PATCH` returns 500 while the process
+routes and bills under a name the DB has never heard of. In both cases
+`log_audit` is never reached, so the mutation leaves no audit trace.
+
+**Consequence:** the running gateway's routing state is not what the admin UI
+(DB-backed) shows, and the next restart silently reverts or resurrects
+providers. `POST /admin/providers` and `DELETE /admin/keys/{name}/{label}`
+already persist *before* mutating in-memory state — this is a second, opposite
+convention inside the same file, which `CLAUDE.md`'s consistency rules prohibit.
+
+**Fix sketch:** persist first and mutate in-memory only on success (matching
+the create path), or roll the in-memory mutation back before re-raising.
+
+**Status: fixed** — round 81 — `tests/test_fix_round81.py`.
+
+---
+
+### 182. A typoed `os.environ/NAME` silently deletes a provider and its model entries at config load
+
+**Severity:** 🟡 Medium (a one-character typo becomes a 404 on every model that provider served)
+**Files:** `wiwi/config.py:423-440` (`_validate`'s empty-key filter), `:56-58` (`_interpolate` returns `""` for a missing var)
+
+**Reproduced:** a config declaring two providers and two models, where both
+keys resolve to unset env vars, loads with **no warning and no error**:
+
+```
+providers declared: 2  -> survived: []
+models declared:    2  -> survived: []
+```
+
+**Consequence:** requests for the dropped model return a dialect-correct
+`404 model not found`, which reads as a routing problem rather than a config
+one, and `GET /health` still reports `status: ok` (see #183). The silent filter
+is deliberate for the shipped `wiwi.yaml.example` (eleven optional providers),
+but it is applied identically to a hand-written config where the typo *is* the
+bug.
+
+**Fix sketch:** log a `structlog` warning naming each dropped provider and the
+env var it resolved from, or require an explicit `optional: true` marker.
+
+**Status: fixed** — round 83 — `tests/test_fix_round83.py`.
+
+---
+
+### 183. `/health` reports `status: ok` for a gateway with zero providers — and the Docker `HEALTHCHECK` probes it
+
+**Severity:** 🟡 Medium (a process that cannot serve a single request is marked healthy)
+**Files:** `wiwi/server/app.py:1671-1675`; probe at `Dockerfile:51-52`; consumer `web/src/pages/Settings.tsx`
+
+```python
+return {"status": "ok", "groups": len(app.state.wiwi.router.groups),
+        "providers": len(app.state.wiwi.router.providers), ...}
+```
+
+`status` is a constant — never derived from `providers`/`groups`. Verified with
+an empty config: `/health` returns `200 {"status": "ok", "providers": 0}` while
+every completion 404s. The `HEALTHCHECK` only checks for a 200, so a container
+with no usable provider key stays "healthy" indefinitely, and the console's
+green badge reads the same constant.
+
+**Fix sketch:** compute `status` from the router (`degraded` when there are no
+providers or no available group), keep HTTP 200 so liveness stays separate from
+readiness, and have the console render the degraded state.
+
+**Status: fixed** — round 81 — `tests/test_fix_round81.py`.
+
+---
+
+### 184. A non-string `text`/tool `name` reaches the IR and crashes `flatten_request_text` with a 500
+
+**Severity:** 🟠 High (HTTP 500 with an `internal gateway error` body, on the success path, after the upstream was billed)
+**Files:** `wiwi/wire/openai_responses.py:245` (no `isinstance` guard, unlike its siblings at `:243-244` and `:290-291`); crash at `wiwi/core/gateway.py:1522` (`" ".join(out)`), reached from `:616`, `:1248`, `:1413` and `wiwi/server/app.py:1658`
+
+**Reproduced** at the IR level and end to end:
+
+```
+POST /v1/responses {"type":"input_text","text":5}
+  -> IR TextPart.text = 5   (typed str)          <- contract break
+  -> flatten_request_text RAISED: sequence item 0: expected str instance, int found
+
+chat tool name=5    -> flatten TypeError: sequence item 1: expected str instance, int found
+resp tool name=5    -> flatten TypeError: sequence item 1: expected str instance, int found
+anth tool name=5    -> flatten TypeError: sequence item 0: expected str instance, int found
+chat toolcall name=5-> flatten TypeError: sequence item 0: expected str instance, int found
+chat tool desc=5    -> flatten TypeError: sequence item 2: expected str instance, int found
+```
+
+It fires whenever the provider omits usage and the estimator runs — which the
+comment at `gateway.py:608-615` calls "the NORMAL case, not an anomaly" for
+streaming-only upstreams.
+
+**Consequence:** a 500 (`internal gateway error`) instead of a dialect-correct
+400, raised *after* the upstream has already been billed.
+
+**Fix sketch:** coerce at the decode sites the way `anthropic_messages.py:59`
+already does — `raw if isinstance(raw, str) else ""` — and optionally harden
+`flatten_request_text` with `str(...)`.
+
+**Status: fixed** — rounds 75/77 — `tests/test_fix_round75.py`, `test_fix_round77.py`.
+
+**Tests:** tests/test_fix_round75.py, tests/test_fix_round77.py.
+
+---
+
+### 185. `stop` as a non-list scalar is forwarded upstream verbatim
+
+**Severity:** 🟡 Medium (upstream 400 misattributed far from its cause)
+**Files:** `wiwi/wire/openai_chat.py:226` (`(body.get("stop") or [])`), `wiwi/wire/openai_responses.py:314` (`(stop_raw or [])`); sinks `providers/openai_adapter.py:225`, `anthropic_adapter.py:456`, `gemini_adapter.py:130`
+
+`GenParams.stop` is typed `list[str]`, but any truthy non-list passes the
+`or []` guard. **Reproduced:** `{"stop": true}` decodes to `gen_params.stop=True`
+and is emitted as Anthropic `stop_sequences=True`; likewise `{"a":1}` and `7`.
+The Anthropic codec already filters correctly (`anthropic_messages.py:340-346`);
+this is AUDIT #127's shape one level up (the scalar rather than the list item).
+
+**Fix sketch:** mirror the Anthropic filter in both codecs —
+`stop=[s for s in (stop_raw if isinstance(stop_raw, list) else [stop_raw]) if isinstance(s, str)]`.
+
+**Status: fixed** — round 77 — `tests/test_fix_round77.py`.
+
+---
+
+### 186. `name`/`description` as explicit JSON `null` are forwarded upstream as null
+
+**Severity:** 🟡 Medium (upstream 400 naming no offending block; tool invisible to the model)
+**Files:** `wiwi/wire/openai_chat.py:194-195`, `:130`; `wiwi/wire/openai_responses.py:134-135`, `:277`
+
+`fn.get("name", "")` defaults only a *missing* key — an explicit `null` passes
+through. **Reproduced:** `IR ToolUsePart.name = None` →
+`{"function":{"name":null,...}}` on the OpenAI wire and
+`{"type":"tool_use","name":null}` on the Anthropic one; likewise `Tool.name`
+and `description`. `ToolUsePart.__post_init__` already coerces a non-string
+`id`; `name` has no such coercion. Same class as #168 (malformed input
+forwarded rather than dropped).
+
+**Fix sketch:** coerce `name`/`description` at the codec boundary, or extend
+the existing `__post_init__` pattern to `ToolUsePart.name` / `Tool.name`.
+
+**Status: fixed** — rounds 76/77 — `tests/test_fix_round76.py`, `test_fix_round77.py`.
+
+**Tests:** tests/test_fix_round76.py, tests/test_fix_round77.py.
+
+---
+
+### 187. `media_type` and `top_k` as typed-wrong scalars are forwarded upstream verbatim
+
+**Severity:** ⚪ Low (same class as #186; narrow triggers)
+**Files:** `wiwi/wire/anthropic_messages.py:71` (`mime=src.get("media_type", "image/png")`), `wiwi/wire/openai_responses.py:316` (`top_k=body.get("top_k")` — no `coerce_int`, unlike `max_output_tokens` on the line above)
+
+**Reproduced:** `ImagePart.mime = None` →
+`{"source":{"media_type":null,...}}`; `gen_params.top_k = '7'` →
+Anthropic `body['top_k'] = '7'`. `openai_chat.py:223-225` and
+`anthropic_messages.py:356` both guard their equivalents; the Responses decoder
+is the only one that skips `coerce_int` for `top_k`.
+
+**Fix sketch:** `mime = v if isinstance(v, str) else "image/png"`;
+`top_k=ir.coerce_int(body.get("top_k"))`.
+
+**Status: fixed** — rounds 76/77 — `tests/test_fix_round76.py`, `test_fix_round77.py`.
+
+**Tests:** tests/test_fix_round76.py, tests/test_fix_round77.py.
+
+---
+
+### 190. `Deployment.settle_tokens` adopts another request's reservation — the per-deployment TPM/RPM cap under-counts
+
+**Severity:** 🟠 High (a documented cap silently admits over-limit traffic)
+**File:** `wiwi/router/router.py:461` (`target = w.find_estimated(request_id)`), resolver at `:302-311`
+
+`find_estimated` is documented as "preferring an exact request-id match" but
+**falls back to the newest estimated event** — the exact defect rounds 66/70
+removed from `ratelimit/memory.py`'s `release`/`record_tokens`, still live in
+the router. `settle_tokens` calls it *first*, so the fallback wins before the
+id-based `find_event` is ever consulted.
+
+**Reproduced** with a deployment at `tpm: 1000` and two in-flight requests:
+
+```
+after 2 reserves:            [('reqA', 500, True), ('reqB', 500, True)] total 1000
+after prune (reqA aged out): [('reqB', 500, True)]                      total 500
+after reqA settles 500 real: [('reqB', 500, False)]                     total 500
+after reqB settles 200 real: [('reqB', 200, False)]                     total 200
+
+TRUE billed usage in the window = 700; the window reports 200
+rate_limited(est=800) -> False   (must be True: 700 + 800 > 1000)
+```
+
+`reqA`'s 500 real tokens were written onto `reqB`'s event. Three cascading
+effects: the window under-counts, `release_slot("reqB")` no longer refunds
+(its event is now `estimated=False`), and the rpm window settles the wrong
+event. AUDIT #101's fix claimed the deployment path was correct.
+
+**Fix sketch:** mirror `ratelimit/memory.py` — resolve `id → any event for that
+id → append`, and never take `find_estimated`'s newest-estimated arm on the
+id-carrying path.
+
+**Status: fixed** — round 83 — `tests/test_fix_round83.py`.
+
+---
+
+### 191. Journal file paths are non-injective — a crafted `x-wiwi-stream-id` aliases another stream's journal
+
+**Severity:** 🟠 High (re-opens the #67 cross-key journal disclosure through a different door)
+**File:** `wiwi/streaming/tape_store.py:116-118` (`path_for`), consumed by `owner_of` (`:171`), `is_active` (`:120`), `read_after` (`:186`), `is_complete` (`:227`) and `server/app.py:1236-1243`
+
+```python
+def path_for(self, request_id: str) -> Path:
+    safe = "".join(c for c in request_id if c.isalnum() or c in "-_")
+    return self.dir / f"{safe}.jsonl"
+```
+
+Sanitizing by *stripping* is lossy, so distinct ids collide onto one file:
+
+```
+path_for('0d76f7149cb048dc')  ==  path_for('0d76f7149cb048dc.')   -> SAME FILE: True
+'a/b' -> 'ab.jsonl'   'a.b' -> 'ab.jsonl'   'a b' -> 'ab.jsonl'   'a!b' -> 'ab.jsonl'
+'!!!' -> '.jsonl'     ''    -> '.jsonl'
+```
+
+A request id is 16 hex chars (`core/context.py:41`) and is returned to every
+client in the `x-wiwi-request-id` response header (`server/app.py:1382`), so
+ids are not secret. Appending a single `.` to a known id yields a distinct
+header value that resolves to the victim's exact journal path, so
+`owner_of(replay_id)` reads the *victim's* owner record and the #67 owner gate
+is satisfied by varying only the stripped characters.
+
+**Consequence:** the #67 per-key scoping is only as strong as the path lookup.
+This is not #67 itself (which was "no owner record at all"); it is the lookup
+key being non-injective, which re-opens the same disclosure. Any journal in the
+directory can also be aliased or appended into.
+
+**Fix sketch:** reject rather than strip —
+`re.fullmatch(r"[A-Za-z0-9_-]{1,64}", request_id)`, treating a non-match as
+"no journal" — or hash the id (`sha256(request_id)`) so the mapping is
+injective.
+
+**Status: fixed** — round 79 — `tests/test_fix_round79.py`.
+
+---
+
+### 192. `validate_tool_args` crashes on a malformed `properties`/`required` — mid-stream 502 and a cooled key
+
+**Severity:** 🟠 High (caller-controlled shape; the turn is lost and a healthy credential is penalized)
+**File:** `wiwi/streaming/validation.py:78` (`required = schema.get("required", [])`), `:88` (`properties = schema.get("properties") or {}`), `:90` (`spec = properties.get(prop)`)
+
+The dict guard at `:48` checks only the **top-level** schema; the nested
+keyword reads are unguarded, and all three codecs store the schema verbatim
+(`wire/openai_chat.py:199`, `wire/anthropic_messages.py:247`,
+`wire/openai_responses.py:139` coerce only a non-dict top level).
+
+**Reproduced:**
+
+```
+properties: list   -> RAISED AttributeError: 'list' object has no attribute 'get'
+properties: str    -> RAISED AttributeError: 'str' object has no attribute 'get'
+required: null     -> RAISED TypeError: 'NoneType' object is not iterable
+required: int      -> RAISED TypeError: 'int' object is not iterable
+```
+
+End to end the exception escapes `_validate_closed_tool_args` into the pump's
+mid-stream handler (`core/gateway.py:1311-1320`), which calls
+`_note_stream_failure` (key `err_count` 0→1, `active`→`cooling`) and emits a
+`StreamError`: the client gets HTTP 200, some content frames, then an error
+frame and **no** `finish_reason`/`[DONE]`.
+
+**Consequence:** any caller sending a sloppy-but-plausible schema (a list of
+property objects is a common hand-written mistake) aborts its own stream *and*
+cools the deployment's key for every other user. This is the failure mode
+already fixed at the top level (`validation.py:48`, AUDIT_REPORT H4); the fix
+was not applied to the nested keywords.
+
+**Fix sketch:** coerce at the seam — `required` to `[]` unless it is a list,
+`properties` to `{}` unless it is a dict.
+
+**Status: fixed** — round 79 — `tests/test_fix_round79.py`.
+
+---
+
+### 193. `_repair_truncated_json` emits invalid JSON on an even-length backslash run before a `\uXXXX`-shaped tail
+
+**Severity:** 🟠 High (silent loss of the whole tool-argument object on a reachable input)
+**File:** `wiwi/streaming/partial_json.py:97-110` (the surrogate-strip block), reached from `_repair_truncated_json` (`:37`)
+
+AUDIT #139 added a parity check for the *odd*-run case but left the
+high-surrogate branch at `:100-103` unconditional, so an **even** run (a
+literal escaped backslash) followed by `u` + 4 hex digits is treated as a real
+escape and stripped, leaving a dangling backslash.
+
+**Reproduced:**
+
+```
+n=1 (odd ): '{"a": "\uD83D'    -> '{"a": ""}'     VALID
+n=2 (even): '{"a": "\\uD83D'   -> '{"a": "\"}'    INVALID (JSONDecodeError)
+n=3 (odd ): '{"a": "\\\uD83D'  -> '{"a": "\\"}'   VALID
+n=4 (even): '{"a": "\\\\uD83D' -> '{"a": "\\\"}'  INVALID (JSONDecodeError)
+```
+
+Same for `uDE00`; `u0041`/`uZZZZ` are correctly left alone, so the bug is
+specific to the surrogate range. Public entry points degrade too:
+`parse_partial('{"a": "\\uD83D')` returns `({}, False)` and
+`PartialJSONParser.finalize()` returns `{}` — the args silently become `{}`.
+
+**Consequence:** a model emitting a Windows path or regex containing a literal
+`\u` + 4 hex chars, cut mid-string, loses the entire argument object. Every
+consumer degrades: `wire/openai_chat.py:121`, `wire/openai_responses.py:44`,
+`core/gateway.py:523`, `streaming/resume.py:185,197`,
+`providers/openai_adapter.py:383`, `providers/openrouter_adapter.py:218`.
+Confirmed pre-existing at `4e68062^`, so this is a gap in #139's fix, not a
+regression it introduced.
+
+**Fix sketch:** gate the whole surrogate block on the same odd-run parity test
+already computed at `:75-76`.
+
+**Status: fixed** — round 79 — `tests/test_fix_round79.py`.
+
+---
+
+### 194. A JSON `null` usage counter slips past `.get(k, 0)` into `UsageFinal` — six adapters
+
+**Severity:** 🟠 High (mid-stream `TypeError` after partial output; the key is cooled for a frame carrying no content)
+**Files:** `providers/openai_adapter.py:491-494`, `providers/openrouter_adapter.py:302-305`, `providers/nim_adapter.py:305-308`, `providers/anthropic_adapter.py:748-753`; inherited by `cline`, `workbuddy`, `bai`
+
+`.get(k, 0)` defaults a *missing* key, not a null one — the AUDIT #160 pattern
+in a different field. The poisoned value reaches `core/gateway.py:1465`
+(`u.prompt + u.output`) and `:1473` (`u.cached > 0`), both of which raise.
+
+**Fix sketch:** coerce each counter (`v if isinstance(v, int) and not isinstance(v, bool) else 0`) at the six read sites.
+
+**Status: fixed** — round 78 — `tests/test_fix_round78.py`.
+
+---
+
+### 195. Gemini: a null usage counter raises `TypeError` out of both decoders
+
+**Severity:** 🟠 High (the strongest instance of #194 — an exception in the decoder itself)
+**File:** `wiwi/providers/gemini_adapter.py:358-359` (stream), `:254-255` (sync)
+
+`candidatesTokenCount + thoughtsTokenCount` has no guard at all, unlike its
+sibling reads. Gemini 2.5/Vertex attach `usageMetadata` to *every* chunk, and a
+proxy or a SAFETY-truncated candidate can serialize the counters as null.
+
+**Fix sketch:** `(u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0)` at both sites.
+
+**Status: fixed** — round 78 — `tests/test_fix_round78.py`.
+
+---
+
+### 196. `NimAdapter`'s reused-index branch emits `ToolCallClose` with no preceding `ToolCallOpen`
+
+**Severity:** 🟠 High (contract violation; the client receives an undispatchable `tool_use`)
+**File:** `wiwi/providers/nim_adapter.py:384-386` (contrast `providers/openai_adapter.py:546-553`)
+
+NIM's copy of the reused-index branch calls `_flush_buffered_args` and
+`ToolCallClose` but never flushes `_pending_opens[idx]`, and — unlike the base
+class — never resets `_tool_names[idx]`. Five other adapters agree; NIM alone
+diverges, so `Close(0)` reaches the encoder before any `Open(0)`.
+`AnthropicStreamEncoder` drops the close (`_close_block` returns `[]` for an
+unregistered index), leaving `content_block_start` with `name: ""`.
+
+**Fix sketch:** mirror `openai_adapter.py:550-553` — flush `_pending_opens.pop(idx)` before the Close.
+
+**Status: fixed** — round 78 — `tests/test_fix_round78.py`.
+
+---
+
+### 197. OpenRouter's streaming `usage` read was never dict-gated, and its `reasoning_details` null text poisons history
+
+**Severity:** 🟡 Medium (two sites; #154's status claims the first was fixed here, but it was not)
+**Files:** `wiwi/providers/openrouter_adapter.py:298-301` (contrast `openai_adapter.py:485-490`, `nim_adapter.py:299-304`); `:184-195`
+
+The first still reads `u = chunk.get("usage")` / `if u:` then `u.get(...)` where
+its siblings use `isinstance(u, dict)`, so a non-dict `usage` raises
+`AttributeError` out of the decoder. The second uses `rd.get("text", "")`, so
+`{"type":"reasoning.text","text":null}` decodes to `ThinkingPart(text=None)`;
+on replay `OpenAIAdapter._role_parts_to_content` does `reasoning += p.text` and
+raises — a 500 on the *next* turn of the conversation, on all six Chat-wire
+adapters. No test covers either (`tests/test_fix_round61.py` has no OpenRouter
+usage case).
+
+**Fix sketch:** `if isinstance(u, dict):`; `rd.get("text") or ""` (likewise `summary`/`data`).
+
+**Status: fixed** — round 78 — `tests/test_fix_round78.py`.
+
+---
+
+### 198. `AuthService.create_key`'s per-owner key cap is a check-then-act race
+
+**Severity:** 🟡 Medium (AUDIT #57's stated fix is defeated by concurrency)
+**File:** `wiwi/auth/service.py:270` (`if owner_id is not None and await self.count_keys(owner_id) >= self.max_keys_per_user:`)
+
+`count_keys` awaits, so concurrent creates all read the same pre-insert count
+and pass. **Reproduced:** `asyncio.gather` of 5 creates against
+`max_keys_per_user=1` minted **3** keys. The per-account key cap is the control
+#57 added so a user cannot rotate around per-key budgets and rate limits.
+
+**Fix sketch:** count and insert inside one transaction, or take a per-owner `asyncio.Lock`.
+
+**Status: fixed** — round 80 — `tests/test_fix_round80.py`.
+
+---
+
+### 199. Admin key `reset_status` clears status but not `err_count` — one more failure re-retires the key
+
+**Severity:** 🟡 Medium ("retry this key" silently reverts)
+**File:** `wiwi/server/app.py:2042-2045` vs `wiwi/router/router.py:94-101` (`ProviderKey.recover`)
+
+The handler sets `status="active"` and `cooldown_until=0.0` but leaves
+`err_count` at its retirement value, so `on_result`'s
+`err_count >= key_max_consecutive_fails` fires on the very next non-200 and
+re-retires the key. `recover()`/`mark_recovered()` both reset the streak; the
+admin path (the operator's explicit "this key is fine now") does not.
+
+**Fix sketch:** call `key.recover()` in the `reset_status` branch.
+
+**Status: fixed** — rounds 81/83 — `tests/test_fix_round81.py`, `test_fix_round83.py`.
+
+**Tests:** tests/test_fix_round81.py, tests/test_fix_round83.py.
+
+---
+
+### 200. OpenRouter forwards a null mid-stream error message to the client
+
+**Severity:** ⚪ Low (contract-invalid frame)
+**File:** `wiwi/providers/openrouter_adapter.py:280` (`top_error.get("message", "OpenRouter stream error")`)
+
+A null `message` passes the missing-key default and reaches the client as
+`"message": null`. `ClineAdapter`'s equivalent arm coerces correctly
+(`str(... or "Cline stream error")`).
+
+**Fix sketch:** `msg = top_error.get("message") or "OpenRouter stream error"`.
+
+**Status: fixed** — round 78 — `tests/test_fix_round78.py`.
+
+---
+
+### 201. `nim_tool_schema` alias collision silently destroys a real property
+
+**Severity:** ⚪ Low (narrow trigger, silent data loss)
+**File:** `wiwi/providers/nim_tool_schema.py:172` (`aliased_props[alias] = aliased`)
+
+A tool declaring both a `type` parameter and a `_nim_arg_type` parameter: the
+alias of `type` is written over the pre-existing `_nim_arg_type` entry, so the
+model is told there is one parameter instead of two and `required` names it
+twice. `_make_alias`'s `reserved` set is seeded with `set()` per call and only
+guards aliases the function itself minted, so it never sees the incoming name.
+
+**Fix sketch:** seed `reserved` with the schema's own property names before aliasing.
+
+**Status: fixed** — round 78 — `tests/test_fix_round78.py`.
+
+---
+
+### 202. `ttl_seconds: 0` means opposite things on create vs update
+
+**Severity:** ⚪ Low (API/scripting surface; the shipped UI cannot reach it)
+**File:** `wiwi/auth/service.py:266,276` (`expires = now + ttl_seconds if ttl_seconds else None`) vs `:338` (`sets["expires_at"] = time.time() + _coerce_limit(val, "ttl_seconds")`)
+
+`0` passes `_coerce_limit` (only `< 0` is rejected), then create's truthy guard
+maps it to *no expiry* while update's `val is not None` branch maps it to
+*expire immediately*. `None` is the documented "clear" value, so `0` reaching
+the immediate-expiry branch is not the intended encoding.
+
+**Fix sketch:** reject `ttl_seconds <= 0` in `_coerce_limit`, or treat `0` as "no expiry" in both.
+
+**Status: fixed** — round 80 — `tests/test_fix_round80.py`.
+
+---
+
+### 203. `CostEngine.cost_with_status` prices negative token counts into a negative charge
+
+**Severity:** ⚪ Low (needs a bad upstream count; the result is a credit, not a refusal)
+**File:** `wiwi/cost/pricing.py:100-106`
+
+The prompt side is floored by `max(0, prompt_tokens - cached_tokens)` only when
+`prompt_includes_cached` is True; `completion_tokens` and the cache terms are
+unguarded. **Reproduced:** `cost('m', 0, -100)` returns `-0.0002`. That flows to
+`record_spend` → `update_spend`, where `add_cost <= 0` is an early
+`return True` (`auth/service.py:400-401`), so the negative charge is silently
+swallowed and `spend_to_date` is left untouched while the row logs a negative
+cost.
+
+**Fix sketch:** clamp all four token terms with `max(0, …)` at the top of `cost_with_status`.
+
+**Status: fixed** — round 83 — `tests/test_fix_round83.py`.
+
+---
+
+### 205. Playground token-usage panel is permanently dead — the client never asks for usage
+
+**Severity:** 🟠 Medium (a whole feature never renders; silent, not an error)
+**File:** `web/src/pages/Playground.tsx:896-900`
+
+The stream request omits `stream_options` entirely, so
+`stream_options_include_usage` is `False` (`wire/openai_chat.py:252`), which
+gates the **only** place a `usage` key is emitted on a stream frame
+(`wire/openai_chat.py:402`). `Playground.tsx:160`'s `if (parsed.usage)` never
+fires, so the stats strip (tokens in/out/total, `tok/s`) never renders — only
+`ttft` survives, set locally in `onFirstToken`.
+
+**Fix sketch:** add `stream_options: { include_usage: true }` to the request body.
+
+**Status: fixed** — round 68 web — `.verify/webconsole/redgreen.py`.
+
+**Tests:** browser harness (web/ has no test runner — AUDIT #113).
+
+---
+
+### 206. Built-in Providers "Add account" loses its `?type=` preset
+
+**Severity:** 🟡 Medium (silent wrong default in a form the user then submits)
+**Files:** `web/src/pages/BuiltinProviders.tsx:181` (the link), `web/src/main.tsx:236` (the redirect)
+
+The link carries `/providers?type=<ptype>`, but `/providers` is a redirect:
+`<Navigate to="/console/providers" replace />` — and `Navigate` resolves its
+`to` through `parsePath`, which only splits off `search`/`hash` when they are
+present in the `to` string. The query string is discarded, so
+`Providers.tsx:351`'s `searchParams.get("type")` is `null` and the deep-link
+effect (whose comment documents exactly this intent) never runs.
+
+**Fix sketch:** `to={{ pathname: "/console/providers", search: location.search }}`, or link directly at `/console/providers?type=…`.
+
+**Status: fixed** — round 68 web — `.verify/webconsole/redgreen.py`.
+
+**Tests:** browser harness (web/ has no test runner — AUDIT #113).
+
+---
+
+### 208. Proxy Logs: an expanded row collapses or jumps to a different row when a new event streams in
+
+**Severity:** 🟡 Medium (the live tail, on by default, destroys the user's expansion)
+**File:** `web/src/pages/ProxyLogs.tsx:184-196`, `:99`
+
+The expansion key embeds the **array index** (`` `${l.ts}:${l.message}:${i}` ``)
+while the live tail **prepends** to that array (`[evt, ...old].slice(0, 500)`).
+Every prepend shifts every index, invalidating every stored key. With repeated
+identical lines (the norm for a proxy log) the shifted key can collide with a
+*different* physical row, so the panel re-attaches and shows one event's
+request id under another's summary.
+
+**Fix sketch:** key on stable identity (e.g. including `request_id`) rather than the index.
+
+**Status: fixed** — round 68 web — `.verify/webconsole/redgreen.py`.
+
+**Tests:** browser harness (web/ has no test runner — AUDIT #113).
+
+---
+
+### 209. OAuth Cline "Clear all" fires N concurrent read-modify-write deletes and silently keeps some defaults
+
+**Severity:** 🟡 Medium (reports success while leaving defaults behind)
+**File:** `web/src/pages/OAuthProviders.tsx:683-686` vs `wiwi/server/app.py:2877-2887`
+
+The client dispatches every delete in one synchronous loop
+(`for (const id of savedIds) removeOne.mutate(id);`), and each request is an
+unsynchronized read-modify-write on one settings row. The `await` points yield,
+so all N read the same pre-state and the last writer wins — four concurrent
+deletes of `["a","b","c","d"]` leave `["a","b","c"]`.
+
+**Fix sketch:** add a bulk-clear endpoint (or a `PUT` with the full remaining list) instead of N single deletes.
+
+**Status: fixed** — round 68 web — `.verify/webconsole/redgreen.py`.
+
+**Tests:** browser harness (web/ has no test runner — AUDIT #113).
+
+---
+
+### 210. Playground chat-list and message actions are hover-only and under the 44 px touch minimum
+
+**Severity:** 🟡 Medium (violates the binding UI/UX rule; undiscoverable on touch)
+**File:** `web/src/pages/Playground.tsx:529`, `:1451`, `:1486`
+
+The rename/delete and copy/retry controls are revealed only by `group-hover`
+with no `focus-within` or `@media (hover: none)` fallback, so on a touch device
+they are invisible (`opacity-0` leaves them in the layout but unseen). Tap
+targets are `p-1` around a `size={12}` icon — roughly 20×20 px against the
+required 44×44.
+
+**Fix sketch:** reveal on focus-within and at coarse pointers, and enlarge the hit area to 44 px.
+
+**Status: fixed** — round 68 web — `.verify/webconsole/redgreen.py`.
+
+**Tests:** browser harness (web/ has no test runner — AUDIT #113).
+
+---
+
+### 211. The stream pump's error handler is unguarded — a fault while pricing hangs the client forever
+
+**Severity:** 🔴 Critical (a request that never completes: no terminal frame, no timeout)
+**File:** `wiwi/core/gateway.py:1323-1331` (the `except Exception` arm's `else` branch, reached only when `started` is True); identical shape at `:1188-1197` (idle-timeout arm) and `:1243-1255` (clean-completion usage fallback)
+
+The mid-stream failure handler awaits `_note_stream_failure`, `_price_partial`
+and `queue.put(StreamError(...))` with **no `try/except` around them**, and
+`_close_upstream()` sits after them at `:1331`. If any of those awaits raises,
+the pump task dies before the terminal frame is queued — and nothing notices:
+the consumer is parked on `await queue.get()` (`:715`) and the consumer's own
+`finally` (`:795`) only runs once the consumer exits, which it never does.
+
+**Reproduced end-to-end** through the real `Gateway` with a clean upstream that
+dies mid-stream (forcing the `else` arm) and the estimator raising exactly as
+AUDIT #184 describes:
+
+```
+CLIENT HUNG >8s with no terminal frame. deltas received: ['StreamStart', 'TextDelta', 'TextDelta']
+Task exception was never retrieved
+future: <Task finished name='Task-2' coro=<Gateway._pump() ...>
+         exception=TypeError('sequence item 0: expected str instance, int found')>
+  File "wiwi/core/gateway.py", line 1327, in _pump_once
+    await self._price_partial(ctx, dep, usage_final, text_len)
+  File "wiwi/core/gateway.py", line 1413, in _price_partial
+    flatten_request_text(ctx), dep.model_id)
+  File "wiwi/core/gateway.py", line 1522, in flatten_request_text
+    return " ".join(out)
+TypeError: sequence item 0: expected str instance, int found
+```
+
+Fault-injection controls isolate the mechanism: the same stream ends normally
+(`['StreamStart','TextDelta','StreamError']`) without the fault, and hangs with
+it. Note the trigger is not exotic — it fires on a *clean* upstream completion
+whenever the provider omits usage, which the code itself calls "the NORMAL
+case" for streaming-only upstreams, and AUDIT #184 makes it reachable from a
+plain `/v1/responses` request with a non-string `text`.
+
+**Consequence:** AUDIT #184 records the *non-streaming* symptom (a 500 body).
+On the streaming path it is strictly worse: the pump dies, the consumer blocks
+forever, no terminal frame is sent, and there is no timeout that would notice.
+Every client retry re-runs the whole prompt. Fixing #184 at the decode site
+removes the demonstrated reachability but not the class.
+
+**Fix sketch:** wrap the handler body in `try/except Exception` and fall back to
+`queue.put_nowait(StreamError(...))`; move `_close_upstream()` into a `finally`.
+
+The structural fix is the required one — the `str()` coercion at
+`flatten_request_text` (`:1522`) closes only the demonstrated trigger, not the
+class. Verified: coercing the join makes the #184 case terminate cleanly
+(`['StreamStart','TextDelta','UsageFinal','StreamError']`), but injecting a
+fault into the handler's *first* await instead
+(`_note_stream_failure`, e.g. a transient DB blip during failure accounting)
+still hangs the client with no terminal frame:
+
+```
+fault=_note_stream_failure -> CLIENT HUNG >6s; deltas=['StreamStart','TextDelta','UsageFinal']
+Task exception was never retrieved ... RuntimeError('db blip during failure accounting')
+```
+
+Any exception in that three-await sequence is fatal to the stream, so the
+handler must be made total rather than individually patched.
+
+**Status: fixed** — round 75 — `tests/test_fix_round75.py`.
+
+---
+
+### 212. An in-band upstream error frame is silently dropped on the OpenAI, NIM and B.A.I routes — a clean provider error is recorded as a mid-stream failure
+
+**Severity:** 🟠 High (cools a healthy deployment and feeds the key's retirement ladder)
+**Files:** `wiwi/providers/openai_adapter.py:480-496`, `wiwi/providers/nim_adapter.py:296-310`
+(B.A.I inherits the base defect via `wiwi/providers/bai_adapter.py:59`)
+
+**Trigger:** an OpenAI-compatible upstream reports a failure in-band as
+`{"error": {...}}` with no `choices` array.
+
+`decode_stream_event` built its delta list from `usage` + `choices` only, so the
+error frame produced `[]` and vanished. The stream then ended with
+`finish is None and not saw_terminal`, so `gateway.py` reported
+`StreamError("upstream stream ended without completion", "connection")` **and**
+called `_note_stream_failure` — cooling a healthy deployment and feeding the
+key's error streak for an error the upstream had reported cleanly.
+
+Same downstream mechanism as #76 (Gemini omitting `finishReason` on a
+usage-bearing terminal frame), but a **different trigger**: there the decoder
+returns `[]` for a shape it does not model, here for a shape it deliberately
+ignores. Fixing one does not fix the other.
+
+OpenRouter already mapped this shape (`openrouter_adapter.py:277-281`); Gemini,
+Cline and WorkBuddy map their own variants. OpenAI, NIM (its own copy of the
+decode loop, not a delegate) and B.A.I did not.
+
+**Fix:** detect a dict-valued top-level `error`, flush any open tool calls, and
+emit `StreamError(message=..., kind="status", etype=<provider type>)` before
+returning. The provider's own `type` is preserved as `etype` because a
+mid-stream frame carries no HTTP status, so `kind`/`status` alone cannot recover
+the classification a client retries on. Covered by
+`tests/test_fix_round68.py::test_openai_adapter_maps_in_band_error_frame_to_stream_error`,
+`::test_openai_adapter_in_band_error_preserves_provider_type`,
+`::test_nim_adapter_maps_in_band_error_frame_to_stream_error`, with
+`::test_openai_adapter_still_decodes_a_normal_chunk_after_the_error_guard` as
+the control that the guard does not swallow ordinary content frames.
+
+**Status: fixed** — round 68 (2026-09-18).
+
+---
+
+### 213. `docs/MVP.md` and `docs/PLAN.md` claim `/v1/completions` and `/v1/embeddings` are live — neither route is registered
+
+**Severity:** ⚪ Low (documentation; a client following the docs gets a 404)
+**Files:** `docs/MVP.md:26` (F1, "… `/v1/completions`, `/v1/embeddings` … all live"), `docs/PLAN.md:63`
+
+`grep -rn "v1/completions\|v1/embeddings" wiwi/` returns zero hits: no route is
+registered for either. The inbound surfaces that exist are
+`/v1/chat/completions`, `/v1/responses`, `/v1/messages`,
+`/v1/messages/count_tokens` and `GET /v1/models` — which is what
+`docs/API_REFERENCE.md` correctly lists. MVP.md and PLAN.md were the stale side.
+
+**Fix:** correct both docs to list only the implemented surfaces and mark the
+two as not implemented. **Docs corrected** — round 68 (2026-09-18). The routes
+themselves remain unbuilt by choice: implementing them is a feature (new wire
+codec + IR support + adapter branches + registry coverage), not a doc fix.
+
+**Status: fixed** (docs) — both files now list only the implemented surfaces and mark `/v1/completions` and `/v1/embeddings` as not implemented.
+
+**Update 2026-10-01:** `/v1/completions` itself is now built (spec A): `wiwi/wire/openai_completions.py` + `POST /v1/completions`, served through `run_chat_like`. `/v1/embeddings` remains unbuilt by choice.
+
+**Update 2026-10-01 (spec B):** the Responses surface is no longer stateless-only. `store` + `previous_response_id` are implemented over `wiwi/server/response_store.py` (key-scoped, TTL-pruned, read-time expiry), with `GET`/`DELETE /v1/responses/{id}`. `/v1/embeddings` remains unbuilt by choice.
+
+---
+
+### 219. The Anthropic encoder's deferred buffer grew without limit
+
+**Severity:** 🟡 Medium (unbounded memory growth on a hostile or degenerate stream)
+**File:** `wiwi/wire/anthropic_messages.py` — `AnthropicStreamEncoder._deferred`
+
+**Trigger:** a stream that keeps emitting text/thinking while a `tool_use`
+block stays open.
+
+Text/thinking that arrives behind an open tool block is buffered in
+`_deferred` and flushed when the tool closes (the round-64 fix, AUDIT #156) —
+Anthropic content blocks are strictly sequential, so it cannot be emitted
+inline. Nothing bounded the list, unlike the sibling guards
+`MAX_TOOL_ARGS_BYTES` (`streaming/validation.py`) and the coalescer's
+`max_bytes`. A degenerate or hostile stream could therefore grow it without
+limit.
+
+**Fix:** added `MAX_DEFERRED_CHARS` (256 KiB) and a `_defer()` helper both
+append sites route through. Overflow evicts from the front (newest content
+survives), trims the boundary entry from its head so the buffer lands exactly at
+the cap, drops emptied entries so the flush loop never opens an empty block, and
+handles a single delta larger than the cap. Covered by
+`tests/test_fix_round68.py::test_anthropic_deferred_buffer_is_bounded`,
+`::test_anthropic_deferred_keeps_the_newest_content_when_capped`,
+`::test_anthropic_deferred_caps_a_single_oversized_delta`.
+
+**Status: fixed** — round 68 (2026-09-18).
+
+---
+
+### 220. Any non-admin can strip the budget, rate-limit and model-allowlist caps an admin imposed on their own key
+
+**Severity:** 🔴 Critical (privilege escalation; unbounded operator spend)
+**File:** `wiwi/server/app.py:3300-3324` (`admin_patch_key`), reached via
+`wiwi/auth/service.py:435-438` (`UPDATABLE_FIELDS` / `update_key`)
+
+**Trigger:** a user who owns a virtual key PATCHes it with any policy field.
+
+`admin_patch_key` verifies only **ownership** for a non-admin actor, then falls
+through to the **full admin write path**:
+
+```python
+if actor.role != "admin":
+    owner = await state.auth.key_owner(key_id)
+    if owner != actor.id:
+        return _err(403, "permission_error", "not your key", request)
+# ... no role check on the write itself
+fields = {k: body[k] for k in state.auth.UPDATABLE_FIELDS if k in body}
+```
+
+`UPDATABLE_FIELDS` is `("max_budget", "rpm", "tpm", "models", "expires_at",
+"ttl_seconds")` — every control an operator uses to constrain a tenant.
+
+**Reproduced end-to-end** (admin caps a user-owned key, then the user strips it):
+
+```
+admin caps user-owned key -> 200 {'max_budget': 0.0, 'rpm': 1, 'models': ['cheap-only']}
+user strips it            -> 200 {'max_budget': None, 'rpm': None, 'models': []}
+RESULT: ADMIN CAP REMOVED BY NON-ADMIN
+```
+
+Note the sibling case is *not* affected: a key the admin mints themselves has
+`owner_id=None`, so a user PATCHing it still correctly gets 403. The boundary is
+crossed only for keys the user already owns — which is exactly the shape an
+operator uses to cap a tenant.
+
+**Consequence:** total defeat of per-key spend caps, RPM/TPM limits and model
+allowlists — the controls AUDIT #52/#57/#59/#116/#163/#198/#202 spent seven
+rounds hardening. A capped tenant can mint uncapped spend on the operator's
+upstream accounts, and can re-enable a key an admin deliberately parked.
+`tests/test_user_accounts.py::test_user_cannot_patch_others_key_403` only covers
+the *foreign*-key case, so the suite cannot see this.
+
+**Fix:** when `actor.role != "admin"`, restrict the writable set to owner-facing
+fields and reject the policy fields (403); have `AuthService.update_key` take an
+allowlist argument so a second call site cannot forget the boundary.
+
+**Status: fixed** — round 90 (2026-09-19); `tests/test_fix_round90.py`. Reproduced against the live tree before the fix and pinned after it.
+
+---
+
+### 221. The login and signup throttles are bypassed by concurrency (check-then-act)
+
+**Severity:** 🔴 Critical (brute-force defence and signup cap do not hold)
+**File:** `wiwi/server/app.py:3827` + `:3851-3865` (`auth_login`), `:3738` +
+`:3756` (`auth_signup`), against `_AttemptThrottle.check`/`record_failure` at
+`:245-265`
+
+**Trigger:** any concurrent burst against `/auth/login` or `/auth/signup`.
+
+`check(scope)` and `record_failure(scope)` each take `self._lock` **separately**,
+with the entire credential verification (a 200,000-iteration PBKDF2) running in
+between. `limit` is therefore enforced against the counter *as of the last
+recorded failure*: N requests that all pass `check` before any records a failure
+all get through.
+
+**Reproduced** (limit 5, 20 attempts):
+
+```
+sequential 20 bad logins -> 401:5  429:15
+concurrent 20 bad logins -> 401:20 429:0
+RESULT: THROTTLE BYPASSED BY CONCURRENCY
+```
+
+**Consequence:** the brute-force defence for `/auth/login` — **including the
+`{ip}:master` master-key branch** — is effectively "one burst per window",
+i.e. unbounded guesses per account per 5 minutes. Signup (limit 5/3600 s) is
+likewise over-mintable. Also a PBKDF2 CPU-exhaustion amplifier on unauthenticated
+endpoints.
+
+**Fix:** make admission-and-count atomic — one `try_consume(scope)` that checks
+the window and appends the attempt under a single lock, called *before*
+verification; `reset(scope)` on success.
+
+**Status: fixed** — round 90 (2026-09-19); `tests/test_fix_round90.py`. Reproduced against the live tree before the fix and pinned after it.
+
+---
+
+### 223. Username enumeration via a ~46 ms timing oracle on `/auth/login`
+
+**Severity:** 🟠 High (unauthenticated account enumeration)
+**File:** `wiwi/auth/users.py:171-182` (`UserService.verify`), from `app.py:3859`
+
+```python
+row = (... WHERE username = :u ...).first()
+if row is None or not verify_password(password, row[1]):
+    return None
+```
+
+Python's `or` short-circuits: a missing user returns after one indexed SELECT,
+while an existing user pays 200,000 PBKDF2 iterations first.
+
+**Reproduced:**
+
+```
+existing user   :   47.59 ms
+nonexistent user:    1.60 ms
+delta           :   45.99 ms  (ratio 29.7x)
+RESULT: ENUMERABLE by timing
+```
+
+**Consequence:** an unauthenticated attacker enumerates the username space with
+near-zero false-positive rate, then aims credential stuffing at confirmed
+accounts. `AUDIT.md` itself names the remediation ("using a dummy password hash
+for unknown users") in the #55 write-up; it was never implemented.
+
+**Fix:** when `row is None`, verify against a module-level dummy
+`pbkdf2_sha256` record and return `None` regardless, so both paths do identical
+work.
+
+**Status: fixed** — round 90 (2026-09-19); `tests/test_fix_round90.py`. Reproduced against the live tree before the fix and pinned after it.
+
+---
+
+### 224. A truthy non-list `choices` crashes seven adapters — and cools a healthy deployment
+
+**Severity:** 🟠 High (self-inflicted cooldown from an upstream frame the adapter should ignore)
+**File:** `wiwi/providers/openai_adapter.py:510` (`choices = chunk.get("choices") or []`), crash at `:527`; same shape at `openrouter_adapter.py:297`/`:338` and `nim_adapter.py:340`/`:343`
+**Inherited by:** `cline`, `workbuddy`, `bai`, `opencode` (chat route)
+
+**Trigger:** any SSE frame whose `choices` is truthy but not a list. `or []`
+defaults only a *falsy* value, so `5` or `true` survives.
+
+**Reproduced:**
+
+```
+openai     CRASH -> TypeError: 'int' object is not subscriptable
+openrouter CRASH -> TypeError: 'int' object is not subscriptable
+nvidia-nim CRASH -> TypeError: 'int' object is not subscriptable
+cline      CRASH -> TypeError: 'int' object is not subscriptable
+workbuddy  CRASH -> TypeError: 'int' object is not subscriptable
+bai        CRASH -> TypeError: 'int' object is not subscriptable
+opencode   CRASH -> TypeError: 'int' object is not subscriptable
+openai {"choices": true} -> CRASH TypeError: 'bool' object is not subscriptable
+```
+
+The `TypeError` escapes `decode_stream_event` (only `json.JSONDecodeError` is
+caught) into the pump's mid-stream handler (`core/gateway.py:1513-1519`), which
+routes it to `_fail_stream(..., "connection")` → `_note_stream_failure`, **cooling
+a healthy deployment and feeding the key's retirement ladder**.
+
+This is the #110/#136/#153/#154 class one layer up: those fixed the non-dict
+*frame* and the non-dict `choices[0]`, but never a non-list `choices` container.
+No test covers it.
+
+**Fix:** `choices = chunk.get("choices"); if not isinstance(choices, list): choices = []`.
+
+**Status: fixed** — round 90 (2026-09-19); `tests/test_fix_round90.py`. Reproduced against the live tree before the fix and pinned after it.
+
+---
+
+### 225. `_complete_via_stream`: a truncated non-200 body escapes as a raw `httpx` error, skipping retry, failover and every penalty
+
+**Severity:** 🟠 High (the H2/AUDIT #92 class on an arm the fix missed)
+**File:** `wiwi/core/gateway.py:496` (`raw = await resp.aread()` in the non-200 arm)
+
+**Trigger:** any `force_stream` provider (Cline, WorkBuddy — the only path their
+*non-streaming* callers take) returns a non-200 whose body drops mid-read.
+
+**Reproduced** against a real socket peer sending `502` + `Content-Length: 5000`
++ a truncated body:
+
+```
+status: 502
+RAISES: RemoteProtocolError | is httpx.TransportError: True
+```
+
+`execute_with_retries` catches only `WiwiError` (`router.py:1259`), so the raw
+exception skips retry, failover, key cooldown and `record_fail` entirely, and the
+client gets a generic 500. This `aread()` sits **before** the `try:` at `:545`,
+so it is covered by neither the connect arm (`:485`) nor the read loop (`:610`) —
+both of which were fixed.
+
+**Fix:** wrap `:496` in `try/except httpx.TransportError` → `WiwiError(502,
+"api_connection_error", retryable=True)`, mirroring `:485`.
+
+**Status: fixed** — round 90 (2026-09-19); `tests/test_fix_round90.py`. Reproduced against the live tree before the fix and pinned after it.
+
+---
+
+### 226. `cycle_every_n` saturates into a permanent no-op — recurrence of #78
+
+**Severity:** 🟠 High (a documented routing guarantee silently stops holding) · **Status: fixed** — round 95 (`tests/test_fix_round95.py`; `tests/test_fix_cycle_failover.py` updated for the consumption semantics). Each key's credit is now consumed at the point its exclusion is applied, so the counter cannot saturate. 300 picks at `cycle_every_n=3` now cap the longest run at 3 (was 10, identical to the cadence being off).
+**File:** `wiwi/router/router.py:1189-1197` (exclusion), `:1252-1258` (increment), `:174-178` (`pick_key` fallback); promise at `wiwi/config.py:249-253`
+
+**Trigger:** default config (`cycle_every_n: 3`) on any pool with ≥2 keys.
+
+#78's fix moved the counters to router-level state, which made the cadence
+*reachable* — but `key_consec` is incremented on every success and reset **only
+on error** (`:1272`). Once every key in a pool has served N times, the exclusion
+set contains all of them; `pick_key` then hits its "every key excluded" fallback
+and ignores the exclusion entirely. The counters keep climbing, so the state is
+absorbing: the cadence is dead for the rest of the process lifetime.
+
+**Reproduced through the real `Router`** (weights 10:1):
+
+```
+cycle_every_n=3 picks=  12 -> longest_run=3
+cycle_every_n=3 picks= 300 -> longest_run=10
+cycle_every_n=0 picks= 300 -> longest_run=10     <- indistinguishable from cadence off
+final key_consec: {('p1','strong'): 270, ('p1','weak'): 30}
+```
+
+**Consequence:** on a skewed pool the weak key is starved to its weight share
+exactly as if the cadence were disabled, defeating the operator's reason for
+setting it. The existing regressions cannot see it:
+`test_fix_round41.py::test_cycle_every_n_rotates_under_skewed_weights` runs only
+**4 picks** and asserts merely `len(set(picks)) > 1`; `test_fix_cycle_failover.py`
+runs 12 and asserts "no key 4× in a row" — both of which plain smooth-WRR
+satisfies.
+
+**Fix:** treat `key_consec` as a *rotation* counter — clear a key's credit at the
+point the exclusion is applied, so it cannot saturate.
+
+---
+
+### 227. OpenCode's Messages route prices Anthropic-shaped usage with the OpenAI formula
+
+**Severity:** 🟠 High (systematic under-billing on the provider's primary use case)
+**File:** `wiwi/core/gateway.py:1613` and `:1652`; `wiwi/providers/opencode_adapter.py:85,239-240`; duplicate arithmetic at `wiwi/logging_core/db_sink.py:731`
+
+**Trigger:** any `opencode` deployment serving a `claude-*` / `qwen*` /
+`union-alpha*` model — the Messages route, i.e. Claude Code pointed at OpenCode
+Zen. `route_for_model` returns `"messages"` for all of those (verified), so
+`OpencodeAdapter` delegates to the Anthropic decoder and usage arrives
+Anthropic-shaped: `input_tokens` **excludes** cached tokens.
+
+The gateway decides the shape from the provider *type*:
+
+```python
+includes_cached = dep.provider.provider_type != "anthropic"   # True for "opencode"
+```
+
+so it takes the OpenAI branch and computes `uncached_prompt = prompt_tokens -
+cached_tokens`, subtracting tokens that were never in `prompt_tokens`.
+
+**Reproduced** with a realistic Claude Code turn (3 fresh input, 60,000 cache
+read, 2,000 cache write, 400 output):
+
+```
+opencode (provider_type!='anthropic') -> True :  cost = $0.031500
+anthropic                            -> False:  cost = $0.031509
+fresh input billed at $0 when includes_cached=True: True
+```
+
+**Consequence:** the fresh-input term vanishes entirely once
+`cache_read > input_tokens`, which is the *normal* state of a long Claude Code
+session, so spend is under-counted and budgets/`max_budget` over-serve. AUDIT #9
+fixed exactly this for `provider_type == "anthropic"`; because the fix keyed on
+provider type rather than on the *wire shape of the usage*, it cannot cover a
+second provider that speaks Messages.
+
+**Fix:** derive the flag from the resolved route/wire shape (Anthropic **or**
+`route_for_model(model) == "messages"`), not from the provider type alone.
+
+**Status: fixed** — round 90 (2026-09-19); `tests/test_fix_round90.py`. Reproduced against the live tree before the fix and pinned after it.
+
+**Superseded in part (round 170, #513):** deriving the flag from the wire shape was still an inference, and it lives in the gateway rather than where the usage object is decoded. `ir.Usage.cached_in_prompt` (and `dl.UsageFinal.cached_in_prompt`) now record the convention in the adapter, and both pricing paths prefer it; the wire-shape derivation remains only for decoders that record nothing.
+
+---
+
+### 231. OpenRouter crashes on a truthy non-list `reasoning_details` (stream and non-stream)
+
+**Severity:** 🟡 Medium (cooldown from a malformed upstream frame) · **Status: fixed** — round 95 (`tests/test_fix_round95.py`). The stream site now routes through the existing `base.as_list` helper; the non-stream site already used `as_list`.
+**File:** `wiwi/providers/openrouter_adapter.py:360` (stream), `:191` (non-stream)
+
+**Trigger:** `{"choices":[{"delta":{"reasoning_details": 5}}]}`.
+
+**Reproduced:** `CRASH -> TypeError: 'int' object is not iterable` (stream). On the
+non-stream path the gateway's `_decode_response_guarded` downgrades it to a
+retryable 502, so only the stream site is a health-accounting bug. AUDIT #110 and
+#197 both fixed the non-dict *element*; neither guards a non-list *container*.
+
+**Fix:** `rds = delta.get("reasoning_details"); for rd in (rds if isinstance(rds, list) else []):`.
+
+---
+
+### 232. An explicit JSON `null` tool name/id reaches the client as `null`
+
+**Severity:** 🟡 Medium (the agent silently loses a tool call) · **Status: fixed** — round 95 (`tests/test_fix_round95.py`). A new `wiwi.providers.base.as_str` helper (the `str` mirror of `as_dict`/`as_list`) is now used at the Gemini sync+stream tool-name reads and the Anthropic sync+stream `tool_use`/`server_tool_use` id/name reads.
+**File:** `wiwi/providers/gemini_adapter.py:255,361`, `wiwi/providers/anthropic_adapter.py:612,629,715` (and 10 similar `.get(k, "")` sites across the adapters)
+
+**Trigger:** an explicit null where a name/id is expected, e.g. Gemini
+`{"functionCall":{"name":null}}`. `dict.get(k, default)` defaults only a
+*missing* key.
+
+**Reproduced** end-to-end to the client frame:
+
+```
+CLIENT FRAME: ...{"tool_calls":[{"index":0,"id":"call_None_0","type":"function",
+  "function":{"name":null,"arguments":""}}]}...
+```
+
+Also: the Gemini id becomes the literal `call_None_0`, and an Anthropic null id is
+coerced by `ToolUsePart.__post_init__` to the plausible-looking string `"None"`.
+
+This is AUDIT #186 one layer out: that fix coerced null names in the **wire
+decoders**; the adapter stream decoders never got the mirror.
+
+**Fix:** coerce at the boundary — `nm = fc.get("name"); name = nm if isinstance(nm, str) else ""`.
+
+---
+
+### 233. OpenCode's Responses route uses raw `int()` on usage — bypassing the shared coercion
+
+**Severity:** 🟡 Medium (pump cooldown on a malformed usage block) · **Status: fixed** — round 95 (`tests/test_fix_round95.py`). Both the stream and sync sites now route through `ir.coerce_int` (rejecting a `bool`, which is not a token count).
+**File:** `wiwi/providers/opencode_adapter.py:403-406` (stream), `:660-663` (non-stream)
+
+**Trigger:** `{"type":"response.completed","response":{"usage":{"input_tokens":"abc"}}}`.
+
+**Reproduced** (route set to `responses`):
+
+```
+CRASH -> ValueError invalid literal for int() with base 10: 'abc'
+CRASH -> TypeError int() argument must be ... not 'list'
+```
+
+Every other adapter routes usage through `_token_count` (which cites AUDIT #194);
+`opencode_adapter.py` imports neither helper (verified). AUDIT #197 fixed the
+OpenRouter `usage` *container* gate; this is the same class one layer down, in the
+one adapter that skipped the shared coercion.
+
+**Fix:** reuse `_token_count(u.get("input_tokens"))` rather than raw `int()`.
+
+---
+
+### 238. `probation_weight <= 0` pins a probation key at zero weight forever
+
+**Severity:** 🟡 Medium (the healer restores a key that can never be used) · **Status: fixed** — round 95 (`tests/test_fix_round95.py`). A `HealerSettings.probation_weight` validator clamps into `(0, 1]` (`<=0` → `0.01`, `>1` → `1.0`).
+**File:** `wiwi/config.py:296` (no validator), `wiwi/router/router.py:205-206` (weight use), `:237-245` (graduation)
+
+`probation_weight` is unvalidated and multiplies the WRR weight. At `0` the key
+accumulates a zero increment each round and can never be selected; since
+graduation is driven by `on_result(key, 200)`, a key that is never picked can
+never graduate. A negative value is worse: the deficit goes negative, actively
+deprioritising the key.
+
+**Reproduced:**
+
+```
+probation_weight=  0.5 -> prob_selected=7/20
+probation_weight=  0.0 -> prob_selected=0/20   <- stuck
+probation_weight= -1.0 -> prob_selected=0/20   <- stuck
+```
+
+**Consequence:** a healer-restored key is restored and then never used, so the
+operator pays for probes that restore nothing — reachable exactly in the
+single-key outage the healer exists to recover from. Mirror of AUDIT #79.
+
+**Fix:** clamp `probation_weight` into `(0, 1]` in a `HealerSettings` validator.
+
+---
+
+### 242. OpenRouter's error arm emits `StreamError` without flushing open tool calls
+
+**Severity:** ⚪ Low (IR-contract violation; not currently client-visible)
+**File:** `wiwi/providers/openrouter_adapter.py:298-316`
+
+The tool-flush is gated on `choices[0].get("finish_reason") == "error"` and the
+`StreamError` is appended *before* the close; OpenAI (`:504`) and NIM (`:320`)
+flush unconditionally and before the error.
+
+**Reproduced:**
+
+```
+openai     -> ['ToolCallOpen', 'ToolCallClose', 'StreamError']
+nim        -> ['ToolCallOpen', 'ToolCallClose', 'StreamError']
+openrouter -> ['StreamError']      <- no flush
+```
+
+Not currently client-visible (the Anthropic encoder self-heals on `StreamError`;
+the Chat/Responses encoders do not track block state), so this is latent.
+
+**Fix:** hoist the flush above the `StreamError` append and drop the
+`finish_reason == "error"` gate.
+
+**Status: fixed** — the arm now calls `self._flush_open_tools()` before appending
+`StreamError`, unconditionally, so an error frame with no `choices` (the shape
+that actually occurs) also closes what it opened. The helper also flushes Opens
+still deferred for want of a complete name, which the old inline loop did not.
+Regression: `tests/test_fix_round176.py`.
+
+---
+
+### 243. Anthropic: a repeated `content_block_start` on an open index orphans a block
+
+**Severity:** ⚪ Low (malformed-upstream only; leaves an unterminated client block)
+**File:** `wiwi/providers/anthropic_adapter.py:707` (`self._tool_indices.add(idx)`, no duplicate check), `:714` (unconditional `ToolCallOpen`)
+
+**Reproduced:** two `content_block_start` frames at the same index yield
+`[ToolCallOpen(0), ToolCallOpen(0)]` — the encoder opens client block 0 *and*
+block 1, and the terminal frame closes only index 1, so block 0 never receives
+`content_block_stop` (the AUDIT #111 class). OpenAI (`:576-583`), OpenRouter
+(`:412-420`) and NIM (`:414-430`) all have the "new call on a reused index closes
+the previous one" branch; Anthropic is the one adapter missing it.
+
+**Fix:** `if idx in self._tool_indices: out.append(dl.ToolCallClose(index=idx))`
+before the new `ToolCallOpen`.
+
+**Status: fixed** — the `tool_use` arm of `content_block_start` now emits
+`ToolCallClose(index=idx)` for a live index before re-opening it, so each call
+gets exactly one Open and one Close and the encoder stops every block it opened.
+Regression: `tests/test_fix_round176.py`.
+
+---
+
+### 244. Gemini: a mid-stream `promptFeedback.blockReason` truncates a partially-delivered answer
+
+**Severity:** ⚪ Low (robustness; not observed in the wild)
+**File:** `wiwi/providers/gemini_adapter.py:324-336`
+
+The block arm ignores `_saw_tail` and any content already emitted.
+
+**Reproduced:**
+
+```
+text -> promptFeedback{blockReason: SAFETY} + more text
+  => [StreamStart, TextDelta('partial answer'), Finish('content_filter'), StreamEnd]
+```
+
+The second text part is dropped and the stream terminates cleanly at HTTP 200
+with no truncation signal. Reported as a robustness observation: the normal case
+has `promptFeedback` on the first chunk, so this shape was not confirmed to occur
+in production.
+
+**Fix:** guard the block arm with `not self._saw_tail`, and when content already
+flowed emit `Finish("content_filter")` without discarding the frame's parts.
+
+**Status: fixed** — the block terminal moved *after* the part loop, so parts
+riding the blocked frame (and their usage) are decoded first and `Finish(...)` +
+`StreamEnd()` close the turn last. The arm stays unconditional on `_saw_tail`:
+emitting it on the first blocked frame is what keeps a prompt-level block from
+being read as a truncation (AUDIT #76). Regression: `tests/test_fix_round176.py`.
+
+---
+
+### 246. The NIM tool sanitizer never recurses into `items` — the two defects the module exists to prevent both survive
+
+**Severity:** 🔴 Critical (the module's core purpose silently fails on the most common agent tool shape)
+**File:** `wiwi/providers/nim_tool_schema.py:25,28,31` (the three recursion key-sets), `:249` (`collect_nim_tool_aliases`)
+
+`items` — the single most common schema keyword in real agent tool catalogs
+(`Edit`'s `edits: [{old_string, new_string, type}]`) — is absent from all three
+recursion key-sets:
+
+```python
+_SCHEMA_VALUE_KEYS = frozenset({"additionalProperties", "not", "contains",
+                                "propertyNames", "if", "then", "else"})   # no "items"
+_SCHEMA_LIST_KEYS  = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SCHEMA_MAP_KEYS   = frozenset({"properties", "patternProperties", "$defs",
+                                "definitions", "dependentSchemas"})
+```
+
+**Reproduced** with a tool whose `edits.items` carries both an
+`additionalProperties: true` and a parameter named `type`:
+
+```
+items sent upstream: {"additionalProperties": true,
+                      "properties": {"_nim_arg_type": {"type": "string"}, ...},
+                      "type": "object"}
+boolean subschema survived  : True
+unsafe 'type' param survived: False
+alias map collected         : {}
+```
+
+Note the result is **self-inconsistent**, which is what makes it so damaging:
+`_alias_in_node` recurses on every property value (so it *does* alias inside
+`items`), while `_collect_aliases_in_node` only descends through the three
+key-sets (so it *never* collects them). Aliasing happens; reversal does not.
+
+**Consequence — two independent failures, both the exact defects the module
+exists to prevent:**
+
+1. `items.additionalProperties: true` reaches NIM/vLLM, which rejects boolean
+   subschemas — a 400 naming a construct the sanitizer was supposed to strip.
+2. The model is told to send `_nim_arg_type`, and the client receives it back
+   un-restored:
+
+   ```
+   model sent : {"edits": [{"_nim_arg_type": "replace", "old_string": "a"}]}
+   client gets: {"edits": [{"_nim_arg_type": "replace", "old_string": "a"}]}
+   RESULT: the client receives _nim_arg_type, which its tool schema never declared
+   ```
+
+   Claude Code validates args against the declared schema, so the call is
+   undispatchable.
+
+**Fix:** add `"items"` to `_SCHEMA_VALUE_KEYS` (its value is a schema).
+
+**Status: fixed** — round 90 (2026-09-19); `tests/test_fix_round90.py`. Reproduced against the live tree before the fix and pinned after it.
+
+---
+
+### 251. `collect_nim_tool_aliases` matches by prefix — a literal `_nim_arg_foo` parameter is renamed or merged away
+
+**Severity:** 🟡 Medium (silent argument corruption/loss)
+**File:** `wiwi/providers/nim_tool_schema.py:244-246`
+
+```python
+for pname in props:
+    if isinstance(pname, str) and pname.startswith(_ALIAS_PREFIX):
+        aliases[pname] = pname[len(_ALIAS_PREFIX):]
+```
+
+Collection is by *prefix*, with no check that the name was actually minted by
+`_renames_for_node`.
+
+**Severity:** 🟡 Medium (silent argument corruption/loss) · **Status: fixed** — round 95 (`tests/test_fix_round95.py`). `sanitize_nim_tool_schemas` now records the caller's literal property names (`declared_prop_names`), `collect_nim_tool_aliases` takes them and excludes them from prefix matching, and `NimAdapter.encode_request` stashes them for `set_tool_context`.
+
+```
+tool declares : _nim_arg_foo
+alias map     : {'t': {'_nim_arg_foo': 'foo'}}
+model sends   : {"_nim_arg_foo": "v"}
+client gets   : {"foo": "v"}          <- the caller's declared name destroyed
+
+both declared : foo + _nim_arg_foo
+model sends   : {"foo": "A", "_nim_arg_foo": "B"}
+client gets   : {"foo": "B"}          <- 'foo' value A is LOST
+```
+
+**Consequence:** silent, total corruption for any tool declaring a parameter
+whose name merely starts with `_nim_arg_`. This is AUDIT #201's shape for the
+*collision* case (fixed round 78); the *prefix* case was left open.
+
+**Fix:** record the minted renames during sanitize (return them from
+`sanitize_nim_tool_schemas`, or re-derive via `_renames_for_node`) and reverse
+only those, rather than pattern-matching the prefix.
+
+---
+
+### 255. Request Logs' live tail truncates the *shared* `["request-logs"]` cache
+
+**Severity:** 🟠 High (every other console page silently under-reports)
+**File:** `web/src/pages/RequestLogs.tsx:517-523` (writer), `:508` (key); consumers `Dashboard.tsx:264`, `Analytics.tsx:943`, `BudgetsAlerts.tsx:225`, `Providers.tsx:360`
+
+```ts
+qc.setQueryData<{ logs: RequestLogEntry[] }>(["request-logs"], (old) => {
+  if (!old) return { logs: [evt] };
+  if (old.logs.some((l) => l.request_id === evt.request_id)) return old;
+  return { logs: [evt, ...old.logs].slice(0, 500) };   // <- 500
+});
+```
+
+The query key is byte-identical to the one Dashboard, Analytics, Budgets and
+Providers use, and `getRequestLogs` requests `limit: "10000"`
+(`api/client.ts:319`). So a single live event **replaces the whole 10 000-row
+payload with 500 rows** and leaves it there until the next 15 s poll.
+
+**Trigger:** open `/console/request-logs`, enable **Live tail**, let one request
+complete.
+
+**Consequence:** every other mounted page recomputes its aggregates over 500
+events — the Dashboard sparkline re-seeds (`Dashboard.tsx:294`), Analytics'
+cost/token breakdown and `pulseEvents`, and Budgets' month-end projection
+(`BudgetsAlerts.tsx:230-233`) all under-report. The numbers remain plausible,
+which is what makes it hard to notice.
+
+**Fix:** don't write the truncated ring into the shared key — merge into a
+separate `["request-logs","live"]` key the page reads, or bound the truncation to
+the server's own limit and keep the poll authoritative.
+
+**Status: fixed** — round 90 (2026-09-19); `tests/test_fix_round90.py`. Reproduced against the live tree before the fix and pinned after it.
+
+---
+
+### 258. Every `<Button>` suppresses the focus ring with no replacement (107 call sites)
+
+**Severity:** 🟡 Medium (binding UI/UX rule 3, on the primary interactive control) · **Status: fixed**
+**File:** `web/src/components/ui.tsx:55-63` (`BTN` map), `web/src/styles.css:500` (`outline: none` in `.admin-btn`)
+
+`.admin-btn` sets `outline: none` and the stylesheet defines **no**
+`.admin-btn:focus-visible` rule — verified: the only focus rules are
+`.admin-input:focus` (`:413`) and `.admin-collapse-btn:focus-visible` (`:990`).
+Author styles beat the UA `:focus-visible` outline, so a focused `Button` is
+visually identical to an unfocused one.
+
+Also verified that no `focus-visible` class reaches a `<Button>`: `FOCUS_RING`
+(`ModelsCatalog.tsx:17`) is applied only to raw `<button>`s, and a scan of all
+107 `<Button …>` openings found none containing `focus`.
+
+**Trigger:** Tab to any primary action (Create / Save / Delete / Sign out).
+
+**Consequence:** binding rule 3 ("do not suppress `outline` without providing an
+equivalent") is violated app-wide.
+
+**Fix:** add `.admin-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px
+rgba(99,102,241,.35); }`, mirroring the `.admin-collapse-btn` treatment already in
+the file.
+
+**Fixed (2026-10-11):** added to `web/src/styles.css` as
+`.admin-btn:focus-visible:not(:disabled) { outline: none; box-shadow: 0 0 0 2px var(--admin-bg), 0 0 0 4px rgba(59,130,246,0.55); }`.
+The original single-stop suggestion was adjusted to a two-stop ring: the opaque inner
+stop sits against the `#0a0a0a` card surface and the accent outer stop against the
+`#050505` page background, so the ring reads on both.
+
+Placement is load-bearing and was corrected on review: the rule is declared **after**
+every variant `:hover` rule and carries `:not(:disabled)` to reach specificity
+(0,3,0). Declared earlier and without it, at (0,2,0), it lost to
+`.admin-btn-primary:hover:not(:disabled)` (0,3,0) and the ring silently disappeared on
+exactly the buttons that matter most — a keyboard user tabbing to a focused *and hovered*
+primary CTA saw only the soft hover glow. Ghost and danger variants were unaffected because
+their hover rules set no `box-shadow`.
+
+All 107 call sites are covered by the one rule. Not yet re-verified in a real browser: no
+headless browser is installed on this machine (see the verification note below).
+
+---
+
+### 260. `Toggle` renders `role="switch"` with no accessible name
+
+**Severity:** 🟡 Medium (screen readers announce an unidentifiable control) · **Status: fixed**
+**File:** `web/src/components/ui.tsx:168-188`
+
+```tsx
+<button type="button" role="switch" aria-checked={props.checked} … >
+```
+
+No `aria-label`, no `aria-labelledby`, and the component accepts no id/label prop
+(verified: 0 occurrences of `aria-label` in the component). At every call site the
+visible text is a sibling element, never an associated label — `Settings.tsx:184,
+202,220`, `ProviderDetail.tsx:243`, `OAuthProviders.tsx:852`, `logs-shared.tsx:134`,
+`Users.tsx:56`.
+
+**Trigger:** screen reader on Settings → the switches announce as "switch, on"
+with no name; on the Virtual Keys table the per-row enable/disable switch is
+unidentifiable.
+
+**Fix:** add an optional `label?: string` prop rendering `aria-label`, and pass it
+at each call site (or `aria-labelledby` pointing at the existing text node).
+
+**Fixed (2026-10-11):** `Toggle` now accepts `label?: string` (rendered as `aria-label`)
+and `id?: string`, in `web/src/components/ui.tsx`. All six remaining call sites were
+migrated in the same change: `Settings.tsx` ×3 ("Reduce motion", "Compact tables",
+"24-hour clock"), `ProviderDetail.tsx` ("Round-robin key selection"), `logs-shared.tsx`
+("Live tail"), and `Users.tsx` — where the switch sits under an "Enabled" column header
+with no adjacent text, so the label is built per row (`Disable <username>` /
+`Enable <username>`) rather than reusing the header, which would have announced every row
+identically. The seventh site, `OAuthProviders.tsx:852`, no longer exists: that toggle was
+mutating global router state and was deleted (see #400). No `Toggle` call site in `web/src`
+remains without an accessible name.
+
+---
+
+### 270. Three adapters still keep their own finish-reason map, narrower than the shared one
+
+**Severity:** 🟡 Low · **Status: fixed** — round 95 (`tests/test_fix_round95.py`).
+All three sites now delegate to `wiwi.ir.translation.normalize_finish_reason`;
+OpenRouter's local `"error" -> "stop"` addition is preserved for free because
+the shared total function produces `"stop"` for that unknown spelling.
+
+**Where:** `wiwi/providers/nim_adapter.py:486`, `wiwi/providers/openrouter_adapter.py:254`,
+`wiwi/providers/openrouter_adapter.py:486`.
+
+**What:** Round 90 extracted the finish-reason maps into `wiwi/ir/translation.py`
+(`normalize_finish_reason` inbound, `ir_to_openai_finish` outbound) and rewired
+`openai_adapter.py` and `wire/openai_chat.py` to use them. Three inline copies
+remain, and both flavours are **strictly narrower** than the shared map:
+
+```python
+# openrouter_adapter.py:254 and :486 — adds "error" -> "stop", but handles
+# none of the nonstandard spellings the shared map accepts.
+{"stop": "stop", "length": "length", "tool_calls": "tool_call",
+ "content_filter": "content_filter", "error": "stop"}.get(fr, "stop")
+
+# nim_adapter.py:486 — a plain copy with no local addition at all.
+{"stop": "stop", "length": "length", "tool_calls": "tool_call",
+ "content_filter": "content_filter"}.get(fr, "stop")
+```
+
+**Why it matters:** a NIM- or OpenRouter-backed deployment that spells its
+tool-call stop `tool_use`, `function_call`, or its length stop `max_tokens`
+falls through to the `"stop"` default — the turn's stop reason reaches the
+client as `stop` while the turn carries real tool calls. `normalize_finish_reason`
+already accepts all three spellings, so the fix is a one-line substitution at
+each site, with OpenRouter keeping its local `"error" -> "stop"` addition (which
+the shared map does not carry, and should not: it is OpenRouter-specific).
+
+**One-line fix sketch:** replace each inline `.get(fr, "stop")` with
+`tr.normalize_finish_reason(fr)`, and for OpenRouter special-case `"error"`
+before delegating (it maps to `"stop"`, which the shared map also produces, so
+`normalize_finish_reason` alone is sufficient — `"error"` is not a key the
+shared map knows and the total function returns `"stop"` for it by design).
+
+**Note:** this is a *narrowing* gap, not a live crash — every affected spelling
+degrades to a legal `stop` rather than raising. It was found while verifying the
+round-90 residual doubt about `_synthesized_opens`, and deliberately left
+unfixed: the round-90 approved scope named only `openai_adapter.py` and
+`openai_chat.py` for the shared-map rewiring, and the project rule is that a bug
+found outside the current scope is reported, not silently fixed. The
+`_synthesized_opens` doubt itself resolved **clean** — see the round-90 ledger.
+
+**Related, same shape:** `wiwi/wire/openai_chat.py:356` and `:468` were rewired to
+`ir_to_openai_finish`, which fixes the *outbound* direction — IR `tool_call` no
+longer mis-spells as `stop`. But `wiwi/providers/openai_adapter.py:435`
+(`_OPENAI_FINISH_OUT`) and the `openai_responses.py` `_INCOMPLETE_REASONS` map are
+the only two places the OpenAI vocabularies live; see #271 and #272 below for two
+gaps the shared map *opened* rather than closed.
+
+---
+
+### 271. The OpenAI surface's streaming encoder emits `tool_calls` with no tool call
+
+**Severity:** 🟡 Medium · **Status: fixed (2026-09-21)** — both `feed(Finish)`
+and `final_frame` now consult `ir.translation.tool_call_finish_is_valid`
+(see #277 below for the full write-up).
+
+**Where:** `wiwi/wire/openai_chat.py:429-437` (the `Finish` branch, which guards
+only the suppressed-builtin case) vs `wiwi/wire/openai_chat.py:345-347`
+(non-stream path, which guards unconditionally) and
+`wiwi/wire/anthropic_messages.py:594` (Anthropic path, which guards
+unconditionally).
+
+**What:** the OpenAI surface's streaming path applies the A1 downgrade guard
+**only** when a builtin call was suppressed:
+
+```python
+if (self._stop == "tool_call" and self._suppressed_builtin
+        and not self._saw_tool_calls):
+    self._stop = "stop"
+```
+
+The non-streaming encoder on the *same surface* guards unconditionally
+(`if fr == "tool_calls" and not tool_calls: fr = "stop"`), and so does the
+Anthropic encoder. So a client receives `finish_reason: "tool_calls"` on a chunk
+with no `tool_calls` array — a response that no OpenAI client can act on.
+
+**Round-90 widened the reachable set.** `normalize_finish_reason` newly decodes
+the Anthropic spelling `tool_use` to IR `tool_call`; the pre-round-90 closures in
+`openai_adapter.py` did not accept `tool_use`, so that spelling fell through to
+`stop`. Reproduced end-to-end against a fresh `openai` adapter and the surface
+encoder:
+
+```
+upstream streams finish_reason='tool_use', zero tool calls
+  IR deltas : ['TextDelta', 'Finish']
+  IR finish : ['tool_call']
+  CLIENT    : finish_reason = 'tool_calls'   (zero tool calls)
+```
+
+**Why it matters:** a client that trusts the finish reason to decide whether to
+run tools either stalls waiting for a `tool_calls` array that never arrives, or
+reports a tool turn that produced nothing. This is the same defect class the A1
+guard was written for, on the one path that does not apply it.
+
+**One-line fix sketch:** drop the `self._suppressed_builtin` conjunct so the
+stream guard matches the non-stream one (the flag then only governs the
+`openai_adapter` suppression bookkeeping, which is where it belongs). A
+regression test belongs beside the existing A1 tests, driving
+`ChatStreamEncoder.final_frame()` with `Finish(stop_reason="tool_call")` and no
+`ToolCallOpen`.
+
+**Note:** pre-existing, but *newly reachable* because of this round's own change,
+which is why it is recorded here rather than left as "someone else's bug". Left
+unfixed because `wiwi/wire/openai_chat.py` was in scope only for the
+`ir_to_openai_finish` substitution — widening the fix to the guard is a
+behaviour change the round was not approved for.
+
+---
+
+### 293. A provider `alias_id` captured any model group of the same name
+
+**Severity:** 🔴 High · **Status: fixed**
+**File:** `wiwi/router/router.py:resolve_group`
+
+**What:** `resolve_group` consulted the provider-alias map *first*. For a name
+that was both a provider `alias_id` and a real model group, it returned
+`(alias_name, [deployments of the aliased provider drawn from every group])`.
+The group itself therefore had no route: the gateway served the alias's answer
+instead, and `POST /admin/providers`/`PATCH` allowed creating the collision in
+the first place (`alias_id: shared` on p1 while a combo named `shared` existed).
+
+**Fix:** the provider-alias arm now runs *after* the group lookup and the
+`model_group_alias` walk, so it only resolves names the groups table lacks.
+`model_group_alias` keeps its alias-first walk (pinned by
+`test_admin_api.py::test_patch_model_group_weights_and_strategy` and
+`test_fix_round43.py`); the config validator and both admin provider routes now
+reject an `alias_id` that equals another account's *name* (aliasing yourself is
+still legal).
+
+---
+
+### 294. Admin model-group writes addressed by an alias hit the wrong group
+
+**Severity:** 🔴 High · **Status: fixed**
+**File:** `wiwi/server/app.py:admin_add_deployment`, `admin_delete_deployment`,
+`admin_patch_model_group`
+
+**What:** all three routes resolved the path/body name through the lenient
+`Router.resolve_group` and then wrote to the group *that resolver* returned
+while echoing the requested name. With `alias_id: shared` on p1 and deployments
+`p1/m-a` (group `grpA`) and `p1/m-b` (group `grpB`):
+
+* `DELETE /admin/model-groups/shared/deployments?provider=p1&model_id=m-a`
+  answered 200 `{"group": "shared", …}` and left `grpA` **unchanged**, minting a
+  phantom group `shared` holding `p1/m-b` — and re-keyed the ConfigStore delete
+  against `shared`, so the DB and the running router disagreed.
+* `POST /admin/model-groups/shared/deployments` attached to p1's group and
+  returned 201 for a "group" named `shared`.
+* `PATCH /admin/model-groups/shared {"weights": {"p1/m-b": 9}}` rewrote
+  `grpB`'s weight and answered 200.
+
+**Fix:** a shared `_admin_group` helper walks the literal group first, follows
+`model_group_alias` (intended redirect), and refuses a provider-`alias_id` name
+with an explicit message instead of silently retargeting.
+
+---
+
+### 295. `_CrossProviderWRR` funnelled a provider's whole share into its first deployment
+
+**Severity:** 🟡 Medium · **Status: fixed**
+**File:** `wiwi/router/router.py:_CrossProviderWRR.pick`
+
+**What:** after choosing a provider, the pool returned *the first available
+deployment* of that provider (`for d in avail: if d.provider.name == best:
+return d`). A combo with two models on one account therefore sent that
+account's entire WRR share to whichever deployment came first in group order —
+the sibling never served a request, and its `weight` (editable in the Combos UI,
+rendered as a weight bar) was silently ignored. Reproduced: `combo` with
+`p1/m-a` (w=1), `p1/m-b` (w=5), `p2/m-c` (w=1) over 600 picks gave
+`m-a 514 / m-c 86 / m-b 0`.
+
+**Fix:** a second smooth-WRR level over the chosen provider's deployments in
+the group, keyed `(provider, model_id)` so re-attaching an identical pair does
+not reset the cursor. Single-deployment providers take the same fast path as
+before; the cross-provider distribution is unchanged.
+
+---
+
+### 296. Weight edits to a YAML-defined combo were lost on restart
+
+**Severity:** 🟡 Medium · **Status: fixed**
+**File:** `wiwi/server/config_store.py:update_deployment_weight`,
+`wiwi/server/app.py:_load_db_config`
+
+**What:** deployments that come from the YAML `model_list` never get a row in
+the `deployments` table (only admin-attached ones do). `update_deployment_weight`
+issued a bare `UPDATE … WHERE group_name/provider_name/model_id`, so it matched
+zero rows for exactly those deployments; the handler returned 200, routing
+changed in memory, and the next restart rebuilt the group from YAML with the old
+weight. Startup also *skipped* any deployment it already had when a DB row
+existed, so even a row written by another path was discarded.
+
+**Fix:** the weight write upserts (`add_deployment`), and `_load_db_config`
+treats a DB row for an existing deployment as an operator override and applies
+its weight instead of skipping.
+
+---
+
+### 297. Detaching a YAML-defined deployment undid itself on restart
+
+**Severity:** 🟡 Medium · **Status: fixed**
+**File:** `wiwi/server/config_store.py:delete_deployment`, `load_all`,
+`wiwi/server/app.py:_load_db_config`
+
+**What:** `DELETE /admin/model-groups/{g}/deployments` removed the deployment
+from the router and issued a hard `DELETE` — correct for an admin-added
+deployment, a no-op row-wise for a YAML one, which has no row. The deployment
+reappeared on the next restart, so a detach looked like it worked and then
+silently reverted.
+
+**Fix:** a `detached` tombstone column (added to both DDLs and the `_migrate`
+path for existing installs). Delete records `detached=1`; startup drops
+tombstoned deployments from the router; re-attaching the same triple clears the
+flag and restores the stored weight. `delete_provider` still hard-deletes rows,
+so removing an account cannot leave tombstones behind.
+
+---
+
+### 324. The DB ratio's numerator was a capped sample, its denominator was not
+**Severity:** 🟠 high
+**Status:** fixed (found in round-117 review, before commit)
+
+`DBSink.read_overview` derived `tps_sample_ratio`'s numerator from
+`tps_values`, which `_sample_stmt` caps at `ORDER BY id DESC LIMIT 5000`,
+while the denominator `requests` is an uncapped `COUNT(*)`. The ratio
+therefore saturated at `5000/requests`: a 50 000-request all-streaming window
+reported **0.1** instead of 1.0. Harmless for `tps_avg`/`tps_p95`, where a
+bounded sample is a documented approximation — fatal for a field whose entire
+purpose is honest coverage disclosure, and wrong precisely on the
+high-traffic gateways it exists to describe.
+
+**Fix:** `SUM(CASE WHEN tps > 0 THEN 1 ELSE 0 END) AS tps_samples` added to
+the exact `agg_stmt` (same window and key filter as `requests`), and the ratio
+uses `tps_samples_raw + roll["tps_count"]`. Regression test writes 6000
+streaming rows — past the cap — and asserts the ratio is 1.0.
+
+---
+
+### 325. Two zero-row DB shapes omitted `tps_sample_ratio`
+**Severity:** 🟡 medium
+**Status:** fixed (found in round-117 review, before commit)
+
+The no-key-scope early return in `read_overview` and `_read_timeseries_empty`
+build their dicts by hand and were not updated, so a TS consumer declaring
+`tps_sample_ratio: number` read `undefined` on exactly the first-visit empty
+render — the same shape-contract break as AUDIT #86. `_read_timeseries_empty`
+is the *only* path a user without a key ever reaches.
+
+**Fix:** both hand-built shapes now carry `"tps_sample_ratio": 0.0`.
+
+---
+
+### 326. `CardHeader` squeezed its title into a collision with wide controls
+**Severity:** 🟡 medium
+**Status:** fixed (found in round-117 review, before commit)
+
+`CardHeader` (`web/src/components/ui.tsx:20`) was
+`flex items-center justify-between` with `min-w-0` on the title box and an
+**unconstrained** right slot. Any header whose controls were wide enough
+squeezed the title box below its own text width, and because `min-w-0` permits
+that, the title text then overflowed its box and collided with the controls.
+
+Latent until round 117 lengthened the Analytics metric label to
+"gen tps (streaming)", which widened its `<select>` from 96px to 158px at
+375px. Measured: title box 74px → **24px** while the text still needed 74px,
+rendering "Breakdo**wn**odel". Violates the project's 375px rule.
+
+**Fix:** the header row is now `flex flex-wrap ... gap-x-2 gap-y-2` and the
+right slot is wrapped in a `flex flex-wrap items-center gap-2` div, so controls
+wrap onto a second line rather than compressing the title.
+
+**Verified by A/B in a real browser** against a reverted baseline, not by
+inspection: at 375px the title goes from `scrollWidth 74 / offsetWidth 24`
+(overflow) to `74 / 74` (clean). Desktop is a measured no-op — header geometry
+identical before and after at 1440x900. Zero title overflow and zero
+page-level horizontal overflow across 6 `/console/*` pages × 2 widths.
+`Providers` uses a hand-rolled header and `RequestLogs`/`VirtualKeys` use no
+`CardHeader`, so neither is affected.
+
+---
+
+### 327. Unhashable upstream `stop_reason` raises an unhandled `TypeError`
+
+**Severity:** 🟠 High · **Status: fixed — `wiwi/providers/anthropic_adapter.py`: both sync and streaming lookups coerce to `str` first**
+**Files:** `wiwi/providers/anthropic_adapter.py:652`, `:789`
+
+`_STOP_REASON_IN.get(sr, "stop")` indexes a dict with a value taken straight
+from the upstream JSON. A list or dict `stop_reason` is unhashable, so the
+`.get` raises `TypeError` inside the decode path — a 500 on a response the
+client had every right to receive.
+
+    ['x']        -> TypeError: unhashable type: 'list'
+    {'a': 1}     -> TypeError: unhashable type: 'dict'
+    5            -> ok, stop_reason='stop'
+    'end_turn'   -> ok, stop_reason='stop'
+
+**Fix sketch:** guard the lookup — `sr if isinstance(sr, str) else "end_turn"` — before indexing, in both the sync and streaming paths.
+
+**Test:** `tests/test_fix_round111.py::test_hostile_stop_reason_does_not_raise`
+
+---
+
+### 329. `anthropic-beta` is absent from the response-cache key
+
+**Severity:** 🔴 Critical · **Status: fixed — `wiwi/cache/keygen.py` + `wiwi/server/app.py`: the header is threaded into the cache key**
+**Files:** `wiwi/cache/keygen.py:81-92`
+
+The cache key omits `anthropic-beta`. Two requests identical in every hashed
+field but differing only in that header share a cache entry, so a beta-gated
+response can be served to a request that did not ask for it. Probe: identical
+SHA-256 with and without the header.
+
+**Fix sketch:** include the beta header (sorted) in the hashed key material, or drop beta-gated responses from the cache entirely.
+
+**Test:** `tests/test_fix_round111.py::test_anthropic_beta_changes_cache_key`
+
+---
+
+### 330. AUDIT #229 is marked fixed but `estimate_tokens` raises on ordinary text
+
+**Severity:** 🔴 Critical · **Status: fixed — `wiwi/cost/pricing.py`: `disallowed_special=()` passed to the tokenizer** (the "fixed" marker is wrong)
+**Files:** `wiwi/cost/pricing.py:201`
+
+`estimate_tokens('hello  world', 'gpt-4')` raises `ValueError: Encountered text corresponding to disallowed special token`. `grep -rn "disallowed_special" wiwi/ tests/` returns **0 hits**, so the fix sketch recorded in #229 was never implemented.
+
+**Fix sketch:** pass `disallowed_special=()` to the tokenizer call so any text round-trips.
+
+**Test:** `tests/test_fix_round111.py::test_estimate_tokens_handles_special_tokens`
+
+---
+
+### 331. `tool_use_id` missing on an inbound tool result reaches upstream as a placeholder
+
+**Severity:** 🟡 Medium · **Status: fixed — `wiwi/wire/{anthropic_messages,openai_chat,openai_responses}.py`: the tool-result arms now raise `DialectError` (a 400) when `tool_use_id`/`tool_call_id`/`call_id` is missing, empty, or non-string, instead of substituting an empty placeholder. Covered by `tests/test_fix_round118.py`**
+**Files:** `wiwi/wire/anthropic_messages.py:256-258`, `wiwi/wire/openai_chat.py:236-238`, `wiwi/wire/openai_responses.py:359-361` (`function_call_output`)
+
+A tool-result message missing its `tool_use_id` is forwarded upstream with an
+empty / `"GHOST"` placeholder rather than being rejected. The upstream then
+returns a mismatched-result error, or worse, associates the result with the
+wrong call.
+
+**Fix sketch:** reject a tool-result block with no `tool_use_id` as a 400 at the codec boundary, rather than substituting a placeholder.
+
+**Test:** `tests/test_fix_round118.py` (10)
+
+---
+
+### 334. Non-string `signature` on an inbound thinking block reaches the IR unguarded
+
+**Severity:** 🟡 Medium · **Status: fixed — `wiwi/providers/anthropic_adapter.py`: `signature` coerced exactly as the request path does**
+**Files:** `wiwi/providers/anthropic_adapter.py:611-612`
+
+`ir.ThinkingPart(rt if isinstance(rt, str) else "", block.get("signature"))`
+guards `rt` but passes `signature` through uncoerced. Probe: `IR signature = 123 int`. The request-side mirror at `wire/anthropic_messages.py:268` already coerces correctly (`sig if isinstance(sig, str) else None`), so the two sides disagree.
+
+**Fix sketch:** coerce `signature` the same way the request path does.
+
+**Test:** `tests/test_fix_round111.py::test_hostile_signature_is_coerced`
+
+---
+
+### 335. `_defer` re-sums the whole buffer on every append (O(n^2))
+
+**Severity:** 🟠 High · **Status: fixed — incremental counter + deque, measured 3900x faster**
+**Files:** `wiwi/wire/anthropic_messages.py` (`AnthropicStreamEncoder._defer`, `MAX_DEFERRED_CHARS` at `:29`)
+
+Three O(n) operations ran per append:
+
+1. `total = sum(len(t) for _, t, _ in self._deferred)` — re-summed the whole
+   buffer every time.
+2. `self._deferred.pop(0)` / `.insert(0, …)` on a **list** — O(n) memmove.
+3. `self._deferred = [e for e in self._deferred if e[1]]` — rebuilt the list
+   unconditionally.
+
+`MAX_DEFERRED_CHARS` (262 144) bounds total **chars**, not record count, so
+the record count is bounded only by fragment size: 262 144 records at 1-byte
+fragments, 4 096 at 64-byte, 128 at 2 KB. Measured marginal cost of a single
+`_defer` before the fix: 0.12 ms at 2 000 records, **914 us/append** in steady
+state at the 32 768-record cap that 8-char deltas reach.
+
+Realistic impact was small — at 2 KB fragments a 1 MiB tool-call cost 32.7 ms
+— so this is a DoS-shaped edge case, not a stall.
+
+**Fix:** an incremental `_deferred_chars` running total (reset alongside
+`.clear()`); a `deque` for the buffer so front-eviction is `popleft`/
+`appendleft`; and the empty-entry filter scoped to `if not text:`, which is
+equivalent because eviction **cannot** create an empty entry — `t[-keep:]` with
+`keep > 0` is non-empty, and the `popleft` removes rather than empties — where
+scanning the whole buffer cost ~975 us per append.
+
+**Verified:** differential-tested against the original implementation over 300
+randomized trials (fragment sizes 0, 1, 5, 40, 500, 5 000, 200 000 chars) —
+**0 mismatches**, byte-identical output. 150 000 appends: **914.62 → 0.23
+us/append**, zero counter drift, cap never breached.
+**Test:** `tests/test_fix_round111.py::test_defer_is_not_quadratic`
+
+---
+
+### 338. Admin UI: no global 401 handling — an expired session renders as an idle gateway
+
+**Severity:** 🟠 High · **Status: fixed** — `main.tsx` adds `QueryCache`/`MutationCache` `onError` that clears the stored token and redirects to `/login` on any 401.
+**Files:** `web/src/api/client.ts` (401 branch), `web/src/main.tsx:74-78`
+
+There is no `QueryCache`/`MutationCache` `onError` and no interceptor. With
+`SESSION_TTL = 7 days` (`auth/users.py:21`) and `/auth/me` called once on mount,
+a tab left open past the TTL stays "logged in" while every query 401s. Because
+`accountsQ.data` is `undefined`, pages render their `length === 0` empty states —
+indistinguishable from "no data configured" — and instruct the operator to
+re-import credentials that already exist.
+
+**Fix sketch:** a QueryCache `onError` that clears the session and redirects to `/login` on 401.
+
+---
+
+### 339. Admin UI: swallowed query errors render authoritative-looking false zeroes
+
+**Severity:** 🟠 High · **Status: fixed** — all three pages branch on the query's `isError` and render an explicit error state instead of the zeroed stat cards / "Unknown provider account."
+**Files:** `web/src/pages/WorkBuddyAccounts.tsx:318-342`, `:348-360`; `web/src/pages/OAuthProviders.tsx:970-978`; `web/src/pages/ProviderDetail.tsx:1387`
+
+`accountsQ`/`providersQ` errors are never read (the grep for `error|isError`
+in `WorkBuddyAccounts.tsx` returns zero **query**-error reads). Both queries
+poll every 15 s. The stat cards then render `accounts.length`,
+`workbuddyProviders.length` and `dueCount` as facts, sourced from `undefined`
+data — so a gateway outage produces a confident "Accounts 0 / Providers 0 /
+Need refresh 0" that re-renders every 15 s and looks live. `ProviderDetail.tsx`
+conflates a failed fetch with a missing provider, reporting a transient blip as
+"Unknown provider account."
+
+**Fix sketch:** branch on `q.isError` before rendering, and surface the error state.
+
+---
+
+### 340. AUDIT.md status markers are unreliable in both directions
+
+**Severity:** 🟡 Medium · **Status: fixed (2026-11-04, round 194)** — re-verified
+against source. Every entry this finding enumerated now sits in a `✅ Fixed`
+section or carries an explicit `**Status: fixed**` (including #332, #349, #356,
+#357 and #420, which were the last live-looking ones); the orphaned `Status:
+fixed` above the medium heading is gone; #324 is fixed (round 112), so the
+`.claude/rules` "fully fixed" claim no longer contradicts it. Duplicate numbers
+remain (#35, #36, #323–#326), but `scripts/audit_lint.py` documents that as
+accepted by design — renumbering would rewrite citations the code relies on.
+The lint now fails any entry lacking a marker, so the "unmarked-but-fixed"
+direction cannot recur; correctness of an individual marker still depends on
+the round that fixes it, which is the standing convention.
+**File:** `AUDIT.md`
+
+Verified this sweep: entries marked fixed that are not (#229, #317 partial,
+#282, #201, #171 partial, #216 half, #219, #167 half, #253 over-narrow);
+entries treated as live that are genuinely fixed (#5, #6, #93, #19, #77, #54,
+#78, #256, #102); and unmarked-but-fixed (#87, #96, #222, #72, #73, #89). Entry
+number **283** is used twice (`AUDIT.md:1086` and `:9136`). The
+`**Status: fixed** — round 90` marker at `AUDIT.md:8762` sits orphaned above the
+`## 🟡 Medium` heading and belongs to #255, not to #257/#258 beneath it.
+`.claude/rules/wiwi-bugfix-workflow.md:18` claims the 2026-08-25 list is
+"fully fixed … do not re-fix", which #324 above contradicts.
+
+**Re-confirmed 2026-10-19 (round 162).** The round-162 delta/chunk sweep
+produced two more drifted markers, one in EACH direction — which is the
+clearest evidence yet that the drift is systematic rather than random:
+
+* **Fixed but still marked open** — #349. The route is now registered
+  unconditionally and answers a truthful 404 when Prometheus is off, with a
+  passing regression, but the entry still read `Status: open`. The
+  round-162 update pass simply missed it.
+* **Marked open but genuinely fixed** — #332. The over-budget true-up
+  increments `spend_charge_failures` and logs `spend_charge_unrecorded` on
+  both the request and the realtime path, and
+  `tests/test_fix_round140.py::test_over_cap_trueup_failure_is_counted_and_logged`
+  passes. The entry still read `Status: open`, and it also pointed at a
+  regression in `test_fix_round111.py` that **does not exist** — the
+  coverage was written in round 140.
+
+**A second, subtler failure mode, found in the same round:** entries are
+matched by NUMBER, and several numbers are used TWICE in this file (#420 is
+both a WorkBuddy export entry and the `[DONE]` entry; #356 and #357 are each
+used twice). A number-based update pass therefore rewrites the WRONG entry's
+status — which is how #420's WorkBuddy marker was briefly overwritten with
+the round-162 marker. Any bulk status update must match on the entry's
+**exact heading text**, not its number.
+
+**Fix sketch:** re-verify every marker against source in one pass and correct
+them in place; the drift is systematic, not random. Bulk updates must key on
+the heading text, never on the number.
+
+---
+
+### 344. `wait_for(shield(pump))` hides pump-teardown failures behind a loop-level log
+
+**Severity:** 🟠 High · **Status: fixed — all three bounded pump waits use `asyncio.wait({task}, timeout=…)`, which does not cancel on timeout and leaves the task's own result to its registered owner; verified against CPython `asyncio/tasks.py` and reproduced both ways**
+**Files:** `wiwi/core/gateway.py:1125-1133` (resume handoff), `:1200-1216` (consumer-cancel `finally`), `:1367-1373` (`_attempt_resume` cleanup)
+
+Three sites awaited a pump as `await asyncio.wait_for(asyncio.shield(task), timeout=…)`.
+That is the right idiom for "wait, but don't cancel" — and it silently stopped
+working on **Python 3.14**, where `shield` returns a separate *outer* future and
+attaches `_log_on_exception` to the inner task (`asyncio/tasks.py:930-1002`). When
+the timeout fires, `wait_for` drops that outer future **unretrieved**. A pump that
+then dies during its own teardown has its exception delivered to the **loop
+exception handler** — `"RuntimeError exception in shielded future"` — instead of
+to the `_reap` callback (`gateway.py:906-919`) that this machinery exists to
+install.
+
+The loss is not cosmetic. `_track_retired_pump` exists precisely to own
+cancellation-resistant cleanup: without a completion callback the task's
+exception is never retrieved, which asyncio reports as *"exception was never
+retrieved"* and which leaks the deployment slot accounting the callback was
+added to protect. The path is reachable on every consumer disconnect — a client
+closing a streaming response mid-flight is ordinary, not an edge case.
+
+Reproduced minimally: a task that sleeps past a 0.01 s `wait_for(shield(...))`
+timeout and then raises produces **1** loop error on 3.14 and **0** on 3.12
+(`shield` had no `_log_on_exception` there). Swapping in `asyncio.wait({task},
+timeout=…)` gives **0** on 3.14, and the exception stays retrievable on the task
+itself. That is why this is a real defect and not a version quirk: the
+correct-seeming code is right on 3.12 and wrong on 3.14, and `pyproject.toml`
+declares `requires-python = ">=3.11"`, so both are supported.
+
+**Fix:** `asyncio.wait({task}, timeout=…)` at all three sites. It is bounded, does
+**not** cancel on timeout (preserving the shield's actual intent), and does not
+manufacture an unretrieved future. The explicit `pump_task.cancel()` /
+`failed_pump.cancel()` on the following lines is unchanged and remains what
+actually stops a wedged pump — these waits only ever yield to let teardown run.
+
+The remaining `asyncio.shield` calls (`gateway.py:837`, `:1916-1918`,
+`server/app.py:2567`) are deliberately left alone: each wraps a coroutine the
+caller awaits to completion inside a `suppress`, with no `wait_for` timeout to
+orphan an outer future, so none can produce an unretrieved-future report.
+
+**Test:** `tests/test_fix_round98.py::test_consumer_cancellation_keeps_failed_pump_owned`
+(the pre-existing regression that pinned this; it asserts `loop_errors == []` after
+a pump dies during teardown and failed on 3.14), plus the 10 other tests in that
+file. Surfaced as a hard suite failure by `pytest tests/ -q` on 3.14.
+
+---
+
+### 345. Realtime sessions are priced and logged but never charged to the key
+
+**Severity:** 🔴 Critical · **Status: fixed** — round 135 (`tests/test_fix_round135.py`; fixed 2026-10-12)
+
+**Files:** `wiwi/server/app.py:515-517` (`_bill_realtime_session`),
+`wiwi/auth/service.py` (no such method)
+
+`/v1/realtime` closes a session by calling `_bill_realtime_session`, which
+prices the peak usage, settles the deployment's token counters, writes the
+request-log row, and then charges the virtual key:
+
+```python
+if state.auth is not None:
+    with contextlib.suppress(Exception):
+        await state.auth.record_spend(info.key_id, priced, ctx)
+```
+
+**`AuthService` has no `record_spend` method.** The public surface is
+`apply_spend_trueup`, `authenticate`, `count_keys`, `create_key`,
+`delete_key`, `evict`, `expire_keys`, `get_key`, `key_owner`, `list_keys`,
+`list_keys_for_owner`, `release_budget_reservation`, `reserve_budget`,
+`set_disabled`, `startup`, `update_key`, `update_spend`. `record_spend` exists
+only as the *nested closure* inside `run_chat_like` (`app.py:1490`) — it was
+never a method, so `state.auth.record_spend` raises `AttributeError` on every
+call, and the surrounding `contextlib.suppress(Exception)` swallows it with no
+log, no counter and no /health field.
+
+**Probe** (`realtime.enabled`, one virtual key with `max_budget=1.00`, a
+10 000-in/10 000-out session on a model priced at 1e-4/1e-3):
+
+```
+state.auth.record_spend          -> '<<MISSING>>'
+budget cap                      : $1.0
+logged request cost for session : $11.000000
+vkeys.spend_to_date after bill  : $0.000000
+vkeys.max_budget                : $1.000000
+spend_charge_failures counter   : 0
+```
+
+So an $11 session is priced, logged and visible in the admin console, and the
+key is charged **$0.00**. Three consequences:
+
+1. **A budget cap is a no-op on this surface.** `max_budget` is the one control
+   a self-hosted gateway exists to offer; realtime is an unmetered hole in it.
+   The key's `spend_to_date` never moves, so neither `over_budget`
+   (`auth/service.py:114-121`) nor the 402 pre-flight refusal
+   (`app.py:2777-2781`) ever fires for a realtime key.
+2. **It is silent in the worst way.** Unlike AUDIT #179 and #324 — both of
+   which make a failed charge loud with `spend_charge_failed` and a
+   `spend_charge_failures` counter — this path cannot even be observed. The
+   request log says the request cost $11 and the key says it spent nothing;
+   nothing reconciles the two.
+3. **The `suppress` is load-bearing for the bug, not for the design.** The
+   intent of `with contextlib.suppress(Exception)` is "accounting must never
+   500 a served turn" (the AUDIT #24 rule, honoured correctly in the nested
+   `record_spend` at `app.py:1535-1557`). But it converts a *programming
+   error* into a silent no-op, which is exactly the `ecc:silent-failure`
+   class that AUDIT #332 already flags one function away. The sibling fix in
+   round 112 is the model to follow: log, count, and retry through
+   `apply_spend_trueup`.
+
+**Fix sketch:** charge through the real API — `update_spend` with the same
+release-first/charge-once shape as the nested `record_spend`, falling back to
+`apply_spend_trueup` — or promote that closure to an `AuthService` method so
+both call sites share one implementation (AGENTS.md rule 4: no second
+convention beside an existing one). Replace the bare `suppress` with the
+#179 guard rails: `spend_charge_failed` log + `spend_charge_failures` counter +
+`apply_spend_trueup` retry. Realtime is also the only surface that skips the
+admission-time `reserve_budget` (`app.py:1924-1950`), so it needs neither the
+reservation nor its release.
+
+**Test:** none exists — `tests/test_realtime.py` asserts the *peak-usage*
+selection (`:244`) and the relay, never that a key is charged.
+
+**Resolved in round 135** (`tests/test_fix_round135.py`). `_bill_realtime_session`
+now charges via `state.auth.apply_spend_trueup(info.key_id, priced)` — the
+unconditional true-up `record_spend` itself applies for an over-cap request
+(the upstream really served these tokens, so the cap records them and only
+blocks FUTURE requests) — and the bare `suppress` is replaced with the #179
+guard rails: a `realtime_spend_charge_failed` log plus a
+`spend_charge_failures` increment, so an unenforceable cap is visible in
+/health and /metrics instead of vanishing. Realtime still skips the
+admission-time `reserve_budget` (correct: it has no pre-flight estimate, and
+its charge is a single unconditional true-up at close), so no reservation leak
+is introduced. The regression test proves `spend_to_date` moves for a
+budget-capped key and that a broken charge is counted, not silent.
+
+---
+
+### 351. A non-string `reasoning.effort` 500s every non-OpenAI deployment (the inbound half of #288)
+
+**Severity:** 🔴 Critical · **Status: fixed** — re-verified 2026-10-11 (round 127 sweep). `effort_to_thinking_budget` now guards with `isinstance(effort, str)` (`wiwi/ir/types.py`) and the Responses decoder coerces via `_effort_str` (`wiwi/wire/openai_responses.py`): `reasoning.effort` of `["low"]`/`{"a":1}`/`5` decodes to `reasoning_effort=None`, so nothing unhashable reaches an adapter. Body preserved unchanged.
+
+
+**Severity:** 🔴 Critical · **Status: fixed** — re-verified 2026-10-29 (round 180 sweep); the guard is at `wiwi/ir/types.py:412`, and the second, stale `Status: open` line that used to sit below is removed.
+
+**Files (original finding, kept for the record):** `wiwi/wire/openai_responses.py:411-413` (effort read untyped),
+`wiwi/ir/types.py:296` (`_EFFORT_BUDGETS.get(effort)`),
+reached from `wiwi/providers/anthropic_adapter.py:520` and
+`wiwi/providers/gemini_adapter.py:190`
+
+The Responses decoder forwards any client value into
+`GenParams.reasoning_effort` (typed `str | None`) with no coercion. A list or
+dict effort is unhashable, so the `.get` in `effort_to_thinking_budget` raises
+`TypeError` inside the adapter's encode path.
+
+**Probe** (direct — no HTTP layer needed, so this is unambiguous):
+
+```
+GenParams.reasoning_effort = ['low']
+Traceback (most recent call last):
+  File "wiwi/providers/anthropic_adapter.py", line 520, in encode_request
+    budget = g.effective_thinking_budget()
+  File "wiwi/ir/types.py", line 264, in effective_thinking_budget
+    return effort_to_thinking_budget(self.reasoning_effort)
+  File "wiwi/ir/types.py", line 296, in effort_to_thinking_budget
+    return _EFFORT_BUDGETS.get(effort)
+TypeError: cannot use 'list' as a dict key (unhashable type: 'list')
+```
+
+Through the full stack this is an HTTP 500 `internal gateway error` before any
+upstream call, on **every** Anthropic and Gemini deployment. AUDIT #288 fixed
+this exact crash on the *outbound* openai/openrouter adapters
+(`tests/test_fix_round96.py`) but the **inbound** Responses decoder — the only
+place a client-supplied effort enters — was never guarded. Same class as #327.
+`openai_chat.py`'s `reasoning_effort` is untyped in the same way, so the class
+is not closed by fixing one codec.
+
+**Fix sketch:** guard in `effort_to_thinking_budget` with
+`isinstance(effort, str)` — that closes the class for every present and future
+caller — and coerce at the two inbound decoders.
+
+---
+
+### 352. A non-list/non-string `input` is silently discarded; the gateway answers 200 with an empty prompt
+
+**Severity:** 🟠 High · **Status: fixed** — re-verified 2026-10-13 (sweep).
+The missing guard now exists: `orp.decode_request({"model": "m", "input": {…}/123/true})`
+all raise ``DialectError("'input' must be a string or a list")", matching both
+siblings (executed probe, `openai_responses.py`). Body preserved unchanged.
+
+**Files:** `wiwi/wire/openai_responses.py:270-277` (`else: items = []`),
+`wiwi/server/app.py:1740-1752` (`_stored_input_items` → `[]`)
+
+The two sibling codecs both reject the equivalent shape:
+`openai_chat.py:77-83` and `anthropic_messages.py:53-57` raise
+`DialectError("'messages' must be a list")`. The Responses codec is the only
+one with no guard, so `input: {...}`, `input: 123` or `input: true` produces
+`items = []`.
+
+**Probe:**
+
+```
+input=dict (OpenAI 400s this shape) -> HTTP 200   upstream messages=[]
+input=123                            -> HTTP 200   upstream messages=[]
+input=true                           -> HTTP 200   upstream messages=[]
+control: input="hi"                  -> HTTP 200   upstream messages=[{'role':'user','content':'hi'}]
+control: chat messages=123           -> HTTP 400   "'messages' must be a list"
+```
+
+The user's entire prompt is dropped, the upstream is called with
+`messages: []`, it returns 200, and tokens are billed for a model answering a
+question nobody asked. The same shape also zeroes the stored transcript, so the
+next `previous_response_id` turn compounds #350.
+
+**Fix sketch:** raise `DialectError("'input' must be a string or a list")`,
+mirroring both siblings.
+
+---
+
+### 359. `json_schema.schema` is accepted unvalidated in all three codecs
+
+**Severity:** ⚪ Low · **Status: fixed — round 174** (`tests/test_fix_round174.py`; wider than registered: the Chat codec's *inner* `schema` was unguarded too — `openai_chat.py:307` guarded only the wrapper — and a junk `name` rode along in all three. All three decoders now coerce a non-dict schema to `{"type":"object"}` and a non-string `name` to `None`; Chat keeps `json_object`'s schema `None` so no `json_schema` member leaks into that wire shape)
+
+**Files:** `wiwi/wire/openai_responses.py:230-232`,
+`wiwi/wire/openai_chat.py:305`, `wiwi/wire/anthropic_messages.py:392`
+
+`{"text":{"format":{"type":"json_schema","name":"n","schema":"oops"}}}` puts the
+string `"oops"` into `ResponseFormat.json_schema` (typed `dict | None`), which
+`openai_adapter.py:301-304` forwards upstream as `"schema": "oops"`. The
+upstream 400s naming nothing the caller sent — the class of AUDIT #186/#187.
+No crash, hence low. `openai_chat.py:307` guards the same field; these two do not.
+
+**Fix sketch:** `json_schema=(fmt.get("schema") if isinstance(..., dict) else
+{"type":"object"})` in all three, matching the one that already does.
+
+---
+
+### 374. Text deferred during a builtin (hosted) tool call is still dropped
+
+**Severity:** 🟠 High · **Status: fixed** — round 154 (`tests/test_fix_round154.py`)
+**Files:** `wiwi/wire/openai_responses.py` (`_close_tool`)
+
+The #367 flush lived only on the function-call return path; the builtin branch
+returned before it, so text arriving while a `web_search_call` was open was
+buffered and never emitted.
+
+**Probe (before the fix):** `ToolCallOpen(builtin="web_search")` →
+`TextDelta("SEARCHING")` → `ToolCallClose` → `"SEARCHING"` absent from the whole
+stream, including `response.completed`. The identical shape with a function tool
+preserved it — the asymmetry is the bug.
+
+**Fix:** the builtin branch no longer returns early. It builds its
+`output_item.done` and falls through to the shared `if not self._tools: flush`
+tail, so a hosted close flushes deferred content too and still waits for a
+parallel sibling. Tests:
+`test_responses_builtin_tool_close_flushes_deferred_text`,
+`test_responses_builtin_flush_waits_for_a_parallel_sibling`,
+`test_responses_function_tool_close_still_flushes`.
+
+> **Register note:** this entry carried two contradictory `Status` lines — a
+> "fixed" claim from the 2026-10-13 sweep sitting above the still-`open` body.
+> The re-verification was wrong: a probe through the real encoder still showed
+> the text dropped, because the flush had in fact been left on the
+> function-call path only. The two are now collapsed into this one entry so the
+> next agent is not told a live bug is closed.
+
+---
+
+### 375. Deferred Responses text is one item per chunk, all sharing one id
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 154 (`tests/test_fix_round154.py`)
+**Files:** `wiwi/wire/openai_responses.py` (`_flush_deferred`, `_message_item`)
+
+The docstring promised consecutive same-kind entries coalesce; the loop emitted
+one item per entry, every one sharing the id `msg_<req>`.
+
+**Probe (before the fix):** two adjacent text chunks during an open tool →
+2 `message` items, both id `msg_R`.
+
+**Fix:** adjacent same-kind entries are merged into runs before emitting, so a
+text run the adapter split across deltas becomes a single output item
+(`_message_item_events` / `_reasoning_item_events`; a text→thinking→text
+sequence still yields three items, matching how the real API interleaves
+content around a tool call).
+
+The shared id was fixed with it, and it was **broader than this entry recorded**:
+a text run *before* a tool call and the one flushed *after* it already collided
+on the bare `msg_<req>`. Streaming message items now use
+`msg_<req>_<output_index>` via the new `_message_item_id` helper, with the
+`output_item.added` / `output_text.delta` / `output_text.done` /
+`content_part.*` ids all emitted from the same helper so they always agree. The
+non-stream path (`encode_response`) keeps the plain `msg_<req>` spelling.
+
+Tests: `test_responses_deferred_text_coalesces_adjacent_chunks`,
+`test_responses_deferred_all_text_run_collapses`,
+`test_responses_kind_change_still_splits_items`,
+`test_responses_unique_item_ids_across_coalesced_runs`,
+`test_responses_unique_item_ids_across_a_tool_boundary`,
+`test_responses_added_and_done_ids_agree`.
+
+---
+
+### 376. A single deferred chunk larger than the cap is dropped whole
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 154 (`tests/test_fix_round154.py`)
+**Files:** `wiwi/wire/openai_responses.py` (`_defer`)
+
+The first eviction loop popped the oversized entry entirely, so the trim loop
+had nothing to trim. **Worse than recorded:** the loop kept popping past the
+cap, so an over-cap chunk emptied the *entire* buffer, discarding prior
+in-flight content that was nowhere near the cap.
+
+**Probe (before the fix, cap 65536):** buffer `KEEPME`, then a 65541-char chunk
+→ Responses `entries=0` (both gone); the Anthropic encoder → `entries=1`,
+bounded at the cap.
+
+**Fix:** ported the Anthropic `_defer` overshoot handling — a pop that takes the
+total below the cap puts that entry's TAIL back, so the buffer always lands
+exactly at the cap instead of losing content it had room for. Tests:
+`test_responses_defer_keeps_tail_of_oversized_chunk`,
+`test_responses_defer_oversized_chunk_does_not_empty_the_buffer`,
+`test_responses_defer_still_evicts_from_the_head_within_the_cap`,
+`test_responses_defer_never_exceeds_cap`,
+`test_responses_defer_oversized_chunk_is_still_flushed`.
+
+---
+
+### 390. A *fragmented* container tool name 500s the stream — the HTTP-reachable half of #387
+
+**Severity:** 🟠 High · **Status: fixed** — round 124
+(`tests/test_fix_round124_e2e.py::test_fragmented_container_tool_name_does_not_500_over_http`)
+**Files:** `wiwi/providers/openai_adapter.py:612` and `:646`,
+`wiwi/providers/nim_adapter.py:430` and its accumulate branch
+
+Found while verifying #387 end to end over the real HTTP stack — the adapter-level
+tests could not catch it because they sent the name in ONE chunk. Sent fragmented,
+the first chunk stores the container in `_tool_names` and the second (a bare name
+fragment with no `id`) reaches the accumulating branch:
+
+```python
+646:  self._tool_names[idx] = self._tool_names.get(idx, "") + name_fragment
+                            TypeError: can only concatenate list (not "str") to list
+```
+
+**Probe** (executed over HTTP, Anthropic client → OpenAI-wire upstream, pre-fix):
+
+```
+STATUS: 200
+event: content_block_start
+data: {"type":"content_block_start",...,"content_block":{"type":"tool_use","id":"c1","name":["web_search"],...}}
+event: error
+data: {"type":"error","error":{"type":"api_error","message":"unhashable type: 'list'"}}
+request log: status=502 api_error
+```
+
+So the client got a `tool_use` block with an array where a string belongs, then a
+synthetic error frame, and the request was logged as a failed one — a healthy
+upstream blamed for a frame with no semantics. The `TypeError` escapes
+`decode_stream_event` into the pump's mid-stream handler, which bills the partial and
+feeds the deployment/key health machinery (the #153 consequence class).
+
+**Fix:** coerce at the boundary with the existing `as_str` — the guard the OpenRouter
+sibling already used for this exact read, and the fix #385's own sketch called for
+(`name_fragment = as_str(fn.get("name"))`). Applied to both `openai_adapter` and
+`nim_adapter`, which carried the identical unguarded pair. This also closes the
+explicit-`null` variant: `fn.get("name", "")` defaults only a *missing* key, so a
+JSON `null` reached the same branch as `"" + None`. Pinned over HTTP by the test
+above and `::test_fragmented_null_tool_name_does_not_500_over_http`.
+
+**Why not a known finding:** #385 filed the single-chunk shape and #387 the
+downstream read; neither covered the *accumulating* branch, which is only reachable
+when the name arrives fragmented. Only executing the full request path separated
+them.
+
+---
+
+### 391. A crash mid-request strands `budget_reserved` forever, wedging the key at 402 with $0 spent
+
+**Severity:** 🟠 High · **Status: fixed** — round 125
+(`tests/test_fix_round125.py`; found 2026-10-10, fixed same day)
+**Files:** `wiwi/auth/service.py:639` (`reserve_budget`, the column write),
+`wiwi/server/app.py:2029` (`ctx.budget_reserved = reserved`), the startup path in
+`wiwi/auth/service.py:200-240` (`startup`, which never cleared the column)
+**Fix:** clear stranded reservations at startup — `UPDATE vkeys SET budget_reserved
+= 0` in the same transaction as the existing DDL/migration block in
+`AuthService.startup()`. A reservation is by definition admission-scoped (the release
+path's own comment: "the request died before it could produce usage, so the headroom
+returns to the key"), so no live process can depend on a value written before the
+current one booted. It also cannot lose real spend: `spend_to_date` is a separate
+column only `update_spend` writes. Idempotent, so a second `startup()` is a no-op.
+Left open as a secondary improvement: an admin lever to zero the column on a *running*
+process, for an operator who wants the headroom back without a restart.
+
+`reserve_budget` commits `budget_reserved + :a` to the row at admission
+(`auth/service.py:639`), and `AuthInfo.over_budget` reads
+`spend_to_date + budget_reserved >= max_budget` (`:107`). Every in-process exit
+releases it — `server/app.py:1570`, `:1609`, `:2521` all funnel through
+`release_budget_reservation`. But all three are in-process, and a hard crash
+(SIGKILL, OOM, container restart, `docker compose down` mid-stream) skips every one
+of them. Nothing reconciled the column at startup, and `sweep`-style recovery exists
+for the analogous rate-limit case (`RateLimiter` rebuilds its windows from empty) but
+not here.
+
+**Probe** (executed — real `AuthService` + `UserService` over in-memory SQLite, then
+a simulated restart by constructing a second `AuthService` on the same engine and
+running `startup()`. Pre-fix output first, post-fix second):
+
+```
+PRE-FIX
+reserve 8.0 of a 10.0 cap -> True
+CRASHED STATE : spend=2.0 reserved=8.0 (total=10.0 of 10)
+  over_budget before restart: True   <- wedged
+AFTER RESTART : spend=2.0 reserved=8.0
+  over_budget after restart: True    <- still wedged, permanently
+
+POST-FIX
+CRASHED STATE : spend=2.0 reserved=8.0 (total=10.0 of 10)
+  over_budget before restart: True
+AFTER RESTART : spend=2.0 reserved=0.0
+  over_budget after restart: False   (usable again)
+  real spend preserved     : 2.0
+```
+
+**Consequence:** the key was refused with `402 budget_exhausted` on every subsequent
+request, having actually spent only its real `spend_to_date`. The stranded amount is
+the in-flight request's *estimate*, so a gateway serving long-context requests strands
+a proportionally larger cap on a single crash, and a key whose `max_budget` equals one
+request's estimate was wedged permanently. There was still no *in-process* admin
+affordance: `/admin/keys/*` can raise `max_budget` (which masks the symptom and
+silently grants the key more headroom than the operator intended) but nothing zeroes
+`budget_reserved` on a running process — `list_keys` only *reports* it
+(`auth/service.py:723`), and the two `AuthService` budget APIs are `reserve_budget`
+and `release_budget_reservation`, neither reachable from an HTTP route. The fix
+recovers a wedged key at the next restart, which is the path every deployment takes
+anyway; a live admin lever remains the one open follow-up.
+
+**Why not a known finding:** #324 introduced the reservation and #324's own text
+documents the in-process release discipline ("every early return between reserve and
+settle must refund it"), but it scopes that guarantee to the process. The crash path
+is the one exit the discipline cannot cover, and it is the only one that persists.
+
+**Regression:** `tests/test_fix_round125.py` — five tests, written failing-first
+against the unfixed source (4 failed, 1 passed: the live reserve/release test, which
+is the control proving the fix does not disturb the working path). They pin that a
+full and a partial stranded reservation are both cleared, that real `spend_to_date`
+survives the reconciliation, that the live reserve→release pair is untouched, and
+that repeated `startup()` calls are idempotent.
+
+---
+
+### 392. `load_config` lets `OSError` escape as a raw traceback instead of a config error
+
+**Severity:** 🟡 Medium (operator-facing; no security or correctness impact)
+**Status: fixed** — round 126 (`tests/test_fix_round126.py`)
+**Files:** `wiwi/config.py:611-616` (`load_config`), callers `wiwi/main.py:54` and
+`:81` (both catch only `ConfigError`)
+**Fix:** widen to `except (yaml.YAMLError, OSError) as e: raise ConfigError(f"cannot
+read {p}: {e}") from e`.
+
+The `try` wraps only `yaml.safe_load` and catches only `yaml.YAMLError`, but
+`p.read_text()` sits inside that same `try`, so its `OSError` propagates. `main.py`
+catches `ConfigError` only.
+
+**Probe** (executed):
+
+```
+directory    -> IsADirectoryError ESCAPES as a raw traceback
+unreadable   -> PermissionError    ESCAPES as a raw traceback
+nonexistent  -> ConfigError        (clean CLI error)
+```
+
+The common case (a missing file) is already clean, which is why this is medium: the
+reachable triggers are a `--config` pointed at a directory, a `docker run -v` mount
+mistake, or a root-owned `wiwi.yaml` read by the non-root container user.
+
+**Why not a known finding:** grepped for `load_config`, `ConfigError`, `IsADirectory`,
+`PermissionError`, `main.py` — no entry. #382/#383 cover `config.py` *validators*, not
+its I/O error handling.
+
+---
+
+### 393. The deploy script overwrites the Space's `.gitattributes`, destroying its LFS weight rules
+
+**Severity:** 🟡 Medium (latent deploy failure)
+**Status: fixed** — round 126 (`tests/test_fix_round126.py::test_deploy_extract_excludes_gitattributes`)
+**Files:** `deploy/hf_space.sh:91-94` (the preserve loop) defeated by `:96`
+(`git archive … | tar -x -C "$WORK/space"`)
+**Fix:** have the archive step skip it — `tar -x --exclude=.gitattributes` — or
+re-append the preserved rules after the extract.
+
+`:91-94` deliberately skips `.gitattributes` in the cleanup loop with the comment
+"`.gitattributes` carries HF's LFS rules … must survive". One line later `:96`
+unpacks the repo's own `.gitattributes` over it, defeating the guard. `:113`'s
+`git lfs track "*.png"` then appends to the *repo's* file, so the Space's own weight
+rules (`*.bin`, `*.safetensors`, `*.gguf`) are gone.
+
+**Probe** (executed in a scratch clone): after the archive extract the Space's
+`.gitattributes` contains only the repo's `docs/assets/shots/*.png` line; HF's
+weight rules are absent (`False`).
+
+**Consequence:** latent today — `git ls-files` contains no `.bin`/`.safetensors`, and
+the repo's own `.gitattributes` exists and is tracked, which is what gets shipped.
+The failure mode it sets up is the exact one `:109-113` documents: a future commit
+adding a model weight ships it as a raw binary and HF rejects the push with "Your push
+was rejected because it contains binary files". Worth fixing before anyone adds a
+weight, not after.
+
+**Why not a known finding:** no entry mentions `hf_space.sh` or `.gitattributes`.
+The deploy path is documented as secret-safe (`git archive` exports tracked files
+only), and it is — this is a reliability gap, not an exposure.
+
+---
+
+### 394. A DB-stored `providers.provider_type` bypasses the `PROVIDER_TYPES` check the YAML path enforces
+
+**Severity:** 🟡 Medium (latent; needs an out-of-band DB write)
+**Status: fixed** — round 126 (`tests/test_fix_round126.py::test_provider_types_are_the_validation_source`)
+**Files:** `wiwi/server/config_store.py:230-256` (`add_provider` accepts any type),
+`wiwi/server/app.py:1046-1065` (`_load_db_config` builds `ProviderAccount` with no
+validation), consumed by `wiwi/core/gateway.py:539` and `:1566`
+**Fix:** in `_load_db_config`, skip and log any DB provider whose `provider_type` is
+not in `PROVIDER_TYPES`.
+
+The YAML path rejects a bad type (`ProviderDef.provider` is
+`Literal[PROVIDER_TYPES]`), the admin create route validates (`app.py:3584`), and
+the registry's import-time assert covers *missing* branches. `_load_db_config` never
+re-validates what it reads back.
+
+**Probe** (executed):
+
+```
+config_store.add_provider accepted bogus type: True
+YAML path rejects it: ConfigError … Input should be 'openai', 'anthropic', ...
+fresh_adapter('not-a-real-type') -> ValueError (isinstance WiwiError: False)
+```
+
+**Consequence:** a raw `ValueError` escapes `decode`/`encode` rather than becoming a
+`WiwiError`. `router.py` catches `WiwiError` (`:1543`) and re-raises anything else
+(`:1598`), so it skips the retry/fallback machinery and surfaces as an unhandled 500
+instead of a clean one. Unreachable through any API today, which is why it is medium:
+the triggers are a hand DB edit, a restore from a foreign dump, or a build whose
+`PROVIDER_TYPES` differed from the one that wrote the row.
+
+**Why not a known finding:** no entry covers `_load_db_config` validation. The
+registry assert at `registry.py`'s bottom catches *missing* branches, not
+out-of-place ones — the same gap `CLAUDE.md` names explicitly.
+
+---
+
+### 395. `_owner_intent` leaks permanently for journals dropped by the #320 path
+
+**Severity:** 🟡 Medium (slow unbounded memory growth; not a security hole)
+**Status: fixed** — round 126 (`tests/test_fix_round126.py`; the round-122 test that
+pinned the old keep-the-intent behaviour was updated to the corrected contract, with a
+control proving `release` alone still keeps it)
+**Files:** `wiwi/server/app.py:1704-1725` (`_drop_journal`), reached from
+`wiwi/streaming/tape_store.py:418` (`release`) and `:520` (`_reclaim_intent`)
+**Fix:** give `_drop_journal` a way to forget the intent — a
+`JournalStore.forget_owner(journal_id)` that pops `_owner_intent[journal_id]` (and
+`_durable_intent`), called right after `release`. A dropped journal has no replay
+data left to scope, so the intent has no remaining job.
+
+`open()` records `_owner_intent[request_id]` unconditionally (`tape_store.py:355`).
+On the AUDIT #320 degraded path the owner line cannot be made durable, so
+`_drop_journal` runs `release()` — which pops `_active` only — and then unlinks the
+file. `_reclaim_intent` only reclaims intents whose path appears in the set of files
+`_unlink_expired` itself unlinked, so a file that is already gone is never reclaimed.
+
+**Probe** (executed — real `JournalStore`, the exact `_drop_journal` sequence, then
+the production `sweep_async`; file mtimes aged past the TTL so the control is
+genuinely exercising expiry):
+
+```
+NORMAL path: intent BEFORE: 3   sweep removed: 3   intent AFTER: 0  <- reclaimed
+DROP path  : intent BEFORE: 3   sweep removed: 0   intent AFTER: 3  <- LEAKED
+DROP path  : 2nd sweep removed: 0                  intent AFTER: 3
+```
+
+**Consequence:** in the degraded-journal state (unwritable journal dir — the AUDIT
+#380 container case, a permission error, or a full disk) the map grows by one entry
+per streamed request for the process lifetime, violating the invariant its own
+docstring states at `tape_store.py:277` ("bounded by the journals on disk") and
+#317's fix intent. Each entry is small (a tuple of key id + Path), so this is a slow
+leak, not an OOM.
+
+**Not a security hole — verified.** A stale intent makes `owner_of` report the real
+owner for a journal whose file no longer exists, which makes the replay gate *deny
+or miss*, never leak. Cross-key replay stays refused: a second key replaying the
+dropped id gets `401` and is re-dispatched rather than served the first key's bytes.
+
+**Why not a known finding:** #317 introduced `_owner_intent` and #320 introduced
+`_drop_journal`; #320's own docstring reasons about the intent deliberately ("left in
+place … so the replay gate stays correctly scoped"), which is correct for the request
+in flight but never revisits it afterwards. The reclaim path was written for
+TTL-expiry only.
+
+---
+
+### Cleared seams (probed, no defect — recorded so the next sweep does not redo them)
+
+All confirmed by executing code, not by reading.
+
+- **`cache/keygen.py` — determinism gate and scoping.** `temperature` truthiness
+  correctly rejects `>0` *and* negative values (a negative temperature is not greedy
+  decoding); `n>1` rejected; a typed-wrong `"hot"` temperature fails closed. Key
+  varies with `key_id`, `surface`, `anthropic_beta` and `extras`, and is
+  order-insensitive over `extras` dict ordering. No cross-key serving.
+- **`cache/response_cache.py` — LRU + TTL.** Cap respected, least-recently-used
+  evicted (a touched key survives), TTL expiry exact, a future `stored_at` does not
+  extend the TTL. Note `stored_at=0` (the dataclass default) reads as epoch-1970 and
+  never caches — latent, but the sole production caller
+  (`server/app.py:2320`) sets `stored_at=time.time()`, and the Redis backend
+  compensates for a falsy value at `redis_cache.py:110` while the memory backend does
+  not. Unreachable today; worth making symmetric if either caller changes.
+- **`cost/pricing.py` — clamping and estimators.** Every token term clamped at 0
+  (a negative provider count cannot become a credit), unpriced models report
+  `unpriced=True` with cost 0, and `prompt_includes_cached` handled correctly for
+  both the OpenAI-total and Anthropic-excludes-cached conventions.
+- **`ratelimit/memory.py` — boundaries and refunds.** A request whose `est_tokens`
+  exceeds the whole `tpm` cap is refused *without* reserving, so the key stays usable
+  (no self-DoS). A double `release` does not double-refund. A stored `rpm: 0`
+  (pre-#163 row) fails closed. RPM admission is exact at the boundary.
+- **`streaming/tape_store.py` — journal security.** `path_for` is injective and
+  hashes anything outside the conforming id alphabet, so `../escape`,
+  `../../etc/passwd`, `/abs`, `a/b`, `..`, and a NUL byte all stay inside the journal
+  dir and cannot alias a real journal's file (the #191 class). The owner gate works:
+  `keyA` reads its own journal, `keyB` is denied. A legacy ownerless journal reports
+  `None`, which is the documented restart-replay compat.
+- **`auth/keys.py` + `auth/users.py` — session and password crypto.** Signing is
+  HMAC-SHA256 over an HKDF-derived key; a tampered `role` or `expires` is rejected;
+  a role containing a `.` is rejected (the 4-field split cannot be spoofed).
+  `verify_password` rejects a malformed stored record rather than raising, and
+  password length is bounded on both ends so PBKDF2 cost cannot be driven up on an
+  unauthenticated endpoint.
+- **`auth/service.py` `_owner_locks`.** The `weakref.WeakValueDictionary` of
+  per-owner create locks looked unsound (a lock held only by the dict can be GC'd
+  mid-use, handing two concurrent creates different locks and re-opening #198). It is
+  not: the real call site is `async with self._owner_lock(owner_id):`, which keeps a
+  real reference for the whole critical section. Verified by running 5 concurrent
+  creates through that exact shape — the critical sections serialize with no
+  interleaving, and the dict never hands out a second object.
+- **Journal replay fidelity — cleared.** A `/v1/completions` stream reconnected with
+  `Last-Event-ID: 0` replays byte-identically: same frame count, exactly one `[DONE]`,
+  exactly one usage frame, no double-billing (the replay path logs cost 0). A
+  `final_frame` carrying two sub-frames is correctly split into separate seqs (#283),
+  and the done record sharing the last data record's seq is correctly emitted (#282).
+- **`wire/openai_completions.py` — decode robustness cleared.** 25 typed-wrong inputs
+  either decode sanely or raise `DialectError` (→ 400); no `AttributeError`/
+  `TypeError` reaches a 500. `_max_token_cap` resolves the alias pair exactly as
+  documented, including `max_tokens: 0` as a real cap. Minor cosmetic note (not a
+  defect): `_KNOWN_KEYS` omits `best_of`, so it rides `extras` even though
+  `decode_request` models it — with the default `drop_params=True` it is dropped, and
+  with `False` forwarding it is correct for a real OpenAI param.
+- **`streaming/resume.py` — cleared.** A signature carried on its own
+  `ThinkingDelta` after the text run is captured (the normal Anthropic block-end
+  ordering), and `head_evicted` is correctly consulted so a partially-evicted tape
+  cannot be resumed into an unsigned thinking block.
+- **`deploy/hf_space.sh` secret hygiene — cleared.** `git archive HEAD` exports
+  tracked files only: a planted `.env.probe` in the working tree does not appear in
+  the archive, and the four live secret files are all gitignored. `HF_TOKEN` never
+  lands in argv or `.git/config` — the credential-helper form expands `$HF_TOKEN` in
+  git's own shell, so only the literal placeholder reaches `GIT_AUTH`.
+- **`config_store.py` DDL portability — cleared.** Shared `DOUBLE PRECISION` DDL
+  parses on SQLite as 8-byte `REAL` and round-trips exactly at price precision
+  (1e-7 / 3.3e-9); every `ALTER` is idempotent on both engines via the
+  `_table_columns` guard; #314's `INSERT OR REPLACE` column-drop class is closed
+  (all six sites name every column). Numeric/bool config fields fail closed with a
+  clean `ConfigError` when an env var is missing, and an empty `database_url`
+  correctly falls back to SQLite.
+
+---
+
+### 396. `stats.timeseries` silently drops the oldest in-window requests on the ring backend
+
+**Severity:** 🔴 High (a chart that under-reports its own panel's totals)
+**Status: fixed** — round 155 (`tests/test_fix_round155.py::test_ring_timeseries_tps_coverage_matches_overview`
+and the sibling grid tests); the ring `idx` bounds check became a clamp
+**Files:** `wiwi/server/stats.py:160-176` (the grid alignment vs the `idx` guard at
+`:175`)
+**Fix:** extend the grid one bucket left when `first_t > cutoff` (or clamp `idx` to
+0) so every `window_events` row lands in a bucket.
+
+The grid is bucket-aligned: `first_t = int(now // size) * size - (n_buckets - 1) *
+size`. But `window_events` admits everything with `ts >= now - minutes*60`. When
+`now` falls mid-bucket, `first_t` lands *above* the cutoff, so the leading region is
+in-window for `window_events` yet computes a negative index, and line 175's
+`if not 0 <= idx < n_buckets: continue` drops it silently.
+
+**Probe** (executed against the real `stats.timeseries`; `now` placed mid-bucket so
+the leading gap is 50 s of a 60-minute window):
+
+```
+  now=1000030.0  bucket_start=1000020  first_t=996480  window cutoff=996430.0
+  leading gap (in-window but below first_t): 50 seconds
+
+  overview counts both      : 2
+  timeseries bucket count   : 60 (expected 60)
+  timeseries tok_in total   : 200 (overview says 300)
+```
+
+`stats.overview` on the identical list correctly reports both requests, so the two
+halves of the same admin panel disagree about the same traffic on the same request.
+A phase sweep across all four bucket sizes (60/1440/3600/21600 s) drops at every
+clock alignment.
+
+**Consequence:** the oldest requests in every bounded window vanish from the usage
+chart (tokens, TPS avg/p95, sample ratio) while the panel's own totals count them.
+Worst case is one bucket of the window: 60 s of 60 min (1.7%), but 2 h of the 30-day
+window.
+
+**Why not a known finding:** #325 and #86 concern *empty* result sets and the
+first-visit bucket shape; #319-#322 concern percentile duplication. None covers a
+populated leading-edge bucket.
+
+---
+
+### 397. `DBSink.read_timeseries` emits `n_buckets + 1`, breaking the fixed-grid contract
+
+**Severity:** 🟠 High (backend parity violation; a client indexing `buckets[-1]` is
+off by one) · **Status: fixed** — round 155 (`tests/test_fix_round155.py`; `by_t`
+is filtered to the grid after the merge)
+**Files:** `wiwi/logging_core/db_sink.py:1832-1848` (`first_t`/`n_fill` vs the emit
+at `:1848-1859`)
+**Fix:** filter `by_t` to `first_t <= t < first_t + n_fill * bucket_seconds` before
+emitting, or derive `first_t`/`n_fill` from the grid after the merge.
+
+`n_fill` is set to `n_buckets` and the zero-fill loop only visits grid indices, but
+the final emit iterates `sorted(by_t.items())` over *all* populated buckets —
+including any whose `FLOOR(ts/bs)*bs` falls below `bucket_start`. The
+`WHERE ts >= :cutoff` clause admits exactly those rows.
+
+**Probe** (executed against a real in-memory SQLite `DBSink`; one event placed in
+the leading gap, one well inside, `now` mid-bucket):
+
+```
+  bs=60     min=60     grid=60    emitted=61    extra=True
+  bs=60     min=1440   grid=1440  emitted=1441  extra=True
+  bs=3600   min=1441   grid=24    emitted=25    extra=True
+  bs=21600  min=43200  grid=120   emitted=120   extra=False
+```
+
+No tokens are lost or double-counted — `sum(tok_in) == 300` matches `overview` — so
+this is a shape bug, not an accounting one. The count is simply one more than the
+fixed grid the ring backend returns for the same request, and
+`tests/test_admin_api.py:483` asserts an exact length, so the contract is real.
+
+**Consequence:** the DB and ring backends answer the same request with
+different-length arrays. A client that indexes `buckets[-1]` or zips the array
+against an `overview`-derived expectation is off by one, and the DB path loses the
+parity its own docstring promises.
+
+**Why not a known finding:** same neighbours as #396 — none covers a populated
+leading-edge bucket producing an extra grid slot.
+
+---
+
+### 398. The Anthropic streaming path drops `output_tokens_details.thinking_tokens`
+
+**Severity:** 🟡 Medium (same turn, two different token counts)
+**Status: fixed** — round 154 (`tests/test_fix_round154.py`)
+**Files:** `wiwi/wire/anthropic_messages.py` (`final_frame`'s `message_delta`
+usage omitted `u.reasoning`); the sync twin in `encode_response` emits it
+**Fix:** added `"output_tokens_details": {"thinking_tokens": u.reasoning} if
+u.reasoning else {}` to the `message_delta` usage, mirroring the sync path.
+
+**Probe** (executed — real `encode_response` vs the real stream encoder, same turn):
+
+```
+SYNC   usage: {"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,
+               "cache_creation_input_tokens":0,
+               "output_tokens_details":{"thinking_tokens":15}}
+STREAM usage: {"output_tokens":20,"input_tokens":10,
+               "cache_read_input_tokens":0,"cache_creation_input_tokens":0}
+```
+
+`cache_creation` and `cached` ARE carried on the streaming path, so the omission is
+specific to `reasoning` — accidental, not a protocol limit. Four adapters report
+reasoning tokens (`anthropic_adapter.py:810`, `openrouter_adapter.py:392`,
+`nim_adapter.py:362`, `gemini_adapter.py:494`) and the Messages surface can be backed
+by any of them, so it is reachable on real traffic.
+
+**Consequence:** a client that meters or bills thinking tokens sees them on
+non-streamed turns and zero on streamed ones, for the same request. `cache_creation`
+riding through proves there is no protocol reason for the asymmetry.
+
+**Why not a known finding:** #131 covers the `estimated` flag and a
+whole-usage-estimate mislabelling; #319-#322 cover TPS percentiles. No entry covers
+the sync-vs-stream usage field asymmetry on the Anthropic surface.
+
+---
+
+### 428. The request log never stored the error message the caller received
+
+**Severity:** 🟠 Medium · **Status: fixed** (round 137)
+
+**Files:** `wiwi/logging_core/events.py` (`LogEvent`),
+`wiwi/core/gateway.py:build_log_event`, `wiwi/logging_core/db_sink.py`,
+`web/src/pages/RequestLogs.tsx`
+
+A failed request logs only `error_code` — the coarse `etype`
+(`rate_limit_error`, `api_error`). The exact upstream message the caller
+actually saw (`"openai-main rate limited: You exceeded your current quota…"`,
+`"stream died: reset by peer"`) lived on `ctx.error.message` and was discarded
+by `build_log_event`, so `/console/request-logs` could never reproduce a
+failure's cause. Operators had to chase the same error through the provider's
+own console, and a per-key vs. per-deployment attribution was impossible from
+the log alone.
+
+**Fix:** added `LogEvent.error_message`, populated in `build_log_event` from
+`ctx.error.message` via the existing `_scrub_credentials` (a 401 upstream
+quotes the rejected key verbatim, and the request log is shown to every admin
+and mirrored into backups), persisted to a new `request_logs.error_message`
+column (DDL + `_COLS` + `_row` + the `_migrate` ALTER list), and rendered in
+the detail drawer below "Error code". Regression: `tests/test_fix_round137.py`.
+
+---
+
+### 429. The console `Drawer` portals to `<body>`, escaping the `[data-admin]` CSS-var scope — its panel background resolves to nothing and renders fully transparent
+
+**Severity:** 🟠 Medium · **Status: fixed** — `overlayHost()` in
+`web/src/components/ui.tsx` now portals both `Dialog` and `Drawer` into
+`document.querySelector("[data-admin]")` (falling back to `document.body`).
+Verified in a live browser at 375px and 1440px: the drawer panel computes
+`rgb(14, 14, 14)` and the dialog `rgb(14, 14, 14)`, and neither layer
+interleaves with the page behind it any more.
+
+**Files:** `web/src/components/ui.tsx:777-794` (`Drawer`, the
+`createPortal(..., document.body)`), `web/src/styles.css:209-213` (the
+`[data-admin]` block that defines `--admin-surface-elevated`)
+
+Every admin design-token variable is declared inside the `[data-admin]`
+selector, so they only resolve for descendants of that element. `Drawer`
+portals its panel to `document.body`, which is **not** inside `[data-admin]`,
+so the panel's `bg-[var(--admin-surface-elevated)]` resolves to an undefined
+value. The `background-color` computes to `rgba(0, 0, 0, 0)`: the drawer has
+no background at all. Verified in a live browser — the scrim's `bg-black/60`
+also fails to resolve, so the request-logs table shows straight through the
+drawer and the two layers' text interleaves and is unreadable. Reproduces at
+both 1280px and 375px, on every drawer in the console.
+
+`Dialog` (`ui.tsx:681`) portals the same way but hardcodes `bg-black/70`, so
+its scrim happens to survive — only the `Drawer` panel depends on a token.
+Its panel does not: `bg-[var(--admin-surface-elevated)]` on the dialog panel
+was equally undefined, so it was fixed by the same change.
+
+**Fix:** either portal into the `[data-admin]` element instead of `document.body`
+(keeps one source of truth for the tokens), or hoist the token block to
+`:root`/`.dark` on `<html>` — which `main.tsx` already sets — and drop the
+`[data-admin]` scoping. The second is the smaller change but widens every
+token to the public marketing pages, so check for collisions first.
+
+**Fixed** by taking the first option. The helper is shared by both overlays so
+there is one convention, not a second beside the existing one.
+
+---
+
+### 460. The backup-import route docstring still over-promises for the config sections — "nothing applied" is only true of the bulk pass
+
+**Severity:** 🟠 High · **Status: fixed** — both docstrings now state the split
+explicitly (2026-10-19)
+**Files:** `wiwi/server/app.py:4586-4596` (`admin_import_backup`'s docstring),
+`wiwi/server/backup.py:1390-1417` (`apply_backup`'s docstring, which is
+accurate), `wiwi/server/backup.py` (`_apply_deployments` and the other
+`ConfigStore`-backed section appliers), `docs/API_REFERENCE.md` (the same
+over-promise, in the public API reference)
+
+`admin_import_backup` still reads:
+
+> The whole document is validated before anything is written; any error
+> rejects it with nothing applied.
+
+**Fix applied (2026-10-19).** Both places that carried the over-promise now
+state the split explicitly — the route's docstring in
+`wiwi/server/app.py` and the public API reference in
+`docs/API_REFERENCE.md`. Both now say that VALIDATION rejects the document
+whole, while the BULK sections apply in one transaction and the CONFIG
+sections each persist in their own, so a failure partway leaves the earlier
+config sections committed. The per-section counts in the response are the
+report of what landed. `apply_backup`'s own docstring already described this
+accurately, so the three now agree.
+
+Round 142 made that **true** for the bulk sections: `logs`/`rollups`/`responses`
+are applied first, in one transaction, so a malformed row rolls the whole bulk
+pass back with nothing else touched (see #458). The claim is still false for the
+**config sections**, which run afterwards in `SECTIONS` order and persist through
+`ConfigStore` — and `ConfigStore` owns its own transactions. A failure in, say,
+`_apply_prices` therefore leaves every earlier config section (providers, keys,
+deployments, aliases, settings) durably committed. Nothing rolls them back.
+
+Worse, in-memory router mutations cannot be inverted at all: `ConfigStore` writes
+are the recoverable half; the `ProviderDef` / `Deployment` / `AliasSet` edits the
+appliers make in `AppState` are not transactional, so even a hypothetical
+rollback of the DB would leave a live router that disagrees with it.
+
+The operator-facing consequence is the one that matters: this wording is what
+tells a cautious admin that a failed import changed nothing, so they will not go
+looking for the partial state — which is exactly the state they are in.
+
+**Fix sketch:** correct the route docstring to state the real guarantee — bulk
+sections are atomic and applied first; config sections commit incrementally per
+section and are not rolled back — and have `apply_backup`'s per-section
+applied/skipped report (added in round 142) reach the response so an operator can
+tell exactly which sections landed. Full atomicity across `ConfigStore` would
+mean giving `apply_backup` the store's engine and its transaction, which is a
+larger change than a docstring; until that exists, the docstring must not claim
+it.
+
+---
+
+### 546. `context_window_exceeded` encoded as `finish_reason: "stop"` on the Chat and Completions surfaces
+
+🟡 **Medium (a Chat client loses its auto-compact signal)** —
+`wiwi/ir/translation.py:51-64` (`_IR_TO_OPENAI_FINISH`), `:96-103`
+(`ir_to_openai_finish`); consumed by `wire/openai_chat.py` (sync and stream) and
+`wire/openai_completions.py`
+
+The IR vocabulary carries `context_window_exceeded` precisely so an overflow is
+distinguishable from a normal completion (`ir/types.py:16-25`), but the IR→OpenAI
+map had no entry for it, so the fallback produced `"stop"` — the one value an
+OpenAI-shaped client does *not* read as "the context is full". The Responses
+surface reports `incomplete` correctly (AUDIT #358), so the two OpenAI-shaped
+surfaces disagreed.
+
+**Fix sketch:** map `context_window_exceeded` → `length` (OpenAI's own spelling
+for "truncated for budget").
+
+**Status: fixed** — round 182
+(`tests/test_fix_round182.py::test_context_window_exceeded_maps_to_length`).
+`pause_turn`/`compaction` keep the documented fallback: they genuinely have no
+OpenAI spelling.
+
+---
+
+### 554. `with_history` swallowed a malformed `input` before the decoder could reject it
+
+⚪ **Low (the caller's turn vanished instead of a 400)** —
+`wiwi/wire/openai_responses.py:291-311`; the rejection it pre-empted is at
+`:330-345`
+
+`with_history` merged stored history and then unconditionally set
+`merged["input"] = items`, so a non-list/non-string `input` (`{"q": 1}`) was
+replaced by the history alone. Because the helper runs *before*
+`decode_request` (AUDIT #352's rejection), the caller's turn disappeared and the
+model answered a question nobody asked, with no error anywhere.
+
+**Fix sketch:** leave a malformed `input` untouched so the decoder's own
+rejection fires.
+
+**Status: fixed** — round 182
+(`tests/test_fix_round182.py::test_with_history_leaves_a_malformed_input_to_the_decoder`).
+
+---
+
+### 556. A `429 FreeUsageLimitError` was charged to the credential, retiring the `anonymous` sentinel every free Zen deployment shares
+
+🟡 **Medium (one exhausted free allowance answered `503 no healthy deployment`
+for the whole free tier until the reset window)** —
+`wiwi/providers/base.py:286-305` (`_classify_provider_status`, the 429 arm),
+`:46-79` (`status_for_key_pool`); `wiwi/providers/opencode_adapter.py:1064-1095`
+(`_envelope_stream_error` / `_stream_error`)
+
+Observed live on 2026-10-30: `upstream 429 on deepseek-v4.1-flash-free/… [io/default]:
+FreeUsageLimitError: io rate limited: Free usage limit reached …`. The body names a
+quota condition, but the classifier keyed on the *status* only, so it became
+`429 rate_limit_error`, `status_for_key_pool` reported 429, and the router cooled
+the key for the stated `Retry-After` (often hours). Every free Zen deployment
+shares the single `anonymous` sentinel, so one exhausted allowance retired the
+only path all of them use — the outage AUDIT #469 fixed for a 429 that states
+*no* window, reopened by the quota case that does.
+
+The refusal is also not about the credential at all: OpenCode's support
+statement (2026-10-22, issue #58205) says the allowance is enforced for the
+account, workspace **and network**, and the reset time is not exposed to
+clients. Rotating the session id or the egress address is what the vendor's own
+"abusive traffic from this IP address" refusal detects, so the adapter
+deliberately does neither.
+
+**Fix:** a 429 whose body names a quota/billing marker
+(`is_quota_refusal` — `FreeUsageLimitError`, `GoUsageLimitError`,
+`BlackUsageLimitError`, `MonthlyLimitError`, `UserLimitError`, or the wording
+"usage limit reached") is classified as an entitlement refusal: 402
+`permission_error`, retryable, vendor type preserved. `status_for_key_pool`
+then returns `None`, so the sentinel stays in rotation and the request still
+fails over. A mid-stream refusal gets the same classification from
+`opencode_adapter._stream_error` (402 + `permission_error` on the
+`StreamError`), which is what `Gateway._note_stream_failure` reads. A plain 429
+keeps the old path.
+
+**Status: fixed** — round 183
+(`tests/test_fix_round183.py`, 13 tests: classification, wording-only fallback,
+plain-429 control, sentinel-in-rotation in both failover modes,
+mid-stream and Responses `response.failed` tagging, generic-stream control).
+
+---
+
+### 557. OpenCode's "abusive traffic from this IP address" 403 retired a healthy key and blamed the credential
+
+🟠 **High (a healthy key was marked invalid for 600 s, and the caller was told
+to re-authenticate a working credential)** — `wiwi/providers/base.py:232-249`
+(`_NETWORK_BLOCK_MARKERS`), `:273-297` (`_entitlement_kind`), `:341-352`
+(`_classify_provider_status`, the network arm)
+
+OpenCode's free tier refuses a request from a flagged egress with a 403 whose
+body says exactly what is wrong:
+
+```
+OpenCode's free models aren't available from your current network because we've
+detected abusive traffic from this IP address. This isn't related to your
+account.
+```
+
+No entitlement marker matched that body, so the 401/403 branch fell through to
+the credential path: `403 authentication_error`, `status_for_key_pool` returned
+403, and `ProviderAccount.on_result` marked the key invalid for 600 s. A network
+block therefore looked like a bad API key — the one reading the vendor's body
+explicitly rules out — and the operator's triage started from the wrong place.
+
+**Fix:** the wording is an account/exit-level refusal, so `_entitlement_kind`
+returns a third kind, `"network"` (markers: "abusive traffic", "abuse traffic",
+"abuse of traffic", "from your current network" — the last one catches the
+message without the abuse phrase). The classifier renders it `403
+permission_error` with "blocked this network" in the message, which
+`status_for_key_pool` reports as `None`: the key stays in rotation and the
+request fails over, which is all wiwi can honestly do — the same egress will get
+the same 403, and rotating the source address is the vendor's abuse control, not
+a fix (AUDIT #556).
+
+**Status: fixed** — round 184 (`tests/test_fix_round184.py`, 7 tests: the live
+wording plus three variants, key-not-retired accounting, and controls for a
+genuine 403 and the `FreeTierError` shape refusal).
+
+**Follow-up — round 185:** the refusal now also carries
+`WiwiError.egress_scoped = True` (`wiwi/providers/base.py`), so a caller does
+not have to re-parse the message to know that the *exit* is the subject rather
+than the credential or the request. It is the one signal an operator-supplied
+egress pool can act on; wiwi itself still ships no egress rotation (AUDIT #556).
+Every other refusal class leaves the flag `False`, including the
+`FreeUsageLimitError` 429 — the free allowance is accounted per
+account/workspace/network, so a spent quota is not assumed to be an exit
+problem. Covered by `tests/test_fix_round185.py` (6 tests).
+
+---
+
+### 562. `canonical_for` raises on a non-`str` wire type (unhashable lookup, then `.startswith`)
+
+**Severity:** ⚪ Low (latent — both wire callers pre-guard) · **Status: fixed** — round 189 (`tests/test_fix_round189.py`)
+**Files:** `wiwi/ir/builtin_tools.py:115-136` (`canonical_for`)
+
+A truthy non-`str` `wire_type` passed `if not wire_type: return None` and then
+raised in two different places: the reverse-map lookup (`TypeError: unhashable
+type: 'list'` for a list/dict) and the Anthropic family-prefix loop
+(`AttributeError: 'int' object has no attribute 'startswith'` for an int, float
+or bool). Executed pre-fix:
+
+```
+canonical_for("anthropic", 5)               -> AttributeError
+canonical_for("anthropic", ["web_search"])  -> TypeError: unhashable type: 'list'
+canonical_for("anthropic", "web_search_20250305") -> web_search   (control)
+```
+
+AUDIT #126 recorded that the helper-level guard "was NOT done" and left the
+crash unreachable rather than fixed at the source; `is_builtin_name`'s
+docstring already claims the sibling guard. Non-`str` surfaces had the same
+unhashable-lookup hole.
+
+**Fix:** `if not isinstance(surface, str) or not isinstance(wire_type, str) or not wire_type: return None`.
+
+---
+
+### 563. `wire_type_for` raises on an unhashable canonical
+
+**Severity:** ⚪ Low (latent — every caller reads a `str`-typed field) · **Status: fixed** — round 189 (`tests/test_fix_round189.py`)
+**Files:** `wiwi/ir/builtin_tools.py:139-146` (`wire_type_for`)
+
+`BUILTIN_TOOL_TYPES.get(canonical)` hashes the argument, so a list/dict
+`canonical` (a hand-built `IR Tool.builtin`) raised `TypeError`. The helper's
+contract is "map or None".
+
+**Fix:** reject a non-`str` surface/canonical before the lookup.
+
+---
+
+### 564. `carry_extras` raises on a mapping with mixed key types despite its totality contract
+
+**Severity:** ⚪ Low (latent — JSON object keys are always strings) · **Status: fixed** — round 189 (`tests/test_fix_round189.py`)
+**Files:** `wiwi/ir/translation.py:149-165` (`carry_extras`)
+
+The docstring promises "Total — a non-mapping `source` yields `{}` instead of
+raising", but the debug line's `sorted(extras)` is evaluated before the log
+call, so a mapping with mixed key types raised `TypeError: '<' not supported
+between instances of 'int' and 'str'` and no extras were returned at all.
+`carry_extras` accepts `Any` and is exported; a hand-built `Request.extras` is
+the trigger.
+
+**Fix:** `sorted(extras, key=str)` — the log stays readable and the returned
+mapping is unchanged.
+
+---
+
+### 565. The SSE convenience wrapper never flushed the parser, so a body ending on its last `data:` line lost that frame
+
+**Severity:** 🟡 Medium (silent loss of the terminal sentinel; currently no
+in-tree caller) · **Status: fixed** — round 190 (`tests/test_fix_round190.py`)
+**Files:** `wiwi/streaming/sse.py:144-150` (`iter_sse_events`)
+
+`LineSSEParser.feed_line` emits only at a blank-line boundary, and
+`LineSSEParser.flush` exists precisely for the body that ends on its last
+`data:` line with no trailing blank line — DeepSeek/B.A.I close with
+`"data: [DONE]\n"`, and the docstring on `flush` names that case. The
+convenience wrapper `iter_sse_events` never called it, so the final event —
+including the `[DONE]` sentinel every decoder needs to terminate a turn
+cleanly — was silently dropped. Executed pre-fix:
+
+```
+lines ['data: {"a": 1}', 'data: [DONE]'] -> [('', '{"a": 1}')]      # [DONE] lost
+lines ['data: {"a": 1}', '', 'data: [DONE]', ''] -> both frames     # control
+```
+
+A dropped `[DONE]` is the exact shape AUDIT #420 records: the decoder sees a
+truncated stream, emits a mid-stream `error` frame, and a healthy deployment is
+cooled. That entry fixed the terminator handling in the Anthropic decoder; this
+is the transport helper underneath it.
+
+No in-tree caller uses the wrapper today (the adapters drive `LineSSEParser`
+directly), which is why the loss never surfaced — but the helper is exported and
+its contract is "wrap aiter_lines into (event, data) tuples".
+
+**Fix:** after the line loop, `evt = parser.flush()` and yield it when present.
+`flush` is idempotent, so a body that already ended on a blank line yields
+nothing extra.
+
+---
+
+### 566. Every streaming path tore any `data:` frame whose JSON payload contained U+2028, U+2029 or U+0085, silently dropping that delta
+
+**Severity:** 🔴 Critical (silent content loss on the hot path, with a clean
+terminal frame after it so nothing downstream can detect it) · **Status: fixed** — round 191
+(`tests/test_fix_round191.py`, 22 tests)
+**Files:** `wiwi/core/gateway.py:1154` and `:2258` (both stream arms, now `iter_sse_lines`),
+`wiwi/core/recovery.py:205` (now `split_sse_lines`); helpers in
+`wiwi/streaming/sse.py:22-110` (`SSELineSplitter`, `split_sse_lines`, `iter_sse_lines`)
+
+`httpx.Response.aiter_lines()` splits with `str.splitlines`' **full Unicode
+newline set** — `\n \r \x0b \x0c \x1c \x1d \x1e \x85 U+2028 U+2029` — not the
+three terminators the SSE wire defines (CRLF, CR, LF). Three of those extras
+(`\x85` NEL, U+2028 LINE SEPARATOR, U+2029 PARAGRAPH SEPARATOR) are legal
+**unescaped** inside a JSON string, and `orjson` — the serializer every adapter's
+upstream and wiwi's own encoders use — emits them raw. So any model reply
+containing one produced a `data:` line the transport tore in half: the parser saw
+a truncated payload, each adapter's `decode_stream_event` answered `[]` for it
+(a malformed JSON frame is dropped, never raised), and the client received the
+turn with that text missing.
+
+Executed pre-fix against the real `LineSSEParser` and httpx transport:
+
+```
+wire:  data: {"...","text":"before<U+2028>after"}}
+lines: ['data: {"...","text":"before', 'after"}}', '']
+event: ['{"...","text":"before']        <- truncated
+       orjson.loads -> JSONDecodeError unexpected end of data
+```
+
+The same body through the fixed splitter yields one whole frame that decodes.
+
+**Trigger:** ordinary model output. A language model emitting a Unicode line or
+paragraph separator is routine for multilingual text, generated documents, and
+any reply quoting such text; no hostile input is required. The corruption is
+invisible to the caller — the stream still ends with a clean `finish_reason` /
+`[DONE]`, so an agent sees a shorter answer, not an error.
+
+**Second site, same defect:** `_body_is_error_envelope` (`recovery.py`) split a
+probe body with `text.splitlines()`. A 200 probe whose **error** envelope carried
+U+2028 was torn, no error object was found, the classifier answered HEALTHY, and
+the healer restored a key that was still failing. Verified pre-fix:
+
+```
+probe_verdict(200, 'data: {"error": {"message": "bad<U+2029>key"}}\n\n')
+  -> ProbeVerdict.HEALTHY        (should be UNREACHABLE)
+```
+
+**Fix:** `SSELineSplitter` splits only on `\r\n|\r|\n` (WHATWG HTML §9.2.6),
+holding back a trailing CR that may be half of a CRLF whose LF is still in
+flight, and `iter_sse_lines` feeds it incrementally-decoded `aiter_bytes()`
+chunks. Both stream arms and the probe classifier now use it; `aiter_lines` and
+`splitlines` are gone from the ingest path. `errors="replace"` matches httpx's
+own decoder, and `resp.encoding` is honoured so a declared charset still works.
+
+**Note:** the browser client is unaffected — `web/src/api/sse.ts:79` splits on
+`"\n\n"` explicitly.
+
+---
+
+### 574. Streamed store-persistence failure is swallowed silently
+
+**Severity:** ⚪ Low (a dropped store write is invisible; the caller's next
+turn gets a bare 404 with no explanation and no operator signal) ·
+**Status: fixed — round 196** (`tests/test_fix_round196.py`)
+
+**Where:** `wiwi/server/app.py` `_teardown_tail` — the
+`response_store.put` call inside `contextlib.suppress(Exception)`, vs the
+cache-hit twin at `:2883` and the singleflight twin at `:3033`, which both
+catch and log (`response_store_put_on_cache_hit_failed` /
+`response_store_put_on_singleflight_failed`).
+
+**What:** a streamed Responses turn whose store write fails (DB down, disk
+full, replica lag) was logged nowhere. The id the caller will reference later
+simply did not exist, and the next `previous_response_id` request answered
+404 with no signal in the proxy log or on the operator's surfaces.
+
+**Fix:** catch the exception, emit a `response_store_put_on_stream_failed`
+warning (request_id + flattened error) and a `log_proxy("error", …)` entry —
+same shape as the two non-streaming twins. The turn still completes; the
+store stays best-effort.
+
+---
+
+### 575. Hosted (provider-executed) calls are unreplayable on `previous_response_id` continuation
+
+**Severity:** 🟡 Medium (the Responses continuation silently drops the
+assistant turn's search trace; the upstream sees an unanswerable
+assistant turn and the client sees a generic continuation instead of its own
+history) · **Status: fixed — round 196** (`tests/test_fix_round196.py`; also
+reverses the A2 deferral documented in `UPDATE.md` §8.6 / Round 8)
+
+**Where:** `wiwi/wire/openai_responses.py` `decode_request` — the
+`web_search_call`/`tool_search_call` items in a stored turn's `output` were
+skipped with only a `log.warning("responses_unsupported_input_item")`; and
+`wiwi/core/gateway.py` `_apply_event` built the non-streaming
+`ToolUsePart` from `ToolCallOpen` **without** the provider-executed `builtin`
+marker, so even a correctly decoded hosted call lost its identity on the way
+to a non-streaming upstream. A third defect, found while correcting this
+entry, lived on the **request path** of the Anthropic adapter:
+`encode_request` re-emitted a hosted `ToolUsePart` verbatim, with no pairing
+check — the pairing rule the encoders already applied never reached the
+code path where a stored turn is replayed.
+
+**Trigger.** Codex (or any Responses client) does a hosted `web_search`,
+then sends turn N+1 with `previous_response_id`. `with_history` prepends the
+stored turn's output verbatim — including the `web_search_call` and
+`tool_search_call` items — and `decode_request` dropped them with a warning.
+The upstream (OpenAI Responses, Anthropic, or an OpenAI-compatible Chat
+deployment) saw the user's follow-up and the assistant's *text* but no
+record that a search ran or what it returned; the model either re-searched
+blindly or answered from nowhere. If a hosted call reached Anthropic as a
+replayed `server_tool_use` with no paired result, that provider rejected the
+history with a 400. The earlier A2 rule dropped rather than forwarded; this
+round decodes it and lets each outbound surface gate it on pairing.
+
+**Fix (A2 revisited).**
+- `decode_request` now decodes `web_search_call` → `IR ToolUsePart(builtin="web_search",
+  block_type="server_tool_use", args={"query": …})` and `tool_search_call` →
+  `builtin="tool_search_bm25"` (bm25 owns the shared `tool_search` wire
+  type, so the round trip lands back on `tool_search_call`).
+- `gateway.py` carries `ToolCallOpen.builtin`/`block_type` onto the
+  non-streaming `ToolUsePart`, so a provider-hosted turn survives the
+  force_stream arm too.
+- The Responses **sync encoder** re-emits the same hosted item on the way
+  out (`_builtin_call_item`), keyed off `builtin`, so a streamed-then-continued
+  turn round-trips byte-for-byte where the provider supports hosted tools.
+- **Chat** drops the hosted call with a warning (the client cannot dispatch
+  it). **Anthropic** now applies the pairing gate at `encode_request` —
+  a hosted call whose paired result is present in the history replays
+  verbatim as the same block type (the Anthropic→Anthropic round trip the
+  API itself produces); an unpaired hosted call is dropped with a
+  caller-visible warning, and an unpaired hosted result's payload rides as
+  text (its images and `tool_reference` blocks keep their own form). Earlier
+  revisions of this entry claimed "Anthropic suppresses it unless its paired
+  result is present" — the request path did neither at the time, it
+  re-emitted the block with no pairing check, which would have 400'd turn 2
+  of every cross-provider continuation; round 196 implements the gate. Both
+  unpaired cases surface through the caller-warning channel
+  (`WarningMixin.warn`, drained into `ctx.metadata["translation_warnings"]`),
+  the operator log, or both.
+- The stored copy needs no change: round 195 already stores the streamed
+  turn verbatim. The Responses surface has no result item to pair a hosted
+  call with, so a Responses→Anthropic continuation replays **no hosted
+  block** — the search trace reaches neither provider. Paired Anthropic
+  history round-trips byte-for-byte.
+
+**Deliberate non-goals.** No attempt to re-create search *results* on replay
+(they were never persisted). No re-enablement of unconditional Anthropic
+hosted-call replay: a hosted call with no paired result in the history is
+never sent. Unknown hosted `*_call` items (`computer_call`, `mcp_call`,
+`file_search_call`, …) still hit the `responses_unsupported_input_item`
+warning and are dropped.
+
+**Docs**: `UPDATE.md` Round 196.
+
+---
+
+### 581. Stale Vite chunks fail instead of recovering after a redeploy
+
+**Severity:** 🟡 Medium (an open tab or cached HTML can request a removed
+hashed chunk and leave the SPA on a dynamic-import error) · **Status: fixed** —
+round 197 (`tests/test_fix_round197.py`, `web/src/lib/chunk-recovery.test.ts`)
+
+**Where:** `wiwi/server/app.py` `SPAStaticFiles.get_response` returned the HTML
+history fallback with HTTP 200 for missing `/assets/*`; `web/src/main.tsx`
+lazy-loaded routes had no recovery for the old build's removed content hashes.
+
+**Trigger.** An open tab or stale HTML document references a previous Vite
+content hash after a redeploy removes it. The old server returned `index.html`
+with status 200 for the missing JavaScript URL, producing `Failed to fetch
+dynamically imported module`; a manual reload fixed it by loading the current
+asset manifest.
+
+**Fix:** missing `/assets/*` paths now return a plain-text 404 with `no-store`,
+while client-side routes retain the `no-cache` HTML fallback. All lazy routes
+use `lazyRoute`: a recognized chunk-load failure reloads once to obtain the
+current HTML, with session-scoped retry protection and an offline/storage
+guard against reload loops. Covered by `tests/test_fix_round197.py`, updated
+`tests/test_fix_round171.py`, and `web/src/lib/chunk-recovery.test.ts`.
+
+---
+
+### 583. Responses `input_file.file_id` is silently discarded
+
+**Severity:** 🟡 Medium (invalid sampling values reach upstream serialization;
+NaN/+Infinity thinking budgets silently enable maximum reasoning) ·
+**Status: fixed — round 199** (`tests/test_fix_round199.py`)
+
+**Where:** `wiwi/ir/translation.py:189` (`coerce_float`) and
+`wiwi/ir/types.py:435` (`thinking_budget_to_effort`).
+
+**Trigger:** `coerce_float` accepted NaN and infinities, allowing them into
+outbound provider JSON. The budget ladder mapped NaN and positive infinity to
+`xhigh`, silently enabling maximum reasoning for an invalid budget.
+
+**Fix:** reject non-finite floats in both helpers, preserving finite-number
+behavior and the existing safe degradation of an unusable budget to `none`.
+
+---
+
+### 584. Completions `suffix` is concatenated into the ordinary prompt
+
+**Severity:** 🟡 Medium (fill-in-the-middle requests are answered as ordinary
+continuations, with no warning) · **Status: fixed — round 198**
+
+**Where:** `wiwi/wire/openai_completions.py` `decode_request`.
+
+**Trigger:** `suffix` was appended to the prompt, requesting a continuation
+after the suffix instead of an insertion before it.
+
+**Fix:** reject non-empty `suffix` as unsupported, matching the codec's other
+explicit unsupported-parameter refusals. The old behavior-pinning test was
+replaced in `tests/test_codecs.py`.
+
+---
+
+### 585. An explicit zero output-token cap is replaced by deployment defaults
+
+**Severity:** 🟡 Medium (the caller's explicit cap is discarded; without a
+configured default the request becomes uncapped) · **Status: fixed — round 198**
+(`tests/test_fix_round198.py`)
+
+**Where:** `wiwi/providers/openai_adapter.py`, `gemini_adapter.py`, and
+`opencode_adapter.py` used falsy fallback for the request/deployment cap.
+
+**Fix:** distinguish `None` (absent, so the deployment default applies) from
+zero (explicit, emitted unchanged). Covered for all three providers.
+
+---
+
+### 588. An unframed JSON line overtakes a pending framed SSE event
+
+**Severity:** 🟡 Medium (a mixed-framing upstream's events are decoded out of
+order; a bare JSON error can be followed by stale content) · **Status: fixed** —
+round 200 (`tests/test_fix_round200.py`)
+
+**Where:** `wiwi/streaming/sse.py:173-181` (`LineSSEParser.feed_line`), consumed
+by both stream arms in `wiwi/core/gateway.py` and `wiwi/core/recovery.py`.
+
+**Trigger:** with `allow_unframed=True` (Cline, WorkBuddy, OpenCode), feed
+`data: {"seq":1}` followed by `{"type":"seq2"}` before a blank line. The
+second line returns immediately while the first remains buffered until a blank
+line or `flush()`. The gateway therefore decodes the later event first; the
+probe classifier has the same ordering inversion.
+
+**Fix sketch:** drain the pending framed event before returning an unframed
+event, without dropping either; preserve the one-event-per-`feed_line` API.
+
+---
+
+### 589. Closing the current sibling lets text interleave with a still-open tool
+
+**Severity:** 🟠 High (Anthropic emits a text block inside an open tool block;
+Responses opens a message before the remaining function call completes) ·
+**Status: fixed** — round 200 (`tests/test_fix_round200.py`)
+
+**Where:** `wiwi/wire/anthropic_messages.py:792-802` (`_close_block`) and
+`wiwi/wire/openai_responses.py:876-882` (`_close_tool`), consumed by the
+text/thinking arms of each `feed`.
+
+**Trigger:** `Open(0) → Open(1) → Close(1) → TextDelta` while tool 0 remains
+open. Both `_close_*` helpers clear the shared `_open_block`/`_item_open` state
+when closing the current tool, even though the other sibling is still open.
+The next text/thinking delta is therefore emitted inline instead of deferred.
+On Anthropic, a later tool close can then stop the text block out of order;
+on Responses, `StreamEnd` closes the sibling before the message's done events.
+The existing tests close the non-current sibling first or close the current
+one last, so they miss this ordering.
+
+**Fix sketch:** derive the open-tool state from the remaining tool map after a
+close (and keep it set while any sibling remains), so text/thinking stays
+buffered until the last tool closes.
+
+---
+
+### 590. A cancelled streamed Responses turn was persisted as `completed`
+
+**Severity:** 🟡 Medium (a client can continue a response id whose upstream
+turn was abandoned, receiving a fabricated successful history) · **Status: fixed** —
+round 201 (`tests/test_fix_round201.py`)
+
+**Where:** `wiwi/server/app.py` `_stream_response` / `_teardown_tail` (the
+streamed `response_store.put` gate).
+
+**Trigger:** a Responses request with `stream: true` emits content, then the
+client disconnects or the stream generator is abandoned before `StreamEnd`.
+The teardown checked only `not errored`, so it rebuilt the partial deltas and
+stored a payload whose status was `completed`; the response id could then be
+used by `previous_response_id` as though the turn had completed.
+
+**Fix:** track receipt of `StreamEnd` and require it before the streamed store
+write. Error frames still skip persistence, and normal completed streams retain
+their existing behavior. Regression: `tests/test_fix_round201.py`.
+
+---
+
+## Register recovery — decisions, not defects (restored 2026-12-17)
+
+**Section status:** closed — declined or resolved decisions recovered verbatim. They sit outside the Fixed section on purpose: #323 still carries an OPEN badge (declined, do not re-report) and a fixed-section header must not sit over a live marker.
+
+### 272. The Responses surface reports `tool_call` with no tool item as `completed`
+
+**Severity:** ⚪ Low · **Status: resolved (2026-09-21)** — not fixed but
+determined to be non-actionable: the Responses surface publishes no
+`tool_call` stop reason, so the shape cannot arise (see the note at the end of
+the tool-call sweep, #283).
+
+**Where:** `wiwi/wire/openai_responses.py:394` (`_INCOMPLETE_REASONS`) and the
+encoder at `:398-418`.
+
+**What:** `_INCOMPLETE_REASONS` maps only `{"length", "content_filter"}`. Every
+other IR reason — including `tool_call`, `pause_turn`, `stop_sequence`,
+`context_window_exceeded`, and `compaction` — encodes as
+`status: "completed"` with no `incomplete_details`. Observed, encoding each IR
+reason through `openai_responses.encode_response` with a text-only turn:
+
+```
+stop                     -> status=completed  incomplete=None
+tool_call                -> status=completed  incomplete=None
+length                   -> status=incomplete {'reason': 'max_output_tokens'}
+content_filter           -> status=incomplete {'reason': 'content_filter'}
+pause_turn               -> status=completed  incomplete=None
+stop_sequence            -> status=completed  incomplete=None
+context_window_exceeded  -> status=completed  incomplete=None
+compaction               -> status=completed  incomplete=None
+```
+
+**Why it matters:** `tool_call` with no tool item is the same invalid shape as
+#271 and gets the same "completed" answer. `context_window_exceeded` is the more
+interesting one: the IR carries it precisely because collapsing an overflow into
+`stop` made Claude Code end turns early and hid the overflow from auto-compact
+(AUDIT #156) — here the Responses surface silently re-collapses it to a
+successful completion for a Responses client.
+
+**Not a round-90 regression:** the pre-round-90 `openai_adapter` closures did not
+produce IR `pause_turn`, `stop_sequence`, `context_window_exceeded`, or
+`compaction` from an OpenAI-shaped upstream either, so this map's coverage was
+already incomplete. Round 90 widened the IR vocabulary that can *reach* it.
+
+**One-line fix sketch:** decide per reason whether the Responses vocabulary can
+express it (`context_window_exceeded` has no `incomplete_details.reason` spelling
+today, so it needs either a new mapping or an explicit documented collapse) and
+extend `_INCOMPLETE_REASONS`, or add an explicit `tool_call`-without-items guard
+mirroring #271. Do not widen this map without checking what a Responses client
+does with each new status.
+
+---
+
+### 323. `wiwi_tps` stays a scrape-time summary, so Prometheus cannot `rate()` it
+**Severity:** ⚪ low
+**Status:** OPEN — declined, do not re-report without new information
+
+Quantiles are computed at scrape time from the `deque(maxlen=500)` ring
+(`metrics.py`), so `wiwi_tps` has no `_bucket`/`_sum`/`_count` series. A real
+histogram would let `histogram_quantile()` and cross-instance aggregation work,
+and would lift the 500-request window cap — at the cost of **breaking every
+existing `wiwi_tps{quantile="..."}` query**, dashboard and alert.
+
+**Considered and declined** when round 117 asked: keep the summary shape and add
+the missing p99 instead (finding 321). The round-117 author chose
+compatibility over the histogram.
+
+**Revisit if** a second gateway instance comes online, or if anyone needs
+`rate(wiwi_tps…)` in a recording rule — both are hard blockers that the
+compatibility choice defers rather than solves. `wiwi/logging_core/hist.py`
+already implements log-scale binning suitable for a Prometheus histogram when
+that day comes.
+
+---
+
+### 573. `tool_call` with no tool item is reported `completed`
+
+**Severity:** 🟡 Medium (a Responses client cannot tell a tool turn from a clean
+answer) · **Status: resolved — declined, not fixed** (see note below)
+
+**Where:** `wiwi/wire/openai_responses.py` `_INCOMPLETE_REASONS` /
+`_response_obj` / `_completed`; `wiwi/ir/translation.py:123`
+`tool_call_finish_is_valid`.
+
+**What:** a `Finish("tool_call")` with zero tool deltas produced
+`status: "completed"` with an empty `tool_calls` / no `function_call` items.
+The Chat and Anthropic surfaces consult `tool_call_finish_is_valid` and
+downgrade the stop to `stop`/`end_turn`; the Responses encoder deliberately
+does not, because the surface has no `tool_call` stop reason of its own and
+`_response_obj` only keys the `incomplete` mapping off `_INCOMPLETE_REASONS`.
+
+**Ruling (2026-11-04):** recorded and closed as **declined, not fixed**.
+AUDIT #272 already determined this shape non-actionable ("the Responses
+surface publishes no `tool_call` stop reason, so the shape cannot arise");
+AUDIT #358 then mapped the other reasons it shares the table row with. The
+surface does not invent an `incomplete_details.reason` for it and does not
+downgrade a `tool_call` stop that the provider itself reported — the IR
+carries the turn as a tool turn precisely so a client can react, and the
+Responses API has no spec spelling for "tool stop with no tool item". Any
+mapping we minted would be a wire value no client expects.
+
+**Trigger (for the record, unreachable end-to-end today):** an upstream that
+reports `tool_use`/`tool_calls` but streams no tool deltas; the gateway folds
+it to IR `tool_call` with empty `tool_calls`.
+
+**Disposition:** no code change. The round-90 ledger and #272 already carried
+this; round 196 re-verified it against source and left the behaviour as-is.
+If a provider that can produce the shape is ever wired in, revisit with a spec
+value or a documented collapse rather than inventing one.
+
+---
+
+## Addendum — recovered untriaged entries from the pre-split register (restored 2026-12-17)
+
+**Section status:** historical — these carried no status marker when the split dropped them; preserved verbatim. Same reading rule as `AUDIT.md` addenda: re-check the source and the matching `tests/test_fix_roundN.py` before acting on one; do not assume it is live. Entries triaged by the round-220 sweep carry a triage line.
+
+### 1. Stream pump deadlocks forever if `encode_request` throws before `ready.set()`
+**File:** `wiwi/core/gateway.py:284-335` (`_pump_once`)
+**Trigger:** Any streaming request whose IR→provider encoding raises (unsupported tool schema, bad content type, `set_tool_context` failure).
+
+`_pump_once` runs `adapter.encode_request` / `set_tool_context` / header building at **lines 292-296 — before the `try:` at line 302**. If any of that raises, the exception propagates out without ever calling `ready.set()`. The caller (`call_one` at line 127) does `await ready.wait()` and **blocks forever**. The `_pump` wrapper's `try/finally` only decrements `dep.inflight` — it does not catch the exception or set `ready`. The outer `except BaseException` in `stream()` never fires because `execute_with_retries` is stuck inside `call_one`, not raising.
+
+**Result:** permanent deadlock, no timeout, leaked task + queue.
+**Fix:** wrap the encode phase in `try/except` that sets `err_box[0]` and calls `ready.set()` on failure.
+
+---
+
+### 2. Parallel tool calls corrupt `output_index` and emit premature `done` events (Responses surface)
+**File:** `wiwi/wire/openai_responses.py:202-325` (`ResponsesStreamEncoder`)
+
+The encoder uses a single `_open_out` counter shared across all tools. On a second `ToolCallOpen` while another tool is open:
+- `_close_item()` (line 305) **prematurely closes** the currently-open tool (emitting `output_item.done` with incomplete args).
+- `_next_output_index()` advances `_open_out` to the new tool's index.
+- Subsequent `ToolCallArgsDelta` for the first tool (line 324) emit with `output_index = self._open_out` → **wrong index** (points at tool 1).
+- `ToolCallClose` (line 209 `_close_tool`) reads `idx = self._open_out` instead of a per-tool stored value → **closes at wrong output_index**.
+
+The IR contract explicitly allows interleaved parallel tool calls (`Open(0)→Args(0)→Open(1)→Args(1)→Close(0)→Close(1)`); the Anthropic adapter emits them this way. The existing test `test_responses_encoder_parallel_tool_calls_preserved` only checks `call_id`/`name` containment, never `output_index` correctness — so it passes despite corruption.
+
+**Fix:** store `output_index` per-tool in the `_tools` dict at `ToolCallOpen` time; read it back in `_close_tool`/`ToolCallArgsDelta`. Do not call `_close_item()` on a sibling `ToolCallOpen`.
+
+---
+
+### 3. Parallel tool calls misroute args / crash (Anthropic surface)
+**File:** `wiwi/wire/anthropic_messages.py:243-247`
+
+`ToolCallArgsDelta` handler computes `idx = int(self._open_block.split(":")[1])` — it uses `_open_block` (the **most recently opened** block) instead of `d.index` (the IR tool index). For interleaved parallel calls, args for tool 0 after tool 1 opened are emitted at tool 1's block index. If `_open_block` is `"text"` or `"thinking"` (no `:`), `split(":")[1]` raises **`IndexError`**, crashing the stream.
+
+**Fix:** use `d.index` to track per-tool block indices; maintain a map from IR tool index → Anthropic block index.
+
+---
+
+### 4. Streaming path does not parse `Retry-After` header
+**File:** `wiwi/core/gateway.py:319-331` (streaming pre-data error path)
+**Trigger:** streaming request gets 429 (or other retryable status) with `Retry-After`.
+
+The non-streaming path parses `Retry-After` at line 95-97 and sets `err.retry_after`. The streaming path (lines 319-331) calls `error_from_provider_status` but **never parses `Retry-After`** → `err.retry_after` stays `None`. Consequences: key-pool cooldown uses the 30s default instead of the provider value (`router.py:135`); retry sleep uses exponential backoff instead of the provider value (`router.py:489`).
+
+**Fix:** add `ra = _parse_retry_after(resp.headers.get("retry-after"))` and `if ra is not None: err.retry_after = ra` to the streaming error path.
+
+---
+
+### 5. Resume pump uses unlocked `on_result`, racing with `pick_key`
+**File:** `wiwi/core/gateway.py:255-256, 260`
+
+`_attempt_resume` calls `dep.provider.on_result(key, 200, None)` (unlocked variant) for both success and failure. `pick_key` holds `_rr_lock`; `on_result` does not → `key.req_count += 1` races with concurrent `pick_key` reads, losing counts under concurrent resume load on the same provider.
+
+**Fix:** use `on_result_locked` in `_attempt_resume` for both paths.
+
+---
+
+### 6. Streaming success counted at connect time, not stream completion
+**File:** `wiwi/router/router.py:475`
+**Trigger:** flaky upstream that accepts connections then drops them mid-stream.
+
+`on_result_locked(key, 200, None)` fires immediately after `call_one` returns — but for streaming, `call_one` returns the pump task at **connect time** (line 134) before any content flows. A key that connects-then-fails repeatedly accumulates `req_count` (successes) that are never undone, appearing healthier than it is.
+
+**Fix:** for streaming, defer `on_result(200)` until the pump completes successfully.
+
+---
+
+### 7. Deployment excluded from retries after key-pool exhaustion → premature 503
+**File:** `wiwi/router/router.py:468-471`
+**Trigger:** single-deployment group where all keys hit 429 simultaneously.
+
+`tried_dep_ids.add(id(dep))` runs at line 468 **before** key selection. If `pick_key` returns `None` (all keys cooling), the deployment is already excluded; next iteration `pick_deployment` returns `None` → loop breaks with `WiwiError(503)` even though keys will cool off within `retry_in` seconds.
+
+**Fix:** only add to `tried_dep_ids` when the deployment actually fails (raises `WiwiError`), not when key selection returns `None`.
+
+---
+
+### 8. Gemini ignores `reasoning_effort='none'` — thinking stays enabled
+**File:** `wiwi/providers/gemini_adapter.py:90-92`
+**Trigger:** client sends `reasoning_effort='none'` routed to a Gemini provider.
+
+`effective_thinking_budget()` returns `None` for `'none'` → `if thinking_budget is not None` is `False` → `thinkingConfig` is never set → thinking stays at model default. Every other adapter (Anthropic, OpenAI, NIM, OpenRouter) explicitly disables reasoning for `'none'`. Gemini should set `thinkingConfig={"thinkingBudget": 0}`.
+
+---
+
+### 14. Partial-JSON repair produces invalid JSON on truncated `\uXXXX` escapes
+**File:** `wiwi/streaming/partial_json.py:46-66`
+
+`_repair_truncated_json` handles a dangling backslash but not an unterminated `\uXXXX` escape. A fragment split as `{"k":"v\u00` then `41"}` produces `{"k":"v\u00"}` — invalid (`\u00"` needs 4 hex digits). `json.loads` rejects it → `parse_partial` falls back to `({}, False)` — **silent total loss** of tool args.
+
+**Fix:** strip trailing incomplete `\uXXXX` (backslash + 0-3 hex chars) before appending the closing quote.
+
+---
+
+### 17. 429 causes soft-retry loop burning attempts on the same dead deployment
+**File:** `wiwi/router/router.py:483-491`
+**Trigger:** single deployment, all keys rate-limited.
+
+On 429, the key cools but `record_fail` is NOT called on the deployment (429 ∉ {408,500,502,503,504,529}). The deployment stays "available" → `pick_deployment` keeps selecting it → `pick_key` keeps returning `None` → retry loop wastes the entire budget sleeping/retrying the same dead deployment, then 503.
+
+**Fix:** `record_fail` on the deployment when all keys are exhausted, or break early when `key is None` for the only available deployment.
+
+---
+
+### 19. Chronic slow-fail deployments never cooldown (60s window < failure interval)
+**File:** `wiwi/router/router.py:158-164`
+**Trigger:** a deployment failing once every >60s forever.
+
+`record_fail` prunes to the last 60s. If failures are spaced >60s apart, `len(recent)` is always 1 and cooldown (`>= allowed_fails`) never triggers.
+
+**Fix:** the 60s window should be ≥ 2×`cooldown_time`, or use a decaying count.
+
+---
+
+### 20. `validate_tool_args` accepts `bool` for `'number'` schema type
+**File:** `wiwi/streaming/validation.py:88-94`
+
+`isinstance(True, (int, float))` is `True` because `bool` subclasses `int`. The bool-as-int guard only fires for `expected == 'integer'`. So a number-typed parameter receiving `true` validates as OK.
+
+**Fix:** add `if expected == 'number' and isinstance(value, bool): return False`.
+
+---
+
+### 24. Spend accounting inconsistency: non-streaming does NOT suppress `update_spend` failures
+**File:** `wiwi/server/app.py:517-519` vs `631-633`
+
+Non-streaming: `await state_.auth.update_spend(...)` is **not** wrapped in `contextlib.suppress` — a transient DB error propagates to the outer `except Exception`, overwrites `ctx.status=500`, and returns a 500 to the client **even though the LLM response was already generated successfully**. The streaming path correctly suppresses it.
+
+**Fix:** wrap non-streaming `update_spend` in `contextlib.suppress(Exception)`.
+
+---
+
+### 26. `base_url` persistence corrupts on non-string input
+**File:** `wiwi/server/app.py:1094-1098` (also `1011`)
+
+`str(_interpolate(body['base_url']))` on a dict/list input yields a truthy `str(dict)` like `"{'nested': True}"` that passes the non-empty check and is stored as `acct.base_url`, breaking all upstream requests.
+
+**Fix:** validate that the resolved `base_url` is a `str` and URL-shaped before storing.
+
+---
+
+### 32. Memory `record_tokens` misattributes actual usage under concurrent same-key requests
+**File:** `wiwi/ratelimit/memory.py:90-108`
+
+Replaces the **newest** estimated reservation regardless of which request completed. Out-of-order completion → stale estimate remains, actual count replaces the wrong reservation. No request-id correlation.
+
+---
+
+### 38. Audit events have no SSE ring — silently dropped when DB is down
+**File:** `wiwi/logging_core/subsystem.py:124-128`
+
+`log_audit` writes directly to DB with no in-memory copy. If `db_sink` is `None`, audit events are silently dropped with no error.
+
+---
+
+### 39. Metrics provider label not escaped in Prometheus exposition
+**File:** `wiwi/server/metrics.py:65-67`
+
+Provider names containing `"` or `\` produce malformed Prometheus text. Provider creation validates non-empty but not for quote/backslash characters.
+
+---
+
+### 48. Responses decoder: `json_object` format not handled + system/developer role misrouted
+**File:** `wiwi/wire/openai_responses.py:128-135, 73`
+
+`text.format.type=='json_object'` is not decoded (only `json_schema`) → upstream never instructed to produce JSON. System/developer role messages map to `'user'` instead of `'system'`.
+
+---
+
+### 52. Hard budget caps can be bypassed when a request exceeds the remaining budget
+**File:** `wiwi/server/app.py:640-643, 756-759`; `wiwi/auth/service.py:237-265`
+**Trigger:** a priced request's actual cost is greater than the key's remaining `max_budget`.
+
+The request is sent upstream and its response is returned before spend accounting runs. `AuthService.update_spend()` uses a conditional update that returns `False` when adding the actual cost would exceed `max_budget`, leaving `spend_to_date` unchanged. Both response paths ignore that return value while suppressing exceptions. A request costing `$1.20` on a `$1.00` key therefore returns `200`, logs cost `1.2`, and leaves spend at `$0.00`; repeated requests continue to pass the pre-check indefinitely. This was reproduced end-to-end with a registered test price.
+
+**Fix:** reserve budget before dispatch using a conservative token/cost estimate and reconcile afterward, or record the actual charge even when it crosses the cap and block subsequent requests. Do not discard the `False` result from authoritative accounting.
+
+---
+
+### 53. Non-object JSON bodies cause HTTP 500 instead of a dialect-correct 400
+**File:** `wiwi/server/app.py:533-539, 576-582, 762-784`; `wiwi/wire/openai_chat.py:21-27`, `wiwi/wire/openai_responses.py:22-26`, `wiwi/wire/anthropic_messages.py:17-29`
+**Trigger:** a caller sends valid JSON whose top-level value is an array, string, number, boolean, or `null` to `/v1/chat/completions`, `/v1/responses`, or `/v1/messages`.
+
+`json_body()` accepts any JSON value and returns it as `Any`, while the three handlers pass it to decoders that immediately call `.get()`. The decoder exception is an `AttributeError`, which is not caught by `run_chat_like()`'s `DialectError`/`ValueError` handler, so the request reaches FastAPI's 500 path. The same behavior was reproduced with `[]` on all three public surfaces.
+
+**Fix:** validate that the parsed body is a mapping before decoding and return the caller's dialect-specific `invalid_request_error` with status 400. Apply the same boundary validation to other JSON endpoints that assume `body.get()`.
+
+---
+
+### 54. Default session secret permits forged admin cookies when `master_key` is unset
+**File:** `wiwi/server/app.py:283-295, 1015-1039`; `wiwi/auth/users.py:85-107`; `wiwi/config.py:174-181`
+**Trigger:** the gateway is started with the default/empty `general_settings.master_key` and without `WIWI_SESSION_SECRET`.
+
+The configuration permits an empty master key, and startup then selects the public, fixed string `wiwi-default-session-secret` as the session-signing secret. `current_user()` accepts any validly signed cookie whose user id is the literal `master` as a synthetic admin, without requiring a configured master key or checking a database row. An attacker can therefore locally compute `sign_session("wiwi-default-session-secret", "master", "admin", future_expiry)` and access admin endpoints. This was reproduced against an app with an empty master key: the forged cookie returned admin identity from `/auth/me` and successfully called `POST /admin/keys/generate` and `GET /admin/keys`.
+
+**Fix:** fail closed at startup unless a high-entropy master/session secret is configured; never use a fixed fallback for an authorization-bearing signing key. Also reject the synthetic `master` session when no master key is configured.
+
+---
+
+### 55. Login endpoint has no brute-force protection
+**File:** `wiwi/server/app.py:2041-2074`; `wiwi/auth/users.py:62-73`
+**Trigger:** an attacker can reach `/auth/login` repeatedly from the network.
+
+`/auth/login` performs an expensive PBKDF2 password verification for every username/password attempt, but it does not call the gateway's rate limiter and does not maintain per-account, per-source, or global failed-login state. The master-key branch is also checked directly with no attempt throttling. A probe of 20 consecutive incorrect password requests returned `401` for every attempt, with no `429`, delay, lockout, or other backoff. This permits online password guessing and enables CPU exhaustion against the PBKDF2 verifier; if the master key is accepted through this endpoint, it can be guessed without throttling as well.
+
+**Fix:** add a dedicated authentication-attempt limiter keyed by a normalized account identifier and source/IP, with bounded exponential backoff and a global circuit breaker. Apply it before password verification and to master-key attempts, while using a dummy password hash for unknown users to reduce username-enumeration timing differences. Do not reuse the model TPM/RPM limiter without separating authentication scopes.
+
+---
+
+### 56. Untrusted forwarded headers can redirect Cline OAuth callbacks to an attacker host
+**File:** `wiwi/server/app.py:2240-2245, 2294-2300`
+**Trigger:** the gateway is reachable directly or through a proxy that does not strip untrusted `X-Forwarded-Host`/`X-Forwarded-Proto` headers, and an admin starts Cline auto-connect.
+
+`_request_base()` trusts client-supplied forwarded headers when constructing the callback URL sent to Cline. A request with `X-Forwarded-Proto: https` and `X-Forwarded-Host: attacker.example` produced both `callback_url` and `redirect_uri` pointing to `https://attacker.example/cline/oauth/callback?...`. After the admin completes authentication at Cline, the embedded authorization code is delivered to that attacker-controlled origin, where it can be decoded into the access token and refresh token. The pending state token does not protect the code from being observed at the poisoned callback host.
+
+**Fix:** derive the callback origin from a configured public/base URL, or only honor forwarded headers after they have been validated by a trusted proxy middleware. Validate the host against an allowlist and reject unexpected schemes/ports; never construct credential-bearing OAuth redirect URIs from arbitrary request headers.
+
+---
+
+### 57. Users can mint unlimited unbounded virtual keys to bypass per-key limits
+**File:** `wiwi/server/app.py:2029-2039, 2102-2116`; `wiwi/auth/service.py:127-149`
+**Trigger:** any authenticated non-admin user can call `/auth/playground-key` repeatedly, or create additional keys through `/admin/keys/generate`.
+
+The playground-key path calls `create_key()` with only `alias` and `owner_id`; it supplies no `max_budget`, `rpm`, `tpm`, `models`, or expiry. There is no per-user key-count/quota limit, and the endpoint has no issuance rate limit. A single session minted five distinct keys successfully; all five were stored with `max_budget=None`, `rpm=None`, and `tpm=None`, and each independently authenticated against `/v1/models`. Since the request limiter and spend cap are keyed by virtual-key ID, a user can rotate across unlimited unbounded keys to avoid any per-key RPM/TPM or budget policy and multiply billable upstream traffic.
+
+**Fix:** enforce account-level quotas and aggregate spend/rate limits across all keys owned by a user, or make playground keys short-lived and subject to a configured shared budget and rate limit. Apply issuance throttling and a maximum active-key count; do not treat per-key controls as an account-wide quota when the account can create unlimited keys.
+
+---
+
+### 58. Public signup has no registration throttling or account quota
+**File:** `wiwi/server/app.py:1996-2027`; `wiwi/auth/users.py:132-148`
+**Trigger:** an unauthenticated caller can reach `POST /auth/signup`.
+
+The endpoint has no IP/source limiter, global registration budget, email/verification requirement, or account quota. Every accepted registration performs a 200,000-iteration PBKDF2 hash, writes a user row, and attempts to mint a playground virtual key. A probe of eight sequential unique registrations returned `201` for all eight; a 1,000,000-character password was also accepted and hashed. An attacker can therefore create unbounded accounts and database rows, consume CPU with signup hashing, and obtain fresh account-owned API keys without first authenticating. This is distinct from #55, which covers password-verification abuse against existing accounts, and #57, which covers key rotation after authentication.
+
+**Fix:** add registration throttling keyed by source/IP and, where appropriate, a global circuit breaker; cap registrations per time window and total active accounts. Require an operator-selected verification or invitation policy for public deployments, cap password length before hashing, and avoid minting an unlimited unbounded playground key until registration abuse controls pass.
+
+---
+
+### 59. Negative virtual-key rate limits crash completion requests with HTTP 500
+**File:** `wiwi/server/app.py:845-857, 1751-1754`; `wiwi/auth/service.py:127-149`; `wiwi/ratelimit/memory.py:70-81`
+**Trigger:** an authenticated user or admin creates a key with `rpm: -1` or `tpm: -1`, then sends a real completion request with that key.
+
+The key-generation and patch handlers pass numeric limit values through without requiring positive integers. The memory limiter treats a negative value as an active limit because it is truthy; the first request has `w.count() + cost > limit`, then the rejection path reads `w.events[0]` even though the window is empty. This raises `IndexError` and returns an internal server error before the upstream provider is called. The behavior was reproduced for both negative `rpm` and negative `tpm`; `/v1/models` does not expose it because that endpoint intentionally skips rate-limit reservation.
+
+**Fix:** reject non-positive or otherwise invalid limit values at every key create/patch boundary (or normalize them explicitly to unlimited), validate finite numeric budgets/TTLs, and make the limiter's rejection path safe when a window has no prior events. Malformed client-controlled limits must produce a dialect-correct 400, never an unhandled exception.
+
+---
+
+### 60. Configured request-body limit is bypassed for chunked bodies
+**File:** `wiwi/server/app.py:40-111`
+**Trigger:** a caller sends a request without a `Content-Length` header, such as a chunked HTTP/1.1 or HTTP/2 request, whose body exceeds `wiwi_settings.max_request_body_mb`.
+
+`RequestIdMiddleware` performs the only early body-size check by reading `Content-Length`. If that header is absent or non-numeric, it passes the original ASGI `receive` callable through unchanged. FastAPI then consumes the complete body in `request.json()`, so there is no streaming byte counter or overflow cutoff. A direct middleware probe with a 1 MiB limit delivered a 1.4 MiB body to the downstream application and returned 200 despite the configured cap. An unauthenticated caller can use this to bypass the memory-protection control and drive unbounded request-body buffering/JSON parsing; the same applies to API and admin routes once authenticated.
+
+**Fix:** wrap `receive` with an ASGI byte counter that rejects or truncates once the cumulative body exceeds the configured maximum, while preserving normal `http.disconnect` and `more_body` semantics. Keep the `Content-Length` fast path, but treat it only as an optimization—not as the enforcement mechanism.
+
+---
+
+### 61. Gemini API keys leak in provider-model connection errors
+**File:** `wiwi/server/app.py:1405-1416`
+**Trigger:** an admin requests `GET /admin/providers/{name}/models` for a Gemini provider and the upstream request raises an `httpx.HTTPError`.
+
+The endpoint appends the provider key to the Gemini model-list URL as `?key={key.secret}`. Its connection-error handler then returns that complete URL in the client-visible 502 message. A forced `httpx.ConnectError` produced `could not reach 'gem' (https://generativelanguage.googleapis.com/v1beta/models?key=AIza-SUPER-SECRET-123)`. The credential is therefore exposed to the admin browser, reverse-proxy/access logs, API clients, and any error collector that records response bodies. The route is admin-gated, so this is an administrator-side secret disclosure rather than an unauthenticated gateway compromise.
+
+**Fix:** never include credential-bearing URLs in errors. Redact query parameters before formatting connection errors, or keep the message to the provider name and sanitized endpoint origin. Apply the same rule to logs and exception telemetry around all providers.
+
+---
+
+### 62. Virtual-key mutation accepts malformed types, truncates limits, and returns HTTP 500
+**File:** `wiwi/server/app.py:837-864, 1739-1758`; `wiwi/auth/service.py:127-151, 175-222`
+**Trigger:** an authenticated user or admin supplies malformed virtual-key fields to `POST /admin/keys/generate` or `PATCH /admin/keys/{key_id}`.
+
+The create handler forwards `max_budget`, `rpm`, `tpm`, and `ttl_seconds` directly to `AuthService.create_key()` without type, finiteness, or range validation. `rpm: "bad"` and `max_budget: "bad"` are accepted and stored as SQLite-coerced zero values; `rpm: 1.5` is accepted and stored as `1`, changing the requested limit; and `ttl_seconds: "bad"` raises an uncaught `TypeError`/`ValueError` and returns HTTP 500. The patch path is worse: `tpm: "bad"`, `max_budget: "bad"`, `ttl_seconds: "bad"`, and `expires_at: "bad"` each return HTTP 500, while `models: "abc"` silently becomes `['a', 'b', 'c']`. These are client-controlled mutation inputs and should never produce an internal error or silently create a different policy than the one requested. This is distinct from #59, which covers valid negative rate limits reaching a broken limiter rejection path.
+
+**Fix:** validate the complete key schema at the HTTP boundary: require finite numbers, integer rate limits, list-of-string model allowlists, and explicit positive/zero semantics for budgets and TTLs. Catch conversion/DB exceptions and return a dialect-correct 400; reject rather than truncate fractional values or coerce strings through SQLite.
+
+---
+
+### 84. StreamTape `head_evicted` is not membership-exact (`replay(last_seq)` silent partial)
+**File:** `wiwi/streaming/resume.py:72-88`, `68-70`; `wiwi/core/gateway.py:527-529`
+**Trigger:** `last_seq` below the tape's first surviving seq — exactly the case the head
+eviction creates. With a 60-byte tape retaining seqs 15..20, `head_evicted(0)` returns
+`True`, but `head_evicted(14)` returns **`False`** even though seqs 1..14 are gone.
+
+`head_evicted` tests `first > last_seq + 1`, which is only a valid contiguity check when
+`last_seq` is adjacent to the survivor set. `_attempt_resume` passes `tape.seq - 1`, which
+happens to be adjacent today, so the guard is correct for the current caller but is not the
+membership test its contract claims ("True when eviction removed entries the continuation
+needs"). Any future caller passing a smaller `last_seq` — the natural reading of the API —
+gets a silently partial continuation prefix.
+
+**Fix:** test membership directly (`all(s in survivor_seqs for s in range(last_seq + 1, first))`
+or compare `last_seq + 1 < first` against the surviving set) rather than the arithmetic
+shortcut. Covered by `tests/test_fix_round41.py::test_head_evicted_is_membership_exact`.
+
+---
+
+### 105. Journal replay does blocking FS I/O on the event loop and re-reads the whole file per poll
+**File:** `wiwi/streaming/tape_store.py:147-149, 200-225, 227-240`;
+`wiwi/server/app.py:1099-1106, 1126-1131`
+**Trigger:** any create/reconnect while stream journaling is enabled (ON by default).
+
+`JournalStore.open` runs sync `mkdir`/`touch` under the async lock; `read_after`/`is_complete`/
+`owner_of` call sync `path.read_bytes()`; the replay gate invokes them on the request path; and
+the tail loop re-reads the full journal every 50 ms. Each call blocks the event loop for the
+whole file (up to 1 MiB), stalling all concurrent requests.
+
+**Fix:** route FS calls through `asyncio.to_thread` (as `append` already does) and tail
+incrementally by byte offset instead of re-reading.
+
+---
+
+### 127. ⚪ Non-string `stop` items forwarded upstream (Anthropic codec filters; Chat/Responses don't)
+**Files:** `wiwi/wire/openai_chat.py:183`, `wiwi/wire/openai_responses.py:290`
+`"stop": [1]` (or a truthy dict) lands verbatim in `GenParams.stop` (typed `list[str]`) and is forwarded to the upstream, which 400s with an error the gateway reports as upstream `invalid_request_error` far from its origin. The exact shape AUDIT #83 fixed for numeric fields; the Anthropic codec already filters (`stop_seqs = [s for s in stop_raw if isinstance(s, str)]`, anthropic_messages.py:251). Fix: mirror that filter in both codecs.
+
+---
+
+### 130. `/v1/messages/count_tokens` counted only `TextPart` — tool schemas and replayed agentic history were free
+
+**Severity:** 🟠 High (client-visible undercount; a client sizing its context is lied to)
+**File:** `wiwi/server/app.py:1538-1560` (pre-fix body)
+
+**Trigger:** any request to the Anthropic `count_tokens` surface whose prompt is not pure
+text — i.e. every agentic client. The pre-fix body walked `ir_req.messages` and summed
+`len(p.text) // 4 + 1` over `TextPart` instances only, so four part kinds contributed
+**zero**: `ToolUsePart`, `ToolResultPart`, `ThinkingPart`, and — the largest omission —
+`ir_req.tools`, the tool *schemas*, which are serialized into every upstream request and
+are a dominant share of a real Claude Code prompt.
+
+Two defects in one endpoint: an incomplete walk, and a private estimator. `len//4 + 1`
+is not `estimate_tokens` (tiktoken where available), so the number the client was told
+disagreed with the number wiwi itself uses internally for identical text.
+
+Measured end-to-end on a Claude-Code-shaped payload (3 tool schemas × 15 params, a
+`thinking` block, a `tool_use`, a `tool_result`):
+
+| | `input_tokens` |
+|---|---|
+| pre-fix (TextPart only) | **7** |
+| post-fix (shared estimator, all parts) | **2270** |
+
+A 324× undercount. The endpoint and the gateway's own streaming-fallback estimator now
+report the identical figure for the same request, which is the property that matters:
+the number shown to the client equals the number wiwi bills against when upstream omits
+usage.
+
+**Fix:** the endpoint builds a `RequestContext` and counts
+`await estimate_tokens_async(flatten_request_text(ctx), ir_req.model)` — the same helper
+the streaming fallback uses. `flatten_request_text` (formerly the private `_flatten`) was
+promoted to a public name because it now has a consumer outside `core/gateway.py`;
+importing a private symbol across a module boundary would have violated Import Rule 4.
+Its coverage was extended in the same pass to include tool schemas and the
+`raw_args`/`name` of `ToolUsePart`, plus non-text payload references
+(`ImagePart.url`, `DocumentPart.context`) so multimodal content is not free either.
+
+Pinned by `tests/test_fix_round48.py`: `test_count_tokens_includes_tool_schemas`,
+`test_count_tokens_includes_tool_result_and_thinking`,
+`test_count_tokens_uses_the_shared_estimator`, and the
+`test_count_tokens_empty_is_at_least_one` control. `tests/test_bugfix_round5.py` was
+mechanically updated for the rename (import line plus three call sites).
+
+---
+
+### 131. The `estimated` flag was write-only — logs, stats, metrics and the DB presented estimated token counts as provider-reported fact
+
+**Severity:** 🟠 High (a spend report cannot distinguish measured traffic from guessed traffic)
+**File:** `wiwi/ir/types.py:288-293`, `wiwi/core/gateway.py:1299`,
+`wiwi/logging_core/events.py:30-33`, `wiwi/logging_core/db_sink.py`,
+`wiwi/server/stats.py`, `wiwi/server/metrics.py`
+
+**Trigger:** any stream where upstream omits usage, so the fallback estimator fills it in.
+`UsageFinal.estimated` was set by the estimator and carried into `ir.Usage` — as
+`reasoning_estimated`, a name that was itself wrong, since the fallback estimates the
+*whole* usage (prompt included), not just reasoning. Then nothing read it. `LogEvent` had
+no estimated field at all, so from the DB onward the two were indistinguishable: an
+estimated `tok_in`/`tok_out` looked exactly like a provider-reported one in
+`/admin/logs/requests`, `/admin/stats/overview`, `/metrics`, and the `requests` table.
+
+**Fix:** four layers, each mirroring the existing `response_cache_hit` plumbing.
+
+1. `ir.Usage.reasoning_estimated` → **`estimated`**, with the comment corrected. Safe
+   because `grep` showed **zero read sites** — one definition, one writer, no readers —
+   and `cache/keygen.py` walks `__dataclass_fields__` only over
+   `messages/tools/tool_choice/gen_params` (`:66-76`), never `Usage`, so no cache key
+   changes.
+2. `merge_resume_context` propagates the flag: `ou.estimated = ou.estimated or ru.estimated`.
+   Without it a merged total containing estimated tokens was reported as provider-reported
+   — in exactly the mid-stream-failover path where upstream has already misbehaved.
+3. `LogEvent.usage_estimated` (default `False`), set in `build_log_event`.
+4. The field is plumbed to every surface: both DDLs plus the `_migrate()` ALTER list and
+   `_COLS` in `db_sink.py`, `overview["estimated_requests"]` in `stats.py`, and
+   `wiwi_usage_estimated_requests_total` in `metrics.py`.
+
+Verified through the real app: `overview.estimated_requests=1`, `usage_estimated=1` on the
+estimated row and `0` on the reported one, and
+`wiwi_usage_estimated_requests_total 1` — the flag survives
+`LogEvent → DB → admin API → stats → Prometheus`.
+
+Pinned by `tests/test_fix_round48.py`: `test_ir_usage_has_a_general_estimated_flag`,
+`test_log_event_records_estimated_usage`, `test_metrics_expose_estimated_requests`,
+`test_merged_resume_usage_stays_estimated` (with a clean-halves control),
+`test_db_round_trips_the_estimated_flag`.
+
+### Verification method
+
+Both fixes were verified by execution against the real app, not by reading — see the
+measured 7 → 2270 `count_tokens` table under #130 and the four-surface `usage_estimated`
+trace under #131. RED/GREEN was established by running `tests/test_fix_round48.py`
+against the pre-fix source (12 tests; every new assertion fails pre-fix, and the three
+controls pass in both trees, so no fix overcorrects). Full gate after the round:
+`1587 passed`, `ruff check wiwi/ tests/` clean.
+
+**Harness hazard worth repeating** (same one recorded under round 47): `python3
+path/to/script.py` sets `sys.path[0]` to the *script's* directory, not the cwd, and the
+ambient editable install resolves `wiwi` to another checkout — so a scratch probe run
+that way tests the wrong tree. Run probes via stdin (`python3 - <<PY`) or with an
+explicit `PYTHONPATH=/teamspace/studios/this_studio/wiwia`.
+
+---
+
+### 142. A key at its budget cap is refused with `429 budget_exceeded`, while the post-hoc path refuses the same condition with `402`
+
+**Severity: 🟠** — wrong status code on a client-visible error path; drives
+incorrect SDK retry behaviour.
+
+`wiwi/server/app.py:938-941` (pre-fix), in `authenticate`:
+
+```python
+        if info.over_budget:
+            return None, _err(429, "budget_exceeded",
+                              f"budget exhausted ({info.spend_to_date:.4f}"
+                              f"/{info.max_budget})", request, surface)
+```
+
+`wiwi/server/app.py:1313-1320`, the post-hoc path in `run_chat_like`:
+
+```python
+                if not recorded:
+                    ctx.status = 402
+                    state_.logs.log_request(build_log_event(ctx))
+                    return _err(402, "budget_exceeded",
+                                "virtual key budget exhausted", request, surface)
+```
+
+`info.over_budget` is `max_budget is not None and spend_to_date >= max_budget`
+(`wiwi/auth/service.py:81-82`) — the *same* condition the post-hoc branch
+enforces via `update_spend` returning `False`. One condition, two status codes,
+decided by which check happens to see it first.
+
+**Trigger:** any key already at or over its cap at admission time. Two ordinary
+routes reach it: a key minted with `max_budget=0` (refused on its very first
+request), and — the common production case — any key whose *previous* request
+pushed `spend_to_date` past `max_budget`, so every subsequent request is refused
+by the pre-flight check for the rest of the key's life.
+
+**Why 429 is wrong here, not merely inconsistent:**
+
+1. Three documents pin the contract. `docs/API_REFERENCE.md:203` — "`401` (bad
+   key), `402` (budget cap exceeded), `404` (unknown model/group), `413` (body
+   too large), `429` (rate limit)". `docs/ADMIN.md:98` — "exceeding a cap yields
+   `402` on subsequent requests". `docs/ARCHITECTURE.md:58` — "update spend
+   (budget cap → 402)". All three describe exactly this pre-flight case and all
+   three say 402.
+2. 429 means *rate limit* to every SDK and proxy in the ecosystem. It is the one
+   status that carries `Retry-After` and that clients back off on. A budget cap
+   never clears on its own — telling a caller to retry is telling them to spin.
+3. `docs/MVP.md:104` keeps the two conditions deliberately distinct in the
+   user-facing spec: "the 61st request in a minute gets a clean `429`, and
+   further requests get `budget_exceeded` after $10."
+
+**Fix:** return 402 from the pre-flight branch. The `type` stays
+`budget_exceeded` and the message is unchanged, so only the status moves.
+
+```python
+        if info.over_budget:
+            # 402, not 429 (AUDIT #142): the post-hoc check below refuses the
+            # same condition with 402, and docs/API_REFERENCE.md, docs/ADMIN.md
+            # and docs/ARCHITECTURE.md all pin "budget cap exceeded" to 402
+            # while reserving 429 for rate limits. 429 also tells an SDK to
+            # back off and retry — wrong advice for a cap that never clears.
+            return None, _err(402, "budget_exceeded",
+                              f"budget exhausted ({info.spend_to_date:.4f}"
+                              f"/{info.max_budget})", request, surface)
+```
+
+**Why the existing suite could not see it.** The only budget assertion in the
+tree is `tests/test_fix_round45.py:234-238`, which mints the key at
+`max_budget=1e-9`. On the first request `spend_to_date` is `0.0`, and
+`0.0 >= 1e-9` is `False` — so the pre-flight check *passes* and the request is
+caught by the post-hoc 402 instead. The test therefore pins the post-hoc branch
+while the pre-flight branch (the one that fires on every subsequent request) was
+never exercised. `grep -rn 'max_budget=0' tests/` returns only that same
+`1e-9`-valued test.
+
+**Pinned by** `tests/test_fix_round50.py`:
+`test_preflight_over_budget_is_402_not_429` (RED pre-fix: got 429, expected 402),
+`test_posthoc_over_budget_still_402` (control — the other branch must not be
+"fixed" in the opposite direction; note it needs pricing set, or the unpriced
+model costs 0 and `update_spend` succeeds with a plain 200), and
+`test_rate_limit_is_still_429` (control — a genuine rate limit keeps 429 *and*
+`Retry-After`).
+
+**Not filed as a new number for the neighbouring entries.** #90 (over-budget 402
+logged exactly once) and #116 (a 402'd response must never be cached) both touch
+the post-hoc branch and both remain correct; this is the *other* branch.
+
+### Verification method
+
+End-to-end, over real TCP against a fake OpenAI-compatible upstream
+(`.verify/e2e/`, gitignored): `PYTHONPATH=/teamspace/studios/this_studio/wiwia
+timeout 300 python3 -B .verify/e2e/run_e2e.py`. The budget assertion in that
+harness now reads `status=402 body={"error":{"message":"budget exhausted
+(0.0000/0.0)","type":"budget_exceeded",...}}` where it previously read 429.
+
+Two other failures in that run were harness faults, not product defects, and are
+recorded here so the next agent does not re-diagnose them:
+
+- **Rate-limit assertion measured the cache.** `cache_settings.enabled: true` is
+  global, and the harness sent five byte-identical bodies, so all five were
+  served from wiwi's response cache and never reached the limiter. Fixed by
+  giving each request unique content; the section now reports
+  `codes=[200, 200, 429, 429, 429]`.
+- **`fake-slow` had no deployment.** The model was never added to `model_list`
+  (404), and separately the `fake-fail` test cooled the *only* provider account
+  — with `num_retries: 0` nothing revives it, so the disconnect test was
+  answering `503 no healthy deployment` (`wiwi/router/router.py:885`). Fixed by
+  adding `fake-slow` to `model_list`, giving `fake-fail` its own provider
+  account, and asserting the slow request actually reached upstream before
+  checking the gateway still serves.
+
+---
+
+### 143. `NimAdapter`'s args-before-id synthesize branch emits `ToolCallOpen(name="")` — the third adapter carrying the #135 second defect
+
+**Severity: 🟠** — the tool call reaches the client undispatchable, while the
+upstream bills for it.
+
+`wiwi/providers/nim_adapter.py:332` (pre-fix), in the `elif idx not in
+self._open_tool_indices:` arm:
+
+```python
+                    self._open_tool_indices.add(idx)
+                    self._tool_names[idx] = name_fragment or ""
+                    self._synthesized_opens.add(idx)
+                    out.append(dl.ToolCallOpen(index=idx, id="", name=""))
+```
+
+The name fragment is captured on the line above and then discarded: the Open is
+emitted with a literal empty name. `wiwi/wire/anthropic_messages.py`'s
+`StreamEncoder` renders that Open as a `tool_use` content block, and a block
+with `name: ""` cannot be dispatched by any client — the call is lost while the
+provider still charges for it. Same defect, same shape, as the second defect
+recorded under **#135** (`openai_adapter.py` and `openrouter_adapter.py`, both
+fixed in round 49); NIM is the third site and was missed because that entry
+scoped itself to "both adapters".
+
+**Measured**, one identical frame (name + args, no id) through both adapters:
+
+```
+NimAdapter     -> [('', '')]
+OpenAIAdapter  -> [('', 'get_weather')]
+```
+
+**How it was found — worth recording, because no test run found it.** After the
+round-49 fix landed, `grep -n 'name=""' wiwi/providers/*.py` was run to confirm
+the fix had removed every instance. It returned one hit: this line. The defect
+was located by grepping for the *shape* of a just-fixed bug rather than by
+exercising anything — the sibling branches in three adapters are copy-derived,
+so a fix in one is a prompt to check the others. The same grep over the
+`synthesize`/`adopt`/`_synthesized_opens` families is the cheap check to run
+whenever one of them changes.
+
+**Fix:** emit `name=self._tool_names[idx]`, matching `openai_adapter.py:495` and
+`openrouter_adapter.py:379`.
+
+**Reachability:** the branch fires when a tool chunk carries `arguments` but no
+`id` — the AUDIT #88 shape, for which the synthesize branch exists precisely
+because NIM's vLLM backend can emit args before (or entirely without) an id. A
+nameless chunk (args, no name either) still correctly synthesizes `name=""`;
+the fix stops *discarding* a name that was sent, it does not invent one.
+
+**Pinned by** `tests/test_fix_round51.py`:
+`test_nim_synthesized_open_carries_the_tool_name` (RED pre-fix),
+`test_nim_synthesized_open_matches_openai_adapter` (control-by-parity — drives
+both adapters with one frame and asserts equal Opens, which is the assertion
+that catches this class of divergence without knowing which side moved), and
+`test_nim_nameless_synthesized_open_stays_empty` (control — a genuinely
+nameless chunk must still open, so the fix does not overcorrect into inventing
+a name).
+
+**Not a duplicate of #88.** #88 covers NIM's *adoption* of a later real id after
+a synthesized Open (`_synthesized_opens` was never populated at all); this is
+what the synthesized Open itself carries. Both live in the same arm; #88's fix
+populated the set, this one fixes the payload.
+
+---
+
+### 222. A mid-stream client disconnect aborts the whole teardown tail — request never logged, never charged, TPM never reconciled, journal handle leaked
+
+**Severity:** 🔴 Critical (silent loss of billing and audit on the *normal* abort path)
+**File:** `wiwi/server/app.py:1619-1656` (the `finally` of the streaming driver)
+
+**Trigger:** any client that closes the connection mid-stream — browser tab
+closed, Ctrl-C, proxy timeout, interrupted `curl`. This is the ordinary way a
+long SSE turn ends.
+
+The entire teardown tail lives in one `finally` whose **first** statement is an
+`await`:
+
+```python
+finally:
+    if journal is not None:
+        with contextlib.suppress(Exception):
+            await journal.finish(_seq)      # 1622  <-- cancellation is delivered here
+        state_.journals.release(journal_id)
+    ...
+    state_.logs.log_request(build_log_event(ctx))   # 1646  never reached
+    await _record_tpm_usage(ctx.auth, ctx)          # 1647  never reached
+    if (... and not await record_spend(...)):       # 1649  never reached
+```
+
+`contextlib.suppress(Exception)` does **not** catch `CancelledError` (it derives
+from `BaseException`). Under anyio's level-triggered cancellation the pending
+cancel is re-delivered at that first `await`, so nothing after line 1622 runs.
+
+**Mechanism reproduced** (faithful model, unshielded vs shielded):
+
+```
+unshielded: ['finally-enter', 'ABORT:CancelledError']
+shielded  : ['finally-enter', 'after-first-await', 'log_request']
+```
+
+**Reproduced end-to-end** against a real `uvicorn` server (0.52.4) with a real
+socket peer, comparing a drained stream against an abandoned one:
+
+```
+CONTROL (drained): before=0 after=1 -> LOGGED
+DISCONNECT       : before=1 after=1 -> NOT LOGGED
+```
+
+**Consequence** (four losses, all on the most common abort path): the request
+vanishes from `request_logs` and every rollup built on it (so `/admin/stats`,
+the Prometheus counters and the SSE ring omit it, and a client looping on
+disconnect leaves no trace); the virtual key is never charged, so a key can
+exceed `max_budget` indefinitely by disconnecting early — even though
+`ctx.cost` was already computed; the TPM reservation is never reconciled; and
+`journal.finish`/`release`/`stream.aclose` are skipped, leaking the `_active`
+entry (which makes `is_active()` true forever, so a later reconnect tails a dead
+journal instead of re-dispatching).
+
+**Fix:** wrap the teardown tail in `anyio.CancelScope(shield=True)` and re-raise.
+`asyncio.shield` alone is not sufficient — the `await` on it is itself cancelled;
+the `CancelScope` form works because it defers delivery until exit (verified
+above). Note `core/gateway.py:1475-1487` already shields its equivalent on the
+pump side, so this is the one unguarded sibling.
+
+---
+
+### 228. Quadratic string accumulation in `_complete_via_stream` stalls the event loop
+
+**Severity:** 🟠 High (super-linear loop stall; affects every concurrent request)
+**File:** `wiwi/core/gateway.py:562` and `:564` (`text += d.text`, `thinking += d.text`)
+
+`text`/`thinking` are declared `nonlocal` in `_apply_event`, so they live in a
+closure **cell**, which keeps the intermediate string at refcount 2 and defeats
+CPython's in-place `realloc`. Reachable for Cline/WorkBuddy, whose
+non-streaming callers are reassembled through this path.
+
+**Reproduced:**
+
+```
+n= 20000  closure= 0.202s  plain-local=0.0014s  ratio=  148x
+n= 60000  closure= 3.768s  plain-local=0.0031s  ratio= 1224x
+n=120000  closure=13.425s  plain-local=0.0066s  ratio= 2022x
+```
+
+**Consequence:** the event loop stalls super-linearly with response length,
+freezing all concurrent requests. The pump path is immune (it only tracks
+`text_len += len(d.text)`) and `streaming/resume.py:168-181` already uses
+list-append/join citing AUDIT #104 — this is the one remaining site.
+
+**Fix:** accumulate `list[str]` and `"".join` once, exactly as #104's fix did.
+
+---
+
+### 234. Admin provider-key and deployment routes mutate in-memory routing before the DB write, with no rollback
+
+**Severity:** 🟡 Medium (state/DB divergence with no audit trace; admin-only)
+**File:** `wiwi/server/app.py:2209→2211` (key add), `:2230→2232` (key delete), `:3098,3100→3102` (deployment add), `:3146,3150-3151→3153` (deployment delete)
+
+Each mutates `acct.keys` / `state.router` first and persists second, with no
+`except`/rollback. This is the AUDIT #181 class, whose fix was applied only to
+provider DELETE/PATCH. Note #181's own text claims
+`DELETE /admin/providers/{name}/keys/{label}` already persists first — that claim
+is **wrong for the current code** (`:2230` removes from `acct.keys` before
+`:2232` calls `delete_key`), which is why the siblings were left unfixed.
+
+**Consequence:** on a DB failure (SQLite lock, Postgres failover, pool exhaustion)
+the handler 500s while the mutation is live in memory and absent from the DB;
+`log_audit` is never reached, so it leaves no trace, and the next restart
+silently reverts it. For `admin_add_deployment` the in-memory append plus
+`rebuild_cross_provider_pools()` run *before* the persist, so the gateway routes
+to a deployment the DB has never heard of.
+
+**Fix:** persist first, mutate in-memory only on success (the order the corrected
+provider routes already use).
+
+---
+
+### 247. Every non-streaming `decode_response` crashes on a `null`/non-dict nested field — and the failure is charged to key and deployment health
+
+**Severity:** 🔴 Critical (self-inflicted outage from a frame carrying no semantics)
+**File:** `wiwi/providers/openai_adapter.py:364-365,375,411`; `openrouter_adapter.py:179-180,219,253`; `anthropic_adapter.py:596,643,646`; `gemini_adapter.py:233,235,238,268`; `opencode_adapter.py:654-663`; inherited by `cline`, `workbuddy`, `bai`, `gmicloud`, `openai-compatible`
+
+The streaming decoders were hardened read-by-read in rounds 49/61
+(AUDIT #110/#136/#153/#154). The **sync** decoders were never given the same
+treatment, and use `.get(k, {})` / `or {}`, which default only a *missing* key —
+an explicit JSON `null` passes straight through:
+
+```python
+choice  = (data.get("choices") or [{}])[0]   # {"choices":[null]} -> None
+message = choice.get("message", {})          # {"message":null}   -> None
+u       = data.get("usage") or {}            # {"usage":"x"}      -> "x"
+```
+
+**Reproduced** (all `AttributeError`):
+
+```
+openai      {"choices":[{"message":null}]}   -> AttributeError: 'NoneType' object has no attribute 'get'
+openrouter  {"choices":[null]}               -> AttributeError: 'NoneType' object has no attribute 'get'
+openai      {"choices":[],"usage":"x"}       -> AttributeError: 'str' object has no attribute 'get'
+anthropic   {"content":[null]}               -> AttributeError: 'NoneType' object has no attribute 'get'
+gemini      {"candidates":[{"content":"str"}]} -> AttributeError: 'str' object has no attribute 'get'
+```
+
+**Consequence — worse than a 500.** `_decode_response_guarded`
+(`core/gateway.py:85-108`) converts the `AttributeError` into
+`WiwiError(502, "api_error", retryable=True)`; `status_for_key_pool` returns 502
+(verified), so the router charges the key (`err_count += 1`) **and** calls
+`dep.record_fail(...)` (`router.py:1296-1298`, which matches on
+`status in (408, 500, 502, 503, 504, 529)`). A frame carrying no semantics
+therefore cools a healthy deployment and feeds the key's retirement ladder — the
+same shape AUDIT #174 and the `status_for_key_pool` docstring warn about, on the
+path the streaming hardening does not protect.
+
+**Fix:** mirror the streaming guards per read —
+`choice = choices[0] if choices and isinstance(choices[0], dict) else {}`;
+`message = choice.get("message") if isinstance(choice.get("message"), dict) else {}`;
+`u = data.get("usage") if isinstance(data.get("usage"), dict) else {}`; and
+likewise for `pf`/`cand`/`content`/`out_details`.
+
+---
+
+### 248. `nim_native_tools._unalias_args` is flat while its sibling is recursive — nested aliases leak on the native MiniMax path
+
+**Severity:** 🟠 High (undispatchable tool call on the streaming path)
+**File:** `wiwi/providers/nim_native_tools.py:213-217` (called at `:206`)
+
+```python
+def _unalias_args(args, aliases):
+    out = {}
+    for k, v in args.items():
+        out[aliases.get(k, k)] = v      # no recursion into v
+    return out
+```
+
+`nim_tool_schema.unalias_nim_tool_args` recurses (its docstring at
+`nim_tool_schema.py:67-71` explicitly promises "into nested dicts and lists so
+aliased keys at any depth are restored"). This near-duplicate does not.
+
+**Reproduced:** a tool whose *nested* object property is named `type`, with NIM's
+native markup path:
+
+```
+aliases:            {'Edit': {'_nim_arg_type': 'type'}}
+STREAMED to client: {"op":{"_nim_arg_type":"replace","val":"x"}}   # should be "type"
+```
+
+**Consequence:** the client receives a key its tool schema never declared, on the
+streaming path where it has already had a 200. AUDIT #22 (nested alias
+un-reversal) was applied only to `nim_tool_schema`; this duplicate was missed —
+and two conventions for one job is itself the second defect.
+
+**Fix:** delete `_unalias_args` and delegate to
+`nim_tool_schema.unalias_nim_tool_args`.
+
+---
+
+### 256. Playground never aborts an in-flight stream on unmount
+
+**Severity:** 🟠 High (the upstream completes and the key is charged for output nobody sees)
+**File:** `web/src/pages/Playground.tsx:650` (`abortRef`), aborted only at `:816`, `:859`, `:994`
+
+**Trigger:** send a message, then navigate away (or browser Back) while the
+response is still streaming.
+
+`abortRef.current` is aborted on chat-switch, clear-all and the Stop/Escape
+button only. There is **no unmount cleanup** — verified: `abortRef.current?.abort()`
+appears at 816/859/994 and in no `useEffect` return. The `fetch` at `:890` and
+`streamSSE`'s reader loop keep running against a component that is gone.
+
+**Consequence:** the upstream request is never cancelled, so the gateway finishes
+the completion and the virtual key is charged for output nobody will ever see;
+`setMessages` also fires on an unmounted component. The `AbortError` branch at
+`:950` is dead for this path because nothing aborts.
+
+**Fix:** `useEffect(() => () => abortRef.current?.abort(), [])`.
+
+---
+
+### 257. `Dialog` / `Drawer` declare `aria-modal="true"` but do not trap focus
+
+**Severity:** 🟡 Medium (binding UI/UX rule 3; keyboard users lose their place)
+**File:** `web/src/components/ui.tsx:415-466` (Dialog), `:468-500` (Drawer)
+
+Escape-to-close is implemented (`:422-429`, `:475-482`) — the part usually
+checked — but the modal contract stops there. `grep -rn "inert\|focusTrap\|tabbable"`
+over `web/src` returns **nothing**: no focus trap, no `inert`/`aria-hidden` on
+portal siblings, no initial focus, no focus restore on close.
+
+**Trigger:** open any dialog (e.g. *Add provider*), then press Tab repeatedly.
+
+**Consequence:** focus walks out of the modal into the page behind it — still
+visually obscured by the `bg-black/70` scrim — landing on sidebar nav and page
+buttons that are neither visible nor contextually valid. On close, focus returns
+to `<body>`. Violates binding rule 3 ("Modal/dialog focus trapping … must work on
+desktop"); it is the one of the four modal requirements that is missing.
+
+**Fix:** on open move focus to the panel (`tabIndex={-1}` + `.focus()`), cycle Tab
+within the portal subtree, restore the previously-focused element in cleanup, and
+add `inert` to `#root` while open (React 19 supports `inert` natively).
+**Round 220 triage:** fixed — the trap exists: Tab/Shift-Tab cycle within the portal subtree, Escape closes, and focus is restored to the previously-focused element on close (Dialog and Drawer keydown handlers, `web/src/components/ui.tsx`). No `inert` on `#root` was added; the trap plus `aria-modal` satisfies the binding rule. Closed round 220 — see the round-220 section in `AUDIT.md`.
+
+---
+
+### 261. Tap targets below the 44 px minimum (binding rule 2)
+
+**Severity:** 🟡 Medium (touch usability)
+**File:** measured from the class strings; none has a compensating `min-h`/`min-w`
+
+| File:line | Control | Approx. size |
+|---|---|---|
+| `Playground.tsx:1143` | key-mint **Retry** | 22×18 px |
+| `Playground.tsx:1190` | error-banner **Retry** | 26×18 px |
+| `Playground.tsx:432` | sidebar **Collapse** | 28×28 px |
+| `ProviderDetail.tsx:150-156` | key **Reveal/Hide** | 20×20 px |
+| `RequestLogs.tsx:212-220` | drawer **Copy** | 21×21 px |
+| `ModelsCatalog.tsx:123` | copy model id | 25×25 px |
+| `Docs.tsx:121` | `PathCopyBtn` | 19×19 px |
+| `Combos.tsx:583` | inline weight edit | 24×18 px |
+
+**Consequence:** fails the 44×44 (HIG) / 48×48 dp (Material) floor. Note the
+contrast inside the same codebase: Playground's chat-row actions (`:543`, `:555`)
+and `ActionButton` (`:1538`) were deliberately sized to `h-11 w-11` / `min-h-11`
+by the #210 fix — the rule was applied to the reported sites but not swept across
+the rest of the app.
+
+**Fix:** give each control `min-h-11 min-w-11` (or `p-2.5`) plus
+`inline-flex items-center justify-center`.
+
+**Partial fix:** `Docs.tsx` `PathCopyBtn` now uses an `h-11 w-11` inline-flex
+target with a visible keyboard focus ring. The Combos inline weight editor
+(`Combos.tsx`, the `:583` row above) is now a `min-h-11 min-w-11` control with
+Enter/blur commit and Escape cancel (AUDIT #567). The other controls in this
+finding remain open.
+**Round 220 triage:** fixed — the stragglers are raised: ProviderDetail reveal/set/reset icons and the guides-shared copy buttons shrink only under `pointer-fine:`, RequestLogs `InlineCopy` and its filter controls carry `pointer-coarse` 44px floors, and the rest were already at or above 44px (`ActionButton` `min-h-11`, `mc-copy`, the #486 coarse-pointer floor). Closed round 220 — see the round-220 section in `AUDIT.md`.
+
+---
+
+## Dropped by the #340 split with no live citations — title index (2026-12-17)
+
+**Section status:** historical index — these entries were dropped by the split and no live file cites them; only titles are restored, to keep this file readable. Full bodies: `git show 8fba8c1^:AUDIT.md` (or that file's history before the commit).
+
+| # | Title |
+|---|---|
+| 11 | Non-WiwiError first-delta exception leaks upstream streaming connection |
+| 12 | Unauthenticated `/metrics` endpoint exposes usage telemetry |
+| 13 | `_inject_id` stamps a single id across multi-frame SSE chunks, breaking Last-Event-ID resumption |
+| 15 | Grace-drain queue deadlock when queue fills |
+| 16 | `asyncio.shield(_close_upstream())` can hang if close blocks |
+| 18 | Loop detection misses oscillating loops (A-B-A-B) — **superseded by the O(1) LoopDetector** |
+| 21 | OpenAI adapter streaming drops `reasoning` field (only checks `reasoning_content`) |
+| 22 | NIM nested aliased param names never un-aliased in tool responses |
+| 23 | `error_from_provider_status` 'tokens' substring heuristic misclassifies 400s |
+| 25 | Task leak in admin SSE keepalive loop |
+| 27 | Models.tsx: `setStrategy` mutation throws `ReferenceError` (TDZ) |
+| 28 | Settings.tsx InfoTile uses `<a href>` — broken routing under production base path |
+| 29 | Analytics.tsx: over-broad suffix match shows wrong pricing card |
+| 30 | OpenRouter streaming drops `reasoning.encrypted` details — **fixed** |
+| 34 | `count_tokens` / `list_models` over-reserve RPM rate-limit slots |
+| 35 | Percentile math differs between `stats._p95` and `metrics._percentile` |
+| 36 | Latency `p95_ms` computed over different populations (in-memory vs DB) |
+| 40 | Budget projection wildly inflates with < 1 hour of history |
+| 41 | WRR starvation after key recovery from cooldown |
+| 42 | Latency-based routing pins all traffic to the first cold deployment |
+| 43 | ProviderDetail stale-name race after rename |
+| 44 | Settings "copied" state reused for cache-clear → misleading button label |
+| 45 | Dashboard live-bucket one-shot seed never re-seeds after SSE disconnect |
+| 46 | AdminStreamProvider token captured at mount, not reactive to auth changes |
+| 47 | VirtualKeys edit dialog cannot clear budget/rpm/tpm back to unlimited |
+| 49 | OpenAI Chat decoder: ThinkingPart placed after TextPart, breaking Anthropic extended-thinking |
+| 50 | `expires_at` contract inconsistency (POST `ttl_seconds` vs PATCH absolute epoch) |
+| 51 | ChatStreamEncoder emits empty `reasoning_content` for signature-only deltas |
+| 144 | The retroactive repricer's serving-attempt rule never fired on real data |
+| 145 | `cache_creation_per_1m` was accepted, echoed, and never stored |
+| 146 | Startup loop on pre-existing databases: rollup index created before its columns exist |
+| 147 | OpenCode's live version refresh read a per-IP-rate-limited GitHub API, so the User-Agent degraded to `opencode/unknown` |
+| 170 | WorkBuddy treats an unknown expiry as "refresh now", rotating every key every sweep |
+| 188 | `release()` skipped the global RPM/TPM refund for an empty `key_id` — **fixed during this sweep** |
+| 189 | A late reconciliation could be admitted past the TPM cap — **fixed during this sweep** |
+| 207 | Playground "Retry" after a failed request permanently duplicates the user's message |
+| 214 | `tiktoken` was imported but undeclared — a clean `uv sync` silently degraded cost/budget accounting |
+| 215 | `sse-starlette` and `pydantic-settings` were declared runtime dependencies with zero import sites |
+| 216 | `CLAUDE.md`'s Import Rule 1 forbids imports the codebase deliberately makes — and misses one it should forbid |
+| 217 | A hosted tool-search call was rendered as a web search on the Responses surface |
+| 218 | A mid-stream failure left Responses output items open forever |
+| 229 | A tiktoken special token in the prompt bills $0 — and 500s `count_tokens` |
+| 230 | The response cache admits sampling requests whenever `temperature` is omitted |
+| 235 | Cache `ttl_s <= 0` is a silent no-cache on memory and a startup crash on Redis |
+| 236 | The middleware's early 413 is hardcoded OpenAI-shaped, so Anthropic callers get the wrong envelope |
+| 239 | Unauthenticated `/health` exposes topology and accounting-incident counters |
+| 240 | `_parse_models_response` raises on a non-standard upstream model listing |
+| 241 | `_put_frame` can silently drop the terminal frame on queue-put timeout |
+| 245 | An unguarded `finally: await resp_cm.__aexit__()` can mask the real exception |
+| 249 | Non-string `content` / `reasoning_content` is forwarded verbatim on the sync path |
+| 250 | `error_from_provider_status`'s 400 heuristic misclassifies parameter errors as `context_window_exceeded` |
+| 252 | `opencode`'s Responses-route sync decoder has unguarded numeric coercion and non-str text |
+| 253 | Typed-wrong `temperature` / `top_p` / `seed` are forwarded upstream verbatim |
+| 254 | `get_adapter()` / `fresh_adapter()` hot-path discipline — verified clean |
+| 259 | Docs code-block copy button is hover-only — invisible and unusable on touch |
+| 262 | Users page: the self-demotion guard is dead code, and role changes can race |
+| 263 | Playground "New chat" silently discards the unsent draft |
+| 264 | Analytics / Usage: `pulseEvents` and the sparklines freeze on react-query structural sharing |
+| 265 | Console pass — verified clean (recorded so the next sweep does not re-audit) |
+| 273 | Public docs navbar logo has a redundant accessible name |
+| 274 | Public docs footer uses low-contrast dim text |
+| 275 | Horizontally scrollable docs code regions are not keyboard-focusable |
+| 276 | Mobile docs section selector label has low contrast |
+| 298 | The Playground dropped `reasoning_content`, so a thinking turn looked hung |
+| 299 | A terminal SSE `error` frame became a silent `"(empty response)"` |
+| 332 | Over-budget true-up swallows its exception with no counter |
+| 336 | Admin UI: username/password login never opens the live SSE channel |
+| 337 | Admin UI: the master key is persisted to localStorage before validation and never rolled back |
+| 341 | A failed budget settlement is silent AND 500s a served request (found during the #324 review) |
+| 342 | Four provider adapters lost their class docstrings to a leading method |
+| 343 | Admin UI: docs-page code-block copy button unreachable on touch/keyboard |
+| 346 | A crash between reserve and settle leaks `budget_reserved` across restarts, permanently |
+| 379 | A disabled Playground key is served instead of re-minted, wedging the Playground |
+| 465 | The free-tier fingerprint was still v1, so every `*-free` model 403'd |
+| 538 | A warning header over the cap appends U+2026, turning a billed 200 into a 500 |
+| 539 | Deleting a YAML-defined provider never recorded the decision |
+| 540 | A corrupt response-cache entry raised out of the hit path |
+| 541 | The Cline OAuth callback never enforced its pending-session TTL |
+| 542 | A stream that ends with no usage never refunded its admission slot |
+| 543 | `/metrics` was bearer-only while every other operator surface accepts a session |
+| 544 | The last-admin guard was check-then-act across three awaits |
+| 545 | Deleting a Cline default model popped the whole `cline:<id>` group |
+| 547 | The legacy `functions` / `function_call` tool protocol was silently dropped |
+| 548 | `/v1/completions` rejected `logprobs: false` and `echo: false` |
+| 549 | The Anthropic encoder emitted content blocks after the terminal `error` event |
+| 550 | A hosted `tool_search` item had one id in `output_item.added` and another in `output_item.done` |
+| 551 | Responses accumulated tool arguments with `+=` (quadratic) |
+| 552 | A Chat `file` block with `file_id` decoded to an `ImagePart` |
+| 553 | The Chat `input_audio` arm had no type guard |
+| 555 | `JournalStore.is_complete` read from cursor 0, hiding a zero-frame stream's done record |
+| 558 | Live web copy and the README alt text still said "12 provider types" after IFM made it thirteen |
+| 559 | A malformed `top_k` was reported as "no Chat Completions equivalent" even on a provider that carries it |
+| 560 | User-role console pages called admin-only endpoints and rendered a 403 banner |
+| 561 | The public marketing pages still carried another gateway's URLs, products and numbers |
+| 567 | The Combos editor reported held-back deployments as ready and buried the active provider |
+| 568 | The Playground session cookie expired with no renewal path — active users hit a hard 401 after 7 days |
+| 569 | Anthropic `max_tokens=0` + thinking silently upgraded the cap to `budget + 1024` |
+| 570 | Chat codec dropped dict-form `tool_choice` constraints |
+| 571 | `allow_unframed=True` for every provider (unconditional SSE parser) |
+| 572 | Redis limiter minted a fresh `uuid4()` per scope when `request_id` was empty |
+| 582 | Playground history rows nested rename/delete buttons inside a `role="button"` container |
+| 586 | Hero beam gradients cross their stops and animate under reduced motion |
+| 587 | Non-finite numeric parameters bypass IR validation |
+
+---
+
+## Retroactive registrations — cited numbers the register never held (2026-12-17)
+
+**Section status:** closed — the citations below referenced `AUDIT #N` numbers that were never registered: no entry body ever existed, in `AUDIT.md` or any historical blob. Each named real, fixed work whose number was simply never recorded. Reconstructed here as table rows so the citations resolve; the reconstruction is `AUDIT.md` `### 632`.
+
+| # | What the citation referred to (reconstructed 2026-12-17) |
+|---|---|
+| 129 | The OpenAI adapter's synthesized-open tool index was not cleared at `finish_reason`, so a tool call reusing that index after the finish frame emitted `ToolCallArgsDelta` with no preceding open. Cited from `tests/test_fix_round47.py:8` and `wiwi/providers/openai_adapter.py:882`; fixed round 47, pinned by `tests/test_fix_round47.py`. |
+| 156 | Anthropic `/v1/messages` fidelity for Claude Code — the translation-fidelity sweep that let Claude Code run through the Anthropic wire. Cited from `wiwi/core/gateway.py:557` and `wiwi/providers/anthropic_adapter.py:66`; fixed in commit `4e68062`, pinned by `tests/test_fix_round64.py`. |
+| 292 | `detached` tombstone rows on `provider_keys` and `deployments`: deleting a YAML-sourced deployment through the admin API removed it only from memory and it reappeared on restart; the tombstone records the operator's decision so startup skips it. Cited from `wiwi/server/config_store.py:243`; implemented with the #296/#297 work in commit `fc8551e`, pinned by `tests/test_config_persistence.py`. |
+| 591 | The IR reasoning-effort accessors returned typed-wrong values verbatim, so a list reached `_NIM_EFFORT_BUDGETS.get()` and raised a `TypeError` 500 that blamed a healthy upstream. Cited from `wiwi/ir/types.py:327`; fixed in commit `3d5b7f8`, pinned by `tests/test_fix_round202.py`. |
+| 592 | A fractional reasoning budget was silently dropped instead of coerced. Cited from `wiwi/ir/types.py:382`; fixed in commit `3d5b7f8`, pinned by `tests/test_fix_round202.py`. |
+| 593 | The extras-denylist helper's `known` argument was unguarded, so a typed-wrong input could change the returned mapping. Cited from `wiwi/ir/translation.py:163`; fixed in commit `3d5b7f8`, pinned by `tests/test_fix_round202.py`. |
+| 596 | Register drift: section headers claimed Open over closed entries. `scripts/audit_lint.py` rule 4 now fails the build on a header that contradicts its entries. Cited from `scripts/audit_lint.py:23`; the lint runs in CI. |
 

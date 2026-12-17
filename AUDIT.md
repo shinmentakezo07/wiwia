@@ -11,7 +11,7 @@ Each finding verified against source by reading the cited lines. Severities: �
 ## How to read this register
 
 **Live entries only.** Every closed *round* lives in
-[`docs/audit-archive/fixed.md`](docs/audit-archive/fixed.md) — 73 sections,
+[`docs/audit-archive/fixed.md`](docs/audit-archive/fixed.md) — 77 sections,
 preserved verbatim with the round and regression test that closed each one.
 The most recent rounds stay here instead of moving, carrying their own
 `**Status: fixed**` under a section header marked ✅ — a section's badge states
@@ -47,6 +47,27 @@ section says so explicitly. Re-check the source (and the matching
 **Adding a finding:** give it the next number, a severity badge, `file:line`
 citations, the trigger, and a one-line fix sketch. Add `**Status: open**` if it
 is not fixed in the same change.
+
+---
+
+## ✅ Fixed — round 220: the register backfill and the a11y stragglers (2026-12-17)
+
+**Section status:** fixed — #631/#632 (register), #470 (the `Field` primitive general half), #261, #257. The UI halves are pinned by `web/src/components/Field.test.tsx` (vitest); there is no `tests/test_fix_round220.py` because no Python behavior changed this round.
+
+### 631. The #340 archive split dropped 303 register entries while 200 of them were still cited from live files
+
+**Severity:** 🔴 High · **Status: fixed** — round 220
+**Files:** `docs/audit-archive/fixed.md` (backfill Addendum at the end), `AUDIT.md` (this section and the section-count correction in the reading rules).
+**Trigger:** census 2026-12-17 over every historical `AUDIT.md`/archive blob: 613 entry numbers were ever registered and 310 resolve today; of the 303 dropped by the 2026-11-09 split (`8fba8c1`, AUDIT #340), 200 were still cited from `wiwi/`, `web/src/`, `docs/`, `tests/`, `scripts/` or the register itself — a citation like `AUDIT #101` resolved to nothing. The register is the project bug memory; 200 of its references were dangling.
+**Fix:** the 200 cited entries are restored verbatim in the backfill Addendum at the end of `docs/audit-archive/fixed.md` — 153 fixed under a ✅ header, the #272/#323/#573 decisions in a separate closed section (a fixed-section header must not sit over #323 OPEN badge), and 44 untriaged entries in a historical addendum; #257/#261 carry round-220 triage lines. The 103 uncited dropped numbers are title-indexed in the same file with a `git show 8fba8c1^:AUDIT.md` pointer. The archive head preserved-verbatim claim is true again.
+
+---
+
+### 632. Seven cited register numbers were never written
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 220 (retroactive registration)
+**Trigger:** the same census found citations to numbers no historical blob ever registered: #129, #156, #292, #591, #592, #593, #596. Each named real, fixed work — the number was simply never recorded, so the citation resolved to nothing. #156 alone was cited from a commit subject and four source comments.
+**Fix:** reconstructed and registered retroactively as table rows in the archive retroactive section (after the backfill Addendum): #129 — the OpenAI adapter synthesized-open index not cleared at `finish_reason` (round 47, `tests/test_fix_round47.py`); #156 — Anthropic `/v1/messages` fidelity for Claude Code (commit `4e68062`, `tests/test_fix_round64.py`); #292 — `detached` tombstone rows (`wiwi/server/config_store.py:243`, commit `fc8551e`, `tests/test_config_persistence.py`); #591-#593 — IR reasoning accessors made total, fractional budgets coerced, extras denylist guarded (commit `3d5b7f8`, `tests/test_fix_round202.py`); #596 — the audit-lint header rule (`scripts/audit_lint.py:23`). All seven citations resolve now.
 
 ---
 
@@ -709,7 +730,7 @@ time.
 **Files:** `wiwi/router/router.py` — `if status == 429: key.mark_cooling(retry_after if retry_after and retry_after > 0 else 30.0)` (standard mode, ~line 263); `wiwi/providers/base.py:67-68` — `status_for_key_pool()` reports 429 for any 429; `wiwi/providers/opencode_adapter.py` — the `anonymous` sentinel is one credential shared by every free deployment.
 **Trigger:** any free Zen model whose upstream answers 429 while the pool declares a single `anonymous` key entry — the shape `wiwi.yaml.example` recommends. Measured live 2026-10-15 through `create_app` (one key): `step-5-preview-free` answered `429 … Upstream request failed: Endpoint is unavailable.` and the **next 16 consecutive requests** — nine other free models across all three inbound dialects — answered `503 no healthy deployment for '<group>'`. A second run lost 25 the same way after `cat-jam-free` 429'd. Declaring two `anonymous` entries cut the same blip to three requests. The sentinel is not an account, so cooling "the key" retires the single path every free deployment shares, and this 429 is an upstream-availability blip rather than a quota signal about the credential.
 **Fix sketch:** decide the cooldown's scope from the error, not the status: a 429 carrying no `Retry-After` and no quota wording should cool the *deployment* (as `record_fail` already does for 5xx) and leave the key in rotation — or let an adapter declare a credential non-coolable when it is a shared anonymous marker. Regression to write: two deployments on one sentinel key, one answers 429, the other must still serve without a cold window.
-**Repro + workaround:** recorded in `docs/OPENCODE.md` (the free-tier section's "one 429 can read as a whole-tier outage" paragraph). No code change yet.
+**Repro + workaround:** recorded in `docs/OPENCODE.md` (the free-tier section's "one 429 can read as a whole-tier outage" paragraph). Fixed in round 180: a bare 429 now cools the deployment, not the key (`tests/test_fix_round180.py`).
 
 ---
 

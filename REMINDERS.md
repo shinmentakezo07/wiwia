@@ -95,7 +95,10 @@ All four were deliberately **kept** this round, so these test files need no edit
       `False`); the surviving cadence still works through `provider_consec`.
 - [x] **Audit log surface** — `DBSink.read_audit()` + `LoggingSubsystem.read_audit()` and the
       `/admin/logs/audit` route now exist and are verified live (200 with rows for a master
-      bearer, 401 anonymously). Only a **UI page** remains undecided.
+      bearer, 401 anonymously). The **UI page** question is resolved since:
+      `web/src/pages/AuditLog.tsx` renders it (`AuditLogPage`, routed in
+      `web/src/main.tsx`, backed by `getAuditLogs` at `web/src/api/client.ts:649`)
+      — nothing remains undecided.
 - [x] **`POST /admin/cline/oauth/auto-connect`** — **KEPT as dormant (decision round 85).**
       It is implemented and tested (5 tests in `tests/test_admin_cline_oauth.py`), and the
       route is correct; it simply cannot complete end-to-end today because Cline's Google
@@ -179,7 +182,7 @@ a 21x reduction — and "Show 250 more" expands to 502 rows while the Totals row
 still reports all 9,350 requests. `bun run build` and `bun run lint` clean
 (0 errors); the 126-row 30m view is unaffected.
 
-**Still open (the deeper fix, not done):** the API contract itself is wrong for a
+**Deeper fix — open when written, done in round 85 (see the DONE paragraph below):** the API contract itself is wrong for a
 wide window — the client should ask for the rows it needs instead of pulling 10,000
 and discarding 99%. Adding `minutes` / `offset` parameters to
 `/admin/logs/requests` (the sink already takes `limit`) would cut the payload from

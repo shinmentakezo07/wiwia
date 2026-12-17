@@ -313,9 +313,9 @@ python3 scripts/bench.py -n 10 -c 1,4,16 --max-tokens 100               # TTFT, 
 - **Property tests:** `hypothesis` (`test_property_roundtrip.py`) for IR/codec round-trips and
   stream-SSE legality invariants.
 - **Regression convention:** new bugfix regressions go in the next unused
-  `tests/test_fix_roundN.py`. Latest present: `test_fix_round218.py` → next is `round219`
+  `tests/test_fix_roundN.py`. Latest present: `test_fix_round219.py` → next is `round220`
   (confirm numerically, never with a plain `ls` — it sorts lexicographically, so `round9.py`
-  looks newest). 205 such files exist, numbered 2–218 with gaps (1, 21, 22, 44, 46, 53, 84, 102,
+  looks newest). 206 such files exist, numbered 2–219 with gaps (1, 21, 22, 44, 46, 53, 84, 102,
   144, 147, 159, 160, 188 when last measured; `test_bugfix_round5.py` is
   the legacy filename for 5).
 - **Subsystem map (rough):** `test_codecs.py` / `test_extra_body.py` — wire unit; `test_router.py`,
