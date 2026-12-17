@@ -24,7 +24,6 @@ import { Card } from "@/components/ui";
 import { GraphSection, OpenAIIcon, AnthropicIcon, GeminiIcon, OpenRouterIcon, MoonshotIcon } from "@/components/AnimatedBeam";
 import { EnterpriseShowcase } from "@/components/landing/EnterpriseShowcase";
 import { QuickstartBand } from "@/components/landing/QuickstartBand";
-import { HERO_BEAMS_FULL, HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
 import { HeroConsole } from "@/components/landing/HeroConsole";
 
 const MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -543,14 +542,7 @@ export function LandingPage() {
   return (
     <div className="space-y-16 pb-24">
       {/* ══ hero ══ */}
-      <section className="full-bleed relative flex min-h-[calc(100vh-64px)] items-center justify-center overflow-hidden bg-[var(--admin-bg)] px-6 sm:px-12">
-        {/* Animated beam backdrop — the sole ambient effect on pure black */}
-        <div className="hero-orb-1 pointer-events-none absolute left-[8%] top-[6%] h-[380px] w-[380px] rounded-full bg-brand-500/20 blur-[110px]" aria-hidden />
-        <div className="hero-orb-2 pointer-events-none absolute right-[6%] top-[18%] h-[340px] w-[340px] rounded-full bg-cyan-500/15 blur-[110px]" aria-hidden />
-        <div className="hero-orb-3 pointer-events-none absolute bottom-[4%] left-[38%] h-[300px] w-[300px] rounded-full bg-fuchsia-500/10 blur-[110px]" aria-hidden />
-        <div className="hero-grid pointer-events-none absolute inset-0" aria-hidden />
-        <HeroBeamBackdrop beams={HERO_BEAMS_FULL} />
-        <div className="hero-vignette pointer-events-none absolute inset-0" aria-hidden />
+      <section className="full-bleed relative flex min-h-[calc(100vh-64px)] items-center justify-center overflow-hidden bg-black px-6 sm:px-12">
 
         <div className="relative mx-auto -mt-8 grid w-full max-w-7xl items-center gap-14 lg:grid-cols-[1.05fr_0.95fr]">
         <div className="animate-hero-enter text-center lg:text-left">

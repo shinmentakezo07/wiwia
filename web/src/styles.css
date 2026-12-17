@@ -7165,10 +7165,6 @@ mark.mc-hit {
   background: radial-gradient(ellipse 85% 75% at 50% 45%, transparent 45%, #000 100%);
 }
 
-.hero-gradient-text {
-  filter: drop-shadow(0 0 28px rgba(139, 92, 246, 0.35));
-}
-
 .hero-preview {
   position: relative;
   overflow: hidden;
@@ -7177,7 +7173,7 @@ mark.mc-hit {
   background: rgba(10, 10, 10, 0.72);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
-  box-shadow: 0 30px 80px -32px rgba(116, 66, 237, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 .hero-preview::before {
   content: "";

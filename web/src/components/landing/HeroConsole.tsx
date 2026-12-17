@@ -27,7 +27,6 @@ export function HeroConsole() {
       className="hero-console animate-hero-enter hero-enter-delay-2 relative mx-auto w-full max-w-xl"
       aria-label="Example: point an OpenAI client at wiwi and get routed to Anthropic"
     >
-      <div className="pointer-events-none absolute -inset-8 rounded-[32px] bg-gradient-to-br from-brand-500/25 via-transparent to-cyan-500/20 blur-3xl" aria-hidden />
 
       <div className="hero-preview relative text-left">
         <div className="flex items-center gap-2 border-b border-white/[0.06] px-4 py-2.5">
