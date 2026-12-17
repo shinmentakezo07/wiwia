@@ -42,6 +42,38 @@ export const ORIGINAL_URL: Record<GuideProtocol, string> = {
   Anthropic: "https://api.anthropic.com",
 };
 
+/** The concrete HTTP endpoint a guide's dialect lands on. */
+export function guideEndpoint(g: Pick<Guide, "protocol" | "base">): string {
+  return g.protocol === "Anthropic" ? `${g.base}/v1/messages` : `${g.base}/chat/completions`;
+}
+
+/** A copy-paste probe for the guide's endpoint — the fastest way to prove
+ *  the swap worked before finishing the tool's own setup. */
+export function guideCurl(g: Pick<Guide, "protocol" | "base">): string {
+  if (g.protocol === "Anthropic") {
+    return [
+      `curl ${g.base}/v1/messages \\`,
+      '  -H "x-api-key: sk-wiwi-…" \\',
+      '  -H "anthropic-version: 2023-06-01" \\',
+      '  -H "content-type: application/json" \\',
+      `  -d '{"model":"claude-sonnet-4","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}'`,
+    ].join("\n");
+  }
+  return [
+    `curl ${g.base}/chat/completions \\`,
+    '  -H "authorization: Bearer sk-wiwi-…" \\',
+    '  -H "content-type: application/json" \\',
+    `  -d '{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}'`,
+  ].join("\n");
+}
+
+/** The response envelope the probe above returns, per dialect. */
+export function guideProbeShape(protocol: GuideProtocol): string {
+  return protocol === "Anthropic"
+    ? '{\n  "type": "message",\n  "role": "assistant",\n  "content": [{ "type": "text", "text": "…" }],\n  "usage": { "input_tokens": 9, "output_tokens": 1 }\n}'
+    : '{\n  "object": "chat.completion",\n  "choices": [{ "message": { "role": "assistant", "content": "…" } }],\n  "usage": { "prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10 }\n}';
+}
+
 export const GUIDES: Guide[] = [
   {
     slug: "claude-code",
