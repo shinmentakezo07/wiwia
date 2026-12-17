@@ -1,549 +1,162 @@
-// Guides detail — per-tool setup instructions for /guides/:slug. Content is
-// grounded in README's "Connecting clients" table and each tool's official
-// config format (opencode.jsonc verified against the installed CLI). Rendered
-// with the shared detail-page chrome so every public detail surface matches.
+// Guides detail — the per-tool setup manual for /guides/:slug. The header
+// carries the tool's logo, dialect chips, and the concrete base-URL swap;
+// the body is a numbered step timeline (code through the shared
+// DetailCodeBlock); a sticky aside holds the step index, quick facts, and
+// sibling guides; the footer walks prev/next through the catalog.
 
-import { useParams } from "react-router-dom";
-import {
-  DetailHeader,
-  DetailNotFound,
-  StepList,
-} from "@/components/detail-page";
-import type { DetailStep } from "@/components/detail-page";
-
-interface Guide {
-  title: string;
-  category: string;
-  intro: string;
-  steps: DetailStep[];
-}
-
-const GUIDES: Record<string, Guide> = {
-  "claude-code": {
-    title: "Claude Code",
-    category: "Terminal",
-    intro:
-      "Point Claude Code's Anthropic transport at the gateway. Claude Code speaks the Anthropic Messages dialect, so every model behind wiwi — GPT, Gemini, DeepSeek — works without Claude Code knowing.",
-    steps: [
-      {
-        title: "Mint a virtual key",
-        body: "Virtual keys (sk-wiwi-…) are the only credential clients ever see. Create one in the admin UI or via the keys API.",
-      },
-      {
-        title: "Point Claude Code at the gateway",
-        body: "Claude Code reads its endpoint from environment variables — no config file needed.",
-        code: {
-          code: `export ANTHROPIC_BASE_URL=http://localhost:4000
-export ANTHROPIC_AUTH_TOKEN=sk-wiwi-…`,
-          label: "env",
-        },
-      },
-      {
-        title: "Run it",
-        body: "Start Claude Code as usual. Any model name your wiwi config exposes is selectable.",
-        code: { code: "claude", label: "terminal" },
-      },
-    ],
-  },
-  cursor: {
-    title: "Cursor IDE",
-    category: "IDE",
-    intro:
-      "Use the gateway as a custom OpenAI-compatible endpoint in Cursor. Agent and chat modes route through wiwi; Cursor's tab autocomplete keeps using Cursor's own backend.",
-    steps: [
-      {
-        title: "Open model settings",
-        body: "Cursor Settings → Models → OpenAI API Key. Enable the override so Cursor sends requests to your endpoint instead of its own.",
-      },
-      {
-        title: "Point Cursor at the gateway",
-        body: "Set the base URL to your wiwi deployment's /v1 path and paste a virtual key as the API key.",
-        code: {
-          code: `Base URL:  http://localhost:4000/v1
-API Key:   sk-wiwi-…`,
-          label: "cursor settings",
-        },
-      },
-      {
-        title: "Add models",
-        body: "Add the model names exactly as they appear in your wiwi model list. Requests arrive on /v1/chat/completions and are translated by the hub.",
-      },
-    ],
-  },
-  cline: {
-    title: "Cline (VS Code)",
-    category: "IDE",
-    intro:
-      "Configure Cline with an OpenAI-compatible provider pointing at the gateway for AI-powered coding assistance directly in VS Code.",
-    steps: [
-      {
-        title: "Open Cline settings",
-        body: "In VS Code, open the Cline extension settings and pick API Provider → OpenAI Compatible.",
-      },
-      {
-        title: "Enter the gateway endpoint",
-        body: "Set the base URL and paste a virtual key. Cline sends standard Chat Completions requests.",
-        code: {
-          code: `Base URL:  http://localhost:4000/v1
-API Key:   sk-wiwi-…
-Model ID:  gpt-4o   # any model in your wiwi model list`,
-          label: "cline settings",
-        },
-      },
-      {
-        title: "Verify",
-        body: "Send a test prompt. The request shows up in wiwi's request logs (Console → Request logs) with model, tokens, and cost.",
-      },
-    ],
-  },
-  "codex-cli": {
-    title: "Codex CLI",
-    category: "Terminal",
-    intro:
-      "Codex CLI speaks the OpenAI Responses dialect natively — one of wiwi's three inbound surfaces. Point it at the gateway and every outbound provider becomes available to Codex.",
-    steps: [
-      {
-        title: "Point Codex at the gateway",
-        body: "Codex reads its endpoint from the environment.",
-        code: { code: "export OPENAI_BASE_URL=http://localhost:4000/v1", label: "env" },
-      },
-      {
-        title: "Authenticate",
-        body: "Log in with a virtual key as the API key (or set OPENAI_API_KEY).",
-        code: { code: "export OPENAI_API_KEY=sk-wiwi-…", label: "env" },
-      },
-      {
-        title: "Run it",
-        body: "Pick any model exposed by your wiwi config — the Responses dialect is translated to whatever the backing provider speaks.",
-        code: { code: "codex --model gpt-4o", label: "terminal" },
-      },
-    ],
-  },
-  n8n: {
-    title: "n8n Workflows",
-    category: "Automation",
-    intro:
-      "Connect n8n workflow automation to the gateway for AI-powered automation pipelines. n8n's OpenAI and OpenAI-compatible nodes work unchanged.",
-    steps: [
-      {
-        title: "Add OpenAI credentials",
-        body: "In n8n, create OpenAI credentials with your gateway URL and a virtual key.",
-        code: {
-          code: `Base URL:  http://localhost:4000/v1
-API Key:   sk-wiwi-…`,
-          label: "n8n credentials",
-        },
-      },
-      {
-        title: "Use the OpenAI node",
-        body: "Standard Chat Model / completion nodes send /v1/chat/completions. Set the model field to any model your wiwi config exposes.",
-      },
-      {
-        title: "Observe",
-        body: "Each workflow execution appears in wiwi's logs with per-step token usage and cost — useful for budgeting automation workloads.",
-      },
-    ],
-  },
-  opencode: {
-    title: "OpenCode",
-    category: "Terminal",
-    intro:
-      "OpenCode's provider system is config-file driven: declare a custom provider pointing at the gateway's OpenAI-compatible endpoint and its models become available in the TUI and `opencode run`.",
-    steps: [
-      {
-        title: "Mint a virtual key",
-        body: "Create a virtual key (sk-wiwi-…) in the admin UI — OpenCode never needs a real provider key.",
-      },
-      {
-        title: "Declare the provider",
-        body: "Add a provider block to opencode.json (project root) or ~/.config/opencode/opencode.json. The npm field selects OpenCode's OpenAI-compatible SDK adapter.",
-        code: {
-          code: `{
-  "$schema": "https://opencode.ai/config.json",
-  "provider": {
-    "wiwi": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "wiwi",
-      "options": {
-        "baseURL": "http://localhost:4000/v1",
-        "apiKey": "sk-wiwi-…"
-      },
-      "models": {
-        "gpt-4o": { "name": "gpt-4o" },
-        "claude-sonnet-4": { "name": "claude-sonnet-4" }
-      }
-    }
-  }
-}`,
-          label: "opencode.json",
-        },
-      },
-      {
-        title: "Run it",
-        body: "Start the TUI and pick a wiwi model, or run one-shot with the provider/model slug.",
-        code: {
-          code: `opencode                       # TUI — select a wiwi model
-opencode run -m wiwi/gpt-4o "hi"`,
-          label: "terminal",
-        },
-      },
-      {
-        title: "Why it works",
-        body: "wiwi speaks the OpenAI Chat Completions dialect on /v1, so OpenCode's openai-compatible adapter handles the transport while wiwi translates to whichever provider backs the model.",
-      },
-    ],
-  },
-  continue: {
-    title: "Continue",
-    category: "IDE",
-    intro:
-      "Use the gateway with Continue's open-source AI code assistant CLI. Continue supports OpenAI-compatible providers via its config file.",
-    steps: [
-      {
-        title: "Add a provider block",
-        body: "In Continue's config, define a provider with the gateway's base URL and a virtual key.",
-        code: {
-          code: `name: wiwi
-version: 1
-models:
-  - name: gpt-4o
-    provider: openai
-    model: gpt-4o
-    apiBase: http://localhost:4000/v1
-    apiKey: sk-wiwi-…`,
-          label: "config.yaml",
-        },
-      },
-      {
-        title: "Run it",
-        body: "Continue sends Chat Completions to the gateway; wiwi routes to whichever provider backs the model.",
-      },
-    ],
-  },
-  "github-copilot": {
-    title: "GitHub Copilot app",
-    category: "Desktop",
-    intro:
-      "Use the gateway as a model provider in GitHub's Copilot desktop app for agent sessions with any model. The app's provider list accepts custom OpenAI-compatible endpoints (BYOK).",
-    steps: [
-      {
-        title: "Add a custom provider",
-        body: "In the Copilot app's model settings, add a provider with an OpenAI-compatible endpoint.",
-        code: {
-          code: `Base URL:  http://localhost:4000/v1
-API Key:   sk-wiwi-…`,
-          label: "copilot settings",
-        },
-      },
-      {
-        title: "Select models",
-        body: "Models from your wiwi config appear in the picker. Agent sessions run against wiwi and are logged with full usage and cost.",
-      },
-    ],
-  },
-  "gemini-cli": {
-    title: 'Gemini CLI',
-    category: "Terminal",
-    intro:
-      "Run Google's open-source Gemini CLI through the gateway. The CLI talks to the Gemini API, so point it at a wiwi deployment that exposes your Gemini-family models through an OpenAI-compatible route, or use a fork such as one with OpenAI provider support.",
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Point the CLI at the gateway',
-        body: 'Set the base URL and key in your shell.',
-        code: {
-          code: `export OPENAI_BASE_URL=http://localhost:4000/v1
-export OPENAI_API_KEY=sk-wiwi-…`,
-          label: "env",
-        },
-      },
-      {
-        title: 'Run it',
-        body: 'Start the CLI and pick a model your wiwi config exposes.',
-        code: {
-          code: `gemini`,
-          label: "terminal",
-        },
-      },
-    ],
-  },
-  "aider": {
-    title: 'Aider',
-    category: "Terminal",
-    intro:
-      'Aider supports any OpenAI-compatible endpoint. Prefix the model with openai/ so Aider uses the generic OpenAI client against wiwi.',
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Point Aider at the gateway',
-        body: 'Aider reads the base URL and key from the environment.',
-        code: {
-          code: `export OPENAI_API_BASE=http://localhost:4000/v1
-export OPENAI_API_KEY=sk-wiwi-…`,
-          label: "env",
-        },
-      },
-      {
-        title: 'Run it',
-        body: 'Use the openai/ prefix with any model name from your wiwi config.',
-        code: {
-          code: `aider --model openai/gpt-4o`,
-          label: "terminal",
-        },
-      },
-    ],
-  },
-  "roo-code": {
-    title: 'Roo Code',
-    category: "IDE",
-    intro:
-      'Roo Code ships an OpenAI Compatible provider. Every mode (Code, Architect, Ask, Debug) then routes through wiwi.',
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Add the provider',
-        body: 'Roo Code settings → API Provider → OpenAI Compatible.',
-        code: {
-          code: `Base URL:  http://localhost:4000/v1
-API Key:   sk-wiwi-…
-Model:     gpt-4o`,
-          label: "roo code settings",
-        },
-      },
-      {
-        title: 'Use it',
-        body: "Pick any model wiwi exposes. Requests appear in the gateway's request logs with usage and cost.",
-      },
-    ],
-  },
-  "kilo-code": {
-    title: 'Kilo Code',
-    category: "IDE",
-    intro:
-      'Kilo Code is an open-source VS Code agent with an OpenAI Compatible provider option.',
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Add the provider',
-        body: 'Kilo Code settings → API Provider → OpenAI Compatible.',
-        code: {
-          code: `Base URL:  http://localhost:4000/v1
-API Key:   sk-wiwi-…
-Model:     gpt-4o`,
-          label: "kilo code settings",
-        },
-      },
-      {
-        title: 'Use it',
-        body: 'Switch models freely; wiwi handles routing, failover and budgets.',
-      },
-    ],
-  },
-  "zed": {
-    title: 'Zed',
-    category: "IDE",
-    intro:
-      "Register the gateway as an OpenAI-compatible provider in Zed's settings so the Agent Panel and inline assist can use any wiwi model.",
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Add the provider',
-        body: "Add this to ~/.config/zed/settings.json, then paste the virtual key when Zed prompts for the provider's API key.",
-        code: {
-          code: `{
-  "language_models": {
-    "openai_compatible": {
-      "wiwi": {
-        "api_url": "http://localhost:4000/v1",
-        "available_models": [
-          { "name": "gpt-4o", "max_tokens": 128000 }
-        ]
-      }
-    }
-  }
-}`,
-          label: "settings.json",
-        },
-      },
-      {
-        title: 'Select the model',
-        body: 'Open the Agent Panel and choose the wiwi model.',
-      },
-    ],
-  },
-  "open-webui": {
-    title: 'Open WebUI',
-    category: "Desktop",
-    intro:
-      'Open WebUI connects to any OpenAI API. Add wiwi as a connection and every model in your config appears in the model picker.',
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Add a connection',
-        body: 'Admin Panel → Settings → Connections → OpenAI API → add.',
-        code: {
-          code: `URL:  http://localhost:4000/v1
-Key:  sk-wiwi-…`,
-          label: "open webui",
-        },
-      },
-      {
-        title: 'Or set it at startup',
-        body: 'Pass the connection as environment variables when running the container.',
-        code: {
-          code: `docker run -d -p 3000:8080 \
-  -e OPENAI_API_BASE_URL=http://localhost:4000/v1 \
-  -e OPENAI_API_KEY=sk-wiwi-… \
-  ghcr.io/open-webui/open-webui:main`,
-          label: "terminal",
-        },
-      },
-    ],
-  },
-  "librechat": {
-    title: 'LibreChat',
-    category: "Desktop",
-    intro:
-      "Define wiwi as a custom endpoint in librechat.yaml. LibreChat lists the gateway's models automatically when fetch is enabled.",
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Add a custom endpoint',
-        body: 'In librechat.yaml:',
-        code: {
-          code: `endpoints:
-  custom:
-    - name: "wiwi"
-      apiKey: "\${WIWI_API_KEY}"
-      baseURL: "http://localhost:4000/v1"
-      models:
-        default: ["gpt-4o"]
-        fetch: true`,
-          label: "librechat.yaml",
-        },
-      },
-      {
-        title: 'Set the key',
-        body: "Put the virtual key in LibreChat's .env and restart.",
-        code: {
-          code: `WIWI_API_KEY=sk-wiwi-…`,
-          label: ".env",
-        },
-      },
-    ],
-  },
-  "langchain": {
-    title: 'LangChain',
-    category: "Automation",
-    intro:
-      "LangChain's OpenAI and Anthropic chat models accept a base URL, so pointing them at wiwi is a one-line change.",
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Python',
-        body: "Use ChatOpenAI with the gateway's base URL.",
-        code: {
-          code: `from langchain_openai import ChatOpenAI
-
-llm = ChatOpenAI(
-    model="gpt-4o",
-    base_url="http://localhost:4000/v1",
-    api_key="sk-wiwi-…",
-)
-print(llm.invoke("Hello").content)`,
-          label: "python",
-        },
-      },
-      {
-        title: 'Any model',
-        body: 'Change model= to any name your wiwi config exposes — Claude, Gemini, DeepSeek — with no other code changes.',
-      },
-    ],
-  },
-  "vercel-ai-sdk": {
-    title: 'Vercel AI SDK',
-    category: "Automation",
-    intro:
-      'Create an OpenAI-compatible provider pointed at wiwi and use it with generateText, streamText and tool calling.',
-    steps: [
-      {
-        title: 'Mint a virtual key',
-        body: 'Create a virtual key (sk-wiwi-…) in the admin UI. Each tool gets its own key, budget and logs.',
-      },
-      {
-        title: 'Install',
-        body: 'Add the AI SDK and the OpenAI-compatible provider.',
-        code: {
-          code: `npm install ai @ai-sdk/openai-compatible`,
-          label: "terminal",
-        },
-      },
-      {
-        title: 'Create the provider',
-        body: 'Use it anywhere the SDK accepts a model.',
-        code: {
-          code: `import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { generateText } from "ai";
-
-const wiwi = createOpenAICompatible({
-  name: "wiwi",
-  baseURL: "http://localhost:4000/v1",
-  apiKey: process.env.WIWI_API_KEY,
-});
-
-const { text } = await generateText({
-  model: wiwi("gpt-4o"),
-  prompt: "Hello",
-});`,
-          label: "ts",
-        },
-      },
-    ],
-  },
-};
+import { Link, useParams } from "react-router-dom";
+import { ArrowLeft, ArrowRight, ArrowUpRight } from "lucide-react";
+import { DetailCodeBlock, DetailNotFound, FactTable } from "@/components/detail-page";
+import { GUIDES, ORIGINAL_URL } from "@/data/guides";
+import { GuideLogo, SwapDiff } from "@/components/guides-shared";
 
 export function GuideDetailPage() {
   const { slug } = useParams<{ slug: string }>();
-  const guide = slug ? GUIDES[slug] : undefined;
+  const idx = slug ? GUIDES.findIndex((g) => g.slug === slug) : -1;
+  const guide = idx >= 0 ? GUIDES[idx] : undefined;
 
   if (!guide) {
     return <DetailNotFound backTo="/guides" backLabel="All guides" what="Guide" />;
   }
 
+  const prev = GUIDES[(idx - 1 + GUIDES.length) % GUIDES.length];
+  const next = GUIDES[(idx + 1) % GUIDES.length];
+  const related = GUIDES.filter((g) => g.category === guide.category && g.slug !== guide.slug).slice(0, 4);
+
   return (
-    <div className="mx-auto max-w-3xl space-y-10 pb-16">
-      <DetailHeader
-        backTo="/guides"
-        backLabel="All guides"
-        badge={guide.category}
-        title={guide.title}
-        intro={guide.intro}
-      />
-      <StepList steps={guide.steps} />
+    <div className="mx-auto max-w-6xl px-1 pb-24">
+      <Link
+        to="/guides"
+        className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--admin-text-dim)] transition-colors hover:text-blue-400"
+      >
+        <ArrowLeft size={14} aria-hidden /> All guides
+      </Link>
+
+      {/* ── header: logo, dialect, the swap ── */}
+      <header className="mt-6 border-b border-white/[0.07] pb-10">
+        <div className="flex flex-wrap items-center gap-5">
+          <GuideLogo guide={guide} className="size-14" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="admin-badge admin-badge-blue">{guide.category}</span>
+              <span className="rounded-full border border-white/[0.12] px-2.5 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.12em] text-[var(--admin-text-dim)]">
+                {guide.protocol} dialect
+              </span>
+              <span className="font-mono text-[11px] text-[var(--admin-text-dim)]">{guide.minutes} min</span>
+            </div>
+            <h1 className="mt-2.5 text-[clamp(2.1rem,5vw,3.1rem)] font-bold leading-[1.02] tracking-[-0.04em] text-[var(--admin-text)]">
+              {guide.title}
+            </h1>
+          </div>
+        </div>
+        <p className="mt-5 max-w-2xl text-[15px] leading-relaxed text-[var(--admin-text-muted)]">{guide.intro}</p>
+        <div className="mt-7 max-w-2xl">
+          <SwapDiff before={ORIGINAL_URL[guide.protocol]} after={guide.base} label="base url" copy />
+        </div>
+      </header>
+
+      {/* ── step timeline + aside ── */}
+      <div className="grid gap-10 pt-10 lg:grid-cols-[minmax(0,1fr)_300px]">
+        <ol className="m-0 list-none p-0">
+          {guide.steps.map((step, i) => (
+            <li
+              key={step.title}
+              id={`step-${i + 1}`}
+              className="grid scroll-mt-28 grid-cols-[2.25rem_1fr] gap-x-4 sm:grid-cols-[2.5rem_1fr] sm:gap-x-5"
+            >
+              <div className="flex flex-col items-center">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--admin-border)] bg-white/[0.03] font-mono text-[12.5px] text-blue-300">
+                  {i + 1}
+                </span>
+                {i < guide.steps.length - 1 && <span className="mt-1.5 w-px flex-1 bg-white/[0.08]" aria-hidden />}
+              </div>
+              <div className="min-w-0 space-y-3 pb-10 last:pb-0">
+                <h2 className="m-0 text-[16.5px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
+                  {step.title}
+                </h2>
+                <p className="m-0 text-[14px] leading-relaxed text-[var(--admin-text-muted)]">{step.body}</p>
+                {step.code && <DetailCodeBlock code={step.code.code} label={step.code.label} />}
+              </div>
+            </li>
+          ))}
+        </ol>
+
+        <aside className="hidden lg:block">
+          <div className="sticky top-[84px] space-y-6">
+            <nav aria-label="On this page">
+              <p className="admin-label mb-1.5">On this page</p>
+              {guide.steps.map((s, i) => (
+                <a
+                  key={s.title}
+                  href={`#step-${i + 1}`}
+                  className="flex min-h-11 items-center gap-3 rounded-lg px-2 text-[13px] text-[var(--admin-text-muted)] transition-colors hover:bg-white/[0.04] hover:text-[var(--admin-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30"
+                >
+                  <span className="font-mono text-[11px] text-[var(--admin-text-dim)]">
+                    {String(i + 1).padStart(2, "0")}
+                  </span>
+                  {s.title}
+                </a>
+              ))}
+            </nav>
+            <FactTable
+              title="At a glance"
+              rows={[
+                { label: "Dialect", value: guide.protocol + " API" },
+                { label: "Base URL", value: <span className="font-mono text-[12px]">{guide.base}</span> },
+                { label: "Credential", value: "Virtual key · sk-wiwi-…" },
+                { label: "Setup", value: guide.minutes + " min" },
+              ]}
+            />
+            {related.length > 0 && (
+              <div>
+                <p className="admin-label mb-1.5">Related guides</p>
+                <ul className="m-0 list-none p-0">
+                  {related.map((g) => (
+                    <li key={g.slug}>
+                      <Link
+                        to={`/guides/${g.slug}`}
+                        className="flex min-h-11 items-center gap-3 rounded-lg px-2 text-[13px] text-[var(--admin-text-muted)] transition-colors hover:bg-white/[0.04] hover:text-[var(--admin-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30"
+                      >
+                        <GuideLogo guide={g} className="size-7" />
+                        <span className="min-w-0 truncate">{g.title}</span>
+                        <ArrowUpRight size={13} className="ml-auto shrink-0 text-[var(--admin-text-dim)]" aria-hidden />
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* ── prev / next ── */}
+      <nav aria-label="More guides" className="mt-16 grid gap-3 border-t border-white/[0.07] pt-10 sm:grid-cols-2 sm:gap-6">
+        <Link
+          to={`/guides/${prev.slug}`}
+          className="flex min-h-16 flex-col justify-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.015] p-5 transition-colors hover:border-white/25 hover:bg-white/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30"
+        >
+          <span className="flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-[0.14em] text-[var(--admin-text-dim)]">
+            <ArrowLeft size={12} aria-hidden /> Previous guide
+          </span>
+          <span className="flex items-center gap-2.5 text-[15px] font-semibold text-[var(--admin-text)]">
+            <GuideLogo guide={prev} className="size-6" />
+            {prev.title}
+          </span>
+        </Link>
+        <Link
+          to={`/guides/${next.slug}`}
+          className="flex min-h-16 flex-col justify-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.015] p-5 text-right transition-colors hover:border-white/25 hover:bg-white/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30"
+        >
+          <span className="flex items-center justify-end gap-1.5 font-mono text-[10.5px] uppercase tracking-[0.14em] text-[var(--admin-text-dim)]">
+            Next guide <ArrowRight size={12} aria-hidden />
+          </span>
+          <span className="flex items-center justify-end gap-2.5 text-[15px] font-semibold text-[var(--admin-text)]">
+            {next.title}
+            <GuideLogo guide={next} className="size-6" />
+          </span>
+        </Link>
+      </nav>
     </div>
   );
 }
