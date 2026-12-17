@@ -2546,8 +2546,9 @@ def create_app(config: WiwiConfig) -> FastAPI:
                     # key locked an uncapped key out with a 429, AUDIT #347).
                     # Every sibling early return between the reserve and
                     # the settle funnels through ``_release_tpm_reservation``;
-                    # this one predated that convention and was not
-                    # converted.
+                    # this one sits before the ctx exists, so it releases
+                    # the limiter slot inline — the budget reservation was
+                    # refused, so there is nothing else to give back.
                     with contextlib.suppress(Exception):
                         await state.limiter.release(info.key_id, request_id)
                     refused = RequestContext(
