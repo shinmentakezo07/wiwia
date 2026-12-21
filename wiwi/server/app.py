@@ -768,6 +768,33 @@ def _redact_url_secret(url: str) -> str:
                        urlencode(pairs), parts.fragment))
 
 
+#: Output-token allowance used by the admission budget reserve when the caller
+#: did not state ``max_tokens``. Deliberately small: the reserve exists to keep
+#: concurrent admission honest, not to pre-bill a whole answer, and a key with
+#: a few dollars left must still be able to make its next small request. A flat
+#: per-request guess regardless of model printed the same tiny number for a
+#: frontier model and a cheap one (AUDIT #633).
+_DEFAULT_RESERVE_OUTPUT_TOKENS = 256
+
+
+def _admission_reserve(prompt_tokens: int, max_output_tokens: int | None,
+                       input_rate: float, output_rate: float) -> float:
+    """Dollars to reserve at admission for a budget-capped virtual key.
+
+    Priced at the ROUTED MODEL'S own rates (AUDIT #633), not a global guess:
+    the reserve exists to make ``N`` concurrent admissions against
+    single-request headroom admit exactly one, and a guess that is 50x too low
+    on an expensive model restores the overspend it was added to prevent.
+
+    ``max_output_tokens`` is the caller's own ``max_tokens`` when set (the
+    ceiling they actually asked for), otherwise a bounded default allowance —
+    zero would price the prompt only and let a single long answer blow the cap.
+    """
+    out = (max_output_tokens if max_output_tokens and max_output_tokens > 0
+           else _DEFAULT_RESERVE_OUTPUT_TOKENS)
+    return max(0, prompt_tokens) * input_rate + out * output_rate
+
+
 def _provider_models_url(provider_type: str, base_url: str) -> str:
     """Upstream model-list endpoint per provider type."""
     base = (base_url or _default_base_url(provider_type)).rstrip("/")
@@ -2517,12 +2544,31 @@ def create_app(config: WiwiConfig) -> FastAPI:
         # single-request headroom now admit exactly one.
         #
         # Estimate: the request's serialized size / 4 (the same estimator the
-        # TPM path uses, reconciled to actual usage at pricing time), plus a
-        # small output allowance so a huge-prompt/small-cap request cannot
-        # bill past the cap on output tokens alone.
+        # TPM path uses, reconciled to actual usage at pricing time), priced at
+        # the routed model's own rates plus the caller's output ceiling
+        # (AUDIT #633). It used to be a flat ``est/4 * 1e-6 + 0.0001`` whatever
+        # the model — ~2% of a frontier model's real prompt cost, which
+        # reopened the concurrency window the reservation exists to close.
         reserved = 0.0
         if info.key_type != "master" and info.max_budget is not None:
-            est_spend = est / 4.0 * 1e-6 + 0.000_1
+            _grp, _deps = state_.router.resolve_group(group)
+            _rate_in = _rate_out = 0.0
+            for _dep in _deps:
+                _p = state_.cost._lookup(
+                    f"{_dep.provider.provider_type}/{_dep.model_id}",
+                    _dep.provider.provider_type, _dep.provider.name)
+                if _p:
+                    _rate_in = _p["input_cost_per_token"]
+                    _rate_out = _p["output_cost_per_token"]
+                    break
+            # An unpriced group keeps the historical flat estimate: the cap
+            # cannot price it either, and the unpriced_model_policy gate
+            # (AUDIT #323) is what governs that case.
+            if _rate_in or _rate_out:
+                est_spend = _admission_reserve(
+                    est, ir_req.gen_params.max_tokens, _rate_in, _rate_out)
+            else:
+                est_spend = est / 4.0 * 1e-6 + 0.000_1
             if est_spend > 0:
                 try:
                     ok = await state.auth.reserve_budget(info.key_id, est_spend)

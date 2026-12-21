@@ -71,7 +71,18 @@ is not fixed in the same change.
 
 ---
 
-## ✅ Fixed — core layer round 219 (2026-12-16)
+## ✅ Fixed — round 221: the admission reserve ignored the model's price (2026-12-19)
+
+**Section status:** fixed — #633 (round 221). Test: `tests/test_fix_round221.py`.
+
+### 633. The admission budget reserve used a flat per-request guess, ~2% of a frontier model's real cost
+
+**Severity:** 🟠 High · **Status: fixed** — round 221
+**Files:** `wiwi/server/app.py` (the reserve block in `_chat_like`, and the new `_admission_reserve` helper beside `_provider_models_url`).
+**Trigger:** the reservation that keeps concurrent admissions honest (AUDIT #324) computed `est/4 * 1e-6 + 0.0001` for every budget-capped key, whatever the model. Probed against a frontier rate ($15/M in, $75/M out): 4000 estimated prompt tokens reserved **$0.0011** against a real prompt cost of **$0.06** — 1.8%. An operator pricing that model in the console got a cap that admitted ~55 concurrent requests per dollar of headroom.
+**Fix:** `_admission_reserve(prompt_tokens, max_output_tokens, input_rate, output_rate)` prices the routed group's own deployment rates through the same `CostEngine._lookup` the biller uses, and reserves prompt tokens at the input rate plus the caller's `max_tokens` (or a 256-token default) at the output rate. An unpriced group keeps the old flat estimate, because the cap cannot price it either and the `unpriced_model_policy` gate (AUDIT #323) owns that case. Pinned by `tests/test_fix_round221.py`: the helper's arithmetic, an expensive model refused at a thin cap, and a cheap model still admitted under the same cap.
+
+---
 
 **Section status:** fixed — #630 (round 219).
 
