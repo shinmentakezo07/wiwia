@@ -158,6 +158,17 @@ class LineSSEParser:
             # return an event and queue another one.
             nxt = self.feed_line(line)
             if nxt is not None:
+                # Invariant (see class docstring): _pending is only ever set
+                # right after a flush()-via-feed_line drained _data, so this
+                # recursive call should never itself have anything buffered
+                # to also return a pending event for. If that ever fires, the
+                # invariant was violated elsewhere (e.g. a second call site
+                # started setting _pending) and an event would otherwise be
+                # silently dropped on the next line below.
+                assert self._pending is None, (
+                    "LineSSEParser._pending invariant violated: recursive "
+                    "feed_line produced a second pending event"
+                )
                 self._pending = nxt
             return pending
         line = line.removeprefix("\ufeff")
