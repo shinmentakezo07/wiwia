@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-**wiwi** is a self-hosted unified LLM gateway proxy (LiteLLM-shaped): three inbound API dialects — OpenAI Chat, OpenAI Responses (Codex CLI), Anthropic Messages — plus the legacy OpenAI Completions shape and a browser-session twin of Chat, all route through one canonical internal representation (IR) to any of thirteen outbound provider types; responses are always re-encoded in the caller's inbound dialect (e.g. Claude Code backed by GPT). Adds virtual keys, budgets, rate limits, key pools with smooth weighted round-robin, retries/cooldowns/fallbacks, a health healer, cost tracking, request logs, and an admin web UI.
+**wiwi** is a self-hosted unified LLM gateway proxy (LiteLLM-shaped): three inbound API dialects — OpenAI Chat, OpenAI Responses (Codex CLI), Anthropic Messages — plus the legacy OpenAI Completions shape and a browser-session twin of Chat, all route through one canonical internal representation (IR) to any of twelve outbound provider types; responses are always re-encoded in the caller's inbound dialect (e.g. Claude Code backed by GPT). Adds virtual keys, budgets, rate limits, key pools with smooth weighted round-robin, retries/cooldowns/fallbacks, a health healer, cost tracking, request logs, and an admin web UI.
 
 **Use the ambient `python3` on PATH (3.12.11 on the mount where this was last measured, 3.13.5 on an earlier one — the pinned version moves between mounts, so trust `python3 --version`) / `pytest` (9.1.1) / `ruff` on PATH** — they have the project installed (`import wiwi` resolves to this checkout). Never invoke `.venv/bin/python`: on some mounts the directory does not exist or is an empty uv-venv symlink, and where a populated one exists it is not the interpreter the suite is verified on.
 
@@ -64,7 +64,7 @@ wire codec (inbound) ──decode──► IR ──adapter.encode_request──
 wire encoder (inbound) ◄──IRStreamDelta/IRResponse◄──adapter.decode─── provider
 ```
 
-Adding an inbound surface = one new module in `wiwi/wire/`; adding a provider = one new adapter in `wiwi/providers/` + a branch in `registry.get_adapter()` (or a documented entry in `_OPENAI_WIRE_TYPES`). Core code (`core/gateway.py`) never branches on dialect or provider name. Request flow end-to-end is best traced through `server/app.py:run_chat_like` (decode → auth → rate limit → journal replay check → router retries/fallbacks → gateway complete/stream) and back out through the wire encoders; `core/context.py:RequestContext` (121 lines) is the single mutable holder threaded through all of it.
+Adding an inbound surface = one new module in `wiwi/wire/`; adding a provider = one new adapter in `wiwi/providers/` + a branch in `registry.get_adapter()` (or a documented entry in `_OPENAI_WIRE_TYPES`). Core code (`core/gateway.py`) never branches on dialect or provider name. Request flow end-to-end is best traced through `server/app.py:run_chat_like` (decode → auth → rate limit → journal replay check → router retries/fallbacks → gateway complete/stream) and back out through the wire encoders; `core/context.py:RequestContext` (127 lines) is the single mutable holder threaded through all of it.
 
 Inbound surfaces: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, the legacy `POST /v1/completions` (`wire/openai_completions.py`, `choices[].text` not a chat transcript), and `POST /v1/playground/completions` — the Chat pipeline gated by the `wiwi_session` cookie instead of a bearer key; plus `GET`/`DELETE /v1/responses/{response_id}` (wiwi-owned stored Responses state, `server/response_store.py` — ids are key-scoped, not capability tokens), `GET /v1/models`, `GET /public/models`, `GET /health`, a configurable Prometheus metrics path (`server/metrics.py`), `/admin/*` (master key), `/auth/*` (user sessions), `/cline/oauth/callback`.
 
@@ -76,23 +76,23 @@ Inbound surfaces: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/m
 |---|---|
 | `wire/` | Inbound codecs: `openai_chat.py`, `openai_responses.py`, `anthropic_messages.py`, `openai_completions.py` (legacy `/v1/completions`) — each owns `decode_request`, `encode_response`, a `StreamEncoder`, and `error_body` |
 | `providers/` | Outbound adapters: `openai`, `anthropic`, `gemini`, `openrouter`, `nim`, `cline`, `bai`, `opencode`, `hermes` (+ `hermes_oauth.py`/`hermes_auto_refresh.py`, `cline_oauth.py`/`cline_auto_refresh.py`/`cline_version.py`, `opencode_version.py`, `nim_tool_schema.py`/`nim_native_tools.py`, `token_expiry.py`), plus `base.py` + `registry.py`. `openai-compatible` and `gmicloud` have no adapter file — both resolve to the `openai` adapter via `_OPENAI_WIRE_TYPES` |
-| `core/` | Engine: `gateway.py` (~3.0k lines), `context.py` (RequestContext, 121 lines), `recovery.py` (Backoff, CircuitBreaker, ProbeVerdict, HealthHealer), `telemetry.py` |
+| `core/` | Engine: `gateway.py` (~3.0k lines), `context.py` (RequestContext, 127 lines), `recovery.py` (Backoff, CircuitBreaker, ProbeVerdict, HealthHealer), `telemetry.py` |
 | `ir/` | Internal representation (`types.py`, `builtin_tools.py`, `translation.py`) |
-| `streaming/` | `IRStreamDelta` taxonomy (215 lines, `deltas.py`) + `sse.py` / `coalesce.py` / `resume.py` / `tape_store.py` (durable journals) / `partial_json.py` / `loopdetect.py` / `validation.py` — the contract between adapters and encoders |
+| `streaming/` | `IRStreamDelta` taxonomy (244 lines, `deltas.py`) + `sse.py` / `coalesce.py` / `resume.py` / `tape_store.py` (durable journals) / `partial_json.py` / `loopdetect.py` / `validation.py` — the contract between adapters and encoders |
 | `router/` | Key pools, weighted round-robin, retries, cooldowns, fallbacks, probation |
 | `auth/` | Virtual keys, budgets, users (`keys.py`, `service.py`, `users.py`), batched spend settlement (`spend_buffer.py`) |
 | `ratelimit/` | Sliding-window rpm/tpm (memory default + redis) |
 | `cache/` | Opt-in exact-match response cache (`CacheSettings`, off by default) + opt-in singleflight dedupe (`singleflight.py`) |
 | `cost/` | Token/cost calculation (`pricing.py`) |
 | `logging_core/` | Three-stream logger: request (DB+SSE), proxy (stdout+SSE), audit (sync DB) — `events.py`, `subsystem.py`, `db_sink.py`, `hist.py`, `retention.py` |
-| `server/` | FastAPI app (`app.py`, ~7.7k lines), admin API, `stats.py` rollups, `metrics.py` (Prometheus), `config_store.py`, `response_store.py` (Responses-API state), `backup.py`, static SPA serving |
+| `server/` | FastAPI app (`app.py`, ~3.7k lines), admin API, `stats.py` rollups, `metrics.py` (Prometheus), `config_store.py`, `response_store.py` (Responses-API state), `backup.py`, static SPA serving |
 | `server/routers/` | HTTP routers, one module per admin surface. A router owns the HTTP shape (path, method, request/response models) and delegates the rules to `server/services/`. The auth guard is a **module-level** dependency — a per-app closure is invisible to FastAPI's annotation resolver, which silently demotes the parameter to a body field (AUDIT #508) |
 | `server/schemas/` | Pydantic v2 request/response models per surface. `extra="ignore"`; a validator raises `ValueError` (a `TypeError` escapes as an unhandled 500) |
 | `server/services/` | The business rules behind the routes (authorization, invariants), raising `APIError`. No FastAPI imports — the rules are testable without an HTTP client |
 | `server/dependencies.py` | The auth guards as importable FastAPI dependencies (`require_user`, `require_admin`), reading the app state via `request.app.state.wiwi` |
 | `server/errors.py` | `APIError` (status + error type + dialect) and the per-dialect renderer. A raised `APIError` becomes the caller's dialect body; a request-validation failure becomes a **400**, never FastAPI's 422 |
-| `web/` | Admin UI + public site (React 19 + TypeScript + Vite 6 + Tailwind 4), 56 page components in `src/pages/` |
-| `tests/` | Pytest suite — 251 files collecting ~4,300 tests: thematic regressions plus numbered `test_fix_roundN.py` |
+| `web/` | Admin UI + public site (React 19 + TypeScript + Vite 6 + Tailwind 4), 53 page components in `src/pages/` |
+| `tests/` | Pytest suite — 256 files collecting ~4,400 tests: thematic regressions plus numbered `test_fix_roundN.py` |
 | `docs/` | Design specs (intentionally run ahead of implementation) + `docs/superpowers/{plans,specs}` |
 
 Two adapters carry provider-specific quirks that live in `providers/` (never in `core/`):
@@ -143,8 +143,21 @@ Error bodies are dialect-correct per surface (OpenAI `{"error":{…}}` vs Anthro
 - Upstream mocking with `respx`; **use the decorator form** (`@respx.mock`) — the context-manager form is broken in respx 0.23 + httpx 0.28.
 - Property-based round-trip tests use `hypothesis` (persistent cache in `.hypothesis/`) — the right tool for codec/adapter invariants.
 - Default master key for admin-auth'd tests: `sk-wiwi-master-test` via `Authorization: Bearer …`.
-- New bug fixes go into the next unused numbered regression file (`test_fix_roundN.py`) rather than topic files. Find the next number with `ls tests/test_fix_round*.py | sed 's/.*round//;s/\.py//' | sort -n | tail -3` — **never assume one, and never trust a plain `ls`**: it sorts lexicographically, so `round9.py` appears after `round164.py`. As of 2026-11-09 the highest is `round205`, so the next file is `round206`; 201 of these files exist, with gaps at 1 (never created), 5 (`test_bugfix_round5.py` is the legacy filename), 102, 147, and 188. (`test_fix_round124_e2e.py` is a non-numeric filename that trips a naive `sort -n`.)
-- Run full pytest + ruff before claiming work done or committing — both green at commit time. Measured baseline 2026-11-09: `4299 passed, 13 skipped, 2 warnings in ~260s` (250 files, 4,312 collected). Some of those warnings are `aiosqlite` worker threads outliving their event loop (`AUDIT.md` #475): harmless here, and do **not** try to silence them by escalating that warning class to an error — pytest charges the failure to an unrelated test.
+- New bug fixes go into the next unused numbered regression file (`test_fix_roundN.py`) rather than topic files. **Never assume the number and never trust a plain `ls`** — it sorts lexicographically (`round9.py` after `round164.py`), and `test_fix_round124_e2e.py` trips a naive `sort -n`. It has drifted stale twice, so derive it from the filenames rather than re-measuring by hand:
+
+  ```bash
+  python3 - <<'EOF'
+  import glob, re
+  present = {int(m.group(1)) for p in glob.glob("tests/test_fix_round*.py")
+             if (m := re.match(r"tests/test_fix_round(\d+)", p))}
+  print("max:", max(present), "next:", max(present) + 1,
+        "files:", len(present),
+        "missing:", [n for n in range(1, max(present) + 1) if n not in present])
+  EOF
+  ```
+
+  Measured 2026-12-21: highest is `round221`, next is `round222`, 206 numeric files exist, gaps at `1`, `5` (the legacy `test_bugfix_round5.py`), `21`, `22`, `44`, `46`, `53`, `84`, `102`, `144`, `147`, `159`, `160`, `188`, `220`.
+- Run full pytest + ruff before claiming work done or committing — both green at commit time. Measured baseline 2026-12-21: `4431 passed, 12 skipped, 4 warnings in ~396s` (256 files). Some of those warnings are `aiosqlite` worker threads outliving their event loop (`AUDIT.md` #475): harmless here, and do **not** try to silence them by escalating that warning class to an error — pytest charges the failure to an unrelated test.
 
 ## Conventions & guardrails
 
@@ -186,7 +199,7 @@ Error bodies are dialect-correct per surface (OpenAI `{"error":{…}}` vs Anthro
 
 ## Where to start reading
 
-`server/app.py` is ~7.7k lines and `core/gateway.py` ~3.0k — don't read either top to bottom. `AppState` and `lifespan` are module-level (not inside `create_app`); `create_app` holds the helpers, the error handlers, and most of the routes (the `/admin/keys` ones now live in `server/routers/admin_keys.py`). To navigate it, grep for the surface you care about (`@app.post("/v1`, `@app.get("/admin`, …) rather than scrolling. For a request's full path, start at `run_chat_like` in `server/app.py` — a thin telemetry wrapper over the `_chat_like` body — and follow the pipeline it names; `RequestContext` (`core/context.py`, 121 lines) is the single mutable object threaded through every stage, so reading its fields tells you what the pipeline carries. For streaming, read `streaming/deltas.py` (215 lines, the whole contract) before any adapter. `docs/QUICKSTART.md`, `docs/API_REFERENCE.md`, `docs/CONFIG.md`, `docs/PROVIDERS.md`, and `docs/STREAMING.md` are the practical companion docs; `detailed.md` is a code-derived technical reference.
+`server/app.py` is ~3.7k lines and `core/gateway.py` ~3.0k — don't read either top to bottom. `AppState` and `lifespan` are module-level (not inside `create_app`); `create_app` holds the helpers, the error handlers, and most of the routes (the `/admin/keys` ones now live in `server/routers/admin_keys.py`). To navigate it, grep for the surface you care about (`@app.post("/v1`, `@app.get("/admin`, …) rather than scrolling. For a request's full path, start at `run_chat_like` in `server/app.py` — a thin telemetry wrapper over the `_chat_like` body — and follow the pipeline it names; `RequestContext` (`core/context.py`, 127 lines) is the single mutable object threaded through every stage, so reading its fields tells you what the pipeline carries. For streaming, read `streaming/deltas.py` (244 lines, the whole contract) before any adapter. `docs/QUICKSTART.md`, `docs/API_REFERENCE.md`, `docs/CONFIG.md`, `docs/PROVIDERS.md`, and `docs/STREAMING.md` are the practical companion docs; `detailed.md` is a code-derived technical reference.
 
 ## Docs vs. code
 
