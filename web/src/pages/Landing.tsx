@@ -20,6 +20,7 @@ import {
   Terminal,
   Timer,
 } from "lucide-react";
+import { HERO_BEAMS_FULL, HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
 import { Card } from "@/components/ui";
 import { GraphSection, OpenAIIcon, AnthropicIcon, GeminiIcon, OpenRouterIcon, MoonshotIcon } from "@/components/AnimatedBeam";
 import { EnterpriseShowcase } from "@/components/landing/EnterpriseShowcase";
@@ -543,6 +544,9 @@ export function LandingPage() {
     <div className="space-y-16 pb-24">
       {/* ══ hero ══ */}
       <section className="full-bleed relative flex min-h-[calc(100vh-64px)] items-center justify-center overflow-hidden bg-black px-6 sm:px-12">
+        {/* Animated beam backdrop */}
+        <HeroBeamBackdrop beams={HERO_BEAMS_FULL} />
+        <div className="hero-vignette pointer-events-none absolute inset-0" aria-hidden />
 
         <div className="relative mx-auto -mt-8 grid w-full max-w-7xl items-center gap-14 lg:grid-cols-[1.05fr_0.95fr]">
         <div className="animate-hero-enter text-center lg:text-left">
