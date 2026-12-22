@@ -52,14 +52,17 @@ def fold_thinking_parts(deltas) -> list:
     parts: list[ir.ThinkingPart] = []
     text_bits: list[str] = []
     signature: str | None = None
+    encrypted: str | None = None
 
     def _flush() -> None:
-        nonlocal text_bits, signature
+        nonlocal text_bits, signature, encrypted
         joined = "".join(text_bits)
-        if joined:
-            parts.append(ir.ThinkingPart(joined, signature=signature))
+        if joined or encrypted:
+            parts.append(ir.ThinkingPart(joined, signature=signature,
+                                         encrypted_content=encrypted))
         text_bits = []
         signature = None
+        encrypted = None
 
     for d in deltas:
         if not isinstance(d, dl.ThinkingDelta):
@@ -75,6 +78,8 @@ def fold_thinking_parts(deltas) -> list:
             continue
         if d.text:
             text_bits.append(d.text)
+        if d.encrypted_content:
+            encrypted = d.encrypted_content
         if d.signature:
             signature = d.signature
             # The signature is the block's END marker: this run is complete,
@@ -206,9 +211,14 @@ class StreamTape:
                 if tc is not None:
                     if raw:
                         try:
-                            tc.args = json.loads(_repair_truncated_json(raw))
-                        except (json.JSONDecodeError, ValueError):
+                            parsed = json.loads(_repair_truncated_json(raw))
+                        except (json.JSONDecodeError, ValueError, RecursionError):
                             tc.raw_args = raw
+                        else:
+                            if isinstance(parsed, dict):
+                                tc.args = parsed
+                            else:
+                                tc.raw_args = raw
                     else:
                         tc.raw_args = raw
                     out.append(tc)
@@ -218,9 +228,14 @@ class StreamTape:
             raw = "".join(arg_bufs.get(idx, []))
             if raw:
                 try:
-                    tc.args = json.loads(_repair_truncated_json(raw))
-                except (json.JSONDecodeError, ValueError):
+                    parsed = json.loads(_repair_truncated_json(raw))
+                except (json.JSONDecodeError, ValueError, RecursionError):
                     tc.raw_args = raw
+                else:
+                    if isinstance(parsed, dict):
+                        tc.args = parsed
+                    else:
+                        tc.raw_args = raw
             else:
                 tc.raw_args = raw
             out.append(tc)

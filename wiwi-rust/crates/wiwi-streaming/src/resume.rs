@@ -52,20 +52,23 @@ where
     let mut parts: Vec<ThinkingPart> = Vec::new();
     let mut text_bits: Vec<String> = Vec::new();
     let mut signature: Option<String> = None;
+    let mut encrypted: Option<String> = None;
 
     fn flush(
         parts: &mut Vec<ThinkingPart>,
         text_bits: &mut Vec<String>,
         signature: &mut Option<String>,
+        encrypted: &mut Option<String>,
     ) {
         let joined = text_bits.concat();
-        if !joined.is_empty() {
+        let blob = encrypted.take();
+        if !joined.is_empty() || blob.is_some() {
             parts.push(ThinkingPart {
                 text: joined,
                 signature: signature.take(),
                 block_type: ThinkingBlockType::Thinking,
                 data: None,
-                encrypted_content: None,
+                encrypted_content: blob,
             });
         }
         text_bits.clear();
@@ -77,11 +80,11 @@ where
             // A content delta ends the thinking run: the next thinking delta
             // opens a NEW block whose signature must not be glued onto the
             // previous run's text.
-            flush(&mut parts, &mut text_bits, &mut signature);
+            flush(&mut parts, &mut text_bits, &mut signature, &mut encrypted);
             continue;
         };
         if d.block_type.as_deref() == Some("redacted_thinking") {
-            flush(&mut parts, &mut text_bits, &mut signature);
+            flush(&mut parts, &mut text_bits, &mut signature, &mut encrypted);
             parts.push(ThinkingPart {
                 text: String::new(),
                 signature: None,
@@ -94,16 +97,21 @@ where
         if !d.text.is_empty() {
             text_bits.push(d.text.clone());
         }
+        if let Some(blob) = &d.encrypted_content {
+            if !blob.is_empty() {
+                encrypted = Some(blob.clone());
+            }
+        }
         if let Some(sig) = &d.signature {
             signature = Some(sig.clone());
             // The signature is the block's END marker: this run is complete,
             // so the next thinking text opens a new part. Without the flush
             // two signed blocks fused and the first block's text went
             // upstream unsigned on replay.
-            flush(&mut parts, &mut text_bits, &mut signature);
+            flush(&mut parts, &mut text_bits, &mut signature, &mut encrypted);
         }
     }
-    flush(&mut parts, &mut text_bits, &mut signature);
+    flush(&mut parts, &mut text_bits, &mut signature, &mut encrypted);
     parts
 }
 
@@ -945,5 +953,29 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].text, "a");
         assert_eq!(parts[1].text, "b");
+    }
+
+    #[test]
+    fn fold_preserves_encrypted_content() {
+        let deltas = vec![IRStreamDelta::ThinkingDelta(ThinkingDelta {
+            text: "plan".into(),
+            encrypted_content: Some("BLOB".into()),
+            ..Default::default()
+        })];
+        let parts = fold_thinking_parts(&deltas);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "plan");
+        assert_eq!(parts[0].encrypted_content.as_deref(), Some("BLOB"));
+
+        // A blob-only run is still a part — dropping it loses the replay token.
+        let blob_only = vec![IRStreamDelta::ThinkingDelta(ThinkingDelta {
+            text: String::new(),
+            encrypted_content: Some("BLOB2".into()),
+            ..Default::default()
+        })];
+        let parts = fold_thinking_parts(&blob_only);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "");
+        assert_eq!(parts[0].encrypted_content.as_deref(), Some("BLOB2"));
     }
 }

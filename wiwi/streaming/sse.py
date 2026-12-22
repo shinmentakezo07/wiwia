@@ -210,6 +210,10 @@ class LineSSEParser:
             if self._data:
                 self._pending = SSEEvent("", line)
                 return self.flush()
+            # A bare payload terminates itself and is not an SSE field, so an
+            # ``event:`` line left over from an unfinished frame must not ride
+            # along onto the next framed event.
+            self._event = ""
             return SSEEvent("", line)
         return None
 

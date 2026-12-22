@@ -275,6 +275,10 @@ impl LineSSEParser {
                 });
                 return self.flush();
             }
+            // A bare payload terminates itself and is not an SSE field, so an
+            // `event:` line left over from an unfinished frame must not ride
+            // along onto the next framed event.
+            self.event.clear();
             return Some(SSEEvent {
                 event: String::new(),
                 data: line.to_string(),
@@ -462,6 +466,24 @@ mod tests {
         let mut p2 = LineSSEParser::new(true);
         assert_eq!(p2.feed_line("id: 42"), None);
         assert_eq!(p2.feed_line("retry: 1000"), None);
+        // A stale event name must not leak onto the next framed event.
+        let mut p3 = LineSSEParser::new(true);
+        assert_eq!(p3.feed_line("event: ping"), None);
+        assert_eq!(
+            p3.feed_line(r#"{"a":1}"#),
+            Some(SSEEvent {
+                event: String::new(),
+                data: r#"{"a":1}"#.into()
+            })
+        );
+        assert_eq!(p3.feed_line("data: x"), None);
+        assert_eq!(
+            p3.feed_line(""),
+            Some(SSEEvent {
+                event: String::new(),
+                data: "x".into()
+            })
+        );
     }
 
     #[test]

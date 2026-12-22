@@ -1113,9 +1113,14 @@ class Gateway:
                     if tc is not None:
                         if raw:
                             try:
-                                tc.args = json.loads(_repair_truncated_json(raw))
-                            except (json.JSONDecodeError, ValueError):
+                                parsed = json.loads(_repair_truncated_json(raw))
+                            except (json.JSONDecodeError, ValueError, RecursionError):
                                 tc.raw_args = raw
+                            else:
+                                if isinstance(parsed, dict):
+                                    tc.args = parsed
+                                else:
+                                    tc.raw_args = raw
                         else:
                             tc.raw_args = raw
                         tool_calls.append(tc)
@@ -1249,9 +1254,14 @@ class Gateway:
                 raw = "".join(arg_bufs.get(idx, []))
                 if raw:
                     try:
-                        tc.args = json.loads(_repair_truncated_json(raw))
-                    except (json.JSONDecodeError, ValueError):
+                        parsed = json.loads(_repair_truncated_json(raw))
+                    except (json.JSONDecodeError, ValueError, RecursionError):
                         tc.raw_args = raw
+                    else:
+                        if isinstance(parsed, dict):
+                            tc.args = parsed
+                        else:
+                            tc.raw_args = raw
                 else:
                     tc.raw_args = raw
                 tool_calls.append(tc)
