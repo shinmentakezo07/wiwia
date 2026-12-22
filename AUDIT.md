@@ -63,6 +63,43 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 225: partial-JSON healing gaps, strictness, and hot-path cost (2026-12-22)
+
+**Section status:** fixed — #641–#645 (round 225). Tests: `tests/test_fix_round225.py`,
+`tests/fixtures/partial_json_corpus.json`, and the Rust `partial_json` unit tests.
+
+### 641. A control character after a backslash survived healing and produced invalid JSON
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 225
+**Files:** `wiwi/streaming/partial_json.py:579` (`_heal_json_text`), `wiwi-rust/crates/wiwi-streaming/src/partial_json.rs:561` (`heal_json_text`).
+**Trigger:** a model streamed a string containing a backslash immediately followed by a raw newline, tab, or NUL (`{"a": "x\\\n"}`). The heal pass saw the backslash and copied it, then copied the raw control character verbatim, so the "healed" output was still rejected by `json.loads`/`orjson.loads` and every tool argument fell back to `{}`. **Fix:** when the character after a backslash is a control character, emit the escaped form (`\\` + `\n`/`\t`/`\u0000` etc.) so the decoded value preserves both the backslash and the control character. Pinned by `tests/test_fix_round225.py::test_heal_escapes_control_char_after_backslash` and the golden corpus.
+
+### 642. Trailing garbage after a root scalar was not detected or truncated
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 225
+**Files:** `wiwi/streaming/partial_json.py:122` (`_scan_into`), `wiwi-rust/crates/wiwi-streaming/src/partial_json.rs:94` (`scan_into`).
+**Trigger:** a root-level number/bool/null/string followed by text (`123 abc`, `true x`, `"abc" x`). The scanner only set `root_done` for containers/strings, so bare root tokens never closed; the heal pass kept appending the garbage and strict parsing failed. **Fix:** bare-token tracking ends a top-level token at whitespace/break characters, sets `root_done`, and flags non-whitespace trailing characters as malformed; healing truncates the trailing garbage and keeps the scalar. Pinned by `test_root_scalar_trailing_garbage_is_truncated` and the shared corpus.
+
+### 643. Missing commas between object members or array elements were not healed
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 225
+**Files:** `wiwi/streaming/partial_json.py:122` (`_scan_into`), `wiwi-rust/crates/wiwi-streaming/src/partial_json.rs:94` (`scan_into`).
+**Trigger:** models frequently emit `{"a": 1 "b": 2}` or `[1 2]`; strict parsing failed, and the heal pass only removed duplicate/trailing commas, never inserted a missing one. **Fix:** the scanner records `value_end` after a completed value and flags a following value/key without a comma; the healer inserts the comma before the next key, string, container, literal, or number. Pinned by `test_missing_commas_are_healed` and the corpus.
+
+### 644. Python-vs-orjson strictness drift and duplicated repair paths
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 225
+**Files:** `wiwi/streaming/partial_json.py:969-1000` (`parse_repaired_json`/`repair_to_object`), `wiwi-rust/crates/wiwi-streaming/src/partial_json.rs:933-949`; call sites in `wire/openai_chat.py`, `wire/openai_responses.py`, `providers/openai_adapter.py`, `providers/openrouter_adapter.py`, `core/gateway.py`, `streaming/resume.py`, `streaming/validation.py` (and Rust counterparts); `wiwi-rust/crates/wiwi-streaming/src/resume.rs`.
+**Trigger:** `json.loads` accepted Python-only `NaN`/`Infinity` and lone surrogates while `orjson.loads` rejected them, and each of the seven repair sites hand-rolled its own `json.loads(_repair_truncated_json(...))` with different fallbacks (the Rust resume path even wrapped a repaired scalar into `{"value": ...}`). **Fix:** both ports expose a single never-raise seam (`parse_repaired_json` → `(ok, value)`, `repair_to_object` → object or `None`) that normalizes `NaN`/`Infinity`/`-Infinity` to `null`, drops lone surrogate escapes while preserving valid pairs, and only returns objects for tool args; every repair site now uses it, and the Rust resume path falls back to `raw_args` for non-objects exactly like Python. Extra healing covers `True`/`False`/`None`/`undefined`, `//` and `/* */` comments, stray semicolons, and single-quoted strings. Pinned by `test_shared_repair_helpers`, `test_repair_call_sites_use_shared_normalization`, and the shared corpus.
+
+### 645. Incremental scanning re-walked the buffer, heal/trim copied it, and healed output was unbounded
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 225
+**Files:** `wiwi/streaming/partial_json.py:48,64,623,1044` (`MAX_HEALED_CHARS`, `heal_stats`, `PartialJSONParser`), `wiwi-rust/crates/wiwi-streaming/src/partial_json.rs:32,94,561,827,992`.
+**Trigger:** Rust `scan_into` restarted from byte 0 on every feed (`char_indices().skip_while(...)`), making streamed tool calls O(n²); the trim/heal helpers allocated a full `Vec<char>` per call and counted chars repeatedly; Python `PartialJSONParser.feed` reparsed the whole buffer on every fragment with no way to throttle; a malformed 1 MiB buffer full of raw control characters could expand to ~6 MiB during healing; and a stray `/` outside a comment could spin the heal loop because `/` was both a bare-token break and an unhandled branch. **Fix:** Rust scanning slices from `st.pos`, trim helpers work on byte indices without full-buffer char vectors, and `heal_json_text` tracks char counts directly; both ports cap healed output at `MAX_BUFFER_BYTES * 2` and fall back to the original text when exceeded; Python adds opt-in `PartialJSONParser(min_interval_ms=...)` (default 0 keeps per-feed exactness) and category-only repair counters (`heal_stats`/`reset_heal_stats`); stray `/` is skipped with a `stray_slash` category and scanner flag. Pinned by `test_reparse_throttle_skips_redundant_parses`, `test_healed_output_cap_returns_original`, `test_repair_telemetry_counts_categories_without_payload`, the large-stream bound test, and Rust `parser_throttle_caches_between_feeds`.
+
+---
+
 ## ✅ Fixed — round 223: partial-JSON auto-healing and linear trimming (2026-12-22)
 
 **Section status:** fixed — #638, #639 (round 223). Test: `tests/test_fix_round223.py`.

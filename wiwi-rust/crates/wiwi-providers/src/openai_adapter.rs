@@ -684,12 +684,7 @@ impl ProviderAdapter for OpenAIAdapter {
                         Ok(Value::Object(o)) => o,
                         Ok(_) => Map::new(),
                         Err(_) => {
-                            let repaired =
-                                wiwi_streaming::partial_json::repair_truncated_json(&raw, None);
-                            match serde_json::from_str::<Value>(&repaired) {
-                                Ok(Value::Object(o)) => o,
-                                _ => Map::new(),
-                            }
+                            wiwi_streaming::partial_json::repair_to_object(&raw).unwrap_or_default()
                         }
                     };
                     (parsed, raw)

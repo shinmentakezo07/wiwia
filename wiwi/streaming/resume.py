@@ -186,10 +186,8 @@ class StreamTape:
         build_continuation_messages so a resumed stream does not re-emit
         tool calls the client already received.
         """
-        import json
-
         from wiwi.ir import types as ir
-        from wiwi.streaming.partial_json import _repair_truncated_json
+        from wiwi.streaming.partial_json import repair_to_object
         out: list[ir.ToolUsePart] = []
         open_calls: dict[int, ir.ToolUsePart] = {}
         # List buffers joined once per close (AUDIT #104: repeated string
@@ -210,15 +208,11 @@ class StreamTape:
                 raw = "".join(arg_bufs.pop(d.index, []))
                 if tc is not None:
                     if raw:
-                        try:
-                            parsed = json.loads(_repair_truncated_json(raw))
-                        except (json.JSONDecodeError, ValueError, RecursionError):
-                            tc.raw_args = raw
+                        parsed = repair_to_object(raw)
+                        if parsed is not None:
+                            tc.args = parsed
                         else:
-                            if isinstance(parsed, dict):
-                                tc.args = parsed
-                            else:
-                                tc.raw_args = raw
+                            tc.raw_args = raw
                     else:
                         tc.raw_args = raw
                     out.append(tc)
@@ -227,15 +221,11 @@ class StreamTape:
             tc = open_calls[idx]
             raw = "".join(arg_bufs.get(idx, []))
             if raw:
-                try:
-                    parsed = json.loads(_repair_truncated_json(raw))
-                except (json.JSONDecodeError, ValueError, RecursionError):
-                    tc.raw_args = raw
+                parsed = repair_to_object(raw)
+                if parsed is not None:
+                    tc.args = parsed
                 else:
-                    if isinstance(parsed, dict):
-                        tc.args = parsed
-                    else:
-                        tc.raw_args = raw
+                    tc.raw_args = raw
             else:
                 tc.raw_args = raw
             out.append(tc)

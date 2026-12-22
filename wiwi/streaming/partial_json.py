@@ -21,7 +21,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from collections import Counter
+from threading import Lock
 from typing import Any
+
+import structlog
+
+log = structlog.get_logger(__name__)
 
 # Pairs that need closing when truncated.
 _OPEN_CLOSE = {"{": "}", "[": "]", "(": ")"}
@@ -34,6 +41,36 @@ _QUOTE = '"'
 # stream that grows the buffer until the gateway OOMs.
 MAX_BUFFER_BYTES = 1024 * 1024
 MAX_REPAIR_DEPTH = 4096
+# A malformed input full of raw control characters can expand up to 6x when
+# healed (\u00xx). Refuse to build a healed result beyond this budget; the
+# caller's strict parse then fails and falls back to {} instead of allocating
+# unbounded memory.
+MAX_HEALED_CHARS = MAX_BUFFER_BYTES * 2
+
+# Repair-category counters (no raw payload ever recorded). Exposed for tests
+# and operator diagnostics via heal_stats(); production callers log only the
+# category names at debug level.
+_HEAL_COUNTS: Counter[str] = Counter()
+_HEAL_LOCK = Lock()
+
+
+def _record_heal(categories: set[str]) -> None:
+    if not categories:
+        return
+    with _HEAL_LOCK:
+        _HEAL_COUNTS.update(categories)
+
+
+def heal_stats() -> dict[str, int]:
+    """Return a copy of the process-wide repair category counters."""
+    with _HEAL_LOCK:
+        return dict(_HEAL_COUNTS)
+
+
+def reset_heal_stats() -> None:
+    """Clear the repair category counters (tests / operator reset)."""
+    with _HEAL_LOCK:
+        _HEAL_COUNTS.clear()
 
 
 class _ScanState:
@@ -43,6 +80,7 @@ class _ScanState:
 
     __slots__ = (
         "escaped",
+        "in_bare",
         "in_string",
         "malformed",
         "open_idx",
@@ -51,6 +89,7 @@ class _ScanState:
         "prev_sig",
         "root_done",
         "stack",
+        "value_end",
     )
 
     def __init__(self) -> None:
@@ -63,11 +102,21 @@ class _ScanState:
         self.pos = 0
         # ``malformed`` records anything the repair pass should heal once the
         # text is closed: raw control characters inside strings, a trailing
-        # comma before a closer, a mismatched/extra closer, or trailing
-        # garbage after a completed top-level value. ``root_done`` is the
-        # incremental half of the trailing-garbage check.
+        # comma before a closer, a mismatched/extra closer, trailing garbage
+        # after a completed top-level value, an invalid escape, a missing
+        # comma between values, or a stray backslash outside a string.
+        # ``root_done`` is the incremental half of the trailing-garbage check.
         self.malformed = False
         self.root_done = False
+        # Bare-token / missing-comma tracking. ``in_bare`` is true while the
+        # scanner is inside a number/literal/other unquoted token; ``value_end``
+        # is true once such a token (or a string/container) has completed and a
+        # comma is expected before the next value/key.
+        self.in_bare = False
+        self.value_end = False
+
+
+_BARE_BREAK = frozenset(" \t\n\r{}[]\",:;'/\\")
 
 
 def _scan_into(st: _ScanState, text: str) -> None:
@@ -80,16 +129,22 @@ def _scan_into(st: _ScanState, text: str) -> None:
     in_string, escaped, prev_sig = st.in_string, st.escaped, st.prev_sig
     open_idx, open_is_key = st.open_idx, st.open_is_key
     malformed, root_done = st.malformed, st.root_done
+    in_bare, value_end = st.in_bare, st.value_end
     for idx in range(st.pos, len(text)):
         ch = text[idx]
         if in_string:
             if escaped:
                 escaped = False
+                # Simple invalid escapes are healed by the repair pass; \u
+                # validity is checked lazily only when a \u is present.
+                if ch == "'" or (ch != "u" and ch not in _VALID_SIMPLE_ESCAPES):
+                    malformed = True
             elif ch == "\\":
                 escaped = True
             elif ch == _QUOTE:
                 in_string = False
                 prev_sig = ch
+                value_end = True
                 if not stack:
                     root_done = True
             if ch < " ":
@@ -99,17 +154,39 @@ def _scan_into(st: _ScanState, text: str) -> None:
             if not ch.isspace():
                 malformed = True
             continue
+        if in_bare:
+            if not ch.isspace() and ch >= " " and ch not in _BARE_BREAK:
+                prev_sig = ch
+                continue
+            in_bare = False
+            value_end = True
+            if not stack:
+                root_done = True
+                if not ch.isspace():
+                    malformed = True
+                continue
+        # A completed value immediately followed by a new value/key with no
+        # comma is the common missing-comma malformation; flag it for healing.
+        if value_end and stack and not ch.isspace():
+            top = stack[-1]
+            if top == "]":
+                if ch in "\"'{[-" or ch.isalpha() or ch.isdigit():
+                    malformed = True
+            elif top == "}" and ch in "\"'":
+                malformed = True
         if ch == _QUOTE:
             in_string = True
             open_idx = idx
             open_is_key = (prev_sig in ("{", ",") and bool(stack)
                            and stack[-1] == "}")
+            value_end = False
         elif ch in _OPEN_CLOSE:
             if len(stack) < MAX_REPAIR_DEPTH:
                 stack.append(_OPEN_CLOSE[ch])
             # else: drop the opener on the floor; the repair will close
             # what we have but not balloon the suffix.
             prev_sig = ch
+            value_end = False
         elif ch in _CLOSE_CHARS and stack and stack[-1] == ch:
             if prev_sig == ",":
                 malformed = True
@@ -117,6 +194,8 @@ def _scan_into(st: _ScanState, text: str) -> None:
             prev_sig = ch
             if not stack:
                 root_done = True
+            else:
+                value_end = True
         elif ch in _CLOSE_CHARS:
             malformed = True
             prev_sig = ch
@@ -124,15 +203,32 @@ def _scan_into(st: _ScanState, text: str) -> None:
             if prev_sig in "{[,:":
                 malformed = True  # duplicate / leading / post-colon comma
             prev_sig = ch
+            value_end = False
+        elif ch == ":":
+            prev_sig = ch
+            value_end = False
+        elif ch == "\\":
+            malformed = True
+            prev_sig = ch
+            value_end = False
+        elif ch == "/":
+            # A slash outside a string is only a comment (which still needs
+            # healing) or stray garbage; flag it so the heal pass runs.
+            malformed = True
+            prev_sig = ch
+            value_end = False
         elif ch < " " and ch not in " \t\n\r":
             malformed = True
         elif not ch.isspace():
+            in_bare = True
             prev_sig = ch
+            value_end = False
         elif ch not in " \t\n\r":
             malformed = True
     st.in_string, st.escaped, st.prev_sig = in_string, escaped, prev_sig
     st.open_idx, st.open_is_key = open_idx, open_is_key
     st.malformed, st.root_done = malformed, root_done
+    st.in_bare, st.value_end = in_bare, value_end
     st.pos = len(text)
 
 
@@ -353,47 +449,139 @@ _CONTROL_ESCAPES = {
 }
 
 
-def _has_invalid_escape(text: str) -> bool:
-    """True when *text* contains a backslash escape JSON cannot parse.
+_BARE_LITERAL_MAP = {
+    "NaN": "null",
+    "Infinity": "null",
+    "-Infinity": "null",
+    "True": "true",
+    "False": "false",
+    "None": "null",
+    "undefined": "null",
+}
+# Shapes that may need healing even when the scanner saw no structural error.
+_HEAL_HINT_RE = re.compile(r"NaN|Infinity|'|//|/\*|;|True|False|None|undefined")
 
-    Walks only the backslash positions with ``str.find`` (C speed), so a tool
-    call with no backslashes pays one substring scan. Escaped backslashes are
-    skipped in pairs, which keeps ``"\\\\u1234"`` (a literal backslash followed
-    by ``u1234``) valid while still flagging a real ``"\\uZZZZ"``.
+
+class _HealOverflow(Exception):
+    """Raised internally when a healed result would exceed MAX_HEALED_CHARS."""
+
+
+def _has_bad_unicode_escape(text: str) -> bool:
+    """True when a ``\\uXXXX`` escape is malformed or a lone surrogate.
+
+    Simple invalid escapes are already flagged by the scanner, so this only
+    walks backslash-u positions (C-speed ``str.find``); valid text with no
+    ``\\u`` never reaches it.
     """
     i = text.find("\\")
+    n = len(text)
     while i != -1:
-        if i + 1 >= len(text):
-            return True
-        nxt = text[i + 1]
-        if nxt == "\\":
+        if i + 1 < n and text[i + 1] == "\\":
             i = text.find("\\", i + 2)
             continue
-        if nxt == "u":
+        if i + 1 < n and text[i + 1] == "u":
             hexpart = text[i + 2:i + 6]
-            if len(hexpart) == 4 and all(c in _HEX_SET for c in hexpart):
-                i = text.find("\\", i + 6)
+            if len(hexpart) != 4 or any(c not in _HEX_SET for c in hexpart):
+                return True
+            code = int(hexpart, 16)
+            if 0xD800 <= code <= 0xDBFF:
+                if not (i + 12 <= n and text[i + 6:i + 8] == "\\u"):
+                    return True
+                low_hex = text[i + 8:i + 12]
+                if (len(low_hex) != 4
+                        or any(c not in _HEX_SET for c in low_hex)):
+                    return True
+                if not 0xDC00 <= int(low_hex, 16) <= 0xDFFF:
+                    return True
+                i = text.find("\\", i + 12)
                 continue
-            return True
-        if nxt not in _VALID_SIMPLE_ESCAPES:
-            return True
+            if 0xDC00 <= code <= 0xDFFF:
+                return True
+            i = text.find("\\", i + 6)
+            continue
         i = text.find("\\", i + 2)
     return False
 
 
-def _last_significant(out: list[str]) -> str:
-    for piece in reversed(out):
-        for ch in reversed(piece):
-            if not ch.isspace():
-                return ch
-    return ""
+def _consume_single_quoted(
+        text: str, start: int, cats: set[str]) -> tuple[str, int]:
+    """Heal a single-quoted string starting at *start* into a JSON string.
+
+    Returns ``(json_string, next_index)``. Unterminated input is closed with
+    a double quote so the outer repair can finish the container.
+    """
+    n = len(text)
+    out = ['"']
+    j = start + 1
+    while j < n:
+        ch = text[j]
+        if ch == "'":
+            out.append('"')
+            return "".join(out), j + 1
+        if ch == '"':
+            out.append('\\"')
+            j += 1
+        elif ch == "\\":
+            if j + 1 >= n:
+                j += 1
+                continue
+            nxt = text[j + 1]
+            if nxt == "'":
+                out.append("'")
+                j += 2
+            elif nxt == '"':
+                out.append('\\"')
+                j += 2
+            elif nxt == "\\":
+                out.append("\\\\")
+                j += 2
+            elif nxt in "bfnrt":
+                out.append("\\" + nxt)
+                j += 2
+            elif (nxt == "u" and j + 6 <= n
+                  and all(c in _HEX_SET for c in text[j + 2:j + 6])):
+                code = int(text[j + 2:j + 6], 16)
+                if 0xD800 <= code <= 0xDBFF:
+                    if (j + 12 <= n and text[j + 6:j + 8] == "\\u"
+                            and all(c in _HEX_SET for c in text[j + 8:j + 12])
+                            and 0xDC00 <= int(text[j + 8:j + 12], 16) <= 0xDFFF):
+                        out.append(text[j:j + 12])
+                        j += 12
+                    else:
+                        cats.add("lone_surrogate")
+                        j += 6
+                elif 0xDC00 <= code <= 0xDFFF:
+                    cats.add("lone_surrogate")
+                    j += 6
+                else:
+                    out.append(text[j:j + 6])
+                    j += 6
+            else:
+                cats.add("invalid_escape")
+                out.append("\\\\")
+                if nxt < " ":
+                    out.append(_CONTROL_ESCAPES.get(nxt)
+                               or f"\\u{ord(nxt):04x}")
+                else:
+                    out.append(nxt)
+                j += 2
+        elif ch < " ":
+            cats.add("control_char")
+            out.append(_CONTROL_ESCAPES.get(ch) or f"\\u{ord(ch):04x}")
+            j += 1
+        else:
+            out.append(ch)
+            j += 1
+    out.append('"')
+    return "".join(out), n
 
 
-def _heal_json_text(text: str) -> str:
+def _heal_json_text(
+        text: str, categories: set[str] | None = None) -> str:
     """Best-effort repair of the malformed shapes real model output produces.
 
     Runs only on text the scanner already flagged as malformed (or that carries
-    an invalid escape), so valid/truncated JSON never pays for the extra pass.
+    a repair hint), so valid/truncated JSON never pays for the extra pass.
     Heals, in one left-to-right string-aware walk:
 
     * raw control characters inside strings (literal newlines/tabs) → escaped
@@ -401,113 +589,261 @@ def _heal_json_text(text: str) -> str:
     * invalid backslash escapes: ``\\'`` drops the backslash, any other
       unknown escape keeps the backslash literally (``\\d`` → ``\\\\d``),
       and an invalid ``\\uXXXX`` becomes literal ``\\\\u``;
-    * trailing commas before ``}``/``]`` (and duplicate/leading commas);
-    * mismatched closers: the missing inner closers are inserted before the
-      closer (``{"a": [1, 2}`` → ``{"a": [1, 2]}``), and unmatched extra
-      closers are dropped;
-    * trailing garbage after the root value is truncated away;
-    * non-JSON control whitespace outside strings becomes a plain space.
+    * lone surrogate escapes are dropped, preserving valid surrogate pairs;
+    * trailing/duplicate/leading commas and missing commas between values;
+    * mismatched closers: missing inner closers are inserted before the
+      closer, and unmatched extra closers are dropped;
+    * trailing garbage after the root value is truncated away (including root
+      scalars);
+    * non-JSON control whitespace outside strings becomes a plain space;
+    * Python literals (``True``/``False``/``None``/``undefined``) and
+      non-finite numbers (``NaN``/``Infinity``/``-Infinity``) become JSON;
+    * ``//`` and ``/* */`` comments and stray semicolons are stripped;
+    * single-quoted strings become double-quoted JSON strings.
 
     Every transformation only turns unparseable text into parseable JSON; the
     function never raises and returns *text* unchanged when there is nothing to
-    heal.
+    heal or the healed result would exceed :data:`MAX_HEALED_CHARS`.
     """
+    cats: set[str] = categories if categories is not None else set()
     out: list[str] = []
+    out_len = 0
     stack: list[str] = []
     in_string = False
     root_done = False
+    last_value_end = False
+    prev_sig = ""
     i = 0
     n = len(text)
-    while i < n and not root_done:
-        ch = text[i]
-        if in_string:
+
+    def emit(piece: str) -> None:
+        nonlocal out_len
+        out.append(piece)
+        out_len += len(piece)
+        if out_len > MAX_HEALED_CHARS:
+            raise _HealOverflow
+
+    try:
+        while i < n and not root_done:
+            ch = text[i]
+            if in_string:
+                if ch == '"':
+                    in_string = False
+                    emit('"')
+                    prev_sig = '"'
+                    last_value_end = True
+                    if not stack:
+                        root_done = True
+                    i += 1
+                elif ch == "\\":
+                    if i + 1 >= n:
+                        i += 1  # dangling backslash: drop it
+                        continue
+                    nxt = text[i + 1]
+                    if nxt == "u":
+                        hexpart = text[i + 2:i + 6]
+                        if len(hexpart) == 4 and all(
+                                c in _HEX_SET for c in hexpart):
+                            code = int(hexpart, 16)
+                            if 0xD800 <= code <= 0xDBFF:
+                                if (i + 12 <= n
+                                        and text[i + 6:i + 8] == "\\u"
+                                        and all(c in _HEX_SET
+                                                for c in text[i + 8:i + 12])
+                                        and 0xDC00 <= int(
+                                            text[i + 8:i + 12], 16) <= 0xDFFF):
+                                    emit(text[i:i + 12])
+                                    i += 12
+                                else:
+                                    cats.add("lone_surrogate")
+                                    i += 6
+                                continue
+                            if 0xDC00 <= code <= 0xDFFF:
+                                cats.add("lone_surrogate")
+                                i += 6
+                                continue
+                            emit(text[i:i + 6])
+                            i += 6
+                        else:
+                            cats.add("invalid_escape")
+                            emit("\\\\u")  # literal backslash + "u..."
+                            i += 2
+                        continue
+                    if nxt in _VALID_SIMPLE_ESCAPES:
+                        emit(ch)
+                        emit(nxt)
+                        i += 2
+                        continue
+                    if nxt == "'":
+                        cats.add("invalid_escape")
+                        emit("'")  # \' inside a double-quoted string
+                        i += 2
+                        continue
+                    cats.add("invalid_escape")
+                    emit("\\\\")  # keep the backslash literally (\d -> \\d)
+                    if nxt < " ":
+                        cats.add("control_char")
+                        emit(_CONTROL_ESCAPES.get(nxt)
+                             or f"\\u{ord(nxt):04x}")
+                    else:
+                        emit(nxt)
+                    i += 2
+                elif ch < " ":
+                    cats.add("control_char")
+                    emit(_CONTROL_ESCAPES.get(ch) or f"\\u{ord(ch):04x}")
+                    i += 1
+                else:
+                    emit(ch)
+                    i += 1
+                continue
+
+            # Outside a string.
+            if ch < " ":
+                cats.add("whitespace")
+                emit(" ")
+                i += 1
+                continue
+            if ch.isspace():
+                if ch not in " \t\n\r":
+                    cats.add("whitespace")
+                    emit(" ")
+                else:
+                    emit(ch)
+                i += 1
+                continue
+
+            # Missing comma between two values/keys inside a container.
+            if last_value_end and stack:
+                top = stack[-1]
+                if ((top == "]" and (ch in "\"'{[-" or ch.isalpha()
+                                     or ch.isdigit()))
+                        or (top == "}" and ch in "\"'")):
+                    emit(",")
+                    cats.add("missing_comma")
+                    last_value_end = False
+
             if ch == '"':
-                in_string = False
-                out.append(ch)
+                in_string = True
+                last_value_end = False
+                emit(ch)
+                i += 1
+            elif ch == "'":
+                cats.add("single_quote")
+                last_value_end = False
+                sq, i = _consume_single_quoted(text, i, cats)
+                emit(sq)
+                prev_sig = '"'
+                last_value_end = True
                 if not stack:
                     root_done = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+                emit(ch)
+                prev_sig = ch
+                last_value_end = False
                 i += 1
-            elif ch == "\\":
-                if i + 1 >= n:
-                    i += 1  # dangling backslash: drop it
-                    continue
-                nxt = text[i + 1]
-                if nxt == "u":
-                    hexpart = text[i + 2:i + 6]
-                    if len(hexpart) == 4 and all(c in _HEX_SET for c in hexpart):
-                        out.append(text[i:i + 6])
-                        i += 6
+            elif ch in "}]":
+                if stack and stack[-1] == ch:
+                    stack.pop()
+                    emit(ch)
+                elif ch in stack:
+                    cats.add("mismatched_closer")
+                    while stack and stack[-1] != ch:
+                        emit(stack.pop())
+                    if stack:
+                        stack.pop()
+                    emit(ch)
+                else:
+                    cats.add("mismatched_closer")
+                    # unmatched extra closer — drop it
+                prev_sig = ch
+                if not stack:
+                    root_done = True
+                else:
+                    last_value_end = True
+                i += 1
+            elif ch == ",":
+                j = i + 1
+                while j < n:
+                    if text[j].isspace():
+                        j += 1
+                    elif text.startswith("//", j):
+                        nl = text.find("\n", j + 2)
+                        j = n if nl == -1 else nl
+                    elif text.startswith("/*", j):
+                        end = text.find("*/", j + 2)
+                        j = n if end == -1 else end + 2
                     else:
-                        out.append("\\\\u")  # literal backslash + "u..."
-                        i += 2
+                        break
+                if (j >= n or text[j] in "}]") or prev_sig in "{[,:":
+                    cats.add("comma")
+                    i += 1  # trailing / duplicate / leading comma
                     continue
-                if nxt in _VALID_SIMPLE_ESCAPES:
-                    out.append(ch)
-                    out.append(nxt)
-                    i += 2
-                    continue
-                if nxt == "'":
-                    out.append("'")  # \' inside a double-quoted string
-                    i += 2
-                    continue
-                out.append("\\\\")  # keep the backslash literally (\d -> \\d)
-                out.append(nxt)
-                i += 2
-            elif ch < " ":
-                out.append(_CONTROL_ESCAPES.get(ch) or f"\\u{ord(ch):04x}")
+                emit(ch)
+                prev_sig = ","
+                last_value_end = False
+                i += 1
+            elif ch == ":":
+                emit(ch)
+                prev_sig = ":"
+                last_value_end = False
+                i += 1
+            elif ch == ";":
+                cats.add("semicolon")
+                i += 1
+            elif ch == "/":
+                if i + 1 < n and text[i + 1] in "/*":
+                    cats.add("comment")
+                    if text[i + 1] == "/":
+                        nl = text.find("\n", i + 2)
+                        i = n if nl == -1 else nl
+                    else:
+                        end = text.find("*/", i + 2)
+                        i = n if end == -1 else end + 2
+                else:
+                    cats.add("stray_slash")
+                    i += 1
+            elif ch == "\\":
+                cats.add("stray_backslash")
                 i += 1
             else:
-                out.append(ch)
-                i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
-        elif ch in "{[":
-            stack.append("}" if ch == "{" else "]")
-            out.append(ch)
-            i += 1
-        elif ch in "}]":
-            if stack and stack[-1] == ch:
-                stack.pop()
-                out.append(ch)
-            elif ch in stack:
-                while stack and stack[-1] != ch:
-                    out.append(stack.pop())
-                if stack:
-                    stack.pop()
-                    out.append(ch)
-            # else: unmatched extra closer — drop it
-            if not stack:
-                root_done = True
-            i += 1
-        elif ch == ",":
-            j = i + 1
-            while j < n and text[j].isspace():
-                j += 1
-            prev = _last_significant(out)
-            if (j >= n or text[j] in "}]") or prev in "{[,:":
-                i += 1  # trailing / duplicate / leading comma
-                continue
-            out.append(ch)
-            i += 1
-        elif ch == "\\":
-            i += 1  # stray backslash outside a string has no JSON meaning
-        elif ch not in " \t\n\r" and (ch < " " or ch.isspace()):
-            out.append(" ")
-            i += 1
-        else:
-            out.append(ch)
-            i += 1
-    if in_string:
-        out.append('"')
+                # Bare token (number, literal, or other unquoted text).
+                j = i
+                while j < n:
+                    c = text[j]
+                    if c.isspace() or c < " " or c in _BARE_BREAK:
+                        break
+                    j += 1
+                token = text[i:j]
+                mapped = _BARE_LITERAL_MAP.get(token)
+                if mapped is not None:
+                    if token in ("NaN", "Infinity", "-Infinity"):
+                        cats.add("non_finite")
+                    else:
+                        cats.add("python_literal")
+                    emit(mapped)
+                else:
+                    emit(token)
+                prev_sig = token[-1] if token else ch
+                last_value_end = True
+                i = j
+                if not stack:
+                    root_done = True
+        if in_string:
+            emit('"')
+        if i < n and text[i:].strip():
+            cats.add("trailing_garbage")
+    except _HealOverflow:
+        _record_heal(cats)
+        return text
+    _record_heal(cats)
     return "".join(out)
 
 
 def _repair_truncated_json(
         text: str,
-        scanned: tuple[list[str], bool, int, bool, bool] | None = None) -> str:
+        scanned: tuple[list[str], bool, int, bool, bool] | None = None,
+        categories: set[str] | None = None) -> str:
     """Append missing closing characters for truncated JSON, then heal.
 
     Tracks nesting depth and string state, then appends whatever closers
@@ -520,15 +856,18 @@ def _repair_truncated_json(
     cut inside a *key* drops the pair rather than closing a key that can never
     be given a value.
 
-    When the scanner flagged a malformed shape (or the repaired text still
-    carries an invalid escape), :func:`_heal_json_text` fixes it — trailing
-    commas, raw control characters, bad escapes, mismatched closers and
-    trailing garbage are healed so the caller's strict ``json.loads`` /
-    ``orjson.loads`` succeeds (AUDIT #638).
+    When the scanner flagged a malformed shape (or the repaired text carries
+    a bad unicode escape / one of the heal hints), :func:`_heal_json_text`
+    fixes it — trailing/missing commas, raw control characters, bad escapes,
+    lone surrogates, mismatched closers, trailing garbage, comments, single
+    quotes and non-finite/Python literals are healed so the caller's strict
+    ``json.loads`` / ``orjson.loads`` succeeds (AUDIT #638, #641+).
     """
+    cats: set[str] = categories if categories is not None else set()
     if scanned is None:
         if text.startswith("\ufeff"):
             text = text[1:].lstrip()
+            cats.add("bom")
         scanned = _scan_json(text)
     stack, in_string, open_idx, open_is_key, malformed = scanned
     # A stream cut mid-key (``{"qu``) has no value to keep: closing the key's
@@ -607,9 +946,56 @@ def _repair_truncated_json(
     # Close open containers in reverse order.
     suffix += "".join(reversed(stack))
     result = text + suffix
-    if malformed or ("\\" in result and _has_invalid_escape(result)):
-        result = _heal_json_text(result)
+    if (malformed
+            or ("\\u" in result and _has_bad_unicode_escape(result))
+            or _HEAL_HINT_RE.search(result)):
+        result = _heal_json_text(result, cats)
+    elif cats:
+        _record_heal(cats)
     return result
+
+
+def _parse_repaired(
+        text: str, categories: set[str] | None = None) -> tuple[bool, Any]:
+    if not isinstance(text, str) or not text.strip():
+        return False, None
+    repaired = _repair_truncated_json(text, categories=categories)
+    try:
+        return True, json.loads(repaired)
+    except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
+        return False, None
+
+
+def parse_repaired_json(text: str) -> tuple[bool, Any]:
+    """Parse *text* after repairing/healing it; returns ``(ok, value)``.
+
+    One consistent seam for every tool-arg parse path: strict JSON is not
+    assumed, healing runs first, and Python's non-JSON extensions (NaN,
+    Infinity, lone surrogates) are normalized so ``json.loads`` and
+    ``orjson.loads`` agree.
+    """
+    return _parse_repaired(text)
+
+
+def repair_to_object(text: str) -> dict[str, Any] | None:
+    """Repair/heal *text* and return it as a JSON object, or ``None``.
+
+    Logs only repair categories and length at debug level — never the payload
+    (tool arguments often contain user secrets).
+    """
+    cats: set[str] = set()
+    ok, value = _parse_repaired(text, cats)
+    if ok and isinstance(value, dict):
+        if cats:
+            log.debug("tool_args_repaired", categories=sorted(cats),
+                      chars=len(text))
+        return value
+    return None
+
+
+def _reject_json_constant(value: str) -> Any:
+    """Reject Python's non-JSON NaN/Infinity extensions during strict parse."""
+    raise ValueError(f"non-standard JSON constant: {value}")
 
 
 def parse_partial(
@@ -635,14 +1021,17 @@ def parse_partial(
             if not text:
                 return {}, False
         scanned = _scan_json(text)
-    stack, in_string, _open_idx, _open_is_key, _malformed = scanned
-    # An unbalanced container or an open string cannot be complete JSON, so
-    # skip the doomed whole-buffer parse on the streaming hot path — the
-    # incremental scanner already walked the text.
-    if not stack and not in_string:
+    stack, in_string, _open_idx, _open_is_key, malformed = scanned
+    # An unbalanced container, an open string, or a shape the scanner already
+    # flagged cannot be strict JSON, so skip the doomed whole-buffer parse on
+    # the streaming hot path. Also reject Python-only NaN/Infinity and lone
+    # surrogates so json and orjson paths agree.
+    if (not stack and not in_string and not malformed
+            and not ("\\u" in text and _has_bad_unicode_escape(text))):
         try:
-            return json.loads(text), True
-        except (json.JSONDecodeError, RecursionError):
+            return json.loads(
+                text, parse_constant=_reject_json_constant), True
+        except (json.JSONDecodeError, RecursionError, ValueError):
             pass
     # Try repairing (and healing) truncated/malformed JSON.
     repaired = _repair_truncated_json(text, scanned)
@@ -662,9 +1051,12 @@ class PartialJSONParser:
     misbehaving model cannot grow it without limit.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, min_interval_ms: float = 0.0) -> None:
         self._buf = ""
         self._scan = _ScanState()
+        self._last_value: Any = {}
+        self._last_parse_at = 0.0
+        self._min_interval_s = max(0.0, min_interval_ms) / 1000.0
 
     def _scanned(self) -> tuple[list[str], bool, int, bool, bool]:
         """The scan of ``self._buf.strip()``, resumed from the last feed.
@@ -674,10 +1066,32 @@ class PartialJSONParser:
         """
         _scan_into(self._scan, self._buf)
         st = self._scan
-        lead = len(self._buf) - len(self._buf.lstrip())
-        idx = st.open_idx - lead if st.open_idx >= 0 else -1
+        if st.open_idx >= 0:
+            lead = len(self._buf) - len(self._buf.lstrip())
+            idx = st.open_idx - lead
+        else:
+            idx = -1
         return (list(st.stack), st.in_string, idx, st.open_is_key,
                 st.malformed)
+
+    def _parse(self) -> Any:
+        """Parse the buffer, honouring the optional reparse throttle.
+
+        ``min_interval_ms`` defaults to 0 (parse on every feed, exact partial
+        rendering). Callers that only need a UI refresh at a bounded rate can
+        set it to skip redundant whole-buffer reparses; the scanner still
+        advances so ``finalize`` is unaffected.
+        """
+        scanned = self._scanned()
+        if self._min_interval_s > 0.0:
+            now = time.monotonic()
+            if (self._last_parse_at
+                    and now - self._last_parse_at < self._min_interval_s):
+                return self._last_value
+            self._last_parse_at = now
+        value = parse_partial(self._buf, scanned)[0]
+        self._last_value = value
+        return value
 
     def feed(self, fragment: str) -> Any:
         """Accumulate *fragment* and return the best-effort parsed value.
@@ -695,7 +1109,7 @@ class PartialJSONParser:
         if fragment.startswith("\ufeff") and not self._buf.strip():
             fragment = fragment.lstrip("\ufeff")
         if not fragment:
-            return parse_partial(self._buf, self._scanned())[0]
+            return self._last_value
         # Cheap check: if the fragment alone reaches the cap, only keep
         # its tail. Otherwise append and trim the head if needed.
         if len(fragment) >= MAX_BUFFER_BYTES:
@@ -709,7 +1123,7 @@ class PartialJSONParser:
                 # MAX_BUFFER_BYTES characters intact.
                 self._buf = self._buf[overflow:]
                 self._scan = _ScanState()    # head moved: indices are stale
-        return parse_partial(self._buf, self._scanned())[0]
+        return self._parse()
 
     def finalize(self) -> Any:
         """Repair and parse the accumulated buffer. Always returns a dict."""
@@ -732,3 +1146,5 @@ class PartialJSONParser:
     def reset(self) -> None:
         self._buf = ""
         self._scan = _ScanState()
+        self._last_value = {}
+        self._last_parse_at = 0.0

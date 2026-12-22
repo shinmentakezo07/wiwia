@@ -14,7 +14,7 @@ from typing import Any
 
 import structlog
 
-from wiwi.streaming.partial_json import _repair_truncated_json
+from wiwi.streaming.partial_json import parse_repaired_json
 
 log = structlog.get_logger(__name__)
 
@@ -69,34 +69,24 @@ def validate_tool_args(
         log.warning("tool_args_oversize", tool=tool_name,
                     bytes=raw_bytes, fingerprint=_fingerprint(raw_args))
         return False, msg
-    try:
-        args = json.loads(raw_args)
-    except (json.JSONDecodeError, RecursionError):
-        # A stream truncated mid-args (token limit, client disconnect, a
-        # provider that drops the tail) is the COMMON case, not the
-        # exceptional one — the non-streaming path already repairs it before
-        # parsing (gateway ``_apply_event``). Validating the unrepaired text
-        # here flagged those calls as "not valid JSON" while the very same
-        # payload produced a clean tool call on a non-streaming request, so
-        # the advisory signal was wrong roughly half the time it fired and
-        # operators learned to ignore it. Repair first, exactly like the sync
-        # path; only genuinely unrepairable input is a violation.
-        #
-        # ``RecursionError`` is not a ``JSONDecodeError``: a model emitting
-        # ~10k nested arrays (~20 KB, well under the byte cap) makes
-        # ``json.loads`` blow the interpreter recursion limit. This helper's
-        # contract is "violations are logged but never raise", and the pump
-        # calls it mid-stream — an escaping ``RecursionError`` became a
-        # stream error instead of an advisory flag (AUDIT #634).
-        repaired = _repair_truncated_json(raw_args)
-        try:
-            args = json.loads(repaired)
-        except (json.JSONDecodeError, RecursionError):
-            msg = f"tool '{tool_name}': arguments are not valid JSON"
-            # Never log raw_args: tool arguments often contain user secrets.
-            log.warning("tool_args_invalid_json", tool=tool_name,
-                        bytes=raw_bytes, fingerprint=_fingerprint(raw_args))
-            return False, msg
+    # A stream truncated mid-args (token limit, client disconnect, a
+    # provider that drops the tail) is the COMMON case, not the exceptional
+    # one — the non-streaming path already repairs it before parsing (gateway
+    # ``_apply_event``). Validating the unrepaired text here flagged those
+    # calls as "not valid JSON" while the very same payload produced a clean
+    # tool call on a non-streaming request, so the advisory signal was wrong
+    # roughly half the time it fired and operators learned to ignore it.
+    # Repair first, exactly like the sync path; only genuinely unrepairable
+    # input is a violation. The shared seam also normalizes Python-only JSON
+    # extensions (NaN, lone surrogates) and catches RecursionError, so the
+    # never-raise contract holds for every caller (AUDIT #634).
+    ok, args = parse_repaired_json(raw_args)
+    if not ok:
+        msg = f"tool '{tool_name}': arguments are not valid JSON"
+        # Never log raw_args: tool arguments often contain user secrets.
+        log.warning("tool_args_invalid_json", tool=tool_name,
+                    bytes=raw_bytes, fingerprint=_fingerprint(raw_args))
+        return False, msg
 
     # Basic type checking against the schema.
     expected_type = schema.get("type")

@@ -836,10 +836,8 @@ class Gateway:
         handling so retryable failures propagate to ``execute_with_retries``
         the same way.
         """
-        import json
-
         from wiwi.ir import types as ir
-        from wiwi.streaming.partial_json import _repair_truncated_json
+        from wiwi.streaming.partial_json import repair_to_object
 
         ctx.deployment = dep
         ctx.provider_key = key
@@ -1112,15 +1110,11 @@ class Gateway:
                     raw = "".join(arg_bufs.pop(d.index, []))
                     if tc is not None:
                         if raw:
-                            try:
-                                parsed = json.loads(_repair_truncated_json(raw))
-                            except (json.JSONDecodeError, ValueError, RecursionError):
-                                tc.raw_args = raw
+                            parsed = repair_to_object(raw)
+                            if parsed is not None:
+                                tc.args = parsed
                             else:
-                                if isinstance(parsed, dict):
-                                    tc.args = parsed
-                                else:
-                                    tc.raw_args = raw
+                                tc.raw_args = raw
                         else:
                             tc.raw_args = raw
                         tool_calls.append(tc)
@@ -1253,15 +1247,11 @@ class Gateway:
                 tc = open_calls[idx]
                 raw = "".join(arg_bufs.get(idx, []))
                 if raw:
-                    try:
-                        parsed = json.loads(_repair_truncated_json(raw))
-                    except (json.JSONDecodeError, ValueError, RecursionError):
-                        tc.raw_args = raw
+                    parsed = repair_to_object(raw)
+                    if parsed is not None:
+                        tc.args = parsed
                     else:
-                        if isinstance(parsed, dict):
-                            tc.args = parsed
-                        else:
-                            tc.raw_args = raw
+                        tc.raw_args = raw
                 else:
                     tc.raw_args = raw
                 tool_calls.append(tc)

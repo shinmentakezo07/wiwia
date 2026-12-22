@@ -962,11 +962,9 @@ impl Gateway {
                         .unwrap_or_default();
                     if let Some(mut tc) = open_calls.remove(&c.index) {
                         if !raw.is_empty() {
-                            match serde_json::from_str::<Value>(
-                                &wiwi_streaming::partial_json::repair_truncated_json(&raw, None),
-                            ) {
-                                Ok(Value::Object(o)) => tc.args = o,
-                                _ => tc.raw_args = Some(raw.clone()),
+                            match wiwi_streaming::partial_json::repair_to_object(&raw) {
+                                Some(o) => tc.args = o,
+                                None => tc.raw_args = Some(raw.clone()),
                             }
                         } else {
                             tc.raw_args = Some(raw.clone());

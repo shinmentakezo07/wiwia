@@ -303,11 +303,8 @@ class OpenRouterAdapter(OpenAIAdapter):
                 try:
                     parsed = orjson.loads(raw_args)
                 except (ValueError, TypeError):
-                    from wiwi.streaming.partial_json import _repair_truncated_json
-                    try:
-                        parsed = orjson.loads(_repair_truncated_json(raw_args))
-                    except (ValueError, TypeError):
-                        parsed = {}
+                    from wiwi.streaming.partial_json import repair_to_object
+                    parsed = repair_to_object(raw_args)
                 args = parsed if isinstance(parsed, dict) else {}
             turn.tool_calls.append(ir.ToolUsePart(
                 id=as_str(tc.get("id")), name=as_str(fn.get("name")),

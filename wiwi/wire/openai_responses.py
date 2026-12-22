@@ -21,7 +21,7 @@ from wiwi.ir import translation as tr
 from wiwi.ir import types as ir
 from wiwi.streaming import deltas as dl
 from wiwi.streaming.machine import explain_encoder
-from wiwi.streaming.partial_json import _repair_truncated_json
+from wiwi.streaming.partial_json import repair_to_object
 from wiwi.streaming.sse import sse_frame
 from wiwi.wire.openai_chat import DialectError, _stop_list, _str_or_empty
 
@@ -44,11 +44,7 @@ def _load_args(raw_args: Any) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except (ValueError, TypeError):
         pass
-    try:
-        parsed = orjson.loads(_repair_truncated_json(raw_args))
-        return parsed if isinstance(parsed, dict) else {}
-    except (ValueError, TypeError):
-        return {}
+    return repair_to_object(raw_args) or {}
 
 def _decode_image(url: Any) -> ir.ImagePart | None:
     """Parse an image reference, accepting a data URL or a remote URL.

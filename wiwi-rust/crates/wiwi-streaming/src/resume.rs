@@ -22,7 +22,7 @@ use wiwi_ir::{
 };
 
 use crate::deltas::IRStreamDelta;
-use crate::partial_json::repair_truncated_json;
+use crate::partial_json::parse_repaired_json;
 
 /// One delta + the monotonic event id assigned at emission time.
 #[derive(Debug, Clone)]
@@ -329,25 +329,13 @@ impl StreamTape {
 }
 
 /// Parse the accumulated raw args into `tc.args`, repairing truncated JSON;
-/// unrepairable input falls back to `raw_args`. Mirrors the Python's
-/// `json.loads(_repair_truncated_json(raw))` with its
-/// `JSONDecodeError → tc.raw_args = raw` catch.
-///
-/// Adaptation: the Rust IR types `args` as an object (`Map`), so a repaired
-/// value that parses to a non-object is wrapped as `{"value": v}` — the same
-/// convention the crate's `PartialJSONParser::finalize` already uses.
+/// unrepairable input or a non-object value falls back to `raw_args`, matching
+/// the Python `repair_to_object` semantics.
 fn finalize_tool_args(tc: &mut ToolUsePart, raw: &str) {
     if !raw.is_empty() {
-        let repaired = repair_truncated_json(raw, None);
-        match serde_json::from_str::<Value>(&repaired) {
-            Ok(Value::Object(m)) => tc.args = m,
-            Ok(v) => {
-                tc.args = serde_json::json!({ "value": v })
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            Err(_) => tc.raw_args = Some(raw.to_string()),
+        match parse_repaired_json(raw) {
+            Some(Value::Object(m)) => tc.args = m,
+            _ => tc.raw_args = Some(raw.to_string()),
         }
     } else {
         tc.raw_args = Some(raw.to_string());

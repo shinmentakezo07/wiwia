@@ -7,6 +7,8 @@
 //! raises on malformed or truncated input; returns the best-effort value
 //! (`{}` as ultimate fallback).
 
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
 
 /// Pairs that need closing when truncated.
@@ -27,10 +29,12 @@ const QUOTE: char = '"';
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 pub const MAX_REPAIR_DEPTH: usize = 4096;
 
+const MAX_HEALED_BYTES: usize = MAX_BUFFER_BYTES * 2;
+
 /// Scanner state — lets the parser resume the scan where the previous `feed`
 /// stopped instead of rescanning the whole buffer (quadratic otherwise;
 /// AUDIT #620).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ScanState {
     pub stack: Vec<char>,
     pub in_string: bool,
@@ -41,20 +45,72 @@ pub struct ScanState {
     pub pos: usize,
     pub malformed: bool,
     pub root_done: bool,
+    pub in_bare: bool,
+    pub value_end: bool,
+}
+
+impl Default for ScanState {
+    fn default() -> Self {
+        Self {
+            stack: Vec::new(),
+            in_string: false,
+            escaped: false,
+            prev_sig: '\0',
+            open_idx: -1,
+            open_is_key: false,
+            pos: 0,
+            malformed: false,
+            root_done: false,
+            in_bare: false,
+            value_end: false,
+        }
+    }
+}
+
+fn is_bare_break(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t'
+            | '\n'
+            | '\r'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | '"'
+            | ','
+            | ':'
+            | ';'
+            | '\''
+            | '/'
+            | '\\'
+    )
 }
 
 /// Port of `_scan_into` — advance `st` over `text[st.pos..]`.
+///
+/// Starts at the byte offset already scanned instead of walking the buffer
+/// from zero (`char_indices().skip_while` was O(buffer) on every feed).
 fn scan_into(st: &mut ScanState, text: &str) {
-    for (idx, ch) in text.char_indices().skip_while(|(i, _)| *i < st.pos) {
-        let idx = idx as isize;
+    let start = st.pos.min(text.len());
+    for (off, ch) in text[start..].char_indices() {
+        let idx = (start + off) as isize;
         if st.in_string {
             if st.escaped {
                 st.escaped = false;
+                // Simple invalid escapes are healed by the repair pass; \u
+                // validity is checked lazily only when a \u is present.
+                if ch == '\''
+                    || (ch != 'u' && !matches!(ch, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't'))
+                {
+                    st.malformed = true;
+                }
             } else if ch == '\\' {
                 st.escaped = true;
             } else if ch == QUOTE {
                 st.in_string = false;
                 st.prev_sig = ch;
+                st.value_end = true;
                 if st.stack.is_empty() {
                     st.root_done = true;
                 }
@@ -70,11 +126,42 @@ fn scan_into(st: &mut ScanState, text: &str) {
             }
             continue;
         }
+        if st.in_bare {
+            if !ch.is_whitespace() && ch >= ' ' && !is_bare_break(ch) {
+                st.prev_sig = ch;
+                continue;
+            }
+            st.in_bare = false;
+            st.value_end = true;
+            if st.stack.is_empty() {
+                st.root_done = true;
+                if !ch.is_whitespace() {
+                    st.malformed = true;
+                }
+                continue;
+            }
+        }
+        // A completed value immediately followed by a new value/key with no
+        // comma is the common missing-comma malformation.
+        if st.value_end && !st.stack.is_empty() && !ch.is_whitespace() {
+            let top = *st.stack.last().unwrap();
+            if top == ']' {
+                if matches!(ch, '"' | '\'' | '{' | '[' | '-')
+                    || ch.is_alphabetic()
+                    || ch.is_ascii_digit()
+                {
+                    st.malformed = true;
+                }
+            } else if top == '}' && matches!(ch, '"' | '\'') {
+                st.malformed = true;
+            }
+        }
         if ch == QUOTE {
             st.in_string = true;
             st.open_idx = idx;
             st.open_is_key =
                 (st.prev_sig == '{' || st.prev_sig == ',') && st.stack.last() == Some(&'}');
+            st.value_end = false;
         } else if closer_for(ch).is_some() {
             if st.stack.len() < MAX_REPAIR_DEPTH {
                 if let Some(cl) = closer_for(ch) {
@@ -82,6 +169,7 @@ fn scan_into(st: &mut ScanState, text: &str) {
                 }
             }
             st.prev_sig = ch;
+            st.value_end = false;
         } else if st.stack.last() == Some(&ch) {
             if st.prev_sig == ',' {
                 st.malformed = true;
@@ -90,6 +178,8 @@ fn scan_into(st: &mut ScanState, text: &str) {
             st.prev_sig = ch;
             if st.stack.is_empty() {
                 st.root_done = true;
+            } else {
+                st.value_end = true;
             }
         } else if matches!(ch, '}' | ']' | ')') {
             st.malformed = true;
@@ -99,10 +189,26 @@ fn scan_into(st: &mut ScanState, text: &str) {
                 st.malformed = true; // duplicate / leading / post-colon comma
             }
             st.prev_sig = ch;
+            st.value_end = false;
+        } else if ch == ':' {
+            st.prev_sig = ch;
+            st.value_end = false;
+        } else if ch == '\\' {
+            st.malformed = true;
+            st.prev_sig = ch;
+            st.value_end = false;
+        } else if ch == '/' {
+            // A slash outside a string is only a comment (which still needs
+            // healing) or stray garbage; flag it so the heal pass runs.
+            st.malformed = true;
+            st.prev_sig = ch;
+            st.value_end = false;
         } else if ch < ' ' && !matches!(ch, ' ' | '\t' | '\n' | '\r') {
             st.malformed = true;
         } else if !ch.is_whitespace() {
+            st.in_bare = true;
             st.prev_sig = ch;
+            st.value_end = false;
         } else if !matches!(ch, ' ' | '\t' | '\n' | '\r') {
             st.malformed = true;
         }
@@ -138,57 +244,55 @@ fn partial_literal(tail: &str) -> Option<&'static str> {
     }
 }
 
-/// Port of `_tail_run` — start index of the maximal run of `chars` ending at
-/// the tail. Linear, not a regex (which would be quadratic on long runs).
+/// Port of `_tail_run` — byte start index of the maximal run of `chars`
+/// ending at the tail. Linear, not a regex (which would be quadratic on long
+/// runs) and allocation-free.
 fn tail_run(text: &str, is_in: fn(char) -> bool) -> usize {
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = chars.len();
-    while i > 0 && is_in(chars[i - 1]) {
-        i -= 1;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        if is_in(ch) {
+            start = idx;
+        } else {
+            break;
+        }
     }
-    i
-}
-
-fn is_hex(c: char) -> bool {
-    c.is_ascii_hexdigit()
+    start
 }
 
 /// Port of `_tail_u_escape` — linear `(\\+)u([0-9a-fA-F]{lo,hi})$` matcher.
-/// Returns (start, backslash_run, hex_digits).
-fn tail_u_escape(text: &str, lo: usize, hi: usize) -> Option<(usize, String, String)> {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
+/// Returns `(byte_start, backslash_count, hex_digits)`.
+fn tail_u_escape(text: &str, lo: usize, hi: usize) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
     let mut h = n;
-    while h > 0 && n - h < hi && is_hex(chars[h - 1]) {
+    while h > 0 && n - h < hi && (bytes[h - 1] as char).is_ascii_hexdigit() {
         h -= 1;
     }
-    if n - h < lo || h == 0 || chars[h - 1] != 'u' {
+    if n - h < lo || h == 0 || bytes[h - 1] != b'u' {
         return None;
     }
     let u = h - 1;
     let mut s = u;
-    while s > 0 && chars[s - 1] == '\\' {
+    while s > 0 && bytes[s - 1] == b'\\' {
         s -= 1;
     }
     if s == u {
         return None;
     }
-    let byte_len_prefix = text.chars().take(s).map(char::len_utf8).sum::<usize>();
-    let _ = byte_len_prefix;
-    Some((s, chars[s..u].iter().collect(), chars[h..].iter().collect()))
+    Some((s, u - s, text[h..].to_string()))
 }
 
-/// Port of `_trailing_string_start` — the opening quote of a string that
-/// ends the text (the final quote must not be escaped by an odd backslash
-/// run).
+/// Port of `_trailing_string_start` — byte index of the opening quote of a
+/// string that ends the text (the final quote must not be escaped by an odd
+/// backslash run).
 fn trailing_string_start(text: &str) -> Option<usize> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() < 2 || chars[chars.len() - 1] != QUOTE {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || bytes[bytes.len() - 1] != b'"' {
         return None;
     }
     let mut n_bs = 0;
-    let mut i = chars.len() as isize - 2;
-    while i >= 0 && chars[i as usize] == '\\' {
+    let mut i = bytes.len() as isize - 2;
+    while i >= 0 && bytes[i as usize] == b'\\' {
         n_bs += 1;
         i -= 1;
     }
@@ -196,9 +300,9 @@ fn trailing_string_start(text: &str) -> Option<usize> {
         return None; // the final quote is itself escaped
     }
     while i >= 0 {
-        if chars[i as usize] == QUOTE {
+        if bytes[i as usize] == b'"' {
             let mut j = i - 1;
-            while j >= 0 && chars[j as usize] == '\\' {
+            while j >= 0 && bytes[j as usize] == b'\\' {
                 j -= 1;
             }
             if ((i - 1) - j) % 2 == 0 {
@@ -218,20 +322,20 @@ fn is_num_tail(c: char) -> bool {
     c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')
 }
 
-/// Port of `_dangling_number_start` — a number token that cannot terminate:
-/// a trailing `.`, a bare exponent, or an exponent whose sign arrived
-/// without its digits.
+/// Port of `_dangling_number_start` — byte start index of a number token that
+/// cannot terminate: a trailing `.`, a bare exponent, or an exponent whose
+/// sign arrived without its digits.
 fn dangling_number_start(text: &str) -> Option<usize> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() || !matches!(chars[chars.len() - 1], '.' | 'e' | 'E' | '+' | '-') {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !matches!(bytes[bytes.len() - 1], b'.' | b'e' | b'E' | b'+' | b'-') {
         return None;
     }
     let mut i = tail_run(text, is_num_tail);
     // The token must start with a digit: skip leading non-digits of the run.
-    while i < chars.len() && !chars[i].is_ascii_digit() {
+    while i < bytes.len() && !(bytes[i] as char).is_ascii_digit() {
         i += 1;
     }
-    if i >= chars.len() - 1 {
+    if i >= bytes.len() - 1 {
         return None;
     }
     Some(i)
@@ -241,66 +345,50 @@ fn dangling_number_start(text: &str) -> Option<usize> {
 /// last complete element. A half-written literal is *completed*; a trailing
 /// comma, a lone sign, a dangling colon, a dangling key, and a number tail
 /// that cannot terminate are *dropped* (AUDIT #482).
-fn trim_incomplete_value(text: String, stack: &[char]) -> String {
-    let mut text = text;
+fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
     loop {
-        // Drop trailing whitespace and separator/sign characters in one scan
-        // (trim_end().to_string() + pop per char was quadratic on a long run).
-        let chars: Vec<char> = text.chars().collect();
-        let mut end = chars.len();
-        loop {
-            while end > 0 && chars[end - 1].is_whitespace() {
-                end -= 1;
+        // Drop trailing whitespace and separator/sign characters in one scan.
+        let mut end = text.len();
+        while let Some(ch) = text[..end].chars().next_back() {
+            if ch.is_whitespace() || matches!(ch, ',' | ':' | '+' | '-') {
+                end -= ch.len_utf8();
+            } else {
+                break;
             }
-            if end > 0 && matches!(chars[end - 1], ',' | ':' | '+' | '-') {
-                end -= 1;
-                continue;
-            }
-            break;
         }
-        if end == 0 {
-            return String::new();
+        if end != text.len() {
+            text.truncate(end);
         }
-        if end != chars.len() {
-            text = chars[..end].iter().collect();
+        if text.is_empty() {
+            return text;
         }
-        let chars: Vec<char> = text.chars().collect();
-        let last = chars[chars.len() - 1];
         // A number tail that cannot terminate must be tested BEFORE the
         // literal branch: an exponent's `e` is a letter, so a text ending
         // `1e` would otherwise look like a half-written literal.
         if let Some(start) = dangling_number_start(&text) {
-            text = chars.iter().take(start).collect();
+            text.truncate(start);
             continue;
         }
         let start = tail_run(&text, is_letter);
-        if start < chars.len() {
-            let tail: String = chars[start..].iter().collect();
-            match partial_literal(&tail) {
+        if start < text.len() {
+            match partial_literal(&text[start..]) {
                 Some(completion) => {
-                    return format!(
-                        "{}{}",
-                        chars[..start].iter().collect::<String>(),
-                        completion
-                    )
+                    return format!("{}{}", &text[..start], completion);
                 }
                 None => return text, // true/false/null are already complete
             }
         }
-        if last == QUOTE {
+        if text.ends_with(QUOTE) {
             if let Some(ts) = trailing_string_start(&text) {
-                let before: String = chars.iter().take(ts).collect();
-                let before = before.trim_end().to_string();
+                let before = text[..ts].trim_end();
                 // A complete string with nothing after it and no colon in
                 // front is a KEY whose value never arrived. Only inside an
                 // object: the same string inside an array is a finished value.
-                let bchars: Vec<char> = before.chars().collect();
-                if !bchars.is_empty()
-                    && (bchars[bchars.len() - 1] == '{' || bchars[bchars.len() - 1] == ',')
-                    && stack.last() == Some(&'}')
-                {
-                    text = before;
-                    continue;
+                if let Some(last) = before.chars().next_back() {
+                    if (last == '{' || last == ',') && stack.last() == Some(&'}') {
+                        text = before.to_string();
+                        continue;
+                    }
                 }
             }
             return text;
@@ -309,61 +397,184 @@ fn trim_incomplete_value(text: String, stack: &[char]) -> String {
     }
 }
 
-/// Port of `_has_invalid_escape` — True when `text` carries a backslash
-/// escape JSON cannot parse (escaped backslash pairs are skipped).
-fn has_invalid_escape(text: &str) -> bool {
-    if !text.contains('\\') {
-        return false;
+fn control_escape(ch: char) -> String {
+    match ch {
+        '\u{8}' => "\\b".to_string(),
+        '\u{c}' => "\\f".to_string(),
+        '\n' => "\\n".to_string(),
+        '\r' => "\\r".to_string(),
+        '\t' => "\\t".to_string(),
+        _ => format!("\\u{:04x}", ch as u32),
     }
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
+}
+
+/// True when a `\uXXXX` escape is malformed or a lone surrogate. Simple
+/// invalid escapes are already flagged by the scanner, so this only walks
+/// backslash-u positions.
+fn has_bad_unicode_escape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
     let mut i = 0usize;
     while i < n {
-        if chars[i] != '\\' {
+        if bytes[i] != b'\\' {
             i += 1;
             continue;
         }
-        if i + 1 >= n {
-            return true;
-        }
-        let nxt = chars[i + 1];
-        if nxt == '\\' {
+        if i + 1 < n && bytes[i + 1] == b'\\' {
             i += 2;
             continue;
         }
-        if nxt == 'u' {
-            if i + 6 <= n && chars[i + 2..i + 6].iter().all(|c| is_hex(*c)) {
-                i += 6;
+        if i + 1 < n && bytes[i + 1] == b'u' {
+            if i + 6 > n || !bytes[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit()) {
+                return true;
+            }
+            let code = u32::from_str_radix(&text[i + 2..i + 6], 16).unwrap_or(0);
+            if (0xD800..=0xDBFF).contains(&code) {
+                if i + 12 > n
+                    || bytes[i + 6] != b'\\'
+                    || bytes[i + 7] != b'u'
+                    || !bytes[i + 8..i + 12].iter().all(|c| c.is_ascii_hexdigit())
+                {
+                    return true;
+                }
+                let low = u32::from_str_radix(&text[i + 8..i + 12], 16).unwrap_or(0);
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return true;
+                }
+                i += 12;
                 continue;
             }
-            return true;
-        }
-        if !matches!(nxt, '"' | '/' | 'b' | 'f' | 'n' | 'r' | 't') {
-            return true;
+            if (0xDC00..=0xDFFF).contains(&code) {
+                return true;
+            }
+            i += 6;
+            continue;
         }
         i += 2;
     }
     false
 }
 
+fn needs_heal_hint(text: &str) -> bool {
+    text.contains("NaN")
+        || text.contains("Infinity")
+        || text.contains('\'')
+        || text.contains("//")
+        || text.contains("/*")
+        || text.contains(';')
+        || text.contains("True")
+        || text.contains("False")
+        || text.contains("None")
+        || text.contains("undefined")
+}
+
+/// Heal a single-quoted string starting at *start* into a JSON string.
+fn consume_single_quoted(text: &str, start: usize) -> (String, usize) {
+    let n = text.len();
+    let mut out = String::new();
+    out.push('"');
+    let mut j = start + 1;
+    while j < n {
+        let ch = text[j..].chars().next().unwrap();
+        if ch == '\'' {
+            out.push('"');
+            return (out, j + 1);
+        }
+        if ch == '"' {
+            out.push_str("\\\"");
+            j += 1;
+        } else if ch == '\\' {
+            if j + 1 >= n {
+                j += 1;
+                continue;
+            }
+            let nxt = text[j + 1..].chars().next().unwrap();
+            if nxt == '\'' {
+                out.push('\'');
+                j += 2;
+            } else if nxt == '"' {
+                out.push_str("\\\"");
+                j += 2;
+            } else if nxt == '\\' {
+                out.push_str("\\\\");
+                j += 2;
+            } else if matches!(nxt, 'b' | 'f' | 'n' | 'r' | 't') {
+                out.push('\\');
+                out.push(nxt);
+                j += 2;
+            } else if nxt == 'u'
+                && j + 6 <= n
+                && text.as_bytes()[j + 2..j + 6]
+                    .iter()
+                    .all(|c| c.is_ascii_hexdigit())
+            {
+                let code = u32::from_str_radix(&text[j + 2..j + 6], 16).unwrap_or(0);
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if j + 12 <= n
+                        && &text.as_bytes()[j + 6..j + 8] == b"\\u"
+                        && text.as_bytes()[j + 8..j + 12]
+                            .iter()
+                            .all(|c| c.is_ascii_hexdigit())
+                    {
+                        let low = u32::from_str_radix(&text[j + 8..j + 12], 16).unwrap_or(0);
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            out.push_str(&text[j..j + 12]);
+                            j += 12;
+                        } else {
+                            j += 6;
+                        }
+                    } else {
+                        j += 6;
+                    }
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    j += 6;
+                } else {
+                    out.push_str(&text[j..j + 6]);
+                    j += 6;
+                }
+            } else {
+                out.push_str("\\\\");
+                if nxt < ' ' {
+                    out.push_str(&control_escape(nxt));
+                } else {
+                    out.push(nxt);
+                }
+                j += 1 + nxt.len_utf8();
+            }
+        } else if ch < ' ' {
+            out.push_str(&control_escape(ch));
+            j += 1;
+        } else {
+            out.push(ch);
+            j += ch.len_utf8();
+        }
+    }
+    out.push('"');
+    (out, n)
+}
+
 /// Port of `_heal_json_text` — best-effort repair of malformed shapes real
 /// model output produces: raw control chars in strings, invalid escapes,
-/// trailing/duplicate commas, mismatched/extra closers, trailing garbage and
-/// non-JSON control whitespace.
+/// lone surrogates, trailing/missing/duplicate commas, mismatched/extra
+/// closers, trailing garbage, non-JSON control whitespace, Python literals,
+/// comments, semicolons and single-quoted strings.
 fn heal_json_text(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
+    let n = text.len();
     let mut out = String::with_capacity(text.len() + 8);
     let mut stack: Vec<char> = Vec::new();
     let mut in_string = false;
     let mut root_done = false;
+    let mut last_value_end = false;
+    let mut prev_sig: Option<char> = None;
     let mut i = 0usize;
     while i < n && !root_done {
-        let ch = chars[i];
+        let ch = text[i..].chars().next().unwrap();
         if in_string {
             if ch == QUOTE {
                 in_string = false;
-                out.push(ch);
+                out.push('"');
+                prev_sig = Some('"');
+                last_value_end = true;
                 if stack.is_empty() {
                     root_done = true;
                 }
@@ -373,106 +584,232 @@ fn heal_json_text(text: &str) -> String {
                     i += 1; // dangling backslash: drop it
                     continue;
                 }
-                let nxt = chars[i + 1];
+                let nxt = text[i + 1..].chars().next().unwrap();
                 if nxt == 'u' {
-                    if i + 6 <= n && chars[i + 2..i + 6].iter().all(|c| is_hex(*c)) {
-                        for c in &chars[i..i + 6] {
-                            out.push(*c);
+                    if i + 6 <= n
+                        && text.as_bytes()[i + 2..i + 6]
+                            .iter()
+                            .all(|c| c.is_ascii_hexdigit())
+                    {
+                        let code = u32::from_str_radix(&text[i + 2..i + 6], 16).unwrap_or(0);
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if i + 12 <= n
+                                && &text.as_bytes()[i + 6..i + 8] == b"\\u"
+                                && text.as_bytes()[i + 8..i + 12]
+                                    .iter()
+                                    .all(|c| c.is_ascii_hexdigit())
+                            {
+                                let low =
+                                    u32::from_str_radix(&text[i + 8..i + 12], 16).unwrap_or(0);
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    out.push_str(&text[i..i + 12]);
+                                    i += 12;
+                                } else {
+                                    i += 6;
+                                }
+                            } else {
+                                i += 6; // lone high surrogate: drop
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            i += 6; // lone low surrogate: drop
+                        } else {
+                            out.push_str(&text[i..i + 6]);
+                            i += 6;
                         }
-                        i += 6;
                     } else {
                         out.push_str("\\\\u"); // literal backslash + "u..."
                         i += 2;
                     }
-                    continue;
-                }
-                if matches!(nxt, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') {
+                } else if matches!(nxt, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') {
                     out.push('\\');
                     out.push(nxt);
                     i += 2;
-                    continue;
-                }
-                if nxt == '\'' {
+                } else if nxt == '\'' {
                     out.push('\''); // \' inside a double-quoted string
                     i += 2;
-                    continue;
+                } else {
+                    out.push_str("\\\\"); // keep the backslash literally
+                    if nxt < ' ' {
+                        out.push_str(&control_escape(nxt));
+                    } else {
+                        out.push(nxt);
+                    }
+                    i += 1 + nxt.len_utf8();
                 }
-                out.push_str("\\\\"); // keep the backslash literally (\d -> \\d)
-                out.push(nxt);
-                i += 2;
             } else if ch < ' ' {
-                match ch {
-                    '\u{8}' => out.push_str("\\b"),
-                    '\u{c}' => out.push_str("\\f"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    _ => out.push_str(&format!("\\u{:04x}", ch as u32)),
-                }
+                out.push_str(&control_escape(ch));
                 i += 1;
             } else {
                 out.push(ch);
-                i += 1;
+                i += ch.len_utf8();
+            }
+            if out.len() > MAX_HEALED_BYTES {
+                return text.to_string();
             }
             continue;
         }
-        match ch {
-            '"' => {
-                in_string = true;
+        if ch < ' ' {
+            out.push(' ');
+            i += 1;
+            if out.len() > MAX_HEALED_BYTES {
+                return text.to_string();
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
                 out.push(ch);
-                i += 1;
-            }
-            '{' | '[' => {
-                stack.push(if ch == '{' { '}' } else { ']' });
-                out.push(ch);
-                i += 1;
-            }
-            '}' | ']' => {
-                if stack.last() == Some(&ch) {
-                    stack.pop();
-                    out.push(ch);
-                } else if stack.contains(&ch) {
-                    while stack.last() != Some(&ch) {
-                        if let Some(c) = stack.pop() {
-                            out.push(c);
-                        }
-                    }
-                    stack.pop();
-                    out.push(ch);
-                }
-                // else: unmatched extra closer — drop it
-                if stack.is_empty() {
-                    root_done = true;
-                }
-                i += 1;
-            }
-            ',' => {
-                let mut j = i + 1;
-                while j < n && chars[j].is_whitespace() {
-                    j += 1;
-                }
-                let prev = out.chars().rev().find(|c| !c.is_whitespace());
-                if j >= n
-                    || matches!(chars[j], '}' | ']')
-                    || matches!(prev, Some('{') | Some('[') | Some(',') | Some(':'))
-                {
-                    i += 1; // trailing / duplicate / leading comma
-                } else {
-                    out.push(ch);
-                    i += 1;
-                }
-            }
-            '\\' => {
-                i += 1; // stray backslash outside a string has no JSON meaning
-            }
-            c if !matches!(c, ' ' | '\t' | '\n' | '\r') && (c < ' ' || c.is_whitespace()) => {
+            } else {
                 out.push(' ');
-                i += 1;
             }
-            _ => {
+            i += ch.len_utf8();
+            if out.len() > MAX_HEALED_BYTES {
+                return text.to_string();
+            }
+            continue;
+        }
+        // Missing comma between two values/keys inside a container.
+        if last_value_end && !stack.is_empty() {
+            let top = *stack.last().unwrap();
+            let starts_value = matches!(ch, '"' | '\'' | '{' | '[' | '-')
+                || ch.is_alphabetic()
+                || ch.is_ascii_digit();
+            if (top == ']' && starts_value) || (top == '}' && matches!(ch, '"' | '\'')) {
+                out.push(',');
+                last_value_end = false;
+            }
+        }
+        if ch == '"' {
+            in_string = true;
+            last_value_end = false;
+            out.push('"');
+            i += 1;
+        } else if ch == '\'' {
+            let (sq, next_i) = consume_single_quoted(text, i);
+            out.push_str(&sq);
+            i = next_i;
+            prev_sig = Some('"');
+            last_value_end = true;
+            if stack.is_empty() {
+                root_done = true;
+            }
+        } else if ch == '{' || ch == '[' {
+            stack.push(if ch == '{' { '}' } else { ']' });
+            out.push(ch);
+            prev_sig = Some(ch);
+            last_value_end = false;
+            i += 1;
+        } else if ch == '}' || ch == ']' {
+            if stack.last() == Some(&ch) {
+                stack.pop();
                 out.push(ch);
+            } else if stack.contains(&ch) {
+                while stack.last() != Some(&ch) {
+                    if let Some(c) = stack.pop() {
+                        out.push(c);
+                    }
+                }
+                stack.pop();
+                out.push(ch);
+            }
+            // else: unmatched extra closer — drop it
+            prev_sig = Some(ch);
+            if stack.is_empty() {
+                root_done = true;
+            } else {
+                last_value_end = true;
+            }
+            i += 1;
+        } else if ch == ',' {
+            let mut j = i + 1;
+            while j < n {
+                let c = text[j..].chars().next().unwrap();
+                if c.is_whitespace() {
+                    j += c.len_utf8();
+                } else if text[j..].starts_with("//") {
+                    if let Some(pos) = text[j + 2..].find('\n') {
+                        j = j + 2 + pos;
+                    } else {
+                        j = n;
+                    }
+                } else if text[j..].starts_with("/*") {
+                    if let Some(pos) = text[j + 2..].find("*/") {
+                        j = j + 2 + pos + 2;
+                    } else {
+                        j = n;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let next_ch = if j < n {
+                text[j..].chars().next()
+            } else {
+                None
+            };
+            let trailing = match next_ch {
+                Some(c) => c == '}' || c == ']',
+                None => true,
+            };
+            let prev_bad = matches!(prev_sig, Some('{') | Some('[') | Some(',') | Some(':'));
+            if trailing || prev_bad {
+                i += 1; // trailing / duplicate / leading comma
+            } else {
+                out.push(',');
+                prev_sig = Some(',');
+                last_value_end = false;
                 i += 1;
             }
+        } else if ch == ':' {
+            out.push(':');
+            prev_sig = Some(':');
+            last_value_end = false;
+            i += 1;
+        } else if ch == ';' {
+            i += 1;
+        } else if ch == '/' {
+            if i + 1 < n && matches!(text.as_bytes()[i + 1], b'/' | b'*') {
+                if text.as_bytes()[i + 1] == b'/' {
+                    if let Some(pos) = text[i + 2..].find('\n') {
+                        i = i + 2 + pos;
+                    } else {
+                        i = n;
+                    }
+                } else if let Some(pos) = text[i + 2..].find("*/") {
+                    i = i + 2 + pos + 2;
+                } else {
+                    i = n;
+                }
+            } else {
+                i += 1; // stray slash outside a string
+            }
+        } else if ch == '\\' {
+            i += 1; // stray backslash outside a string
+        } else {
+            let mut j = i;
+            while j < n {
+                let c = text[j..].chars().next().unwrap();
+                if c.is_whitespace() || c < ' ' || is_bare_break(c) {
+                    break;
+                }
+                j += c.len_utf8();
+            }
+            let token = &text[i..j];
+            match token {
+                "NaN" | "Infinity" | "-Infinity" | "None" | "undefined" => out.push_str("null"),
+                "True" => out.push_str("true"),
+                "False" => out.push_str("false"),
+                _ => out.push_str(token),
+            }
+            prev_sig = token.chars().next_back().or(Some(ch));
+            last_value_end = true;
+            i = j;
+            if stack.is_empty() {
+                root_done = true;
+            }
+        }
+        if out.len() > MAX_HEALED_BYTES {
+            return text.to_string();
         }
     }
     if in_string {
@@ -501,12 +838,10 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
     // quote yields `{"qu"}`, which is not JSON either, so drop the pair and
     // re-scan. Each pass strictly shortens the text, so this terminates.
     while in_string && open_is_key {
-        text = text
-            .chars()
-            .take(open_idx.max(0) as usize)
-            .collect::<String>()
-            .trim_end()
-            .to_string();
+        let cut = (open_idx.max(0) as usize).min(text.len());
+        text.truncate(cut);
+        let trimmed = text.trim_end().len();
+        text.truncate(trimmed);
         // No rescan needed: the text before the key's opening quote ends
         // outside a string, and string contents never touch the stack
         // (AUDIT #620).
@@ -516,47 +851,51 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
     }
     let mut suffix = String::new();
     if in_string {
-        let chars: Vec<char> = text.chars().collect();
         // Unterminated string. An ODD trailing backslash run means the last
         // backslash is a dangling escape, so strip that final backslash
         // first. An even run is escaped backslashes and is safe to leave.
-        let n_bs = chars.iter().rev().take_while(|&&c| c == '\\').count();
+        let n_bs = text
+            .as_bytes()
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
         if n_bs % 2 == 1 {
             text.pop();
         }
         // An incomplete `\uXXXX` unicode escape likewise cannot be closed
         // cleanly. Escape-aware: only an ODD backslash run before the `u`
         // means the final backslash opens a real `\u` escape.
-        if let Some((start, bs, _hex)) = tail_u_escape(&text, 0, 3) {
-            if bs.len() % 2 == 1 {
-                let keep = start + bs.len() - 1;
-                text = text.chars().take(keep).collect();
+        if let Some((start, bs_len, _hex)) = tail_u_escape(&text, 0, 3) {
+            if bs_len % 2 == 1 {
+                let keep = start + bs_len - 1;
+                text.truncate(keep);
             }
         }
         // A *complete* \uXXXX escape at the tail may still be half of a
         // surrogate pair whose low half never arrived (AUDIT #139). Strip
         // the dangling escape instead — a partial pair is unusable either
         // way, and dropping it leaves valid, encodable JSON.
-        if let Some((start, bs, hex)) = tail_u_escape(&text, 4, 4) {
-            if bs.len() % 2 == 1 {
+        if let Some((start, bs_len, hex)) = tail_u_escape(&text, 4, 4) {
+            if bs_len % 2 == 1 {
                 // Drop only the one fresh backslash that opens the escape.
-                let keep: String = bs[..bs.len() - 1].to_string();
+                let keep = "\\".repeat(bs_len - 1);
                 if let Ok(code) = u32::from_str_radix(&hex, 16) {
                     if (0xD800..=0xDBFF).contains(&code) {
                         // High surrogate: its low half would follow it, so a
                         // high surrogate at the tail is always dangling.
-                        let prefix: String = text.chars().take(start).collect();
+                        let prefix = text[..start].to_string();
                         text = format!("{}{}", prefix, keep);
                     } else if (0xDC00..=0xDFFF).contains(&code) {
                         // Low surrogate: only valid when a high surrogate
                         // escape immediately precedes it, and the predecessor
                         // must be a *real* escape too (AUDIT #193).
-                        let prefix: String = text.chars().take(start).collect();
+                        let prefix = text[..start].to_string();
                         let prev = tail_u_escape(&prefix, 4, 4);
                         let valid = prev
-                            .and_then(|(_ps, pbs, phex)| {
+                            .and_then(|(_ps, pbs_len, phex)| {
                                 let code = u32::from_str_radix(&phex, 16).ok()?;
-                                if pbs.len() % 2 == 1 && (0xD800..=0xDBFF).contains(&code) {
+                                if pbs_len % 2 == 1 && (0xD800..=0xDBFF).contains(&code) {
                                     Some(true)
                                 } else {
                                     None
@@ -579,10 +918,32 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
         suffix.push(*c);
     }
     let result = text + &suffix;
-    if malformed || (result.contains('\\') && has_invalid_escape(&result)) {
+    if malformed
+        || (result.contains("\\u") && has_bad_unicode_escape(&result))
+        || needs_heal_hint(&result)
+    {
         heal_json_text(&result)
     } else {
         result
+    }
+}
+
+/// Port of `parse_repaired_json` — repair/heal *text* and parse it into any
+/// JSON value. Returns `None` when even the healed text is unparseable.
+pub fn parse_repaired_json(text: &str) -> Option<Value> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let repaired = repair_truncated_json(text, None);
+    serde_json::from_str::<Value>(&repaired).ok()
+}
+
+/// Port of `repair_to_object` — repair/heal *text* and return it as a JSON
+/// object, or `None` when it cannot be parsed into one.
+pub fn repair_to_object(text: &str) -> Option<serde_json::Map<String, Value>> {
+    match parse_repaired_json(text) {
+        Some(Value::Object(map)) => Some(map),
+        _ => None,
     }
 }
 
@@ -607,10 +968,11 @@ pub fn parse_partial(text: &str, scanned: Option<Scanned>) -> (Value, bool) {
             scan_json(text)
         }
     };
-    let (stack, in_string, _, _, _) = &scanned_val;
-    // An unbalanced container or an open string cannot be complete JSON, so
-    // skip the doomed whole-buffer parse on the streaming hot path.
-    if stack.is_empty() && !*in_string {
+    let (stack, in_string, _, _, malformed) = &scanned_val;
+    // An unbalanced container, an open string, or a shape the scanner already
+    // flagged cannot be strict JSON, so skip the doomed whole-buffer parse on
+    // the streaming hot path.
+    if stack.is_empty() && !*in_string && !*malformed {
         if let Ok(v) = serde_json::from_str::<Value>(text) {
             return (v, true);
         }
@@ -626,15 +988,41 @@ pub fn parse_partial(text: &str, scanned: Option<Scanned>) -> (Value, bool) {
 /// tool-call arguments. Call `feed` with each fragment as it arrives; call
 /// `finalize` when the tool call closes to get the repaired final value. The
 /// internal buffer is bounded by `MAX_BUFFER_BYTES`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PartialJSONParser {
     buf: String,
+    buf_chars: usize,
     scan: ScanState,
+    last_value: Value,
+    last_parse: Option<Instant>,
+    min_interval: Option<Duration>,
+}
+
+impl Default for PartialJSONParser {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PartialJSONParser {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            buf: String::new(),
+            buf_chars: 0,
+            scan: ScanState::default(),
+            last_value: Value::Object(serde_json::Map::new()),
+            last_parse: None,
+            min_interval: None,
+        }
+    }
+
+    /// Like [`Self::new`], but skips whole-buffer reparses closer together
+    /// than `ms` milliseconds. The scanner still advances, so `finalize` is
+    /// unaffected; default is no throttle (exact partial value per feed).
+    pub fn with_min_interval_ms(ms: f64) -> Self {
+        let mut p = Self::new();
+        p.min_interval = Some(Duration::from_secs_f64(ms.max(0.0) / 1000.0));
+        p
     }
 
     /// The scan of `buf.strip()`, resumed from the last feed. Leading
@@ -644,7 +1032,7 @@ impl PartialJSONParser {
     /// buffer on every feed — quadratic in the argument size).
     fn scanned(&mut self) -> Scanned {
         scan_into(&mut self.scan, &self.buf);
-        let lead = self.buf.chars().count() - self.buf.trim_start().chars().count();
+        let lead = self.buf.len() - self.buf.trim_start().len();
         let idx = if self.scan.open_idx >= 0 {
             self.scan.open_idx - lead as isize
         } else {
@@ -659,6 +1047,21 @@ impl PartialJSONParser {
         )
     }
 
+    fn parse(&mut self) -> Value {
+        let scanned = self.scanned();
+        if let Some(interval) = self.min_interval {
+            if let Some(last) = self.last_parse {
+                if last.elapsed() < interval {
+                    return self.last_value.clone();
+                }
+            }
+            self.last_parse = Some(Instant::now());
+        }
+        let value = parse_partial(&self.buf, Some(scanned)).0;
+        self.last_value = value.clone();
+        value
+    }
+
     /// Accumulate `fragment` and return the best-effort parsed value. Once
     /// the buffer reaches the cap, further fragments replace the tail of
     /// the buffer rather than appending.
@@ -668,10 +1071,10 @@ impl PartialJSONParser {
             frag = frag.trim_start_matches('\u{feff}');
         }
         if frag.is_empty() {
-            let scanned = self.scanned();
-            return parse_partial(&self.buf, Some(scanned)).0;
+            return self.last_value.clone();
         }
-        if frag.chars().count() >= MAX_BUFFER_BYTES {
+        let frag_chars = frag.chars().count();
+        if frag_chars >= MAX_BUFFER_BYTES {
             let tail: String = frag
                 .chars()
                 .rev()
@@ -681,17 +1084,25 @@ impl PartialJSONParser {
                 .rev()
                 .collect();
             self.buf = tail;
+            self.buf_chars = MAX_BUFFER_BYTES;
             self.scan = ScanState::default();
         } else {
             self.buf.push_str(frag);
-            let overflow = self.buf.chars().count().saturating_sub(MAX_BUFFER_BYTES);
-            if overflow > 0 {
-                self.buf = self.buf.chars().skip(overflow).collect();
+            self.buf_chars += frag_chars;
+            if self.buf_chars > MAX_BUFFER_BYTES {
+                let overflow = self.buf_chars - MAX_BUFFER_BYTES;
+                let byte_idx = self
+                    .buf
+                    .char_indices()
+                    .nth(overflow)
+                    .map(|(i, _)| i)
+                    .unwrap_or(self.buf.len());
+                self.buf.drain(..byte_idx);
+                self.buf_chars = MAX_BUFFER_BYTES;
                 self.scan = ScanState::default(); // head moved: indices stale
             }
         }
-        let scanned = self.scanned();
-        parse_partial(&self.buf, Some(scanned)).0
+        self.parse()
     }
 
     /// Repair and parse the accumulated buffer. Always returns an object.
@@ -715,7 +1126,10 @@ impl PartialJSONParser {
 
     pub fn reset(&mut self) {
         self.buf.clear();
+        self.buf_chars = 0;
         self.scan = ScanState::default();
+        self.last_value = Value::Object(serde_json::Map::new());
+        self.last_parse = None;
     }
 }
 
@@ -842,5 +1256,51 @@ mod tests {
         let mut bom = PartialJSONParser::new();
         bom.feed("\u{feff}{\"a\": 1}");
         assert_eq!(bom.finalize()["a"], 1);
+    }
+
+    #[test]
+    fn golden_corpus_matches_parse_partial() {
+        let raw = include_str!("../../../../tests/fixtures/partial_json_corpus.json");
+        let cases: Vec<Value> = serde_json::from_str(raw).unwrap();
+        for case in cases {
+            let input = case["input"].as_str().unwrap();
+            let expected = &case["expected"];
+            let complete = case
+                .get("complete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (value, got_complete) = parse_partial(input, None);
+            assert_eq!(&value, expected, "input={input:?}");
+            assert_eq!(got_complete, complete, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn repair_to_object_and_parse_repaired_json() {
+        assert_eq!(repair_to_object(r#"{"a": 1 "b": 2}"#).unwrap()["b"], 2);
+        assert!(repair_to_object("not json").is_none());
+        assert_eq!(
+            parse_repaired_json("123 abc").unwrap(),
+            serde_json::json!(123)
+        );
+        assert!(parse_repaired_json("").is_none());
+    }
+
+    #[test]
+    fn parser_throttle_caches_between_feeds() {
+        let mut p = PartialJSONParser::with_min_interval_ms(10_000.0);
+        assert_eq!(p.feed(r#"{"a": 1"#)["a"], 1);
+        // Second feed inside the interval returns the cached value.
+        assert!(p.feed(r#", "b": 2"#).get("b").is_none());
+        assert_eq!(p.finalize()["b"], 2);
+    }
+
+    #[test]
+    fn repair_drops_lone_surrogate_and_keeps_pair() {
+        assert_eq!(parse_repaired_json(r#"{"a": "\ud800"}"#).unwrap()["a"], "");
+        assert_eq!(
+            parse_repaired_json(r#"{"a": "\ud83d\ude00"}"#).unwrap()["a"],
+            "\u{1F600}"
+        );
     }
 }

@@ -1,0 +1,284 @@
+[
+  {
+    "input": "{\"a\": 1,}",
+    "expected": {
+      "a": 1
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": [1, 2,]}",
+    "expected": {
+      "a": [
+        1,
+        2
+      ]
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": [1,, 2]}",
+    "expected": {
+      "a": [
+        1,
+        2
+      ]
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": \"line1\nline2\"}",
+    "expected": {
+      "a": "line1\nline2"
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": \"it\\'s\", \"re\": \"\\d+\"}",
+    "expected": {
+      "a": "it's",
+      "re": "\\d+"
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": \"\\uZZZZ\"}",
+    "expected": {
+      "a": "\\uZZZZ"
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": [1, 2}",
+    "expected": {
+      "a": [
+        1,
+        2
+      ]
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1}}",
+    "expected": {
+      "a": 1
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1} extra",
+    "expected": {
+      "a": 1
+    },
+    "complete": false
+  },
+  {
+    "input": "\ufeff{\"a\": 1}",
+    "expected": {
+      "a": 1
+    },
+    "complete": true
+  },
+  {
+    "input": "[1, 2,]",
+    "expected": [
+      1,
+      2
+    ],
+    "complete": false
+  },
+  {
+    "input": "123 abc",
+    "expected": 123,
+    "complete": false
+  },
+  {
+    "input": "true x",
+    "expected": true,
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1 \"b\": 2}",
+    "expected": {
+      "a": 1,
+      "b": 2
+    },
+    "complete": false
+  },
+  {
+    "input": "[1 2]",
+    "expected": [
+      1,
+      2
+    ],
+    "complete": false
+  },
+  {
+    "input": "[{\"a\":1} {\"b\":2}]",
+    "expected": [
+      {
+        "a": 1
+      },
+      {
+        "b": 2
+      }
+    ],
+    "complete": false
+  },
+  {
+    "input": "{'a': 'b'}",
+    "expected": {
+      "a": "b"
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": NaN}",
+    "expected": {
+      "a": null
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": Infinity, \"b\": -Infinity}",
+    "expected": {
+      "a": null,
+      "b": null
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": True, \"b\": False, \"c\": None, \"d\": undefined}",
+    "expected": {
+      "a": true,
+      "b": false,
+      "c": null,
+      "d": null
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1 // hi\n, \"b\": 2}",
+    "expected": {
+      "a": 1,
+      "b": 2
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1 /* c */, \"b\": 2}",
+    "expected": {
+      "a": 1,
+      "b": 2
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1, // c\n}",
+    "expected": {
+      "a": 1
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1;}",
+    "expected": {
+      "a": 1
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": \"\\ud800\"}",
+    "expected": {
+      "a": ""
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": \"\\ud83d\\ude00\"}",
+    "expected": {
+      "a": "\ud83d\ude00"
+    },
+    "complete": true
+  },
+  {
+    "input": "{\"a\": \"x\\\n\"}",
+    "expected": {
+      "a": "x\\\n"
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": \"x\\\t\"}",
+    "expected": {
+      "a": "x\\\t"
+    },
+    "complete": false
+  },
+  {
+    "input": "not json",
+    "expected": {},
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1}",
+    "expected": {
+      "a": 1
+    },
+    "complete": true
+  },
+  {
+    "input": "{\"a\": \"x",
+    "expected": {
+      "a": "x"
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": {\"b\": [1, 2",
+    "expected": {
+      "a": {
+        "b": [
+          1,
+          2
+        ]
+      }
+    },
+    "complete": false
+  },
+  {
+    "input": "\"abc\" x",
+    "expected": "abc",
+    "complete": false
+  },
+  {
+    "input": "[1, 2] trailing",
+    "expected": [
+      1,
+      2
+    ],
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1 /, \"b\": 2}",
+    "expected": {
+      "a": 1,
+      "b": 2
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": 1 /}",
+    "expected": {
+      "a": 1
+    },
+    "complete": false
+  },
+  {
+    "input": "{\"a\": \"/\"}",
+    "expected": {
+      "a": "/"
+    },
+    "complete": true
+  }
+]

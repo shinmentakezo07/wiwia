@@ -151,7 +151,11 @@ class default of 100 against a queue of `maxsize=4096`. There is no
 Aborts a stream when the model starts emitting the same content repeatedly (degenerate loop that would otherwise run to the token limit). Uses an incremental periodicity check — the naive whole-window check was O(n²) per token and was replaced with incremental updates. On detection the stream terminates with a **`StreamError`**, not a clean `Finish`: the partial output is priced first, then the error is surfaced. Crucially the failure is charged to the *model*, not the provider — `_note_stream_failure` is deliberately **not** called, so a low-quality model cannot cool a healthy deployment or retire a healthy key (AUDIT #108, pinned by `tests/test_fix_round43.py::test_loop_detection_does_not_penalise_key_health`).
 
 ### Partial JSON (`partial_json.py`)
-Ports the Vercel AI SDK partial-json approach for streaming tool-call arguments. Only the **repair** half is wired in production: truncated JSON is auto-repaired at close time (appending missing `"`, `]`, `}`) and common malformed shapes are healed (trailing/duplicate commas, raw control characters in strings, invalid escapes, mismatched closers, trailing garbage, leading BOM) instead of dropping args to `{}`. The incremental-render half (`PartialJSONParser`, `parse_partial`) has **no production caller** — see the Historical note.
+Ports the Vercel AI SDK partial-json approach for streaming tool-call arguments. Only the **repair** half is wired in production: truncated JSON is auto-repaired at close time (appending missing `"`, `]`, `}`) and common malformed shapes are healed instead of dropping args to `{}` — trailing/duplicate/missing commas, raw control characters in strings (including a control character immediately after a backslash), invalid escapes and `\u` sequences, lone surrogate escapes, mismatched/extra closers, trailing garbage after containers or root scalars, leading BOM, Python literals (`True`/`False`/`None`/`undefined`), non-finite numbers (`NaN`/`Infinity`/`-Infinity` → `null`), `//` and `/* */` comments, stray semicolons, and single-quoted strings.
+
+The shared never-raise seams are `parse_repaired_json(text) -> (ok, value)` and `repair_to_object(text) -> dict | None`; every repair call site (both wire codecs, the OpenAI/OpenRouter adapters, gateway, resume tape, validation) uses them, so Python `json` and `orjson` strictness agree and non-object tool args fall back to `raw_args` rather than wrapping `{"value": ...}`. Healing is bounded by `MAX_HEALED_CHARS` (`MAX_BUFFER_BYTES * 2`); when exceeded, the original text is returned. `heal_stats()` / `reset_heal_stats()` expose category counts only (never argument payloads). `PartialJSONParser(min_interval_ms=...)` optionally throttles reparses on high-frequency feeds; the default `0.0` preserves exact per-feed parsing. The Rust port (`wiwi-rust/crates/wiwi-streaming/src/partial_json.rs`) mirrors the behavior and shares the golden corpus at `tests/fixtures/partial_json_corpus.json`.
+
+The incremental-render half (`PartialJSONParser`, `parse_partial`) has **no production caller** — see the Historical note.
 
 ### Tool-args validation (`validation.py`)
 On `ToolCallClose`, validates accumulated args against the tool's JSON schema (`MAX_TOOL_ARGS_BYTES` caps accumulation). Violations are logged via structlog and attached to request metadata (`tool_args_violations`) — the client still receives the tool call, flagged as advisory.
@@ -209,12 +213,13 @@ The broader rule this illustrates: **a delta is "malformed" only if the adapters
 **Two of those are narrower in the shipped code than the report implies**, and
 the distinction matters when reading this page:
 
-- **Partial JSON** — only the *repair* half is wired. `_repair_truncated_json`
-  is called from seven sites (both wire codecs, the OpenAI/OpenRouter adapters,
-  the gateway, `resume.py` and `validation.py`), but `PartialJSONParser` and `parse_partial`,
-  which implement "render tool arguments as they arrive", have **no production
-  caller** — they are exercised by tests only. Clients do not currently receive
-  incremental argument rendering.
+- **Partial JSON** — only the *repair* half is wired. The seven repair call
+  sites (both wire codecs, the OpenAI/OpenRouter adapters, the gateway,
+  `resume.py` and `validation.py`) go through the shared
+  `parse_repaired_json` / `repair_to_object` seam, but `PartialJSONParser` and
+  `parse_partial`, which implement "render tool arguments as they arrive", have
+  **no production caller** — they are exercised by tests only. Clients do not
+  currently receive incremental argument rendering.
 - **Tape replay** — `StreamTape` is populated only when `stream_resume != "off"`
   (off by default), and `StreamTape.replay` has no production caller. A
   reconnecting client is served by the **journal** store

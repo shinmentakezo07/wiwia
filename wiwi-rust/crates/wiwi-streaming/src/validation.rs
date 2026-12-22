@@ -10,7 +10,7 @@
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::partial_json::repair_truncated_json;
+use crate::partial_json::parse_repaired_json;
 
 /// Cap raw tool-arg payloads at 1 MiB to bound memory and JSON-parse time.
 /// A model can otherwise emit an unbounded stream that grows the buffer
@@ -78,10 +78,9 @@ pub fn validate_tool_args(
             // roughly half the time it fired. Repair first, exactly like
             // the sync path; only genuinely unrepairable input is a
             // violation.
-            let repaired = repair_truncated_json(raw_args, None);
-            match serde_json::from_str::<Value>(&repaired) {
-                Ok(v) => v,
-                Err(_) => {
+            match parse_repaired_json(raw_args) {
+                Some(v) => v,
+                None => {
                     let msg = format!("tool '{tool_name}': arguments are not valid JSON");
                     // Never log raw_args: tool arguments often contain user
                     // secrets.

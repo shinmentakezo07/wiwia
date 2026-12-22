@@ -274,12 +274,7 @@ fn decode_tool_calls(
                 Ok(Value::Object(o)) => o,
                 Ok(_) => Map::new(),
                 Err(_) => {
-                    let repaired =
-                        wiwi_streaming::partial_json::repair_truncated_json(&raw_args, None);
-                    match serde_json::from_str::<Value>(&repaired) {
-                        Ok(Value::Object(o)) => o,
-                        _ => Map::new(),
-                    }
+                    wiwi_streaming::partial_json::repair_to_object(&raw_args).unwrap_or_default()
                 }
             }
         } else {

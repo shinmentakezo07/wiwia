@@ -270,11 +270,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                 try:
                     args = orjson.loads(raw_args)
                 except ValueError:
-                    from wiwi.streaming.partial_json import _repair_truncated_json
-                    try:
-                        args = orjson.loads(_repair_truncated_json(raw_args))
-                    except ValueError:
-                        args = {}
+                    from wiwi.streaming.partial_json import repair_to_object
+                    args = repair_to_object(raw_args) or {}
                 if not isinstance(args, dict):
                     # arguments like `"foo"` or `[]` parse fine but are not
                     # an object; ToolUsePart.args is typed dict.

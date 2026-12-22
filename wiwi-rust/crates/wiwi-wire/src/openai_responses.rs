@@ -32,7 +32,7 @@ use wiwi_ir::types as ir;
 use wiwi_streaming::deltas as dl;
 use wiwi_streaming::deltas::IRStreamDelta;
 use wiwi_streaming::machine::explain_encoder;
-use wiwi_streaming::partial_json::repair_truncated_json;
+use wiwi_streaming::partial_json::repair_to_object;
 use wiwi_streaming::sse;
 
 use crate::common::*;
@@ -101,10 +101,7 @@ pub fn load_args(raw_args: &Value) -> Map<String, Value> {
     if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(text) {
         return parsed;
     }
-    match serde_json::from_str::<Value>(&repair_truncated_json(text, None)) {
-        Ok(Value::Object(parsed)) => parsed,
-        _ => Map::new(),
-    }
+    repair_to_object(text).unwrap_or_default()
 }
 
 /// Port of `_decode_image` — parse an image reference, accepting a data URL

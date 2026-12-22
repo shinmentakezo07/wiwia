@@ -539,11 +539,8 @@ class OpenAIAdapter(WarningMixin):
                     args = orjson.loads(raw_args)
                 except ValueError:
                     # Auto-repair truncated JSON instead of dropping to {}.
-                    from wiwi.streaming.partial_json import _repair_truncated_json
-                    try:
-                        args = orjson.loads(_repair_truncated_json(raw_args))
-                    except ValueError:
-                        args = {}
+                    from wiwi.streaming.partial_json import repair_to_object
+                    args = repair_to_object(raw_args) or {}
                 if not isinstance(args, dict):
                     args = {}
             turn.tool_calls.append(ir.ToolUsePart(
