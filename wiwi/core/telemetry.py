@@ -13,6 +13,7 @@ measurement is added to the hot path.
 from __future__ import annotations
 
 import contextlib
+import sys
 import threading
 from collections.abc import Iterator, Mapping
 from typing import Any, Self
@@ -26,6 +27,9 @@ log = structlog.get_logger()
 
 class _NoopSpan:
     """Stand-in for an OTel span when tracing is off or the SDK is absent."""
+
+    def is_recording(self) -> bool:
+        return False
 
     def set_attribute(self, *args: Any, **kwargs: Any) -> None:
         pass
@@ -84,25 +88,41 @@ class Tracer:
         except ImportError:
             log.warning("telemetry_extra_missing", hint="install wiwi[otel]")
             return
+        except Exception as e:  # noqa: BLE001 — a broken optional extra must not fail startup
+            log.warning("telemetry_configure_failed",
+                        error=type(e).__name__, detail=str(e)[:200])
+            return
 
         ratio = min(max(settings.sample_ratio, 0.0), 1.0)
-        provider = TracerProvider(
-            resource=Resource.create({"service.name": settings.service_name}),
-            sampler=ParentBased(TraceIdRatioBased(ratio)))
-        exporter = OTLPSpanExporter(endpoint=settings.endpoint,
-                                    headers=dict(settings.headers) or None,
-                                    timeout=settings.export_timeout_s)
-        # BatchSpanProcessor exports off the request path: a collector outage
-        # costs dropped spans, never latency.
-        provider.add_span_processor(BatchSpanProcessor(exporter))
-        # Deliberately *not* ``trace.set_tracer_provider``: that is once-per-process
-        # and a re-configure (tests, a settings reload) would keep exporting to the
-        # first endpoint. Our own tracer plus the context API give the same nesting
-        # and propagation without that global.
-        self._provider = provider
-        self._tracer = provider.get_tracer("wiwi")
-        self.is_active = True
-        log.info("telemetry_enabled", endpoint=settings.endpoint, sample_ratio=ratio)
+        provider = None
+        try:
+            provider = TracerProvider(
+                resource=Resource.create({"service.name": settings.service_name}),
+                sampler=ParentBased(TraceIdRatioBased(ratio)))
+            exporter = OTLPSpanExporter(endpoint=settings.endpoint,
+                                        headers=dict(settings.headers) or None,
+                                        timeout=settings.export_timeout_s)
+            # BatchSpanProcessor exports off the request path: a collector outage
+            # costs dropped spans, never latency.
+            provider.add_span_processor(BatchSpanProcessor(exporter))
+            # Deliberately *not* ``trace.set_tracer_provider``: that is once-per-process
+            # and a re-configure (tests, a settings reload) would keep exporting to the
+            # first endpoint. Our own tracer plus the context API give the same nesting
+            # and propagation without that global.
+            self._provider = provider
+            self._tracer = provider.get_tracer("wiwi")
+            self.is_active = True
+            log.info("telemetry_enabled", endpoint=settings.endpoint,
+                     sample_ratio=ratio)
+        except Exception as e:  # noqa: BLE001 — tracing must never break serving
+            if provider is not None:
+                with contextlib.suppress(Exception):
+                    provider.shutdown()
+            self._provider = None
+            self._tracer = None
+            self.is_active = False
+            log.warning("telemetry_configure_failed",
+                        error=type(e).__name__, detail=str(e)[:200])
 
     @staticmethod
     def _kind(kind: str | None) -> Any:
@@ -131,12 +151,18 @@ class Tracer:
         # ``_SPAN_KIND_MAP[kind]``, dropping the whole batch. Only pass it when
         # it resolves to a real SpanKind.
         otel_kind = self._kind(kind)
-        span = (self._tracer.start_span(name, kind=otel_kind, context=context)
-                if otel_kind is not None
-                else self._tracer.start_span(name, context=context))
+        try:
+            span = (self._tracer.start_span(name, kind=otel_kind, context=context)
+                    if otel_kind is not None
+                    else self._tracer.start_span(name, context=context))
+        except Exception as e:  # noqa: BLE001 — tracing must never break serving
+            log.warning("telemetry_open_failed", name=name,
+                        error=type(e).__name__, detail=str(e)[:200])
+            return _NoopSpan()
         for key, value in attrs.items():
             if value is not None:
-                span.set_attribute(key, value)
+                with contextlib.suppress(Exception):
+                    span.set_attribute(key, value)
         return span
 
     def close(self, span: Any, status: int | None = None, **attrs: Any) -> None:
@@ -184,15 +210,34 @@ class Tracer:
             return
         # See ``open``: a None kind breaks the OTLP encoder.
         otel_kind = self._kind(kind)
-        cm = (self._tracer.start_as_current_span(name, kind=otel_kind,
-                                                 context=context)
-              if otel_kind is not None
-              else self._tracer.start_as_current_span(name, context=context))
-        with cm as span:
-            for key, value in attrs.items():
-                if value is not None:
+        cm = None
+        try:
+            cm = (self._tracer.start_as_current_span(name, kind=otel_kind,
+                                                     context=context)
+                  if otel_kind is not None
+                  else self._tracer.start_as_current_span(name, context=context))
+            span = cm.__enter__()
+        except Exception as e:  # noqa: BLE001 — tracing must never break serving
+            log.warning("telemetry_span_failed", name=name,
+                        error=type(e).__name__, detail=str(e)[:200])
+            if cm is not None:
+                with contextlib.suppress(Exception):
+                    cm.__exit__(None, None, None)
+            yield _NoopSpan()
+            return
+        for key, value in attrs.items():
+            if value is not None:
+                with contextlib.suppress(Exception):
                     span.set_attribute(key, value)
+        exc_info = (None, None, None)
+        try:
             yield span
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
+        finally:
+            with contextlib.suppress(Exception):
+                cm.__exit__(*exc_info)
 
     def extract(self, headers: Mapping[str, str]) -> Any:
         """Parse an inbound W3C trace and return it as a parent context.
@@ -275,7 +320,12 @@ class Tracer:
         self.is_active = False
         if provider is None:
             return
-        thread = threading.Thread(target=provider.shutdown, daemon=True,
+
+        def _shutdown() -> None:
+            with contextlib.suppress(Exception):
+                provider.shutdown()
+
+        thread = threading.Thread(target=_shutdown, daemon=True,
                                   name="wiwi-telemetry-shutdown")
         thread.start()
         thread.join(timeout)

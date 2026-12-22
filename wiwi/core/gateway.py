@@ -31,7 +31,11 @@ from wiwi.providers.base import (
     status_for_key_pool,
     take_adapter_warnings,
 )
-from wiwi.providers.registry import fresh_adapter, speaks_messages
+from wiwi.providers.registry import (
+    UNFRAMED_STREAM_PROVIDERS,
+    fresh_adapter,
+    speaks_messages,
+)
 from wiwi.router.router import (
     Deployment,
     Router,
@@ -102,7 +106,7 @@ def _error_message_for_log(err: Any) -> str:
 #: seen to do the same in production). The strict parser would drop the
 #: whole body, and the gateway would report "upstream stream ended
 #: without completion" on a healthy turn (round 194 follow-up).
-_UNFRAMED_STREAM_PROVIDERS = frozenset({"cline", "opencode"})
+_UNFRAMED_STREAM_PROVIDERS = UNFRAMED_STREAM_PROVIDERS
 
 
 def _allow_unframed_for(provider_type: str) -> bool:
@@ -177,16 +181,18 @@ def _end_attempt_span(span: Any, ctx: RequestContext, before: int) -> None:
 
     The outcome is read back from ``ctx.attempts`` rather than tracked
     separately: every exit from an attempt appends an ``AttemptRecord`` (with
-    its status and latency) as its first side effect, so the record this call
-    finds is exactly this attempt's result — including the 401-refresh path,
-    which appends ``ok_after_refresh`` or ``http_401``. When nothing was
-    appended the attempt is still in flight or an unexpected exception escaped;
-    the span then closes without those attributes rather than lying about them.
+    its status and latency) as its first side effect. A 401-refresh path
+    appends two records — the initial ``http_401`` and the retry's
+    ``ok_after_refresh`` or ``http_<status>`` — so the LAST record is the
+    attempt's final outcome; reading the first one marked a successful refresh
+    as an ERROR span with the stale 401. When nothing was appended the attempt
+    is still in flight or an unexpected exception escaped; the span then
+    closes without those attributes rather than lying about them.
     """
     ctx.attempt_span = None
     if span is None:
         return
-    record = ctx.attempts[before] if len(ctx.attempts) > before else None
+    record = ctx.attempts[-1] if len(ctx.attempts) > before else None
     # A failed attempt must export as ERROR, not just carry a status string:
     # collectors filter on span status, so an ``http_500``/``TimeoutException``
     # recorded only as an attribute left the error rate at zero. The record's
@@ -637,6 +643,59 @@ class Gateway:
             return self._on_demand_cline_refresh
         return self._on_demand_refresh_hooks.get(dep.provider.provider_type)
 
+    def _request_params(self, dep: Deployment,
+                        ctx: RequestContext) -> dict[str, Any]:
+        """The adapter encode parameters shared by all three call paths."""
+        return {
+            "max_tokens": dep.max_tokens,
+            "extra_body": dict(dep.extra_body),
+            "drop_params": self.drop_params,
+            "prompt_cache": dep.prompt_cache,
+            "prompt_cache_min_tokens": dep.prompt_cache_min_tokens,
+            "opencode_free_tier_cloak": dep.opencode_free_tier_cloak,
+            "provider_type": dep.provider.provider_type,
+            # Generic request context: the caller's session identity, for
+            # adapters whose upstream offers session affinity (IFM's
+            # X-Session-ID). Unused keys are ignored.
+            "session_id": ctx.session_id,
+        }
+
+    @staticmethod
+    def _refreshed_key(dep: Deployment, key: ProviderKeyRef) -> ProviderKeyRef:
+        """Rebuild the key reference from the live post-refresh pool entry."""
+        live_key = dep.provider.get_key(key.label)
+        return (ProviderKeyRef(label=key.label, secret=live_key.secret)
+                if live_key is not None else key)
+
+    def _note_attempt(self, ctx: RequestContext, dep: Deployment,
+                      key: ProviderKeyRef, status: str, latency_ms: int,
+                      *, log_attempt: bool = True) -> None:
+        """Record one attempt on the context and, by default, the proxy log."""
+        ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name,
+                         key.label, status, latency_ms, model_id=dep.model_id)
+        if log_attempt:
+            _log_attempt(self.router, ctx, dep, key, status, latency_ms)
+
+    def _decode_attempt(self, adapter, dep: Deployment, key: ProviderKeyRef,
+                        ctx: RequestContext, resp: Any, latency_ms: int,
+                        success_status: str) -> ir.AssistantTurn:
+        """Decode a 200 response and record the attempt's final outcome.
+
+        The attempt is recorded only after decoding succeeds: an undecodable
+        200 must not leave a success record behind while the request fails
+        retryably with 502.
+        """
+        try:
+            turn = _decode_response_guarded(adapter, resp.status_code,
+                                            resp.content, dep.provider.name)
+        except WiwiError:
+            self._note_attempt(ctx, dep, key, "decode_error", latency_ms)
+            raise
+        self._note_attempt(ctx, dep, key, success_status, latency_ms)
+        dep.latencies.append(latency_ms)
+        self._price(ctx, dep, turn.usage)
+        return turn
+
     async def aclose(self) -> None:
         await self._client.aclose()
 
@@ -712,19 +771,7 @@ class Gateway:
             return await self._complete_via_stream(dep, key, ctx, adapter)
         ctx.deployment = dep
         ctx.provider_key = key
-        params: dict[str, Any] = {"max_tokens": dep.max_tokens,
-                                  "extra_body": dict(dep.extra_body),
-                                  "drop_params": self.drop_params,
-                                  "prompt_cache": dep.prompt_cache,
-                                  "prompt_cache_min_tokens": dep.prompt_cache_min_tokens,
-                                  "opencode_free_tier_cloak":
-                                      dep.opencode_free_tier_cloak,
-                                  "provider_type": dep.provider.provider_type,
-                                  # Generic request context: the caller's
-                                  # session identity, for adapters whose
-                                  # upstream offers session affinity (IFM's
-                                  # X-Session-ID). Unused keys are ignored.
-                                  "session_id": ctx.session_id}
+        params = self._request_params(dep, ctx)
         url = _build_url(adapter, dep, key, False)
         body = adapter.encode_request(ctx.ir_req, dep.model_id, params)
         if hasattr(adapter, "set_tool_context"):
@@ -736,20 +783,15 @@ class Gateway:
             resp = await self._client.post(url, json=body, headers=headers,
                                            timeout=dep.timeout or dep.provider.timeout_s)
         except httpx.TransportError as e:
-            ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name, key.label,
-                             type(e).__name__, int((time.monotonic() - t0) * 1000),
-                             model_id=dep.model_id)
-            _log_attempt(self.router, ctx, dep, key, type(e).__name__,
-                         int((time.monotonic() - t0) * 1000))
+            self._note_attempt(ctx, dep, key, type(e).__name__,
+                               int((time.monotonic() - t0) * 1000))
             raise WiwiError(504 if "Timeout" in type(e).__name__ else 502,
                             "timeout" if "Timeout" in type(e).__name__
                             else "api_connection_error",
                             _transport_message(e), retryable=True) from e
         latency = int((time.monotonic() - t0) * 1000)
         if resp.status_code != 200:
-            ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name, key.label,
-                             f"http_{resp.status_code}", latency, model_id=dep.model_id)
-            _log_attempt(self.router, ctx, dep, key, f"http_{resp.status_code}", latency)
+            self._note_attempt(ctx, dep, key, f"http_{resp.status_code}", latency)
             err = error_from_provider_status(resp.status_code, resp.text,
                                              dep.provider.name)
             _log_upstream_refusal(err, dep)
@@ -767,10 +809,7 @@ class Gateway:
                     # secret; rebuild the headers so the retry uses the
                     # freshly-issued access token instead of the snapshot
                     # held by this request's ProviderKeyRef.
-                    live_key = dep.provider.get_key(key.label)
-                    retry_key = (ProviderKeyRef(label=key.label,
-                                                secret=live_key.secret)
-                                 if live_key is not None else key)
+                    retry_key = self._refreshed_key(dep, key)
                     retry_headers = self._headers(adapter, retry_key, dep, ctx)
                     try:
                         retry_resp = await self._client.post(
@@ -778,51 +817,28 @@ class Gateway:
                             timeout=dep.timeout or dep.provider.timeout_s)
                     except httpx.TransportError as e:
                         retry_latency = int((time.monotonic() - t0) * 1000)
-                        ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                         dep.provider.name, key.label,
-                                         type(e).__name__, retry_latency,
-                                         model_id=dep.model_id)
-                        _log_attempt(self.router, ctx, dep, key,
-                                     type(e).__name__, retry_latency)
+                        self._note_attempt(ctx, dep, key, type(e).__name__,
+                                           retry_latency)
                         raise WiwiError(502, "api_connection_error",
                                         _transport_message(e),
                                         retryable=True) from e
+                    retry_latency = int((time.monotonic() - t0) * 1000)
                     if retry_resp.status_code == 200:
-                        ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                         dep.provider.name, key.label,
-                                         "ok_after_refresh",
-                                         int((time.monotonic() - t0) * 1000), model_id=dep.model_id)
-                        _log_attempt(self.router, ctx, dep, key, "ok_after_refresh",
-                                     int((time.monotonic() - t0) * 1000))
-                        dep.latencies.append(int((time.monotonic() - t0) * 1000))
-                        turn = _decode_response_guarded(
-                            adapter, retry_resp.status_code,
-                            retry_resp.content, dep.provider.name)
-                        self._price(ctx, dep, turn.usage)
-                        return turn
+                        return self._decode_attempt(
+                            adapter, dep, key, ctx, retry_resp,
+                            retry_latency, "ok_after_refresh")
                     # The retry failed too. Record it as the second attempt it
                     # is, then surface the retry's own error — the credential
                     # was just rotated, so the 401 says nothing about this
                     # answer (AUDIT #533).
-                    retry_latency = int((time.monotonic() - t0) * 1000)
-                    ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                     dep.provider.name, key.label,
-                                     f"http_{retry_resp.status_code}",
-                                     retry_latency, model_id=dep.model_id)
-                    _log_attempt(self.router, ctx, dep, key,
-                                 f"http_{retry_resp.status_code}", retry_latency)
+                    self._note_attempt(ctx, dep, key,
+                                       f"http_{retry_resp.status_code}",
+                                       retry_latency)
                     raise _retry_failure_error(retry_resp.status_code,
                                                retry_resp.text,
                                                retry_resp.headers, dep)
             raise err
-        ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name, key.label,
-                         "ok", latency, model_id=dep.model_id)
-        _log_attempt(self.router, ctx, dep, key, "ok", latency)
-        dep.latencies.append(latency)
-        turn = _decode_response_guarded(adapter, resp.status_code,
-                                        resp.content, dep.provider.name)
-        self._price(ctx, dep, turn.usage)
-        return turn
+        return self._decode_attempt(adapter, dep, key, ctx, resp, latency, "ok")
 
     async def _complete_via_stream(self, dep: Deployment, key: ProviderKeyRef,
                                    ctx: RequestContext, adapter) -> ir.AssistantTurn:
@@ -841,19 +857,7 @@ class Gateway:
 
         ctx.deployment = dep
         ctx.provider_key = key
-        params: dict[str, Any] = {"max_tokens": dep.max_tokens,
-                                  "extra_body": dict(dep.extra_body),
-                                  "drop_params": self.drop_params,
-                                  "prompt_cache": dep.prompt_cache,
-                                  "prompt_cache_min_tokens": dep.prompt_cache_min_tokens,
-                                  "opencode_free_tier_cloak":
-                                      dep.opencode_free_tier_cloak,
-                                  "provider_type": dep.provider.provider_type,
-                                  # Generic request context: the caller's
-                                  # session identity, for adapters whose
-                                  # upstream offers session affinity (IFM's
-                                  # X-Session-ID). Unused keys are ignored.
-                                  "session_id": ctx.session_id}
+        params = self._request_params(dep, ctx)
         url = _build_url(adapter, dep, key, True)
         body = adapter.encode_request(ctx.ir_req, dep.model_id, params)
         if hasattr(adapter, "set_tool_context"):
@@ -865,16 +869,14 @@ class Gateway:
         idle_s = self.router.settings.stream_idle_timeout_s
         timeout = stream_read_timeout(dep, idle_s)
         t0 = time.monotonic()
+        success_status = "ok"
         try:
             resp_cm = self._client.stream("POST", url, json=body, headers=headers,
                                           timeout=timeout)
             resp = await resp_cm.__aenter__()
         except httpx.TransportError as e:
-            ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name, key.label,
-                             type(e).__name__, int((time.monotonic() - t0) * 1000),
-                             model_id=dep.model_id)
-            _log_attempt(self.router, ctx, dep, key, type(e).__name__,
-                         int((time.monotonic() - t0) * 1000))
+            self._note_attempt(ctx, dep, key, type(e).__name__,
+                               int((time.monotonic() - t0) * 1000))
             raise WiwiError(504 if "Timeout" in type(e).__name__ else 502,
                             "timeout" if "Timeout" in type(e).__name__
                             else "api_connection_error",
@@ -890,19 +892,15 @@ class Gateway:
             except httpx.TransportError as e:
                 with contextlib.suppress(Exception):
                     await resp_cm.__aexit__(None, None, None)
-                ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name,
-                                 key.label, type(e).__name__,
-                                 int((time.monotonic() - t0) * 1000),
-                                 model_id=dep.model_id)
+                self._note_attempt(ctx, dep, key, type(e).__name__,
+                                   int((time.monotonic() - t0) * 1000))
                 raise WiwiError(502, "api_connection_error",
                                 f"upstream {type(e).__name__}",
                                 retryable=True) from e
             await resp_cm.__aexit__(None, None, None)
-            ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name, key.label,
-                             f"http_{resp.status_code}",
-                             int((time.monotonic() - t0) * 1000), model_id=dep.model_id)
-            _log_attempt(self.router, ctx, dep, key, f"http_{resp.status_code}",
-                         int((time.monotonic() - t0) * 1000))
+            initial_latency = int((time.monotonic() - t0) * 1000)
+            self._note_attempt(ctx, dep, key, f"http_{resp.status_code}",
+                               initial_latency)
             err = error_from_provider_status(resp.status_code,
                                              raw.decode(errors="replace"),
                                              dep.provider.name)
@@ -922,10 +920,7 @@ class Gateway:
                 if rotated:
                     # Rebuild headers from the live (post-refresh) key
                     # secret so the reconnect carries the fresh token.
-                    live_key = dep.provider.get_key(key.label)
-                    retry_key = (ProviderKeyRef(label=key.label,
-                                                secret=live_key.secret)
-                                 if live_key is not None else key)
+                    retry_key = self._refreshed_key(dep, key)
                     retry_headers = self._headers(adapter, retry_key, dep, ctx)
                     try:
                         retry_cm = self._client.stream(
@@ -934,36 +929,21 @@ class Gateway:
                         retry_resp = await retry_cm.__aenter__()
                     except httpx.TransportError as e:
                         retry_latency = int((time.monotonic() - t0) * 1000)
-                        ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                         dep.provider.name, key.label,
-                                         type(e).__name__, retry_latency,
-                                         model_id=dep.model_id)
-                        _log_attempt(self.router, ctx, dep, key,
-                                     type(e).__name__, retry_latency)
+                        self._note_attempt(ctx, dep, key, type(e).__name__,
+                                           retry_latency)
                         raise WiwiError(502, "api_connection_error",
                                         f"upstream {type(e).__name__}",
                                         retryable=True) from e
                     if retry_resp.status_code == 200:
                         # Swap the failed response for the fresh one and
-                        # fall through to the pump loop below.
+                        # fall through to the pump loop below. The 401 above
+                        # already recorded ``http_401`` for this attempt; the
+                        # retry's final outcome is recorded as
+                        # ``ok_after_refresh`` when the turn completes, so a
+                        # long stream is not also logged as a second ``ok``.
                         resp = retry_resp
                         resp_cm = retry_cm
-                        # The 401 above already recorded ``http_401`` for this
-                        # attempt; a successful reconnect is a *second*
-                        # attempt and must appear as one. ``_call_once`` and
-                        # the pump both record ``ok_after_refresh`` here, and
-                        # ``_end_attempt_span`` documents that the 401-refresh
-                        # path appends it — this arm never did, so the request
-                        # log credited an OAuth refresh with nothing and the
-                        # attempt span closed on the failure's record.
-                        ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                         dep.provider.name, key.label,
-                                         "ok_after_refresh",
-                                         int((time.monotonic() - t0) * 1000),
-                                         model_id=dep.model_id)
-                        _log_attempt(self.router, ctx, dep, key,
-                                     "ok_after_refresh",
-                                     int((time.monotonic() - t0) * 1000))
+                        success_status = "ok_after_refresh"
                     else:
                         # The refresh rotated the credential and the retry
                         # still failed: record the second attempt and surface
@@ -975,22 +955,14 @@ class Gateway:
                             raw = await retry_resp.aread()
                         except httpx.TransportError as e:
                             await retry_cm.__aexit__(None, None, None)
-                            ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                             dep.provider.name, key.label,
-                                             type(e).__name__, retry_latency,
-                                             model_id=dep.model_id)
-                            _log_attempt(self.router, ctx, dep, key,
-                                         type(e).__name__, retry_latency)
+                            self._note_attempt(ctx, dep, key, type(e).__name__,
+                                               retry_latency)
                             raise WiwiError(502, "api_connection_error",
                                             f"upstream {type(e).__name__}",
                                             retryable=True) from e
-                        ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                         dep.provider.name, key.label,
-                                         f"http_{retry_resp.status_code}",
-                                         retry_latency, model_id=dep.model_id)
-                        _log_attempt(self.router, ctx, dep, key,
-                                     f"http_{retry_resp.status_code}",
-                                     retry_latency)
+                        self._note_attempt(ctx, dep, key,
+                                           f"http_{retry_resp.status_code}",
+                                           retry_latency)
                         await retry_cm.__aexit__(None, None, None)
                         raise _retry_failure_error(
                             retry_resp.status_code,
@@ -1215,9 +1187,7 @@ class Gateway:
                     # error surfaces, the accounting stays with
                     # ``execute_with_retries``' except handler.
                     latency = int((time.monotonic() - t0) * 1000)
-                    ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name,
-                                     key.label, type(e).__name__, latency, model_id=dep.model_id)
-                    _log_attempt(self.router, ctx, dep, key, type(e).__name__, latency)
+                    self._note_attempt(ctx, dep, key, type(e).__name__, latency)
                     raise WiwiError(504 if "Timeout" in type(e).__name__ else 502,
                                     "timeout" if "Timeout" in type(e).__name__
                                     else "api_connection_error",
@@ -1297,9 +1267,7 @@ class Gateway:
                             "upstream stream ended without completion",
                             retryable=True)
         latency = int((time.monotonic() - t0) * 1000)
-        ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name, key.label,
-                         "ok", latency, model_id=dep.model_id)
-        _log_attempt(self.router, ctx, dep, key, "ok", latency)
+        self._note_attempt(ctx, dep, key, success_status, latency)
         dep.latencies.append(latency)
         turn = ir.AssistantTurn(text="".join(text_parts), tool_calls=tool_calls,
                                 stop_reason=stop_reason, usage=usage,
@@ -1983,19 +1951,7 @@ class Gateway:
         ctx.deployment = dep
         ctx.provider_key = key
         real_key = dep.provider.get_key(key.label)  # live pool entry for on_result
-        params: dict[str, Any] = {"max_tokens": dep.max_tokens,
-                                  "extra_body": dict(dep.extra_body),
-                                  "drop_params": self.drop_params,
-                                  "prompt_cache": dep.prompt_cache,
-                                  "prompt_cache_min_tokens": dep.prompt_cache_min_tokens,
-                                  "opencode_free_tier_cloak":
-                                      dep.opencode_free_tier_cloak,
-                                  "provider_type": dep.provider.provider_type,
-                                  # Generic request context: the caller's
-                                  # session identity, for adapters whose
-                                  # upstream offers session affinity (IFM's
-                                  # X-Session-ID). Unused keys are ignored.
-                                  "session_id": ctx.session_id}
+        params = self._request_params(dep, ctx)
         url = _build_url(adapter, dep, key, True)
         try:
             body = adapter.encode_request(ctx.ir_req, dep.model_id, params)
@@ -2010,13 +1966,11 @@ class Gateway:
             err_box[0] = WiwiError(400, "invalid_request_error",
                                    f"failed to encode request: {e}")
             with contextlib.suppress(Exception):
-                ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name,
-                                 key.label, "encode_error", 0,
-                                 model_id=dep.model_id)
-                _log_attempt(self.router, ctx, dep, key, "encode_error", 0)
+                self._note_attempt(ctx, dep, key, "encode_error", 0)
             ready.set()
             return
         t0 = time.monotonic()
+        success_status = "ok"
         usage_final: dl.UsageFinal | None = None
         finish: dl.Finish | None = None
         text_len = 0
@@ -2190,12 +2144,9 @@ class Gateway:
                     else "api_connection_error",
                     _transport_message(e), retryable=True)
                 with contextlib.suppress(Exception):
-                    ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name,
-                                     key.label, type(e).__name__,
-                                     int((time.monotonic() - t0) * 1000),
-                                     model_id=dep.model_id)
-                    _log_attempt(self.router, ctx, dep, key, type(e).__name__,
-                                 int((time.monotonic() - t0) * 1000))
+                    self._note_attempt(
+                        ctx, dep, key, type(e).__name__,
+                        int((time.monotonic() - t0) * 1000))
                 ready.set()
                 return
             if resp.status_code != 200:
@@ -2207,6 +2158,9 @@ class Gateway:
                 ra = _parse_retry_after(resp.headers.get("retry-after"))
                 if ra is not None:
                     err.retry_after = ra
+                initial_latency = int((time.monotonic() - t0) * 1000)
+                self._note_attempt(ctx, dep, key, f"http_{resp.status_code}",
+                                   initial_latency)
                 # On-demand token refresh: a 401 from an OAuth-backed provider
                 # (Cline, WorkBuddy) usually means the access token was
                 # rotated upstream. `_call_once` and `_complete_via_stream`
@@ -2218,13 +2172,10 @@ class Gateway:
                 refresh_hook = self._resolve_refresh_hook(dep)
                 refreshed = False
                 if resp.status_code == 401 and refresh_hook is not None:
-                    await resp_cm.__aexit__(None, None, None)
+                    await _close_upstream()
                     rotated = await refresh_hook(dep.provider.name, key.label)
                     if rotated:
-                        live_key = dep.provider.get_key(key.label)
-                        retry_key = (ProviderKeyRef(label=key.label,
-                                                    secret=live_key.secret)
-                                     if live_key is not None else key)
+                        retry_key = self._refreshed_key(dep, key)
                         retry_headers = self._headers(adapter, retry_key, dep, ctx)
                         try:
                             cm = self._client.stream(
@@ -2232,30 +2183,31 @@ class Gateway:
                                 timeout=timeout)
                             resp = await cm.__aenter__()
                             resp_cm = cm
+                            closed = False
                         except httpx.TransportError as e:
+                            retry_latency = int((time.monotonic() - t0) * 1000)
                             err_box[0] = WiwiError(
                                 502, "api_connection_error",
                                 _transport_message(e), retryable=True)
                             with contextlib.suppress(Exception):
-                                _log_attempt(self.router, ctx, dep, key,
-                                             type(e).__name__,
-                                             int((time.monotonic() - t0) * 1000))
+                                self._note_attempt(ctx, dep, key,
+                                                   type(e).__name__, retry_latency)
                             ready.set()
                             return
                         refreshed = True
                         if resp.status_code == 200:
-                            ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                             dep.provider.name, key.label,
-                                             "ok_after_refresh",
-                                             int((time.monotonic() - t0) * 1000),
-                                             model_id=dep.model_id)
-                            _log_attempt(self.router, ctx, dep, key,
-                                         "ok_after_refresh",
-                                         int((time.monotonic() - t0) * 1000))
+                            # Final outcome is recorded when the stream
+                            # completes, so a long stream is not logged as a
+                            # second ``ok`` after the refresh.
+                            success_status = "ok_after_refresh"
                         else:
                             # Refresh happened but the retry also failed:
                             # surface the *retry's* error, not the stale 401.
                             raw = await resp.aread()
+                            retry_latency = int((time.monotonic() - t0) * 1000)
+                            self._note_attempt(ctx, dep, key,
+                                               f"http_{resp.status_code}",
+                                               retry_latency)
                             err = error_from_provider_status(
                                 resp.status_code, raw.decode(errors="replace"),
                                 dep.provider.name)
@@ -2272,15 +2224,6 @@ class Gateway:
                     # `ready.wait()` (AUDIT #211).
                     err_box[0] = err
                     ready.set()
-                    with contextlib.suppress(Exception):
-                        ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                         dep.provider.name, key.label,
-                                         f"http_{resp.status_code}",
-                                         int((time.monotonic() - t0) * 1000),
-                                         model_id=dep.model_id)
-                        _log_attempt(self.router, ctx, dep, key,
-                                     f"http_{resp.status_code}",
-                                     int((time.monotonic() - t0) * 1000))
                     await _close_upstream()
                     return
             # Connection established. `started`/`ready` are deliberately NOT set
@@ -2369,7 +2312,7 @@ class Gateway:
                             self._validate_closed_tool_args(
                                 ctx, _tool_schemas, _open_tools, _arg_bufs, d.index)
                         if not client_gone:
-                            await queue.put(d)
+                            await _put_frame(d)
                         if isinstance(d, (dl.TextDelta, dl.ThinkingDelta,
                                           dl.ToolCallOpen)):
                             saw_content = True
@@ -2399,12 +2342,8 @@ class Gateway:
                         err_box[0] = err
                         latency = int((time.monotonic() - t0) * 1000)
                         with contextlib.suppress(Exception):
-                            ctx.note_attempt(f"{dep.group}/{dep.model_id}",
-                                             dep.provider.name, key.label,
-                                             "idle_timeout", latency,
-                                             model_id=dep.model_id)
-                            _log_attempt(self.router, ctx, dep, key,
-                                         "idle_timeout", latency)
+                            self._note_attempt(ctx, dep, key, "idle_timeout",
+                                               latency)
                         ready.set()
                         await _close_upstream()
                         return
@@ -2429,18 +2368,18 @@ class Gateway:
                     if not client_gone:
                         client_gone = True
                         if grace_drain_s > 0:
-                            # Grace drain: keep pumping upstream for billing
-                            # accuracy. Set a deadline so we stop after
-                            # grace_drain_s seconds, not after one line.
+                            # Grace drain: keep reading and parsing upstream
+                            # frames for billing accuracy, but skip queueing
+                            # (the consumer is gone). The deadline bounds how
+                            # long we keep draining.
                             grace_deadline = time.monotonic() + grace_drain_s
-                            continue
-                        await _put_frame(dl.StreamError("client disconnected", "cancelled"))
-                        break
-                    else:
-                        # Already in grace drain: stop if the deadline passed.
-                        if grace_deadline is not None and time.monotonic() >= grace_deadline:
+                        else:
+                            await _put_frame(dl.StreamError(
+                                "client disconnected", "cancelled"))
                             break
-                        continue
+                    elif (grace_deadline is not None
+                          and time.monotonic() >= grace_deadline):
+                        break
                 evt = parser.feed_line(line)
                 if evt is None:
                     continue
@@ -2461,10 +2400,7 @@ class Gateway:
                     retryable=True)
                 latency = int((time.monotonic() - t0) * 1000)
                 with contextlib.suppress(Exception):
-                    ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name,
-                                     key.label, "no_output", latency,
-                                     model_id=dep.model_id)
-                    _log_attempt(self.router, ctx, dep, key, "no_output", latency)
+                    self._note_attempt(ctx, dep, key, "no_output", latency)
                 ready.set()
                 await _close_upstream()
                 return
@@ -2488,12 +2424,9 @@ class Gateway:
             # upstream closed; on_result(200) already fired in
             # execute_with_retries when the stream started — don't double count.
             if not client_gone:
-                ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name,
-                                 key.label, "ok", int((time.monotonic() - t0) * 1000),
-                                 model_id=dep.model_id)
-                _log_attempt(self.router, ctx, dep, key, "ok",
-                             int((time.monotonic() - t0) * 1000))
-                dep.latencies.append(int((time.monotonic() - t0) * 1000))
+                latency = int((time.monotonic() - t0) * 1000)
+                self._note_attempt(ctx, dep, key, success_status, latency)
+                dep.latencies.append(latency)
             real_usage = usage_final or dl.UsageFinal()
             est_usage = real_usage
             if real_usage.prompt == 0:
@@ -2596,13 +2529,9 @@ class Gateway:
                                              f"{type(e).__name__}: {e}"),
                                        retryable=True)
                 with contextlib.suppress(Exception):
-                    ctx.note_attempt(f"{dep.group}/{dep.model_id}", dep.provider.name,
-                                     key.label, f"error:{type(e).__name__}",
-                                     int((time.monotonic() - t0) * 1000),
-                                     model_id=dep.model_id)
-                    _log_attempt(self.router, ctx, dep, key,
-                                 f"error:{type(e).__name__}",
-                                 int((time.monotonic() - t0) * 1000))
+                    self._note_attempt(
+                        ctx, dep, key, f"error:{type(e).__name__}",
+                        int((time.monotonic() - t0) * 1000))
                 ready.set()
             else:
                 # Mid-stream error — can't retry; bill partial delivery, feed

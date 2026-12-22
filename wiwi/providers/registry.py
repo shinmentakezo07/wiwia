@@ -32,6 +32,11 @@ from wiwi.providers.openrouter_adapter import OpenRouterAdapter
 # an explicit branch in get_adapter.
 _OPENAI_WIRE_TYPES = frozenset({"openai", "openai-compatible", "gmicloud", "bai"})
 
+# Providers whose upstream answers a "streaming" request with one whole JSON
+# object per line rather than framed SSE. Shared by the gateway pump and the
+# health-healer probe so the two parsers cannot drift.
+UNFRAMED_STREAM_PROVIDERS = frozenset({"cline", "opencode"})
+
 _SINGLETONS: dict[str, ProviderAdapter] = {
     "anthropic": AnthropicAdapter(),
     "hermes": HermesAdapter(),

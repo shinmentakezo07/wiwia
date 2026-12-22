@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import random
 import time
 from collections.abc import Callable, Hashable
@@ -25,10 +26,27 @@ import structlog
 from wiwi.config import HealerSettings
 from wiwi.ir import types as ir
 from wiwi.providers.base import ProviderKeyRef, error_from_provider_status
-from wiwi.providers.registry import fresh_adapter
+from wiwi.providers.registry import (
+    UNFRAMED_STREAM_PROVIDERS,
+    fresh_adapter,
+)
 from wiwi.streaming.sse import LineSSEParser, split_sse_lines
 
 log = structlog.get_logger("wiwi.recovery")
+
+
+def _exp_backoff(base_s: float, exponent: int) -> float:
+    """``base_s * 2**exponent`` without the int-to-float OverflowError.
+
+    Attempt counts and failure streaks can grow far beyond the ~1024 exponent
+    where Python's float conversion overflows. Once the result is unbounded,
+    callers cap it anyway; returning infinity keeps the same capped result
+    instead of raising on the retry/healing path.
+    """
+    try:
+        return base_s * (2 ** max(0, exponent))
+    except OverflowError:
+        return float("inf") if base_s > 0 else float("-inf")
 
 
 @dataclass(frozen=True)
@@ -45,7 +63,7 @@ class Backoff:
     jitter_s: float = 0.0
 
     def delay(self, attempt: int, retry_after: float | None = None) -> float:
-        exp = self.base_s * (2 ** max(0, attempt))
+        exp = _exp_backoff(self.base_s, attempt)
         ra = retry_after if (retry_after is not None and retry_after > 0) else 0.0
         d = min(self.cap_s, max(ra, exp))
         if self.jitter_s > 0:
@@ -75,13 +93,20 @@ class CircuitBreaker:
     def trip(self, target: Hashable) -> None:
         streak = self._streaks.get(target, 0) + 1
         self._streaks[target] = streak
-        window = min(self._cap, self._base * 2 ** (streak - 1))
+        window = min(self._cap, _exp_backoff(self._base, streak - 1))
         self._until[target] = self._clock() + window
 
     def clear(self, target: Hashable) -> None:
         self._streaks.pop(target, None)
         self._until.pop(target, None)
         self._dead.discard(target)
+
+    def prune(self, valid: set[Hashable]) -> None:
+        """Drop state for targets that no longer exist in the router."""
+        for store in (self._streaks, self._until):
+            for target in [t for t in store if t not in valid]:
+                store.pop(target, None)
+        self._dead.intersection_update(valid)
 
     def blocked(self, target: Hashable) -> bool:
         if target in self._dead:
@@ -241,9 +266,13 @@ def parse_retry_after(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        return float(value)
+        seconds = float(value)
     except ValueError:
         pass
+    else:
+        # Reject NaN/Infinity: a non-finite value is not a valid HTTP delay
+        # and can make a cooldown never expire (`now >= inf` is always false).
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     # RFC 7231 also allows an HTTP-date (e.g. "Wed, 21 Oct 2026 07:28:00 GMT").
     # Parse it and compute seconds from now; clamp to >= 0.
     from email.utils import parsedate_to_datetime
@@ -373,42 +402,44 @@ class HealthHealer:
             return 0
         sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
         credited: set[tuple[str, str, str]] = set()
-
-        async def run_one(dep, key):
+        groups: dict[tuple[str, str, str], list[tuple]] = {}
+        for dep, key in batch:
             did = (dep.group, dep.provider.name, dep.model_id)
-            async with sem:
-                credit_dep = did not in credited
-                # Claim the deployment's restore credit only *as* the probe is
-                # attempted, and only if that probe actually reports back. It
-                # used to be claimed before the probe ran, so a probe that
-                # raised marked its deployment credited while contributing
-                # nothing — every sibling key in the same sweep then skipped
-                # the streak and the deployment could never reach
-                # ``probes_to_restore``.
-                credited.add(did)
-                # One target's failure must not cost the others their probe.
-                # ``_probe`` builds the adapter, body, URL and headers outside
-                # its own ``try`` and catches only ``httpx.TransportError``, so
-                # an adapter that raises while encoding (a provider-specific
-                # ``build_url_for_key``, a malformed extra_headers, a decoder
-                # that rejects the probe request) propagated out of the gather
-                # — aborting the whole batch and leaving every other sick
-                # target unprobed for that tick, with only the outer
-                # ``healer_sweep_error`` to show for it. Isolate per target;
-                # the sweep is best-effort by construction.
-                try:
-                    await self._probe_pair(dep, key, credit_dep=credit_dep)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:  # noqa: BLE001 — see comment above
-                    # Give the credit back: this probe told us nothing, so the
-                    # deployment must still be creditable by a sibling.
-                    credited.discard(did)
-                    log.warning("healer_probe_error", deployment=f"{did[0]}/{did[2]}",
-                                provider=did[1], key=key.label,
-                                error=type(e).__name__, detail=str(e)[:200])
+            groups.setdefault(did, []).append((dep, key))
 
-        await asyncio.gather(*(run_one(d, k) for d, k in batch))
+        async def run_group(did: tuple[str, str, str], pairs: list[tuple]):
+            for dep, key in pairs:
+                async with sem:
+                    credit_dep = did not in credited
+                    # Claim the deployment's restore credit only *as* the probe
+                    # is attempted, and only if that probe actually reports
+                    # back. If a sibling raised, the next pair in this group
+                    # sees the credit released and can still restore the
+                    # deployment on this sweep.
+                    credited.add(did)
+                    # One target's failure must not cost the others their probe.
+                    # ``_probe`` builds the adapter, body, URL and headers
+                    # outside its own ``try`` and catches only
+                    # ``httpx.TransportError``, so an adapter that raises while
+                    # encoding propagated out of the gather — aborting the
+                    # whole batch and leaving every other sick target unprobed
+                    # for that tick. Isolate per target; the sweep is
+                    # best-effort by construction.
+                    try:
+                        await self._probe_pair(dep, key, credit_dep=credit_dep)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:  # noqa: BLE001 — see comment above
+                        # Give the credit back: this probe told us nothing, so
+                        # the deployment must still be creditable by a sibling.
+                        credited.discard(did)
+                        log.warning("healer_probe_error",
+                                    deployment=f"{did[0]}/{did[2]}",
+                                    provider=did[1], key=key.label,
+                                    error=type(e).__name__, detail=str(e)[:200])
+
+        await asyncio.gather(
+            *(run_group(did, pairs) for did, pairs in groups.items()))
         return len(batch)
 
     def _collect_pairs(self) -> list[tuple]:
@@ -424,6 +455,23 @@ class HealthHealer:
         deps_by_provider: dict[str, list] = {}
         for d in all_deps:
             deps_by_provider.setdefault(d.provider.name, []).append(d)
+        # Admin mutations can remove keys/deployments; drop their circuit and
+        # streak state so it does not accumulate for the process lifetime.
+        valid_keys = {
+            (pname, k.label)
+            for pname, acct in self._router.providers.items()
+            for k in acct.keys
+        }
+        valid_deps = {
+            (d.group, d.provider.name, d.model_id) for d in all_deps
+        }
+        self._circuits["key"].prune(valid_keys)
+        self._circuits["dep"].prune(valid_deps)
+        for state_key in list(self._state):
+            kind, ident = state_key
+            if ((kind == "key" and ident not in valid_keys)
+                    or (kind == "dep" and ident not in valid_deps)):
+                self._state.pop(state_key, None)
         pairs: list[tuple] = []
         seen: set[tuple[str, str, str]] = set()
 
@@ -489,8 +537,14 @@ class HealthHealer:
 
         if verdict is ProbeVerdict.HEALTHY:
             kst.streak += 1
-            if credit_dep:
-                dst.streak += 1
+            if now < dep.cooldown_until:
+                if credit_dep:
+                    dst.streak += 1
+            else:
+                # A healthy probe while the deployment is NOT cooling must not
+                # carry a restore streak into a future cooldown; otherwise a
+                # newly cooled deployment would restore on its first probe.
+                dst.streak = 0
             log.info("healer_probe_ok", provider=dep.provider.name,
                      key=key.label, group=dep.group,
                      key_streak=kst.streak, dep_streak=dst.streak)
@@ -507,7 +561,7 @@ class HealthHealer:
         if verdict is not ProbeVerdict.CREDS_VALID_MODEL_BAD:
             # CREDS_REJECTED / UNREACHABLE: streaks reset.
             kst.streak = 0
-        if credit_dep:
+        if credit_dep or now >= dep.cooldown_until:
             dst.streak = 0
 
         if verdict is ProbeVerdict.CREDS_REJECTED:
@@ -592,8 +646,8 @@ class HealthHealer:
         if resp.status_code == 200:
             verdict = probe_verdict(
                 resp.status_code, resp.content,
-                allow_unframed=dep.provider.provider_type in (
-                    "cline", "opencode"))
+                allow_unframed=dep.provider.provider_type
+                in UNFRAMED_STREAM_PROVIDERS)
             if verdict is ProbeVerdict.HEALTHY:
                 return ProbeVerdict.HEALTHY, "", None
             # A 200 whose body is a business-error envelope (dead session):

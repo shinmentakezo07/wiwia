@@ -50,6 +50,54 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 226: core telemetry, retry-after, healer, and stream-pump defects (2026-12-22)
+
+**Section status:** fixed — #646–#652 (round 226). Test: `tests/test_fix_round226.py`.
+
+### 646. Attempt spans and refresh/decode attempt records disagreed across the three upstream paths
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 226
+**Files:** `wiwi/core/gateway.py:179` (`_end_attempt_span`), `:670-694` (`_note_attempt`/`_decode_attempt`), `:825,946,1270,2202,2428` (refresh/final records).
+**Trigger:** `_end_attempt_span` read `ctx.attempts[before]` — the FIRST record — so a successful 401-refresh closed its span as ERROR with the stale `http_401` status/latency. Meanwhile the three call paths recorded refresh/decode attempts differently: `_complete_via_stream` appended `http_401`, `ok_after_refresh`, and a final `ok`; `_pump_once` appended `ok_after_refresh` and a final `ok` (no `http_401`); `_call_once` recorded `ok` before `_decode_response_guarded`, so an undecodable 200 left a success record behind. **Fix:** `_end_attempt_span` reads the last record; `_note_attempt`/`_decode_attempt` centralize recording; all three paths record the initial non-200, record the retry's final status once, and record `decode_error` instead of `ok` when decoding fails.
+
+### 647. `Retry-After: inf` could permanently remove a key from rotation
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 226
+**Files:** `wiwi/core/recovery.py:263` (`parse_retry_after`), consumer `wiwi/router/router.py:367`.
+**Trigger:** `float("inf")`/`"NaN"` were accepted as retry delays. In standard failover mode a 429 with `Retry-After: inf` called `key.mark_cooling(inf)`, setting `cooldown_until = inf`; `recover()` tests `now >= cooldown_until`, so the key never came back. **Fix:** reject non-finite values (return `None`) and clamp negative delays to `0.0`.
+
+### 648. Exponential backoff overflowed on large attempt/streak values
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 226
+**Files:** `wiwi/core/recovery.py:38-46,65,93` (`_exp_backoff`, `Backoff.delay`, `CircuitBreaker.trip`).
+**Trigger:** `2 ** attempt` / `2 ** (streak - 1)` raises `OverflowError: int too large to convert to float` once the exponent passes ~1024, crashing the retry path or healer circuit breaker instead of returning the capped delay. **Fix:** compute the exponent through `_exp_backoff`, which returns infinity on overflow so the existing `min(cap_s, ...)` produces the capped result.
+
+### 649. Tracing could raise and break serving despite the “never raises” contract
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 226
+**Files:** `wiwi/core/telemetry.py:62-125,138-230` (`configure`, `open`, `span`).
+**Trigger:** `configure` only caught `ImportError`; exporter/provider construction or a broken optional extra raised out of startup. `open`/`span` propagated `start_span`/`start_as_current_span` failures into request handling, and `_NoopSpan` lacked `is_recording`. **Fix:** catch configuration/import failures, shut down partial providers, log a warning and stay inactive; degrade `open`/`span` to `_NoopSpan` on SDK errors; guard attribute setting and span exit; add `_NoopSpan.is_recording()`.
+
+### 650. The stream grace drain discarded every frame instead of billing it
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 226
+**Files:** `wiwi/core/gateway.py:2367-2383` (`_pump_once`).
+**Trigger:** with `stream_grace_drain_s > 0`, after client disconnect the loop `continue`d before `parser.feed_line`, so no drained token or usage frame updated `usage_final`/`text_len`; the “billing accuracy” drain never billed the drained tokens. **Fix:** set the deadline and fall through to parse frames during the drain, still skipping queueing because the consumer is gone.
+
+### 651. Health healer restore streaks carried across healthy periods, and credit could be lost to a sibling race
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 226
+**Files:** `wiwi/core/recovery.py:392-443,445-475,520-565` (`_sweep`, `_collect_pairs`, `_probe_pair`), `wiwi/core/recovery.py:75-110` (`CircuitBreaker.prune`).
+**Trigger:** `dst.streak` incremented on healthy key probes even when the deployment was not cooling, so a later cooldown could be restored on its first probe; concurrent sibling probes of the same deployment could both run with `credit_dep=False` before the first raised and released the credit; removed targets kept circuit/streak state forever. **Fix:** increment the deployment streak only while cooling and reset it outside a cooldown; run same-deployment probes sequentially so a raised probe releases credit before the next sibling claims it; prune removed key/deployment state and circuits each sweep.
+
+### 652. Pump content bypassed bounded backpressure, and provider/request bookkeeping was duplicated
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 226
+**Files:** `wiwi/core/gateway.py:2314-2315` (`_apply_delta`), `:646-678` (`_request_params`, `_refreshed_key`), `wiwi/core/recovery.py:30,650`, `wiwi/providers/registry.py:38` (`UNFRAMED_STREAM_PROVIDERS`).
+**Trigger:** `_apply_delta` used an unbounded `await queue.put(d)` while the bounded `_put_frame` helper was reserved for terminal/usage frames, so a slow consumer could stall the pump’s upstream read loop. The three call paths also copied the encode-params dict and refresh-key rebuild, and gateway/recovery each kept their own unframed-provider tuple. **Fix:** route content through `_put_frame`, add `_request_params`/`_refreshed_key` helpers, and share `UNFRAMED_STREAM_PROVIDERS` from the provider registry.
+
+---
+
 ## ✅ Fixed — round 224: stale web path in the round-100 regression test (2026-12-22)
 
 **Section status:** fixed — #640 (round 224). Test: `tests/test_fix_round100.py`.
