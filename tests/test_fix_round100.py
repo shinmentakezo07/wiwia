@@ -128,7 +128,11 @@ def test_playground_no_longer_holds_key_material():
 
     root = Path(__file__).resolve().parents[1]
     playground = (root / "web/src/pages/Playground.tsx").read_text()
-    auth = (root / "web/src/api/auth.tsx").read_text()
+    # The web refactor (f93d8f7) split auth.tsx into the context module and
+    # the provider component; read both so the contract stays covered.
+    api = root / "web/src/api"
+    auth = ((api / "auth.ts").read_text()
+            + (api / "auth-provider.tsx").read_text())
 
     assert "/v1/playground/completions" in playground, (
         "Playground must use the cookie-authenticated wrapper endpoint"
