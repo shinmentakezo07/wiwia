@@ -126,7 +126,7 @@ Note the one asymmetry in that contract: `StreamError` may terminate at **any** 
 - Source lives in `web/`; production build output lands in `wiwi/server/static/` and the SPA is mounted at **`/`** with history fallback (`SPAStaticFiles`), *after* all API routes so `/admin/*`, `/v1/*`, `/auth/*`, `/public/*`, `/health` still return JSON. Older references to `/admin/ui` are stale. The current admin console is **`/console`**; `/app/*` is a legacy redirect. Built bundles are gitignored.
 - Dev: `cd web && npm install && npm run dev` (Vite dev server proxies to a running gateway); ship: `npm run build`.
 - Backend rollups live in `wiwi/server/stats.py` (pure functions over LogEvent lists — unit-testable without DB).
-- `web/src/pages/` mixes console pages (Dashboard, Providers, VirtualKeys, RequestLogs, …) with public marketing, user, and documentation pages (Landing, Pricing, Blog, Docs, `docs/*`, …) — **determine ownership from `web/src/main.tsx` route guards, not from the directory**. TypeScript is `strict` with `noUnusedLocals`, `noUnusedParameters`, `verbatimModuleSyntax`, `erasableSyntaxOnly`; the `@/*` path alias maps to `src/`.
+- `web/src/pages/` mixes console pages (Dashboard, Providers, VirtualKeys, RequestLogs, …) with public marketing, user, and documentation pages (Landing, Pricing, Blog, Docs, `docs/*`, …) — **determine ownership from `web/src/App.tsx` route guards, not from the directory**. TypeScript is `strict` with `noUnusedLocals`, `noUnusedParameters`, `verbatimModuleSyntax`, `erasableSyntaxOnly`; the `@/*` path alias maps to `src/`.
 
 ## Config
 

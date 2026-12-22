@@ -20,7 +20,8 @@ import {
   Terminal,
   Timer,
 } from "lucide-react";
-import { HERO_BEAMS_FULL, HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HERO_BEAMS_FULL } from "@/components/hero-beams";
 import { Card } from "@/components/ui";
 import { GraphSection, OpenAIIcon, AnthropicIcon, GeminiIcon, OpenRouterIcon, MoonshotIcon } from "@/components/AnimatedBeam";
 import { EnterpriseShowcase } from "@/components/landing/EnterpriseShowcase";

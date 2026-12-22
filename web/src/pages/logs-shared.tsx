@@ -3,23 +3,11 @@
 // small cell/badge helpers, and the loading skeleton.
 // Kept free of page-specific logic.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { Search, X } from "lucide-react";
 import { Badge, Card, Input, Toggle } from "@/components/ui";
 import { fmtAgo, fmtDateTime } from "@/lib/format";
-
-// -- live clock hook ---------------------------------------------------------
-// Re-renders every `interval` ms so relative "x ago" labels stay fresh.
-
-export function useNow(interval = 15_000): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), interval);
-    return () => clearInterval(id);
-  }, [interval]);
-  return now;
-}
 
 // -- relative time cell -------------------------------------------------------
 

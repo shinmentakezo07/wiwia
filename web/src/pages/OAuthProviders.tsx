@@ -42,18 +42,20 @@ import {
   PageHeader,
   Spinner,
 } from "@/components/ui";
-import type { ClineStatusQuery } from "@/pages/oauth-shared";
 import {
   ClineCallbackAlert,
   ClineConnectButton,
   ClineStatusBadge,
   DisconnectDialog,
   StatusRefreshButton,
+} from "@/pages/oauth-shared";
+import {
   fmtClineExpiry,
   useClineCallbackBanner,
   useClineRefresh,
   useClineStatusIndex,
-} from "@/pages/oauth-shared";
+} from "@/pages/cline-hooks";
+import type { ClineStatusQuery } from "@/pages/cline-hooks";
 import { CrossAccountRoutingCard, DefaultModelsCard } from "@/pages/oauth-routing";
 import { HermesOAuthPanel } from "@/pages/HermesOAuth";
 

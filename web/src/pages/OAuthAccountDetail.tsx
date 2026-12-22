@@ -29,11 +29,11 @@ import {
   patchProviderKey,
 } from "@/api/client";
 import type { Provider } from "@/api/types";
+import { HermesAccountList } from "@/components/HermesAccounts";
 import {
-  HermesAccountList,
   useHermesAccountActions,
   useHermesStatusQuery,
-} from "@/components/HermesAccounts";
+} from "@/components/hermes-hooks";
 import {
   AccountSettingsCard,
   DeploymentsCard,

@@ -29,11 +29,11 @@ import {
   testProviderKey,
 } from "@/api/client";
 import type { ModelAliasEntry, PoolKey, Provider } from "@/api/types";
+import { HermesAccountList } from "@/components/HermesAccounts";
 import {
-  HermesAccountList,
   useHermesAccountActions,
   useHermesStatusQuery,
-} from "@/components/HermesAccounts";
+} from "@/components/hermes-hooks";
 import { HermesConnectDialog } from "@/pages/HermesOAuth";
 import {
   aliasDisplayName,

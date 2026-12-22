@@ -24,7 +24,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { AnimatedNumber } from "@/components/animated";
+import { AnimatedNumber } from "@/components/AnimatedNumber";
 import type { Delta } from "@/lib/dashboard-metrics";
 
 // -- layout ------------------------------------------------------------------

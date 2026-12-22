@@ -36,9 +36,8 @@ import {
   StatusMix,
   TokenRibbon,
   VisualCard,
-  latencyProfile,
-  statusSlices,
 } from "@/components/console-visuals";
+import { latencyProfile, statusSlices } from "@/lib/console-stats";
 import { fmtDateTime, fmtInt, fmtPct, fmtTokens, fmtUsd, mean, p95 } from "@/lib/format";
 import {
   Badge,
@@ -64,8 +63,8 @@ import {
   SearchInput,
   StatusBadge,
   TimeAgo,
-  useNow,
 } from "./logs-shared";
+import { useNow } from "@/lib/use-now";
 
 type StatusFilter = "all" | "2xx" | "4xx" | "5xx";
 type RangeFilter = "5m" | "15m" | "30m" | "1h" | "6h" | "24h" | "7d" | "all";

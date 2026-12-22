@@ -44,7 +44,8 @@ import {
   ProgressBar,
   Select,
 } from "@/components/ui";
-import { SearchInput, useNow } from "@/pages/logs-shared";
+import { SearchInput } from "@/pages/logs-shared";
+import { useNow } from "@/lib/use-now";
 import { fmtDateTime, fmtInt, fmtUsd } from "@/lib/format";
 
 /* ------------------------------------------------------------------ helpers */

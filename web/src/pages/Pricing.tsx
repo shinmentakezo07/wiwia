@@ -19,7 +19,8 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { Badge, Card } from "@/components/ui";
 import { ClosingCta } from "@/components/ClosingCta";
-import { HERO_BEAMS_COMPACT, HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HERO_BEAMS_COMPACT } from "@/components/hero-beams";
 
 const cn = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join(" ");
 

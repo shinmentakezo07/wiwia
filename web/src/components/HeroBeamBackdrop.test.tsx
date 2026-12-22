@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { useReducedMotion } from "@/components/animated";
-import { HERO_BEAMS_FULL, HeroBeamBackdrop } from "./HeroBeamBackdrop";
+import { HeroBeamBackdrop } from "./HeroBeamBackdrop";
+import { HERO_BEAMS_FULL } from "./hero-beams";
 
 vi.mock("@/components/animated", () => ({
   useReducedMotion: vi.fn(() => false),

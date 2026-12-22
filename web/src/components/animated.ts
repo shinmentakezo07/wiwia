@@ -1,7 +1,8 @@
-// Motion primitives for the console: a reduced-motion probe and a number that
-// eases towards its target instead of snapping. Kept in its own module because
-// both `ui.tsx` (stat tiles) and `console-visuals.tsx` (gauges, meters) depend
-// on it — a shared leaf avoids an import cycle between them.
+// Motion hooks for the console: a reduced-motion probe and a number that
+// eases towards its target instead of snapping. Kept in its own module (hooks
+// only) because both the UI kit (stat tiles via AnimatedNumber) and
+// console-visuals.tsx (gauges, meters) depend on it — a shared leaf avoids an
+// import cycle between them.
 
 import { useEffect, useRef, useState } from "react";
 
@@ -66,18 +67,4 @@ export function useAnimatedNumber(value: number, ms = 650): number {
   }, [value, ms, reduced]);
 
   return shown;
-}
-
-/** Mono, tabular value that counts up to `value` and formats on the fly. */
-export function AnimatedNumber(props: {
-  value: number;
-  format: (n: number) => string;
-  className?: string;
-}) {
-  const shown = useAnimatedNumber(props.value);
-  return (
-    <span className={`font-mono tabular-nums ${props.className ?? ""}`}>
-      {props.format(shown)}
-    </span>
-  );
 }

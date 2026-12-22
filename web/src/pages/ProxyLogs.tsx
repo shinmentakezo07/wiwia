@@ -17,8 +17,8 @@ import {
   LogTD,
   MonoCell,
   TimeAgo,
-  useNow,
 } from "./logs-shared";
+import { useNow } from "@/lib/use-now";
 
 const LEVELS = ["debug", "info", "warn", "error"] as const;
 type Level = (typeof LEVELS)[number];

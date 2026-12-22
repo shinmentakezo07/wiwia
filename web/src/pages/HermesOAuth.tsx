@@ -19,11 +19,11 @@ import {
   hermesPoll,
 } from "@/api/client";
 import type { Provider } from "@/api/types";
+import { HermesAccountList } from "@/components/HermesAccounts";
 import {
-  HermesAccountList,
   useHermesAccountActions,
   useHermesStatusQuery,
-} from "@/components/HermesAccounts";
+} from "@/components/hermes-hooks";
 import { SharedModelsCard } from "@/pages/oauth-models";
 import {
   Alert,

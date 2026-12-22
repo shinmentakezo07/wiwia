@@ -71,11 +71,8 @@ import {
 } from "@/components/ui";
 import { fmtInt, fmtPct, fmtTokens, fmtUsd, groupBy, mean, p95 } from "@/lib/format";
 import { logsToCsv, mergeLogs } from "@/lib/csv";
-import {
-  ImportCsvButton,
-  ImportedCsvNotice,
-  useImportedCsv,
-} from "@/components/ImportedLogsCsv";
+import { ImportCsvButton, ImportedCsvNotice } from "@/components/ImportedLogsCsv";
+import { useImportedCsv } from "@/components/imported-csv-hooks";
 import { hourlySeries } from "@/lib/dashboard-metrics";
 import { downloadBlob } from "@/api/backup";
 import {
@@ -86,9 +83,8 @@ import {
   StatusMix,
   TokenRibbon,
   VisualCard,
-  latencyProfile,
-  statusSlices,
 } from "@/components/console-visuals";
+import { latencyProfile, statusSlices } from "@/lib/console-stats";
 import type { PulseEvent, ShareRow } from "@/components/console-visuals";
 
 // -- constants --------------------------------------------------------------

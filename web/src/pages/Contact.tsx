@@ -16,7 +16,8 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Button, Card, Input } from "@/components/ui";
-import { HERO_BEAMS_COMPACT, HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HERO_BEAMS_COMPACT } from "@/components/hero-beams";
 
 const REPO_ISSUES = "https://github.com/shinmentakezo07/wiwia/issues";
 const REPO_NEW_ISSUE = "https://github.com/shinmentakezo07/wiwia/issues/new";

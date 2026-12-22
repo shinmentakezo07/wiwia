@@ -70,11 +70,8 @@ import {
 } from "@/lib/format";
 import { logsToCsv, mergeLogs } from "@/lib/csv";
 import { scrollMainToTop } from "@/lib/scroll";
-import {
-  ImportCsvButton,
-  ImportedCsvNotice,
-  useImportedCsv,
-} from "@/components/ImportedLogsCsv";
+import { ImportCsvButton, ImportedCsvNotice } from "@/components/ImportedLogsCsv";
+import { useImportedCsv } from "@/components/imported-csv-hooks";
 import { deltaVsPrevHour, hourlySeries } from "@/lib/dashboard-metrics";
 import {
   GaugeRing,
@@ -84,9 +81,8 @@ import {
   StatusMix,
   TokenRibbon,
   VisualCard,
-  latencyProfile,
-  statusSlices,
 } from "@/components/console-visuals";
+import { latencyProfile, statusSlices } from "@/lib/console-stats";
 import type { PulseEvent, ShareRow } from "@/components/console-visuals";
 
 const PIE_COLORS = ["#3b82f6", "#199e70", "#a855f7", "#c98500"];

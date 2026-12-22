@@ -45,7 +45,8 @@ import type { ModelGroup, PlaygroundMetrics } from "@/api/types";
 import { Link } from "react-router-dom";
 import { Button, Drawer, IconButton, Spinner } from "@/components/ui";
 import { Markdown } from "@/components/Markdown";
-import { HERO_BEAMS_COMPACT, HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { HERO_BEAMS_COMPACT } from "@/components/hero-beams";
 import {
   heroSuggestionGroupNames,
   heroSuggestionGroups,

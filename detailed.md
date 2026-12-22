@@ -1177,7 +1177,7 @@ Auth failures keep their HTTP status but are `retryable=True`. This means the ro
 
 | File | Role |
 |---|---|
-| `web/src/main.tsx` | Router, auth gate, route definitions |
+| `web/src/App.tsx` | Router, auth gate, route definitions (`main.tsx` is a thin provider mount) |
 | `web/src/components/Layout.tsx` | App shell: sidebar, topbar, ambient backdrop |
 | `web/src/components/ui.tsx` | Reusable UI kit: Card, Button, StatCard, Table, Dialog, etc. |
 | `web/src/pages/*.tsx` | One routed page per admin concern |

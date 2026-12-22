@@ -45,9 +45,8 @@ import {
   LatencyRibbon,
   Leaderboard,
   VisualCard,
-  latencyProfile,
-  statusSlices,
 } from "@/components/console-visuals";
+import { latencyProfile, statusSlices } from "@/lib/console-stats";
 import type {
   HealthItem,
   LeaderboardRow,
