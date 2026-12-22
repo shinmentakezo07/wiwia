@@ -84,6 +84,7 @@ from wiwi.config import (
 )
 from wiwi.router.router import _default_base_url
 from wiwi.server.config_store import DEPLOYMENT_LIMIT_FIELDS
+from wiwi.server.validation import finite_float, integer
 
 #: Bumped when a section changes shape incompatibly. ``validate_backup``
 #: refuses a document whose version it does not recognise rather than importing
@@ -296,25 +297,17 @@ def truthy(raw: str | None) -> bool:
 
 
 def _as_int(value: Any, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        msg = f"{field} must be a number"
-        raise BackupError(msg)
     try:
-        return int(value)
-    except (TypeError, ValueError):
-        msg = f"{field} must be an integer"
-        raise BackupError(msg) from None
+        return integer(value, field, allow_string=True)
+    except ValueError as exc:
+        raise BackupError(str(exc)) from None
 
 
 def _as_float(value: Any, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        msg = f"{field} must be a number"
-        raise BackupError(msg)
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        msg = f"{field} must be a number"
-        raise BackupError(msg) from None
+        return finite_float(value, field, allow_string=True)
+    except ValueError as exc:
+        raise BackupError(str(exc)) from None
 
 
 def _as_bool(value: Any, field: str) -> bool:

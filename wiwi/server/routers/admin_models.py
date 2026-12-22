@@ -208,7 +208,16 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
         if jerr:
             return jerr
         diff: dict[str, Any] = {}
+        strategy = body.get("strategy")
+        if strategy is not None and strategy not in (
+                "simple-shuffle", "least-busy", "latency-based"):
+            return _err(400, "invalid_request_error",
+                        f"invalid strategy '{strategy}'", request)
         weights = body.get("weights")
+        if weights is not None and not isinstance(weights, dict):
+            return _err(400, "invalid_request_error",
+                        "'weights' must be an object mapping deployment ids to weights",
+                        request)
         if isinstance(weights, dict):
             # atomic: validate every entry BEFORE mutating live routing state
             idents = {f"{d.provider.name}/{d.model_id}": d for d in deps}
@@ -224,23 +233,23 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
                     return _err(400, "invalid_request_error",
                                 f"weight for '{ident}' must be an integer", request)
             applied: dict[str, int] = {}
-            for ident, w in parsed.items():
-                idents[ident].weight = w
-                applied[ident] = w
-                if state.config_store:
+            # Persist every weight before touching the live deployment objects:
+            # a failed DB write must not leave routing state ahead of what a
+            # restart will restore.
+            if state.config_store:
+                for ident, w in parsed.items():
                     pname, mid = ident.split("/", 1)
                     await state.config_store.update_deployment_weight(
                         gname, pname, mid, w)
+            for ident, w in parsed.items():
+                idents[ident].weight = w
+                applied[ident] = w
             diff["weights"] = applied
-        strategy = body.get("strategy")
         if strategy is not None:
-            if strategy not in ("simple-shuffle", "least-busy", "latency-based"):
-                return _err(400, "invalid_request_error",
-                            f"invalid strategy '{strategy}'", request)
-            state.router.settings.routing_strategy = strategy
-            diff["strategy"] = strategy
             if state.config_store:
                 await state.config_store.set_setting("routing_strategy", strategy)
+            state.router.settings.routing_strategy = strategy
+            diff["strategy"] = strategy
         await state.logs.log_audit(actor=actor.username, action="model_group.update",
                                    target=gname, diff=diff)
         return ORJSONResponse({"group": gname, **diff})

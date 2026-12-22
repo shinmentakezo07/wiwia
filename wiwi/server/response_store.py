@@ -119,11 +119,21 @@ class ResponseStore:
             return None
         if key_id != "master" and row[2] != key_id:
             return None  # another key's transcript: indistinguishable from absent
+        try:
+            input_items = orjson.loads(row[4])
+            output = orjson.loads(row[5])
+        except (orjson.JSONDecodeError, TypeError, ValueError):
+            log.warning("stored_response_corrupt", response_id=resp_id)
+            return None
+        if not isinstance(input_items, list) or not isinstance(output, dict):
+            log.warning("stored_response_corrupt", response_id=resp_id)
+            return None
         return StoredResponse(id=row[0], key_id=row[2], model_group=row[3],
-                              input_items=orjson.loads(row[4]),
-                              output=orjson.loads(row[5]))
+                              input_items=input_items, output=output)
 
     async def delete(self, resp_id: str, key_id: str) -> bool:
+        if not isinstance(resp_id, str):
+            return False
         async with self.engine.begin() as conn:
             if key_id == "master":
                 res = await conn.execute(sa.text(

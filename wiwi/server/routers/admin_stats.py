@@ -70,6 +70,16 @@ def make_router(state, *, _err):
                                      metric: str = "tokens", minutes: int = 60):
         try:
             minutes = max(0, min(minutes, 43200))
+            # Validate both parameters before the DB branch: DBSink validates
+            # metric itself but never sees `bucket` (the caller derives the
+            # bucket width from minutes), so an invalid bucket used to pass on
+            # the DB path while the ring path rejected it.
+            if bucket not in stats_mod.BUCKET_SECONDS:
+                msg = f"unsupported bucket {bucket!r}"
+                raise ValueError(msg)
+            if metric not in stats_mod.VALID_METRICS:
+                msg = f"unsupported metric {metric!r}"
+                raise ValueError(msg)
             kids: list[str] | None = None
             if actor.role != "admin":
                 kids = [k["id"] for k in await state.auth.list_keys_for_owner(actor.id)]

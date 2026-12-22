@@ -218,9 +218,10 @@ def make_router(state, config, *, _model_group_is_unpriced,
                     open_timeout=10.0,
                     max_size=16 * 1024 * 1024) as upstream:
                 usage = await _realtime_relay(ws, upstream, rt)
-        except (OSError, websockets.WebSocketException) as exc:
+        except Exception as exc:  # noqa: BLE001 — every admitted session must be logged
             _rt_log.warning("realtime upstream connection failed",
-                            error=str(exc)[:200], model=model)
+                            error=str(exc)[:200],
+                            error_type=type(exc).__name__, model=model)
             usage = None
             # The session was admitted and then never served. That is the case
             # the early return used to swallow whole: no charge, no row, no
@@ -229,13 +230,18 @@ def make_router(state, config, *, _model_group_is_unpriced,
             stop_reason = "realtime_upstream_error"
         finally:
             dep.inflight -= 1
-            _refund_deployment_slot(dep, ctx)
             with contextlib.suppress(Exception):
                 await ws.close()
         # Unconditional: every session that passed admission gets a row,
-        # including the ones with no usage to price.
-        await _bill_realtime_session(state, info, ctx, dep, usage,
-                                     status=status, stop_reason=stop_reason)
+        # including the ones with no usage to price. Bill BEFORE releasing the
+        # deployment's estimated slot: ``settle_tokens`` resolves the rpm/tpm
+        # event by ``ctx.request_id``, so refunding first dropped the event and
+        # let a successful session escape the deployment's rpm cap entirely.
+        try:
+            await _bill_realtime_session(state, info, ctx, dep, usage,
+                                         status=status, stop_reason=stop_reason)
+        finally:
+            _refund_deployment_slot(dep, ctx)
         if status >= 400:
             # Never served, so the reservation is phantom: refund it rather
             # than confirming a zero-token one (the HTTP path's release on a

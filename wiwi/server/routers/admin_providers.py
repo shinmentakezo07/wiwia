@@ -38,7 +38,7 @@ from wiwi.core.recovery import (
     probe_verdict,
 )
 from wiwi.providers.base import ProviderKeyRef
-from wiwi.providers.registry import fresh_adapter
+from wiwi.providers.registry import UNFRAMED_STREAM_PROVIDERS, fresh_adapter
 from wiwi.router.router import (
     BUILTIN_PROVIDER_TYPES,
     Deployment,
@@ -49,6 +49,7 @@ from wiwi.router.router import (
 from wiwi.server.config_store import ConfigStoreNotFound
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
 from wiwi.server.routers import cline_oauth as cline_oauth_router
+from wiwi.server.validation import finite_float, integer
 
 
 def _key_view(k, now_mono: float, now_wall: float) -> dict:
@@ -177,7 +178,7 @@ def make_router(state, *, json_body, _err,
         else:
             status = r.status_code
             v = probe_verdict(status, r.content, allow_unframed=acct.provider_type in (
-                "cline", "opencode"))
+                UNFRAMED_STREAM_PROVIDERS))
             verdict = v.value
             detail = ""
             if v is not ProbeVerdict.HEALTHY:
@@ -204,7 +205,13 @@ def make_router(state, *, json_body, _err,
         body, jerr = await json_body(request)
         if jerr:
             return jerr
-        diff: dict[str, Any] = {}
+        if "reset_status" in body and not isinstance(body["reset_status"], bool):
+            return _err(400, "invalid_request_error",
+                        "reset_status must be a boolean", request)
+        # Validate the whole patch before mutating the live key. Applying
+        # fields as they are parsed left a partially-updated key behind when a
+        # later field failed validation (e.g. enabled=true plus a bad weight).
+        new_enabled: bool | None = None
         if "enabled" in body:
             # Require a real bool: bool("false") is True, so a string here
             # silently persisted the opposite of the request (AUDIT #82). This
@@ -212,16 +219,15 @@ def make_router(state, *, json_body, _err,
             if not isinstance(body["enabled"], bool):
                 return _err(400, "invalid_request_error",
                             "enabled must be a boolean", request)
-            key.enabled = body["enabled"]
-            diff["enabled"] = key.enabled
+            new_enabled = body["enabled"]
+        new_weight: int | None = None
         if "weight" in body:
             try:
-                weight = max(1, int(body["weight"]))
-            except (TypeError, ValueError):
-                return _err(400, "invalid_request_error", "weight must be an integer",
-                            request)
-            key.weight = weight
-            diff["weight"] = weight
+                new_weight = max(1, integer(body["weight"], "weight",
+                                            allow_string=True))
+            except ValueError as exc:
+                return _err(400, "invalid_request_error", str(exc), request)
+        new_secret: str | None = None
         if "secret" in body:
             # The repair path for a key that has no credential: a key-pool row
             # persisted by a secret-less backup import, or one whose secret was
@@ -232,14 +238,23 @@ def make_router(state, *, json_body, _err,
             if not isinstance(raw_secret, str) or not raw_secret.strip():
                 return _err(400, "invalid_request_error",
                             "secret must be a non-empty string", request)
-            key.secret = raw_secret
+            new_secret = raw_secret
+        diff: dict[str, Any] = {}
+        if new_enabled is not None:
+            key.enabled = new_enabled
+            diff["enabled"] = new_enabled
+        if new_weight is not None:
+            key.weight = new_weight
+            diff["weight"] = new_weight
+        if new_secret is not None:
+            key.secret = new_secret
             diff["secret_updated"] = True
             # A fresh credential is not the one that failed, so it must not
             # inherit the retirement the old secret earned. Same reasoning as
             # ``reset_status``; the operator can still disable it explicitly.
             key.recover(force=True)
             diff["reset_status"] = True
-        if body.get("reset_status"):
+        if body.get("reset_status") is True:
             # The operator's explicit "this key is fine now". Clearing only
             # ``status``/``cooldown_until`` left ``err_count`` at its
             # retirement value, so ``on_result``'s
@@ -822,13 +837,12 @@ def make_router(state, *, json_body, _err,
             timeout_s = None
             if "timeout_s" in raw and raw["timeout_s"] is not None:
                 try:
-                    timeout_s = float(raw["timeout_s"])
-                except (TypeError, ValueError):
+                    timeout_s = finite_float(
+                        raw["timeout_s"], "timeout_s", strict_minimum=True,
+                        minimum=0.0, allow_string=True)
+                except ValueError:
                     return _err(400, "invalid_request_error",
-                                "timeout_s must be a number", request)
-                if timeout_s <= 0:
-                    return _err(400, "invalid_request_error",
-                                "timeout_s must be positive", request)
+                                "timeout_s must be a positive number", request)
             extra_headers = None
             if "extra_headers" in raw and raw["extra_headers"] is not None:
                 eh = raw["extra_headers"]

@@ -18,6 +18,7 @@ from fastapi import APIRouter, Request
 
 from wiwi.config import PROVIDER_TYPES
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
+from wiwi.server.validation import finite_float, integer
 
 
 def make_router(state, *, json_body, _err):
@@ -91,11 +92,13 @@ def make_router(state, *, json_body, _err):
             return jerr
         if not isinstance(body, dict):
             return _err(400, "invalid_request_error", "body must be a JSON object", request)
-        ipt = body.get("input_per_1m")
-        opt = body.get("output_per_1m")
-        if not isinstance(ipt, (int, float)) or not isinstance(opt, (int, float)):
-            return _err(400, "invalid_request_error",
-                        "'input_per_1m' and 'output_per_1m' are required numbers", request)
+        try:
+            ipt = finite_float(body.get("input_per_1m"), "'input_per_1m'",
+                               minimum=0.0)
+            opt = finite_float(body.get("output_per_1m"), "'output_per_1m'",
+                               minimum=0.0)
+        except ValueError as exc:
+            return _err(400, "invalid_request_error", str(exc), request)
         # Convert per-1M-token rates to per-token for the cost engine.
         existing = state.cost.prices.get(model_id) or {}
         if scope is None:
@@ -109,15 +112,25 @@ def make_router(state, *, json_body, _err):
             "input_cost_per_token": round(ipt / 1_000_000, 12),
             "output_cost_per_token": round(opt / 1_000_000, 12),
         }
-        if isinstance(body.get("cache_read_per_1m"), (int, float)):
-            entry["cache_read_input_cost_per_token"] = round(body["cache_read_per_1m"] / 1_000_000, 12)
-        if isinstance(body.get("cache_creation_per_1m"), (int, float)):
-            entry["cache_creation_input_cost_per_token"] = round(
-                body["cache_creation_per_1m"] / 1_000_000, 12)
-        if isinstance(body.get("max_input_tokens"), int):
-            entry["max_input_tokens"] = body["max_input_tokens"]
-        if isinstance(body.get("max_output_tokens"), int):
-            entry["max_output_tokens"] = body["max_output_tokens"]
+        for field, target in (
+                ("cache_read_per_1m", "cache_read_input_cost_per_token"),
+                ("cache_creation_per_1m", "cache_creation_input_cost_per_token")):
+            raw = body.get(field)
+            if raw is None:
+                continue
+            try:
+                rate = finite_float(raw, f"'{field}'", minimum=0.0)
+            except ValueError as exc:
+                return _err(400, "invalid_request_error", str(exc), request)
+            entry[target] = round(rate / 1_000_000, 12)
+        for field in ("max_input_tokens", "max_output_tokens"):
+            raw = body.get(field)
+            if raw is None:
+                continue
+            try:
+                entry[field] = integer(raw, f"'{field}'", minimum=1)
+            except ValueError as exc:
+                return _err(400, "invalid_request_error", str(exc), request)
         if isinstance(body.get("mode"), str):
             entry["mode"] = body["mode"]
         if scope is None:
@@ -127,15 +140,22 @@ def make_router(state, *, json_body, _err):
             merged.update(entry)
             if existing.get("providers"):
                 merged["providers"] = existing["providers"]
-            state.cost.prices[model_id] = merged
+            updated_entry = merged
         else:
-            target = state.cost.prices.setdefault(model_id, {})
-            target.setdefault("providers", {})[scope] = entry
+            updated_entry = dict(existing)
+            scopes = dict(existing.get("providers") or {})
+            scopes[scope] = entry
+            updated_entry["providers"] = scopes
+        # Persist before mutating the live price map (same rule as the provider
+        # routes, AUDIT #181): a failed DB write must leave the running gateway
+        # billing at its previous rates rather than silently diverging from
+        # what survives a restart.
         if state.config_store:
             if scope is None:
                 await state.config_store.upsert_price(model_id, entry)
             else:
                 await state.config_store.upsert_price_scope(model_id, scope, entry)
+        state.cost.prices[model_id] = updated_entry
         await state.logs.log_audit(actor=actor.username, action="pricing.update",
                                    target=model_id,
                                    diff={"input_per_1m": ipt,
@@ -205,20 +225,20 @@ def make_router(state, *, json_body, _err):
         if scope is not None:
             scopes = (state.cost.prices.get(model_id) or {}).get("providers") or {}
             existed = scope in scopes
-            if existed:
-                del scopes[scope]
             if state.config_store:
                 await state.config_store.delete_price_scope(model_id, scope)
+            if existed:
+                del scopes[scope]
             await state.logs.log_audit(actor=actor.username, action="pricing.delete",
                                        target=model_id, diff={"provider": scope})
             return ORJSONResponse({"deleted": existed, "model_id": model_id,
                                    "provider": scope})
         existed = model_id in state.cost.prices
-        if existed:
-            del state.cost.prices[model_id]
         if state.config_store:
             # Removes the model's scopes alongside its base entry.
             await state.config_store.delete_price(model_id)
+        if existed:
+            del state.cost.prices[model_id]
         await state.logs.log_audit(actor=actor.username, action="pricing.delete",
                                    target=model_id)
         return ORJSONResponse({"deleted": existed, "model_id": model_id})
@@ -236,9 +256,9 @@ def make_router(state, *, json_body, _err):
         rules = body.get("rules")
         if not isinstance(rules, list):
             return _err(400, "invalid_request_error", "'rules' must be a list", request)
-        state.alert_rules = rules
         if state.config_store:
             await state.config_store.set_setting("alert_rules", rules)
+        state.alert_rules = rules
         await state.logs.log_audit(actor=actor.username, action="alert_rules.update",
                                    target="*", diff={"count": len(rules)})
         return ORJSONResponse({"rules": state.alert_rules})

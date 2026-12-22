@@ -50,6 +50,72 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 227: server validation, middleware trust, realtime accounting, and store hardening (2026-12-22)
+
+**Section status:** fixed — #653–#662 (round 227). Test: `tests/test_fix_round227.py`.
+
+### 653. Session-cookie renewal trusted `X-Forwarded-Proto` from any peer
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/app.py:103` (`RequestIdMiddleware.__init__` / `__call__`), `:2308` (middleware construction).
+**Trigger:** the sliding-renewal middleware built the renewal `Set-Cookie` from any `X-Forwarded-Proto: https` header, bypassing the `trusted_proxies` gate that `request_is_https()` applies to login cookies. An untrusted plain-HTTP peer could make the renewed cookie `Secure` (breaking the session in a browser) or hide a real downgrade. **Fix:** pass `trusted_proxies` into the middleware and honour the header only when the direct peer matches `peer_is_trusted`.
+
+### 654. Warning response headers could contain CR/LF/NUL control characters
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/app.py:629` (`_warning_header_value`).
+**Trigger:** translation/tool-argument warnings are built from model/tool metadata and placed into response headers. The helper coerced latin-1 and truncated length but left C0 controls intact, so a warning containing `\r\n` could split or poison the HTTP response headers. **Fix:** replace all C0 controls and DEL with spaces after latin-1 coercion.
+
+### 655. Successful realtime sessions escaped the deployment's RPM cap
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/routers/realtime.py:209-241` (session teardown), `wiwi/server/services/realtime.py:177` (`_bill_realtime_session`).
+**Trigger:** the route refunded the deployment's estimated RPM/TPM slot in its `finally` block before calling `_bill_realtime_session()`. `settle_tokens()` resolves the reservation by `ctx.request_id`; once the refund dropped it, the actual tokens were appended to TPM but the RPM event was never restored, so a long realtime session ran outside the deployment's RPM cap. The narrow `except (OSError, WebSocketException)` also let any other failure skip the billing row. **Fix:** decrement inflight and close the socket in `finally`, bill/settle first, then refund the estimated slot in a `finally` around billing; catch any admitted-session failure as a logged 502 session. The relay/billing helpers now live in `server/services/realtime.py` (re-exported by `app.py`).
+
+### 656. A failed budget-reservation release on the error path was silently zeroed
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/app.py:1876` (`_release_tpm_reservation`).
+**Trigger:** when an upstream error path refunded admission, a failed `release_budget_reservation()` was swallowed by `contextlib.suppress` and `ctx.budget_reserved` was cleared anyway. `budget_reserved` is an additive term in `over_budget`, so the key's headroom shrank silently and permanently. **Fix:** catch/log the failure as `spend_reservation_release_failed`, increment `spend_charge_failures`, and retain `ctx.budget_reserved` so a later teardown/retry can free it (matching `record_spend`).
+
+### 657. Admin pricing accepted negative and boolean rates
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/routers/admin_pricing.py:77` (`admin_put_pricing`), `wiwi/server/validation.py` (new shared helpers).
+**Trigger:** `isinstance(value, (int, float))` accepts `True`/`False`, and negative or non-finite rates flowed into the cost engine; `max_input_tokens: true` was stored as `1`. **Fix:** shared `finite_float`/`integer`/`boolean` helpers reject bools, non-finite values, negative rates and non-positive token limits, and the admin/backup paths use them.
+
+### 658. Admin key, provider-import, model-group and stats validation gaps
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/routers/admin_providers.py:196,790`, `wiwi/server/routers/admin_models.py:201`, `wiwi/server/routers/admin_stats.py:68`.
+**Trigger:** `reset_status: "false"` was truthy and reset a key; a key patch with valid `enabled` plus an invalid later field left a partial mutation; provider import accepted `timeout_s: true` / `"nan"`; `weights` as a list was silently ignored; and `GET /admin/stats/timeseries?bucket=hour` returned 200 on the DB path because only the ring path validated `bucket`. **Fix:** validate all key-patch fields before applying; require boolean `reset_status`; use finite-positive timeout validation; require a `weights` object; validate bucket and metric before either stats branch.
+
+### 659. Backup numeric validation accepted non-finite values and overflowed on `inf`
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/backup.py:299,306` (`_as_int`, `_as_float`).
+**Trigger:** `_as_float` accepted `NaN`/`Infinity`; `_as_int(float("inf"))` raised `OverflowError` (uncaught, HTTP 500) because only `TypeError`/`ValueError` were caught. **Fix:** route both through the shared finite/integer validators, converting `ValueError` to `BackupError`.
+
+### 660. Malformed upstream model listings caused a 500, and the unframed-provider list was duplicated
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/app.py:804` (`_parse_models_response`), `wiwi/server/routers/admin_providers.py:169`.
+**Trigger:** a 200 response with malformed JSON or a non-list `data`/`models` field made `_parse_models_response` raise out of the admin models routes; the key-test route hard-coded `("cline", "opencode")` beside the registry constant. **Fix:** return `[]` for malformed bodies and skip malformed entries; import `UNFRAMED_STREAM_PROVIDERS` from the provider registry.
+
+### 661. Corrupt stored Responses rows raised on read, and non-string deletes hit the driver
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/response_store.py:103,134` (`get`, `delete`).
+**Trigger:** a stored row with invalid JSON in `input_json`/`output_json` made `GET /v1/responses/{id}` raise a 500; `delete()` lacked the non-string guard `get()` had, so a non-string id bound into SQL could raise a driver error. **Fix:** treat corrupt/non-object rows as a logged miss and return `False` for non-string deletes.
+
+### 662. Admin pricing, alert-rule and routing mutations updated live state before DB persistence
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 227
+**Files:** `wiwi/server/routers/admin_pricing.py:77,218,252`, `wiwi/server/routers/admin_models.py:201`.
+**Trigger:** a failed `ConfigStore` write left `state.cost.prices`, `state.alert_rules`, deployment weights or `routing_strategy` already changed in memory while returning a 500; a restart reverted the edit or resurrected deleted pricing. **Fix:** validate first, persist to `ConfigStore`, then mutate live state.
+
+---
+
 ## ✅ Fixed — round 226: core telemetry, retry-after, healer, and stream-pump defects (2026-12-22)
 
 **Section status:** fixed — #646–#652 (round 226). Test: `tests/test_fix_round226.py`.
