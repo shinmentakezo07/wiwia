@@ -16,6 +16,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
+from wiwi.server.observability import audit_admin
 
 
 def make_router(state, *, json_body, _err):
@@ -88,9 +89,11 @@ def make_router(state, *, json_body, _err):
             # for the same account, or it would keep being re-minted for a
             # user who can no longer hold a session (round 105).
             state.pg_bearers.drop(uid)
-        await state.logs.log_audit(actor=actor.username, action="user.update", target=uid,
-                                   diff={"role": role, "disabled": disabled,
-                                         "revoked_keys": revoked})
+        await audit_admin(state, actor=actor.username, action="user.update", target=uid,
+                          diff={"role": role, "disabled": disabled,
+                                "revoked_keys": revoked},
+                          user_id=uid, role=role, disabled=disabled,
+                          revoked_keys=revoked)
         return ORJSONResponse({**updated, "revoked_keys": revoked})
 
     return api

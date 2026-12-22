@@ -24,6 +24,7 @@ from fastapi.responses import RedirectResponse
 from wiwi.auth.keys import mask_key
 from wiwi.providers import cline_oauth
 from wiwi.server.dependencies import AdminUser, ORJSONResponse, request_is_https
+from wiwi.server.observability import audit_admin
 
 # The paste-code exchange returns ``None`` for fields a truncated
 # Google-OAuth code has swallowed; the connect record below falls back to
@@ -199,9 +200,9 @@ def make_router(state, config, *, json_body, _err):
             return _err(400, "invalid_request_error",
                         f"provider '{provider}' has no keys — add a pool key "
                         f"first, then connect", request)
-        await state.logs.log_audit(
-            actor=actor.username, action="cline_oauth.connect", target=provider,
-            diff={"email": record.get("email")})
+        await audit_admin(
+            state, actor=actor.username, action="cline_oauth.connect", target=provider,
+            diff={"email": record.get("email")}, provider=provider)
         return ORJSONResponse({
             "provider": provider,
             "email": record.get("email"),
@@ -301,9 +302,10 @@ def make_router(state, config, *, json_body, _err):
                 provider, tokens["access_token"], owned):
             return _cline_callback_redirect(return_path, provider,
                                              error="provider has no pool keys")
-        await state.logs.log_audit(
-            actor="master", action="cline_oauth.connect", target=provider,
-            diff={"email": record.get("email"), "flow": "auto"})
+        await audit_admin(
+            state, actor="master", action="cline_oauth.connect", target=provider,
+            diff={"email": record.get("email"), "flow": "auto"},
+            provider=provider, flow="auto")
         return _cline_callback_redirect(return_path, provider,
                                          email=record.get("email"))
 
@@ -397,8 +399,9 @@ def make_router(state, config, *, json_body, _err):
             if result["relogin_required"]:
                 return _err(401, "authentication_error", result["error"], request)
             return _err(502, "upstream_error", result["error"], request)
-        await state.logs.log_audit(
-            actor=actor.username, action="cline_oauth.refresh", target=provider)
+        await audit_admin(
+            state, actor=actor.username, action="cline_oauth.refresh", target=provider,
+            provider=provider)
         acct = state.router.providers[provider]
         fresh = await _cline_oauth_record(provider) or {}
         return ORJSONResponse({
@@ -431,8 +434,9 @@ def make_router(state, config, *, json_body, _err):
             forget_provider as cline_forget_provider,
         )
         cline_forget_provider(state, provider)
-        await state.logs.log_audit(
-            actor=actor.username, action="cline_oauth.disconnect", target=provider)
+        await audit_admin(
+            state, actor=actor.username, action="cline_oauth.disconnect", target=provider,
+            provider=provider)
         return ORJSONResponse({"provider": provider, "disconnected": True})
 
     return api

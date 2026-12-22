@@ -56,6 +56,7 @@ def make_router(state, config, *, _model_group_is_unpriced,
         await ws.send({"type": "websocket.http.response.start",
                        "status": status, "headers": headers})
         await ws.send({"type": "websocket.http.response.body", "body": body})
+        _rt_log.warning("realtime_refused", status=status, error_type=etype)
         state.logs.log_proxy(
             "warn", f"realtime refused {status} {etype}: {msg}")
 
@@ -202,6 +203,9 @@ def make_router(state, config, *, _model_group_is_unpriced,
 
         # From here the session exists upstream; every path must close it.
         dep.inflight += 1  # hold the slot for the whole session, not one turn
+        _rt_log.info("realtime_session_started", request_id=ctx.request_id,
+                     model_group=group_name, provider=dep.provider.name,
+                     key_id=info.key_id)
         usage: tuple[int, int] | None = None
         status = 200
         stop_reason = "realtime_session"
@@ -220,6 +224,8 @@ def make_router(state, config, *, _model_group_is_unpriced,
                 usage = await _realtime_relay(ws, upstream, rt)
         except Exception as exc:  # noqa: BLE001 — every admitted session must be logged
             _rt_log.warning("realtime upstream connection failed",
+                            request_id=ctx.request_id,
+                            provider=dep.provider.name,
                             error=str(exc)[:200],
                             error_type=type(exc).__name__, model=model)
             usage = None

@@ -31,6 +31,7 @@ from wiwi.auth.keys import mask_key
 from wiwi.providers import hermes_oauth
 from wiwi.router.router import ProviderAccount, ProviderKey, _default_base_url
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
+from wiwi.server.observability import audit_admin
 
 
 def _hermes_oauth_setting_key(provider: str) -> str:
@@ -288,8 +289,9 @@ def make_router(state, *, json_body, _err):
                 structlog.get_logger("wiwi.hermes_oauth").warning(
                     "hermes_oauth_account_db_write_failed provider=%s err=%s",
                     provider, e)
-        await state.logs.log_audit(
-            actor=actor.username, action="hermes_oauth.connect", target=provider)
+        await audit_admin(
+            state, actor=actor.username, action="hermes_oauth.connect", target=provider,
+            provider=provider, key_label=label)
         return ORJSONResponse({
             "provider": provider,
             "connected": True,
@@ -384,8 +386,9 @@ def make_router(state, *, json_body, _err):
                             "Nous refresh token rejected — re-login required",
                             request)
             return _err(502, "upstream_error", result["error"], request)
-        await state.logs.log_audit(
-            actor=actor.username, action="hermes_oauth.refresh", target=provider)
+        await audit_admin(
+            state, actor=actor.username, action="hermes_oauth.refresh", target=provider,
+            provider=provider, key_label=label)
         new_cred = hermes_oauth.decode_credential(
             next(k.secret for k in acct.keys if k.label == label))
         return ORJSONResponse({
@@ -451,8 +454,9 @@ def make_router(state, *, json_body, _err):
             worker = hermes_worker_for(state)
             for gone in removed_labels:
                 worker.forget(provider, gone)
-        await state.logs.log_audit(
-            actor=actor.username, action="hermes_oauth.disconnect", target=provider)
+        await audit_admin(
+            state, actor=actor.username, action="hermes_oauth.disconnect", target=provider,
+            provider=provider, key_label=label or None, disconnected=removed)
         return ORJSONResponse({"provider": provider, "disconnected": removed})
 
     return api

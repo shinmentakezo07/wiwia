@@ -18,6 +18,7 @@ from fastapi import APIRouter, Request
 
 from wiwi.config import PROVIDER_TYPES
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
+from wiwi.server.observability import audit_admin
 from wiwi.server.validation import finite_float, integer
 
 
@@ -156,11 +157,13 @@ def make_router(state, *, json_body, _err):
             else:
                 await state.config_store.upsert_price_scope(model_id, scope, entry)
         state.cost.prices[model_id] = updated_entry
-        await state.logs.log_audit(actor=actor.username, action="pricing.update",
-                                   target=model_id,
-                                   diff={"input_per_1m": ipt,
-                                         "output_per_1m": opt,
-                                         **({"provider": scope} if scope else {})})
+        await audit_admin(state, actor=actor.username, action="pricing.update",
+                          target=model_id,
+                          diff={"input_per_1m": ipt,
+                                "output_per_1m": opt,
+                                **({"provider": scope} if scope else {})},
+                          model_id=model_id, provider=scope,
+                          input_per_1m=ipt, output_per_1m=opt)
 
         # Retroactive true-up: when a model (or one of its provider scopes) is
         # priced for the FIRST time, its historical requests were logged at
@@ -229,8 +232,9 @@ def make_router(state, *, json_body, _err):
                 await state.config_store.delete_price_scope(model_id, scope)
             if existed:
                 del scopes[scope]
-            await state.logs.log_audit(actor=actor.username, action="pricing.delete",
-                                       target=model_id, diff={"provider": scope})
+            await audit_admin(state, actor=actor.username, action="pricing.delete",
+                              target=model_id, diff={"provider": scope},
+                              model_id=model_id, provider=scope, existed=existed)
             return ORJSONResponse({"deleted": existed, "model_id": model_id,
                                    "provider": scope})
         existed = model_id in state.cost.prices
@@ -239,8 +243,8 @@ def make_router(state, *, json_body, _err):
             await state.config_store.delete_price(model_id)
         if existed:
             del state.cost.prices[model_id]
-        await state.logs.log_audit(actor=actor.username, action="pricing.delete",
-                                   target=model_id)
+        await audit_admin(state, actor=actor.username, action="pricing.delete",
+                          target=model_id, model_id=model_id, existed=existed)
         return ORJSONResponse({"deleted": existed, "model_id": model_id})
 
     # -- admin: alert rules (storage only; evaluation engine is post-MVP) ----------
@@ -259,8 +263,9 @@ def make_router(state, *, json_body, _err):
         if state.config_store:
             await state.config_store.set_setting("alert_rules", rules)
         state.alert_rules = rules
-        await state.logs.log_audit(actor=actor.username, action="alert_rules.update",
-                                   target="*", diff={"count": len(rules)})
+        await audit_admin(state, actor=actor.username, action="alert_rules.update",
+                          target="*", diff={"count": len(rules)},
+                          count=len(rules))
         return ORJSONResponse({"rules": state.alert_rules})
 
     return api

@@ -18,6 +18,7 @@ from __future__ import annotations
 import hmac
 import time
 
+import structlog
 from fastapi import APIRouter, Request
 
 from wiwi.auth.users import SESSION_TTL, sign_session
@@ -31,6 +32,8 @@ from wiwi.server.dependencies import (
     resolve_current_user,
 )
 from wiwi.server.services.playground import playground_bearer
+
+_auth_log = structlog.get_logger("wiwi.auth")
 
 
 def make_router(state, config, *, json_body, _err):
@@ -50,16 +53,20 @@ def make_router(state, config, *, json_body, _err):
 
     @api.post("/signup")
     async def auth_signup(request: Request):
+        rid = getattr(request.state, "request_id", "")
         body, jerr = await json_body(request)
         if jerr:
             return jerr
         if state.users is None:
+            _auth_log.error("auth_signup_unavailable", request_id=rid)
             return _err(500, "api_error", "user service not initialized", request)
         # The decoders assume strings; a non-string username/password used to
         # raise TypeError/AttributeError and surface as a 500 on an endpoint
         # that promises 400/401 (AUDIT #80). Reject at the boundary.
         if not isinstance(body.get("username"), str) or not isinstance(
                 body.get("password"), str):
+            _auth_log.warning("auth_signup_rejected", reason="malformed_request",
+                              request_id=rid)
             return _err(400, "invalid_request_error",
                         "username and password must be strings", request)
         # Registration is unauthenticated, so it needs its own throttle:
@@ -68,6 +75,8 @@ def make_router(state, config, *, json_body, _err):
         scope = client_ip(request, config.general_settings.trusted_proxies)
         allowed, retry_after = await state.signup_throttle.try_consume(scope)
         if not allowed:
+            _auth_log.warning("auth_signup_throttled", retry_after=retry_after,
+                              request_id=rid)
             resp = _err(429, "rate_limit_error",
                         f"too many signups from this address, retry in "
                         f"{retry_after}s", request)
@@ -79,7 +88,11 @@ def make_router(state, config, *, json_body, _err):
         except ValueError as e:
             # distinguish duplicate (409) from validation (400)
             if "already taken" in str(e):
+                _auth_log.warning("auth_signup_rejected", reason="conflict",
+                                  request_id=rid)
                 return _err(409, "conflict", str(e), request)
+            _auth_log.warning("auth_signup_rejected", reason="invalid",
+                              request_id=rid)
             return _err(400, "invalid_request_error", str(e), request)
         # The slot was reserved atomically before creation (AUDIT #221/#89), so
         # a successful signup consumes it with no further bookkeeping.
@@ -88,6 +101,8 @@ def make_router(state, config, *, json_body, _err):
         # the first /v1/playground/completions call and reuses it from then
         # on, so signup cannot leave an unused credential behind.
         anon = await resolve_current_user(request, app_state(request)) is None
+        _auth_log.info("auth_signup_succeeded", user_id=u.id, role=u.role,
+                       session_created=anon, request_id=rid)
         resp = ORJSONResponse(
             {"user": {"id": u.id, "username": u.username, "role": u.role}},
             status_code=201)
@@ -102,10 +117,12 @@ def make_router(state, config, *, json_body, _err):
 
     @api.post("/login")
     async def auth_login(request: Request):
+        rid = getattr(request.state, "request_id", "")
         body, jerr = await json_body(request)
         if jerr:
             return jerr
         if state.users is None:
+            _auth_log.error("auth_login_unavailable", request_id=rid)
             return _err(500, "api_error", "user service not initialized", request)
         # Normalize the account identifier before it becomes a throttle bucket:
         # `username` is lower-cased before lookup, so case variants of one
@@ -113,6 +130,8 @@ def make_router(state, config, *, json_body, _err):
         # budget (AUDIT #72). A non-string is rejected as invalid credentials.
         raw_user = body.get("username", "")
         if not isinstance(raw_user, str):
+            _auth_log.warning("auth_login_failed", method="password",
+                              reason="malformed_request", request_id=rid)
             return _err(401, "authentication_error", "invalid credentials", request)
         norm_user = raw_user.strip().lower()
         # Throttle by client IP *and* normalized account, so neither a single
@@ -131,6 +150,8 @@ def make_router(state, config, *, json_body, _err):
         # window.
         allowed, retry_after = await state.login_throttle.try_consume(scope)
         if not allowed:
+            _auth_log.warning("auth_login_throttled", retry_after=retry_after,
+                              request_id=rid)
             resp = _err(429, "rate_limit_error",
                         f"too many failed login attempts, retry in {retry_after}s",
                         request)
@@ -153,24 +174,39 @@ def make_router(state, config, *, json_body, _err):
                 # A successful login is not a failure: hand the reserved slot
                 # back so valid traffic never exhausts the window.
                 await state.login_throttle.reset(scope)
+                _auth_log.info("auth_login_succeeded", method="master_key",
+                               user_id=SYNTHETIC_MASTER_ID, role="admin",
+                               request_id=rid)
                 return resp
+            _auth_log.warning("auth_login_failed", method="master_key",
+                              reason="invalid_master_key", request_id=rid)
             return _err(401, "authentication_error", "invalid master key", request)
         # username/password login
         password = body.get("password", "")
         if not isinstance(password, str):
+            _auth_log.warning("auth_login_failed", method="password",
+                              reason="malformed_request", request_id=rid)
             return _err(401, "authentication_error", "invalid credentials", request)
         try:
             u = await state.users.verify(norm_user, password)
         except ValueError:
             # malformed username charset/length — treat as invalid credentials
+            _auth_log.warning("auth_login_failed", method="password",
+                              reason="malformed_credentials", request_id=rid)
             return _err(401, "authentication_error", "invalid credentials", request)
         if u is None or u.disabled:
+            _auth_log.warning(
+                "auth_login_failed", method="password",
+                reason="disabled" if u is not None else "invalid_credentials",
+                request_id=rid)
             return _err(401, "authentication_error", "invalid credentials", request)
         # Successful login clears any accumulated failures for this scope
         # (including the slot just reserved above).
         await state.login_throttle.reset(scope)
         # No playground key is minted on login: the wrapper mints one on the
         # first Playground request and reuses it thereafter.
+        _auth_log.info("auth_login_succeeded", method="password",
+                       user_id=u.id, role=u.role, request_id=rid)
         resp = ORJSONResponse(
             {"user": {"id": u.id, "username": u.username, "role": u.role}})
         _set_session_cookie(resp, u.id, u.role,
@@ -184,9 +220,11 @@ def make_router(state, config, *, json_body, _err):
         # Drop the cached playground key before ending the session. The
         # plaintext would otherwise sit in memory for the process lifetime
         # with nothing left to revalidate or evict it (round 105).
+        rid = getattr(request.state, "request_id", "")
         who = await resolve_current_user(request, app_state(request))
         if who is not None:
             state.pg_bearers.drop(who.id)
+            _auth_log.info("auth_logout", user_id=who.id, request_id=rid)
         resp = ORJSONResponse({"ok": True})
         _clear_session_cookie(resp)
         return resp

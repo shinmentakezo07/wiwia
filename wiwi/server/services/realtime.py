@@ -198,6 +198,8 @@ async def _bill_realtime_session(state, info, ctx, dep,
         _RT_COUNTERS["usage_missing"] += 1
         _rt_log.warning("realtime session closed with no usage",
                         request_id=ctx.request_id, status=status,
+                        stop_reason=stop_reason,
+                        provider=dep.provider.name,
                         key_id=getattr(info, "key_id", ""),
                         model_group=ctx.group)
         state.logs.log_request(build_log_event(ctx))
@@ -233,3 +235,9 @@ async def _bill_realtime_session(state, info, ctx, dep,
             _rt_log.error("realtime_spend_charge_failed", key_id=info.key_id,
                           cost=priced, error=type(e).__name__, detail=str(e))
     state.logs.log_request(build_log_event(ctx))
+    _rt_log.info("realtime_session_billed", request_id=ctx.request_id,
+                 status=status, stop_reason=stop_reason,
+                 model_group=ctx.group, provider=dep.provider.name,
+                 key_id=getattr(info, "key_id", ""),
+                 prompt_tokens=prompt_tokens,
+                 completion_tokens=completion_tokens, cost=priced)

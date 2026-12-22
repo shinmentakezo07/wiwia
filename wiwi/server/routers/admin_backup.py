@@ -12,10 +12,16 @@ app — auth is the module-level ``Depends`` guard (``AdminUser`` from
 
 from __future__ import annotations
 
+import time
+
+import structlog
 from fastapi import APIRouter, Request
 
 from wiwi.server import backup
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
+from wiwi.server.observability import audit_admin, elapsed_ms
+
+_backup_log = structlog.get_logger("wiwi.admin.backup")
 
 
 def make_router(state, config, *, json_body, _err, _apply_cline_default_models):
@@ -64,22 +70,32 @@ def make_router(state, config, *, json_body, _err, _apply_cline_default_models):
         gateway, but this file cannot reveal it.
         """
         qp = request.query_params
+        started = time.monotonic()
+        include_secrets = backup.truthy(qp.get("include_secrets"))
+        include_bodies = backup.truthy(qp.get("include_bodies"))
         try:
             sections = backup.parse_sections(qp.get("sections"))
             doc = await backup.build_backup(
                 state,
-                include_secrets=backup.truthy(qp.get("include_secrets")),
-                include_bodies=backup.truthy(qp.get("include_bodies")),
+                include_secrets=include_secrets,
+                include_bodies=include_bodies,
                 sections=sections,
                 log_days=int(qp.get("log_days") or 30),
                 log_limit=int(qp.get("log_limit") or 0))
         except backup.BackupError as exc:
+            _backup_log.warning("backup_export_rejected", status=exc.status,
+                                error_type=exc.etype)
             return _err(exc.status, exc.etype, exc.message, request)
         except ValueError as exc:
+            _backup_log.warning("backup_export_rejected", status=400,
+                                error_type="invalid_request_error")
             return _err(400, "invalid_request_error", str(exc), request)
-        await state.logs.log_audit(actor=actor.username, action="backup.export",
-                                   target=",".join(sections),
-                                   diff=doc["counts"])
+        await audit_admin(state, actor=actor.username, action="backup.export",
+                          target=",".join(sections),
+                          diff=doc["counts"],
+                          include_secrets=include_secrets,
+                          include_bodies=include_bodies,
+                          duration_ms=elapsed_ms(started))
         # no-store: this response is a credential dump.
         return ORJSONResponse(doc, headers={"Cache-Control": "no-store"})
 
@@ -114,6 +130,7 @@ def make_router(state, config, *, json_body, _err, _apply_cline_default_models):
         if jerr:
             return jerr
         dry_run = backup.truthy(request.query_params.get("dry_run"))
+        started = time.monotonic()
         try:
             # The selection: the caller's ``?sections=`` when it sent one,
             # otherwise the sections the document itself carries. See
@@ -122,17 +139,23 @@ def make_router(state, config, *, json_body, _err, _apply_cline_default_models):
                 request.query_params.get("sections"), body)
             plan = await backup.validate_backup(state, body, sections=sections)
             if dry_run:
+                _backup_log.debug(
+                    "backup_import_dry_run", sections=len(sections),
+                    duration_ms=elapsed_ms(started))
                 return ORJSONResponse({"dry_run": True, **backup.summarize(plan)})
             result = await backup.apply_backup(state, plan)
         except backup.BackupError as exc:
+            _backup_log.warning("backup_import_rejected", status=exc.status,
+                                error_type=exc.etype, dry_run=dry_run)
             return _err(exc.status, exc.etype, exc.message, request)
         cline_models = result.pop("cline_default_models", None)
         if cline_models is not None:
             # Reconciling Cline default models is an app.py-owned reconciler
             # that mutates the router; backup.py must not reach across.
             await _apply_cline_default_models(state, cline_models)
-        await state.logs.log_audit(actor=actor.username, action="backup.import", target="",
-                                   diff=result)
+        await audit_admin(state, actor=actor.username, action="backup.import", target="",
+                          diff=result, sections=len(sections),
+                          duration_ms=elapsed_ms(started))
         return ORJSONResponse(result)
 
     return api

@@ -26,6 +26,7 @@ import time
 from typing import Any
 
 import httpx
+import structlog
 from fastapi import APIRouter, Request
 
 from wiwi.auth.keys import mask_key
@@ -48,8 +49,11 @@ from wiwi.router.router import (
 )
 from wiwi.server.config_store import ConfigStoreNotFound
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
+from wiwi.server.observability import audit_admin
 from wiwi.server.routers import cline_oauth as cline_oauth_router
 from wiwi.server.validation import finite_float, integer
+
+_provider_log = structlog.get_logger("wiwi.admin.providers")
 
 
 def _key_view(k, now_mono: float, now_wall: float) -> dict:
@@ -125,8 +129,9 @@ def make_router(state, *, json_body, _err,
         if key is None:
             return _err(404, "not_found_error",
                         f"unknown key '{label}' on provider '{name}'", request)
-        await state.logs.log_audit(actor=actor.username, action="provider_key.reveal",
-                                   target=f"{name}/{label}", diff={})
+        await audit_admin(state, actor=actor.username, action="provider_key.reveal",
+                          target=f"{name}/{label}", diff={},
+                          provider=name, label=label)
         return ORJSONResponse({"label": label, "secret": key.secret})
 
     @api.post("/admin/providers/{name}/keys/{label}/test")
@@ -185,9 +190,11 @@ def make_router(state, *, json_body, _err,
                 detail = (r.text[:300] if status != 200
                           else "error envelope in 200 body")
         latency_ms = round((time.monotonic() - t0) * 1000)
-        await state.logs.log_audit(actor=actor.username, action="provider_key.test",
-                                   target=f"{name}/{label}",
-                                   diff={"model": model, "verdict": verdict})
+        await audit_admin(state, actor=actor.username, action="provider_key.test",
+                          target=f"{name}/{label}",
+                          diff={"model": model, "verdict": verdict},
+                          model=model, verdict=verdict, status=status,
+                          latency_ms=latency_ms)
         return ORJSONResponse({"ok": verdict == "healthy", "verdict": verdict,
                                "status": status, "latency_ms": latency_ms,
                                "model": model, "detail": detail})
@@ -276,12 +283,12 @@ def make_router(state, *, json_body, _err,
                     # override does not blank it at startup.
                     secret=key.secret)
             except ConfigStoreNotFound:
-                import structlog
-                structlog.get_logger().warning(
+                _provider_log.warning(
                     "provider_key_update_not_persisted", provider=name, label=label,
                     reason="no DB row and no credential to seed one with")
-        await state.logs.log_audit(actor=actor.username, action="provider_key.update",
-                                   target=f"{name}/{label}", diff=diff)
+        await audit_admin(state, actor=actor.username, action="provider_key.update",
+                          target=f"{name}/{label}", diff=diff,
+                          provider=name, label=label, changed=len(diff))
         return ORJSONResponse({"key": _key_view(key, time.monotonic(), time.time())})
 
     @api.post("/admin/providers/{name}/keys")
@@ -317,9 +324,10 @@ def make_router(state, *, json_body, _err,
         acct.keys.append(ProviderKey(label=label, secret=secret, weight=weight))
         if state.config_store:
             await state.config_store.add_key(name, label, secret, weight)
-        await state.logs.log_audit(actor=actor.username, action="provider_key.create",
-                                   target=f"{name}/{label}",
-                                   diff={"weight": weight})
+        await audit_admin(state, actor=actor.username, action="provider_key.create",
+                          target=f"{name}/{label}",
+                          diff={"weight": weight},
+                          provider=name, label=label, weight=weight)
         return ORJSONResponse({"key": _key_view(acct.get_key(label),  # type: ignore[arg-type]
                                               time.monotonic(), time.time())})
 
@@ -348,8 +356,9 @@ def make_router(state, *, json_body, _err,
                 forget_provider as cline_forget_provider,
             )
             cline_forget_provider(state, name)
-        await state.logs.log_audit(actor=actor.username, action="provider_key.delete",
-                                   target=f"{name}/{label}")
+        await audit_admin(state, actor=actor.username, action="provider_key.delete",
+                          target=f"{name}/{label}",
+                          provider=name, label=label)
         return ORJSONResponse({"deleted": True, "label": label})
 
     @api.post("/admin/providers")
@@ -438,10 +447,11 @@ def make_router(state, *, json_body, _err,
                 "cline_settings:default_models") if state.config_store else None
             if defaults:
                 await _apply_cline_default_models(state, defaults)
-        await state.logs.log_audit(actor=actor.username, action="provider.create",
-                                   target=name,
-                                   diff={"provider_type": ptype, "base_url": base_url,
-                                         "alias_id": alias_id})
+        await audit_admin(state, actor=actor.username, action="provider.create",
+                          target=name,
+                          diff={"provider_type": ptype, "base_url": base_url,
+                                "alias_id": alias_id},
+                          provider=name, provider_type=ptype, alias_id=alias_id)
         return ORJSONResponse({"name": name, "provider_type": ptype,
                                "base_url": base_url, "alias_id": alias_id})
 
@@ -544,10 +554,11 @@ def make_router(state, *, json_body, _err,
         if state.config_store:
             for gname, model_id in detached:
                 await state.config_store.delete_deployment(gname, name, model_id)
-        await state.logs.log_audit(
-            actor=actor.username, action="provider.delete", target=name,
+        await audit_admin(
+            state, actor=actor.username, action="provider.delete", target=name,
             diff={"detached_deployments": [
-                {"group": g, "model_id": m} for g, m in detached]})
+                {"group": g, "model_id": m} for g, m in detached]},
+            provider=name, detached_deployments=len(detached))
         return ORJSONResponse({"deleted": True, "name": name,
                                "detached_deployments": [
                                    {"group": g, "model_id": m} for g, m in detached]})
@@ -726,8 +737,9 @@ def make_router(state, *, json_body, _err,
                 state.router.alias_to_provider[new_alias] = acct.name
             acct.alias_id = new_alias
             diff["alias_id"] = new_alias
-        await state.logs.log_audit(actor=actor.username, action="provider.update",
-                                   target=target, diff=diff)
+        await audit_admin(state, actor=actor.username, action="provider.update",
+                          target=target, diff=diff,
+                          provider=target, changed=len(diff))
         mono, wall = time.monotonic(), time.time()
         return ORJSONResponse({
             "name": acct.name,
@@ -777,9 +789,9 @@ def make_router(state, *, json_body, _err,
                          for k in acct.keys],
                 "deployments": dep_index.get(name, []),
             })
-        await state.logs.log_audit(actor=actor.username, action="provider.export",
-                                   target=provider_filter,
-                                   diff={"providers": len(out)})
+        await audit_admin(state, actor=actor.username, action="provider.export",
+                          target=provider_filter,
+                          diff={"providers": len(out)}, providers=len(out))
         if provider_filter and not out:
             return _err(404, "not_found_error",
                         f"unknown provider '{provider_filter}'", request)
@@ -1052,8 +1064,7 @@ def make_router(state, *, json_body, _err,
                         # (a YAML-defined account). In-memory state is already
                         # correct; the import simply cannot be persisted for
                         # it (AUDIT #319).
-                        import structlog
-                        structlog.get_logger().warning(
+                        _provider_log.warning(
                             "provider_import_not_persisted", provider=name,
                             reason="provider is YAML-defined; import is "
                                    "in-memory only for this account")
@@ -1088,11 +1099,13 @@ def make_router(state, *, json_body, _err,
                     await state.config_store.add_deployment(
                         d["group_name"], name, d["model_id"], d["weight"])
         state.router.rebuild_cross_provider_pools()
-        await state.logs.log_audit(actor=actor.username, action="provider.import",
-                                   target="",
-                                   diff={"providers": len(parsed),
-                                         "keys": n_keys,
-                                         "deployments": n_deps})
+        await audit_admin(state, actor=actor.username, action="provider.import",
+                          target="",
+                          diff={"providers": len(parsed),
+                                "keys": n_keys,
+                                "deployments": n_deps},
+                          providers=len(parsed), keys=n_keys,
+                          deployments=n_deps)
         return ORJSONResponse({"imported_providers": len(parsed),
                                "imported_keys": n_keys,
                                "imported_deployments": n_deps,
@@ -1136,10 +1149,16 @@ def make_router(state, *, json_body, _err,
             # by the exception type, and dropping it made every one of them
             # read "could not reach". The message is omitted because it can
             # quote the credential.
+            _provider_log.warning(
+                "provider_models_fetch_failed", provider=name,
+                provider_type=acct.provider_type, error_type=type(exc).__name__)
             return _err(502, "api_connection_error",
                         f"could not reach '{name}' ({safe_url}): "
                         f"{type(exc).__name__}", request)
         if r.status_code != 200:
+            _provider_log.warning(
+                "provider_models_fetch_rejected", provider=name,
+                provider_type=acct.provider_type, status=r.status_code)
             etype = ("rate_limit_error" if r.status_code == 429
                      else "authentication_error" if r.status_code in (401, 403)
                      else "not_found_error" if r.status_code == 404
@@ -1148,6 +1167,9 @@ def make_router(state, *, json_body, _err,
                         f"{name} returned HTTP {r.status_code}: {r.text[:300]}", request)
         models = sorted(m["id"] for m in
                         _parse_models_response(acct.provider_type, r.content))
+        _provider_log.info(
+            "provider_models_fetched", provider=name,
+            provider_type=acct.provider_type, models=len(models))
         return ORJSONResponse({"models": [{"id": mid} for mid in models]})
 
     return api

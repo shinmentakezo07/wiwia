@@ -50,6 +50,36 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 228: server observability and structured operational logs (2026-12-22)
+
+**Section status:** fixed — #663–#666 (round 228). Test: `tests/test_fix_round228.py`.
+
+### 663. Admin mutations had a durable audit row but no structured operational log
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 228
+**Files:** `wiwi/server/observability.py:21-65` (`get_logger`, `request_fields`, `elapsed_ms`, `audit_admin`); `wiwi/server/routers/admin_*.py`, `cline_oauth.py`, `hermes_oauth.py`.
+**Trigger:** every admin route called `state.logs.log_audit(...)` directly, so stdout had no correlated `admin_action` event and a naive replacement would have logged full diffs (secret values, emails, operator data). **Fix:** add `audit_admin`, which keeps the durable full diff and emits an `admin_action` log carrying only `diff_keys` plus explicit safe fields; adopt it across the admin/OAuth routers and add safe request fields that deliberately exclude query strings.
+
+### 664. Auth lifecycle events had no structured logs
+
+**Severity:** ⚪ Low · **Status: fixed** — round 228
+**Files:** `wiwi/server/routers/auth.py:78-227`.
+**Trigger:** signup throttling/rejections, login throttling/failures/success and logout were visible only through HTTP responses, so an operator could not distinguish an attack from a client typo or correlate an auth failure to a request id. **Fix:** emit structured `auth_signup_*`, `auth_login_*` and `auth_logout` events with request ids, method/reason codes and user ids (never passwords or session tokens).
+
+### 665. HTTP lifecycle and startup had no operational correlation logs
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 228
+**Files:** `wiwi/server/app.py:161,242` (`RequestIdMiddleware`), `:1144,1350` (`init_db` / `_load_db_config`), `:1504,1573` (`lifespan`), `:2153-2175` (error handlers).
+**Trigger:** oversized-body 413s, API errors, validation failures, DB readiness, startup configuration counts and graceful shutdown left no structured log line, making the gateway's lifecycle and rejected requests hard to diagnose from stdout. **Fix:** log `request_body_too_large` / `request_body_too_large_streamed`, `database_ready`, `db_config_loaded`, `gateway_ready` (with startup duration and enabled subsystems), `gateway_shutdown_complete`, `api_error` and `request_validation_failed`, all using safe request fields and no credential/query-string material.
+
+### 666. Admin upstream fetch, backup and realtime failures were only HTTP errors
+
+**Severity:** ⚪ Low · **Status: fixed** — round 228
+**Files:** `wiwi/server/routers/admin_providers.py:1153`, `wiwi/server/routers/admin_cline_settings.py:94`, `wiwi/server/routers/admin_backup.py:86`, `wiwi/server/routers/realtime.py:59`, `wiwi/server/services/realtime.py:238`.
+**Trigger:** provider/Cline model-list failures, rejected backup imports/exports, realtime refusals and realtime session start/billing/usage gaps had no structured success/failure logs, so operator troubleshooting required inferring them from response bodies or the request log. **Fix:** add component-scoped `wiwi.admin.providers`, `wiwi.admin.cline`, `wiwi.admin.backup` and `wiwi.realtime` events with safe provider/status/duration/usage fields; never log secrets or upstream credential-bearing URLs.
+
+---
+
 ## ✅ Fixed — round 227: server validation, middleware trust, realtime accounting, and store hardening (2026-12-22)
 
 **Section status:** fixed — #653–#662 (round 227). Test: `tests/test_fix_round227.py`.

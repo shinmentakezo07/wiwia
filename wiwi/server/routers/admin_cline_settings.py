@@ -14,11 +14,15 @@ them from ``server/app`` would cycle.
 from __future__ import annotations
 
 import httpx
+import structlog
 from fastapi import APIRouter, Request
 
 from wiwi.providers.base import ProviderKeyRef
 from wiwi.providers.registry import fresh_adapter
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
+from wiwi.server.observability import audit_admin
+
+_cline_log = structlog.get_logger("wiwi.admin.cline")
 
 
 def make_router(state, *, json_body, _err, _apply_cline_default_models,
@@ -67,10 +71,15 @@ def make_router(state, *, json_body, _err, _apply_cline_default_models,
             async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0)) as hc:
                 r = await hc.get(url, headers=headers)
         except httpx.HTTPError as exc:
+            _cline_log.warning("cline_models_fetch_failed",
+                               provider=cline_acct.name,
+                               error_type=type(exc).__name__)
             return _err(502, "api_connection_error",
                         f"could not reach Cline ({url}): {type(exc).__name__}",
                         request)
         if r.status_code != 200:
+            _cline_log.warning("cline_models_fetch_rejected",
+                               provider=cline_acct.name, status=r.status_code)
             etype = ("rate_limit_error" if r.status_code == 429
                      else "authentication_error" if r.status_code in (401, 403)
                      else "api_error")
@@ -82,6 +91,8 @@ def make_router(state, *, json_body, _err, _apply_cline_default_models,
                          _parse_models_response("cline", r.content))]
         # Cache for 5 minutes
         state._cline_models_cache = {"models": models, "ts": _time.time()}
+        _cline_log.info("cline_models_fetched", provider=cline_acct.name,
+                        models=len(models), refresh=want_refresh)
         return ORJSONResponse({"models": models})
 
     # -- Cline global default-model settings ------------------------------
@@ -137,11 +148,12 @@ def make_router(state, *, json_body, _err, _apply_cline_default_models,
             await state.config_store.set_setting("cline_settings:default_models",
                                                  cleaned)
         result = await _apply_cline_default_models(state, cleaned)
-        await state.logs.log_audit(actor=actor.username, action="cline_settings.apply",
-                                   target="default_models",
-                                   diff={"applied": result["applied"],
-                                         "skipped": result["skipped"],
-                                         "models": cleaned})
+        await audit_admin(state, actor=actor.username, action="cline_settings.apply",
+                          target="default_models",
+                          diff={"applied": result["applied"],
+                                "skipped": result["skipped"],
+                                "models": cleaned},
+                          models=len(cleaned))
         return ORJSONResponse({"default_models": cleaned,
                                "applied": result["applied"],
                                "skipped": result["skipped"]})
@@ -196,17 +208,17 @@ def make_router(state, *, json_body, _err, _apply_cline_default_models,
                         # Persisted row may not exist (e.g. running from
                         # config without DB); in-memory state is the
                         # source of truth for this request.
-                        import structlog as _sl
-                        _sl.get_logger("wiwi.cline_defaults").debug(
+                        _cline_log.debug(
                             "cline_default_delete_missing",
                             group=group_name, provider=d.provider.name,
                             model=d.model_id, err=str(e),
                         )
             state.router.rebuild_cross_provider_pools()
-        await state.logs.log_audit(actor=actor.username,
-                                   action="cline_settings.default_models.delete",
-                                   target=mid,
-                                   diff={"removed_deployments": removed})
+        await audit_admin(state, actor=actor.username,
+                          action="cline_settings.default_models.delete",
+                          target=mid,
+                          diff={"removed_deployments": removed},
+                          removed_deployments=removed)
         return ORJSONResponse({"deleted": mid, "removed_deployments": removed})
 
     return api

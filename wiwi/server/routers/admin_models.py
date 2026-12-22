@@ -22,6 +22,7 @@ from fastapi import APIRouter, Request
 from wiwi.config import alias_value_eq, alias_value_to_json
 from wiwi.router.router import Deployment
 from wiwi.server.dependencies import AdminUser, CurrentUser, ORJSONResponse
+from wiwi.server.observability import audit_admin
 
 
 def _dep_view(dep: Deployment, mono: float) -> dict[str, Any]:
@@ -129,9 +130,11 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
         state.router.rebuild_cross_provider_pools()
         if state.config_store:
             await state.config_store.add_deployment(gname, pname, model_id, weight)
-        await state.logs.log_audit(actor=actor.username, action="deployment.create",
-                                   target=f"{gname}/{pname}/{model_id}",
-                                   diff={"weight": weight})
+        await audit_admin(state, actor=actor.username, action="deployment.create",
+                          target=f"{gname}/{pname}/{model_id}",
+                          diff={"weight": weight},
+                          group=gname, provider=pname, model_id=model_id,
+                          weight=weight)
         mono = time.monotonic()
         return ORJSONResponse({"deployment": _dep_view(dep, mono)},
                               status_code=201)
@@ -169,9 +172,11 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
         state.router.rebuild_cross_provider_pools()
         if state.config_store:
             await state.config_store.delete_deployment(gname, pname, model_id)
-        await state.logs.log_audit(actor=actor.username, action="deployment.delete",
-                                   target=f"{gname}/{pname}/{model_id}",
-                                   diff={"group_emptied": not remaining})
+        await audit_admin(state, actor=actor.username, action="deployment.delete",
+                          target=f"{gname}/{pname}/{model_id}",
+                          diff={"group_emptied": not remaining},
+                          group=gname, provider=pname, model_id=model_id,
+                          group_emptied=not remaining)
         return ORJSONResponse({"deleted": True, "group": gname,
                                "provider": pname, "model_id": model_id,
                                "group_emptied": not remaining})
@@ -250,8 +255,10 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
                 await state.config_store.set_setting("routing_strategy", strategy)
             state.router.settings.routing_strategy = strategy
             diff["strategy"] = strategy
-        await state.logs.log_audit(actor=actor.username, action="model_group.update",
-                                   target=gname, diff=diff)
+        await audit_admin(state, actor=actor.username, action="model_group.update",
+                          target=gname, diff=diff,
+                          strategy=strategy,
+                          weights_updated=len(diff.get("weights") or {}))
         return ORJSONResponse({"group": gname, **diff})
 
     # -- admin: model_group_alias CRUD -------------------------------------------
@@ -296,10 +303,11 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
                 overlay[k] = alias_value_to_json(v)
         if state.config_store is not None:
             await state.config_store.set_setting("model_group_alias", overlay)
-        await state.logs.log_audit(actor=actor.username, action="aliases.update",
-                                   target="model_group_alias",
-                                   diff={"set": dict(set_map),
-                                         "unset": list(unset)})
+        await audit_admin(state, actor=actor.username, action="aliases.update",
+                          target="model_group_alias",
+                          diff={"set": dict(set_map),
+                                "unset": list(unset)},
+                          aliases_set=len(set_map), aliases_unset=len(unset))
         dumped = {k: alias_value_to_json(v) for k, v in new_live.items()}
         return ORJSONResponse({"aliases": dumped,
                                "set": dict(set_map),

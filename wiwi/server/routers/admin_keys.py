@@ -17,6 +17,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from wiwi.server.dependencies import CurrentUser
+from wiwi.server.observability import audit_admin
 from wiwi.server.schemas.admin_keys import (
     KeyDeleteResponse,
     KeyDisableRequest,
@@ -44,9 +45,9 @@ def make_router(service: KeyAdminService) -> APIRouter:
     async def admin_generate_key(body: KeyGenerateRequest, actor: CurrentUser):
         """Mint a virtual key. The plaintext is returned here and nowhere else."""
         plaintext, kid = await service.generate(actor, body)
-        await service.state.logs.log_audit(
-            actor=actor.username, action="key.generate", target=kid,
-            diff={"source": "custom"} if body.custom_key else None)
+        await audit_admin(service.state,
+                          actor=actor.username, action="key.generate", target=kid,
+                          diff={"source": "custom"} if body.custom_key else None)
         return KeyGenerateResponse(key=plaintext, id=kid)
 
     @api.get("", response_model=KeyListResponse,
@@ -60,8 +61,8 @@ def make_router(service: KeyAdminService) -> APIRouter:
     async def admin_delete_key(key_id: str, actor: CurrentUser):
         """Revoke a key."""
         ok = await service.delete(actor, key_id)
-        await service.state.logs.log_audit(actor=actor.username,
-                                           action="key.delete", target=key_id)
+        await audit_admin(service.state, actor=actor.username,
+                          action="key.delete", target=key_id)
         return KeyDeleteResponse(deleted=ok)
 
     @api.post("/{key_id}/disable", response_model=KeyDisableResponse)
@@ -72,10 +73,10 @@ def make_router(service: KeyAdminService) -> APIRouter:
     ):
         """Disable or re-enable a key without revoking it."""
         await service.set_disabled(actor, key_id, body)
-        await service.state.logs.log_audit(
-            actor=actor.username,
-            action="key.disable" if body.disabled else "key.enable",
-            target=key_id)
+        await audit_admin(service.state,
+                          actor=actor.username,
+                          action="key.disable" if body.disabled else "key.enable",
+                          target=key_id)
         return KeyDisableResponse(key_id=key_id, disabled=body.disabled)
 
     @api.patch("/{key_id}", response_model=KeyPatchResponse,
@@ -87,8 +88,8 @@ def make_router(service: KeyAdminService) -> APIRouter:
     ):
         """Update a key's editable fields."""
         updated = await service.patch(actor, key_id, body)
-        await service.state.logs.log_audit(actor=actor.username,
-                                           action="key.update", target=key_id)
+        await audit_admin(service.state, actor=actor.username,
+                          action="key.update", target=key_id)
         return KeyPatchResponse(key=updated)
 
     return api

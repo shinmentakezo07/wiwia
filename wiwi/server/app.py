@@ -23,6 +23,8 @@ from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+_http_log = structlog.get_logger("wiwi.http")
+
 
 def _parse_session_cookie(headers: list[tuple[bytes, bytes]]) -> str:
     """The raw ``wiwi_session`` cookie value from raw ASGI headers, or ''.
@@ -156,6 +158,10 @@ class RequestIdMiddleware:
                 break
         if (cl is not None and cl.isdigit()
                 and int(cl) > self.max_body_bytes and not exempt):
+            _http_log.warning("request_body_too_large", request_id=rid,
+                              method=scope.get("method", ""), path=path[:200],
+                              content_length=int(cl),
+                              limit_bytes=self.max_body_bytes)
             body = orjson.dumps(
                 {"error": {"message": f"request body exceeds {self.max_body_bytes // (1024 * 1024)} MiB",
                            "type": "invalid_request_error",
@@ -231,6 +237,12 @@ class RequestIdMiddleware:
                 chunk = message.get("body", b"") or b""
                 seen_bytes += len(chunk)
                 if seen_bytes > self.max_body_bytes and not exempt:
+                    if not body_too_large:
+                        _http_log.warning(
+                            "request_body_too_large_streamed", request_id=rid,
+                            method=scope.get("method", ""), path=path[:200],
+                            seen_bytes=seen_bytes,
+                            limit_bytes=self.max_body_bytes)
                     body_too_large = True
                     # Flag the overage and stop growing the buffer, but keep
                     # the bytes we already have: json_body measures them to
@@ -293,6 +305,7 @@ from wiwi.server.dependencies import (
 from wiwi.server.errors import APIError
 from wiwi.server.errors import render as render_error
 from wiwi.server.errors import validation_message as _validation_message
+from wiwi.server.observability import request_fields
 from wiwi.server.routers import admin_backup as admin_backup_router
 from wiwi.server.routers import admin_cline_settings as admin_cline_settings_router
 from wiwi.server.routers import admin_keys as admin_keys_router
@@ -1127,6 +1140,8 @@ class AppState:
         # Persist admin-added providers/keys/deployments so they survive restart
         self.config_store = ConfigStore(aengine)
         await self.config_store.startup()
+        structlog.get_logger("wiwi.startup").info(
+            "database_ready", dialect="postgresql" if is_pg else "sqlite")
         if self.config.wiwi_settings.store_responses:
             self.response_store = ResponseStore(
                 aengine, self.config.wiwi_settings.response_store_ttl_s)
@@ -1315,8 +1330,7 @@ class AppState:
                     if coerced is None:
                         # Malformed overlay entry — skip with a log so a
                         # bad row doesn't poison the whole merge.
-                        import structlog
-                        structlog.get_logger().warning(
+                        structlog.get_logger("wiwi.startup").warning(
                             "alias_overlay_dropped", key=_k, value=_v)
                         continue
                     merged[_k] = coerced
@@ -1332,6 +1346,12 @@ class AppState:
             rates = {k: v for k, v in s.items() if k not in ("model_id", "scope")}
             entry = self.cost.prices.setdefault(mid, {})
             entry.setdefault("providers", {})[scope] = rates
+        structlog.get_logger("wiwi.startup").info(
+            "db_config_loaded",
+            providers=len(data["providers"]), keys=len(data["keys"]),
+            deployments=len(data["deployments"]),
+            prices=len(self.cost.prices),
+            aliases=len(self.router.settings.model_group_alias))
 
     async def shutdown(self) -> None:
         if self.shutdown_event is not None:
@@ -1357,6 +1377,7 @@ class AppState:
 async def lifespan(app: FastAPI):
     """Startup/shutdown: init DB, run logging workers."""
     state: AppState = app.state.wiwi
+    _startup_t0 = time.monotonic()
     await state.init_db()
     # Batched spend settlement: flush on a bounded interval for the life of
     # the process. ``shutdown()`` performs the final flush.
@@ -1479,6 +1500,18 @@ async def lifespan(app: FastAPI):
             _sl.get_logger("wiwi.cline_defaults").warning(
                 "cline_default_apply_failed_at_startup", err=str(e),
             )
+    structlog.get_logger("wiwi.startup").info(
+        "gateway_ready",
+        startup_ms=round((time.monotonic() - _startup_t0) * 1000, 2),
+        providers=len(state.router.providers),
+        groups=len(state.router.groups),
+        deployments=sum(len(deps) for deps in state.router.groups.values()),
+        response_cache=state.response_cache is not None,
+        singleflight=state.singleflight is not None,
+        response_store=state.response_store is not None,
+        spend_batching=state.spend is not None,
+        stream_journal=state.config.router_settings.stream_journal_enabled,
+        healer=bool(getattr(state.config.healer, "enabled", False)))
     yield
     # Teardown: EVERY stop runs, even if an earlier one raised.
     #
@@ -1536,6 +1569,9 @@ async def lifespan(app: FastAPI):
         import structlog as _sl
         _sl.get_logger("wiwi.shutdown").warning(
             "state_shutdown_failed", error=str(e)[:200])
+    structlog.get_logger("wiwi.shutdown").info(
+        "gateway_shutdown_complete",
+        uptime_ms=round((time.monotonic() - _startup_t0) * 1000, 2))
 
 
 def _inject_id(chunk: bytes, first_id: int) -> tuple[bytes, int]:
@@ -2116,6 +2152,10 @@ def create_app(config: WiwiConfig) -> FastAPI:
     @app.exception_handler(APIError)
     async def _api_error_handler(request: Request, exc: APIError):
         rid = getattr(request.state, "request_id", "")
+        fields = request_fields(request)
+        log = _http_log.warning if exc.status_code >= 500 else _http_log.debug
+        log("api_error", status=exc.status_code, error_type=exc.etype,
+            surface=exc.surface, **fields)
         body = render_error(exc, rid)
         return ORJSONResponse(body, status_code=exc.status_code,
                               headers={"x-wiwi-request-id": rid})
@@ -2132,6 +2172,8 @@ def create_app(config: WiwiConfig) -> FastAPI:
         rid = getattr(request.state, "request_id", "")
         surface = _surface_for_path(request.url.path)
         message = _validation_message(exc)
+        _http_log.debug("request_validation_failed", surface=surface,
+                        reason=message[:200], **request_fields(request))
         body = render_error(APIError(400, "invalid_request_error", message,
                                      surface), rid)
         return ORJSONResponse(body, status_code=400,
