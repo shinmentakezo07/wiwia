@@ -50,6 +50,73 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 224: stale web path in the round-100 regression test (2026-12-22)
+
+**Section status:** fixed — #640 (round 224). Test: `tests/test_fix_round100.py`.
+
+### 640. `test_playground_no_longer_holds_key_material` read a file the web refactor deleted
+
+**Severity:** ⚪ Low · **Status: fixed** — round 224
+**Files:** `tests/test_fix_round100.py:130` (reads `web/src/api/auth.tsx`), removed by `f93d8f7` (the web refactor split it into `auth.ts` + `auth-provider.tsx`).
+**Trigger:** every full-suite run failed with `FileNotFoundError: web/src/api/auth.tsx`; the contract the test guards (no `ensurePlaygroundKey`, no `wiwi.playground_key`) still holds in the split modules.
+**Fix:** read `auth.ts` and `auth-provider.tsx` and concatenate them, preserving the assertions over the auth surface.
+
+---
+
+## ✅ Fixed — round 223: partial-JSON auto-healing and linear trimming (2026-12-22)
+
+**Section status:** fixed — #638, #639 (round 223). Test: `tests/test_fix_round223.py`.
+
+### 638. Partial-JSON repair dropped common malformed tool-arg shapes instead of healing them
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 223
+**Files:** `wiwi/streaming/partial_json.py` (`_scan_into`/`_scan_json` now track `malformed`/`root_done`; new `_has_invalid_escape`/`_heal_json_text`; `_repair_truncated_json`, `parse_partial`, `PartialJSONParser`).
+**Trigger:** `_repair_truncated_json` only closed truncated tokens; complete-but-malformed JSON that models actually emit still failed every caller's strict `json.loads`/`orjson.loads` and fell back to `{}` (all tool args lost): trailing commas (`{"a": 1,}`, `[1, 2,]`), duplicate commas, raw newlines/tabs inside strings, invalid escapes (`\'`, `\d`, `\uZZZZ`), mismatched closers (`{"a": [1, 2}`), extra closers, trailing garbage after the root object, and a leading BOM.
+**Fix:** the scanner flags those shapes while walking (and records a completed root), and `_repair_truncated_json` runs a string-aware healing pass on the repaired text: escapes control characters, repairs/keeps invalid escapes literally, drops trailing/duplicate commas, inserts missing inner closers / drops unmatched ones, truncates trailing garbage, and strips a leading BOM. Because every caller already routes failed parses through `_repair_truncated_json`, all seven call sites (both wire codecs, OpenAI/OpenRouter adapters, gateway, resume tape, validation) now auto-heal. Pinned by `tests/test_fix_round223.py`.
+
+### 639. The partial-JSON trimmer copied the whole buffer per trailing separator, and every feed re-parsed the raw buffer
+
+**Severity:** ⚪ Low · **Status: fixed** — round 223
+**Files:** `wiwi/streaming/partial_json.py` (`_trim_incomplete_value`, `parse_partial`).
+**Trigger:** `_trim_incomplete_value` stripped trailing `,`/`:`/`+`/`-` one character per loop iteration with `text = text[:-1]`, so a long run of trailing separators (e.g. `"[" + "," * 50000`, well under the 1 MiB buffer cap) was O(n²) in string copies; and `parse_partial` ran a doomed `json.loads` over the whole accumulated buffer on every streamed feed even when the scanner already knew a container/string was open.
+**Fix:** the trimmer now scans the trailing whitespace/separator run with an index and slices once; `parse_partial` skips the strict whole-text parse when the scan reports an open container or string (it can only be incomplete), going straight to repair. Pinned by `tests/test_fix_round223.py` (50k-separator run < 0.25 s; one `json.loads` per incomplete feed).
+
+---
+
+## ✅ Fixed — round 222: streaming helper robustness (2026-12-22)
+
+**Section status:** fixed — #634, #635, #636, #637 (round 222). Test: `tests/test_fix_round222.py`.
+
+### 634. `RecursionError` escaped `validate_tool_args` and the partial-JSON parser, breaking their "never raise" contract
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 222
+**Files:** `wiwi/streaming/validation.py:73,86` (`validate_tool_args`), `wiwi/streaming/partial_json.py:439,445,512` (`parse_partial`, `PartialJSONParser.feed`/`finalize`), `wiwi/core/gateway.py:1116,1252` and `wiwi/streaming/resume.py:209,221` (unguarded `json.loads(_repair_truncated_json(...))`).
+**Trigger:** a model emitting ~10k nested arrays in a tool call (`"[" * 10000 + "]" * 10000`, ~20 KB, far under the 1 MiB `MAX_TOOL_ARGS_BYTES` cap) makes Python's `json.loads` raise `RecursionError`, which is not a `JSONDecodeError`/`ValueError`. `validate_tool_args` promises "never raise" and the stream pump calls it on every `ToolCallClose`; the exception escaped into the pump's broad handler and became a mid-stream error frame instead of the tool call plus advisory flag. The same exception escaped `parse_partial`/`finalize` and the gateway/resume repair parses.
+**Fix:** catch `RecursionError` alongside `json.JSONDecodeError` in `validate_tool_args`, `parse_partial`, `PartialJSONParser.finalize`, and the gateway/resume repair parses, degrading to the existing invalid-JSON / `{}` paths. Pinned by `tests/test_fix_round222.py`.
+
+### 635. `fold_thinking_parts` dropped `ThinkingDelta.encrypted_content`
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 222
+**Files:** `wiwi/streaming/resume.py:36-88` (`fold_thinking_parts`), `wiwi-rust/crates/wiwi-streaming/src/resume.rs:55-78` (Rust port).
+**Trigger:** `ThinkingDelta.encrypted_content` and `ThinkingPart.encrypted_content` carry the OpenAI Responses reasoning blob the next turn must replay (AUDIT #355), but the shared fold built `ThinkingPart(joined, signature=signature)` without reading the delta's blob. Both consumers — the resume tape continuation and `Gateway._complete_via_stream` — lost it, so a replayed turn would 400 with `'encrypted_content' is required`. Latent until an adapter emits a blob on the delta; the field and the Responses encoder already exist.
+**Fix:** carry the run's last non-empty `encrypted_content` onto the flushed `ThinkingPart`, and emit a blob-only run as a `ThinkingPart("", encrypted_content=blob)` rather than dropping it; mirrored in the Rust port. Pinned by `tests/test_fix_round222.py` and the Rust `fold_preserves_encrypted_content` test.
+
+### 636. `LineSSEParser(allow_unframed=True)` leaked a stale `event:` name onto the next framed event
+
+**Severity:** ⚪ Low · **Status: fixed** — round 222
+**Files:** `wiwi/streaming/sse.py:205-215` (`LineSSEParser.feed_line`), `wiwi-rust/crates/wiwi-streaming/src/sse.rs:278-281` (Rust port).
+**Trigger:** in unframed mode a bare JSON payload line arriving while `_data` is empty was emitted as `SSEEvent("", line)` without clearing `self._event`. A preceding `event: ping` line (no data, so never dispatched) stayed set and attached to the next framed event, producing `SSEEvent("ping", ...)` for a frame whose wire sent no event name.
+**Fix:** clear `self._event` before returning the bare payload event in both ports. Pinned by `tests/test_fix_round222.py` and the Rust `parser_unframed_mode` test.
+
+### 637. Streaming tool-call aggregation skipped the sync decoders' non-dict args guard
+
+**Severity:** ⚪ Low · **Status: fixed** — round 222
+**Files:** `wiwi/core/gateway.py:1116,1252` (`_complete_via_stream`), `wiwi/streaming/resume.py:209,221` (`StreamTape.replay_tool_calls`); compare the sync guards at `wiwi/wire/openai_chat.py:278`, `wiwi/wire/openai_responses.py:44`, `wiwi/providers/openai_adapter.py:547`.
+**Trigger:** a model emitting valid-but-non-object tool args (`[]`, `"x"`, `5`) had `json.loads(...)` assigned straight to `ToolUsePart.args`, violating its `dict` contract; replay/continuation encoders that assume a mapping (Anthropic `"input": p.args`, `unalias_nim_tool_args(...).items()`) could reject the request or raise.
+**Fix:** keep `args` as `{}` and preserve the raw text in `raw_args` when the parsed value is not a dict, matching the sync decoders. Pinned by `tests/test_fix_round222.py`.
+
+---
+
 ## ✅ Fixed — round 220: the register backfill and the a11y stragglers (2026-12-17)
 
 **Section status:** fixed — #631/#632 (register), #470 (the `Field` primitive general half), #261, #257. The UI halves are pinned by `web/src/components/Field.test.tsx` (vitest); there is no `tests/test_fix_round220.py` because no Python behavior changed this round.

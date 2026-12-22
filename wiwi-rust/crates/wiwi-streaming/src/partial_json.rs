@@ -39,6 +39,8 @@ pub struct ScanState {
     pub open_idx: isize,
     pub open_is_key: bool,
     pub pos: usize,
+    pub malformed: bool,
+    pub root_done: bool,
 }
 
 /// Port of `_scan_into` — advance `st` over `text[st.pos..]`.
@@ -53,6 +55,18 @@ fn scan_into(st: &mut ScanState, text: &str) {
             } else if ch == QUOTE {
                 st.in_string = false;
                 st.prev_sig = ch;
+                if st.stack.is_empty() {
+                    st.root_done = true;
+                }
+            }
+            if ch < ' ' {
+                st.malformed = true;
+            }
+            continue;
+        }
+        if st.root_done {
+            if !ch.is_whitespace() {
+                st.malformed = true;
             }
             continue;
         }
@@ -69,23 +83,48 @@ fn scan_into(st: &mut ScanState, text: &str) {
             }
             st.prev_sig = ch;
         } else if st.stack.last() == Some(&ch) {
+            if st.prev_sig == ',' {
+                st.malformed = true;
+            }
             st.stack.pop();
             st.prev_sig = ch;
+            if st.stack.is_empty() {
+                st.root_done = true;
+            }
+        } else if matches!(ch, '}' | ']' | ')') {
+            st.malformed = true;
+            st.prev_sig = ch;
+        } else if ch == ',' {
+            if matches!(st.prev_sig, '{' | '[' | ',' | ':') {
+                st.malformed = true; // duplicate / leading / post-colon comma
+            }
+            st.prev_sig = ch;
+        } else if ch < ' ' && !matches!(ch, ' ' | '\t' | '\n' | '\r') {
+            st.malformed = true;
         } else if !ch.is_whitespace() {
             st.prev_sig = ch;
+        } else if !matches!(ch, ' ' | '\t' | '\n' | '\r') {
+            st.malformed = true;
         }
     }
     st.pos = text.len();
 }
 
-/// The `(stack, in_string, open_idx, open_is_key)` tuple the repair reads.
-pub type Scanned = (Vec<char>, bool, isize, bool);
+/// The `(stack, in_string, open_idx, open_is_key, malformed)` tuple the
+/// repair reads.
+pub type Scanned = (Vec<char>, bool, isize, bool, bool);
 
 /// Port of `_scan_json` — track JSON nesting and string state in one pass.
 pub fn scan_json(text: &str) -> Scanned {
     let mut st = ScanState::default();
     scan_into(&mut st, text);
-    (st.stack, st.in_string, st.open_idx, st.open_is_key)
+    (
+        st.stack,
+        st.in_string,
+        st.open_idx,
+        st.open_is_key,
+        st.malformed,
+    )
 }
 
 /// JSON's only bare literals. A truncated one is unambiguous, so a
@@ -202,30 +241,36 @@ fn dangling_number_start(text: &str) -> Option<usize> {
 /// last complete element. A half-written literal is *completed*; a trailing
 /// comma, a lone sign, a dangling colon, a dangling key, and a number tail
 /// that cannot terminate are *dropped* (AUDIT #482).
-fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
+fn trim_incomplete_value(text: String, stack: &[char]) -> String {
+    let mut text = text;
     loop {
-        let text_t = text.trim_end().to_string();
-        text = text_t;
-        if text.is_empty() {
-            return text;
+        // Drop trailing whitespace and separator/sign characters in one scan
+        // (trim_end().to_string() + pop per char was quadratic on a long run).
+        let chars: Vec<char> = text.chars().collect();
+        let mut end = chars.len();
+        loop {
+            while end > 0 && chars[end - 1].is_whitespace() {
+                end -= 1;
+            }
+            if end > 0 && matches!(chars[end - 1], ',' | ':' | '+' | '-') {
+                end -= 1;
+                continue;
+            }
+            break;
+        }
+        if end == 0 {
+            return String::new();
+        }
+        if end != chars.len() {
+            text = chars[..end].iter().collect();
         }
         let chars: Vec<char> = text.chars().collect();
         let last = chars[chars.len() - 1];
-        // A trailing separator carries no value of its own.
-        if last == ',' || last == ':' {
-            text.pop();
-            continue;
-        }
-        // A lone sign can only be a number that never started.
-        if last == '+' || last == '-' {
-            text.pop();
-            continue;
-        }
         // A number tail that cannot terminate must be tested BEFORE the
         // literal branch: an exponent's `e` is a letter, so a text ending
         // `1e` would otherwise look like a half-written literal.
         if let Some(start) = dangling_number_start(&text) {
-            text = text.chars().take(start).collect();
+            text = chars.iter().take(start).collect();
             continue;
         }
         let start = tail_run(&text, is_letter);
@@ -244,7 +289,7 @@ fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
         }
         if last == QUOTE {
             if let Some(ts) = trailing_string_start(&text) {
-                let before = text.chars().take(ts).collect::<String>();
+                let before: String = chars.iter().take(ts).collect();
                 let before = before.trim_end().to_string();
                 // A complete string with nothing after it and no colon in
                 // front is a KEY whose value never arrived. Only inside an
@@ -264,6 +309,178 @@ fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
     }
 }
 
+/// Port of `_has_invalid_escape` — True when `text` carries a backslash
+/// escape JSON cannot parse (escaped backslash pairs are skipped).
+fn has_invalid_escape(text: &str) -> bool {
+    if !text.contains('\\') {
+        return false;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] != '\\' {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= n {
+            return true;
+        }
+        let nxt = chars[i + 1];
+        if nxt == '\\' {
+            i += 2;
+            continue;
+        }
+        if nxt == 'u' {
+            if i + 6 <= n && chars[i + 2..i + 6].iter().all(|c| is_hex(*c)) {
+                i += 6;
+                continue;
+            }
+            return true;
+        }
+        if !matches!(nxt, '"' | '/' | 'b' | 'f' | 'n' | 'r' | 't') {
+            return true;
+        }
+        i += 2;
+    }
+    false
+}
+
+/// Port of `_heal_json_text` — best-effort repair of malformed shapes real
+/// model output produces: raw control chars in strings, invalid escapes,
+/// trailing/duplicate commas, mismatched/extra closers, trailing garbage and
+/// non-JSON control whitespace.
+fn heal_json_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut root_done = false;
+    let mut i = 0usize;
+    while i < n && !root_done {
+        let ch = chars[i];
+        if in_string {
+            if ch == QUOTE {
+                in_string = false;
+                out.push(ch);
+                if stack.is_empty() {
+                    root_done = true;
+                }
+                i += 1;
+            } else if ch == '\\' {
+                if i + 1 >= n {
+                    i += 1; // dangling backslash: drop it
+                    continue;
+                }
+                let nxt = chars[i + 1];
+                if nxt == 'u' {
+                    if i + 6 <= n && chars[i + 2..i + 6].iter().all(|c| is_hex(*c)) {
+                        for c in &chars[i..i + 6] {
+                            out.push(*c);
+                        }
+                        i += 6;
+                    } else {
+                        out.push_str("\\\\u"); // literal backslash + "u..."
+                        i += 2;
+                    }
+                    continue;
+                }
+                if matches!(nxt, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') {
+                    out.push('\\');
+                    out.push(nxt);
+                    i += 2;
+                    continue;
+                }
+                if nxt == '\'' {
+                    out.push('\''); // \' inside a double-quoted string
+                    i += 2;
+                    continue;
+                }
+                out.push_str("\\\\"); // keep the backslash literally (\d -> \\d)
+                out.push(nxt);
+                i += 2;
+            } else if ch < ' ' {
+                match ch {
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push_str(&format!("\\u{:04x}", ch as u32)),
+                }
+                i += 1;
+            } else {
+                out.push(ch);
+                i += 1;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+                i += 1;
+            }
+            '{' | '[' => {
+                stack.push(if ch == '{' { '}' } else { ']' });
+                out.push(ch);
+                i += 1;
+            }
+            '}' | ']' => {
+                if stack.last() == Some(&ch) {
+                    stack.pop();
+                    out.push(ch);
+                } else if stack.contains(&ch) {
+                    while stack.last() != Some(&ch) {
+                        if let Some(c) = stack.pop() {
+                            out.push(c);
+                        }
+                    }
+                    stack.pop();
+                    out.push(ch);
+                }
+                // else: unmatched extra closer — drop it
+                if stack.is_empty() {
+                    root_done = true;
+                }
+                i += 1;
+            }
+            ',' => {
+                let mut j = i + 1;
+                while j < n && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let prev = out.chars().rev().find(|c| !c.is_whitespace());
+                if j >= n
+                    || matches!(chars[j], '}' | ']')
+                    || matches!(prev, Some('{') | Some('[') | Some(',') | Some(':'))
+                {
+                    i += 1; // trailing / duplicate / leading comma
+                } else {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+            '\\' => {
+                i += 1; // stray backslash outside a string has no JSON meaning
+            }
+            c if !matches!(c, ' ' | '\t' | '\n' | '\r') && (c < ' ' || c.is_whitespace()) => {
+                out.push(' ');
+                i += 1;
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if in_string {
+        out.push('"');
+    }
+    out
+}
+
 /// Port of `_repair_truncated_json` — append missing closing characters for
 /// truncated JSON. Tracks nesting depth and string state, then appends
 /// whatever closers are needed to produce valid JSON. The tail is also
@@ -271,9 +488,15 @@ fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
 /// *key* drops the pair rather than closing a key that can never be given a
 /// value.
 pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
-    let (stack, mut in_string, open_idx, mut open_is_key) =
-        scanned.unwrap_or_else(|| scan_json(text));
-    let mut text = text.to_string();
+    let (base, scanned_val) = match scanned {
+        Some(s) => (text, s),
+        None => {
+            let t = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+            (t, scan_json(t))
+        }
+    };
+    let (stack, mut in_string, open_idx, mut open_is_key, malformed) = scanned_val;
+    let mut text = base.to_string();
     // A stream cut mid-key (`{"qu`) has no value to keep: closing the key's
     // quote yields `{"qu"}`, which is not JSON either, so drop the pair and
     // re-scan. Each pass strictly shortens the text, so this terminates.
@@ -355,7 +578,12 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
     for c in stack.iter().rev() {
         suffix.push(*c);
     }
-    text + &suffix
+    let result = text + &suffix;
+    if malformed || (result.contains('\\') && has_invalid_escape(&result)) {
+        heal_json_text(&result)
+    } else {
+        result
+    }
 }
 
 /// Port of `parse_partial` — parse potentially-incomplete JSON. Returns
@@ -366,11 +594,28 @@ pub fn parse_partial(text: &str, scanned: Option<Scanned>) -> (Value, bool) {
     if text.trim().is_empty() {
         return (Value::Object(empty), false);
     }
-    let text = text.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(text) {
-        return (v, true);
+    let mut text = text.trim();
+    let scanned_val = match scanned {
+        Some(s) => s,
+        None => {
+            if let Some(rest) = text.strip_prefix('\u{feff}') {
+                text = rest.trim_start();
+                if text.is_empty() {
+                    return (Value::Object(serde_json::Map::new()), false);
+                }
+            }
+            scan_json(text)
+        }
+    };
+    let (stack, in_string, _, _, _) = &scanned_val;
+    // An unbalanced container or an open string cannot be complete JSON, so
+    // skip the doomed whole-buffer parse on the streaming hot path.
+    if stack.is_empty() && !*in_string {
+        if let Ok(v) = serde_json::from_str::<Value>(text) {
+            return (v, true);
+        }
     }
-    let repaired = repair_truncated_json(text, scanned);
+    let repaired = repair_truncated_json(text, Some(scanned_val));
     match serde_json::from_str::<Value>(&repaired) {
         Ok(v) => (v, false),
         Err(_) => (Value::Object(serde_json::Map::new()), false),
@@ -394,29 +639,40 @@ impl PartialJSONParser {
 
     /// The scan of `buf.strip()`, resumed from the last feed. Leading
     /// whitespace is never inside a string, so stripping it only shifts
-    /// `open_idx`.
-    fn scanned(&self) -> Scanned {
-        let mut st = self.scan.clone();
-        scan_into(&mut st, &self.buf);
-        let lead = self.buf.len() - self.buf.trim_start().len();
-        let idx = if st.open_idx >= 0 {
-            st.open_idx - lead as isize
+    /// `open_idx`. Advances the stored scan state in place (the old
+    /// clone-then-scan left `self.scan.pos` at 0 and rescanned the whole
+    /// buffer on every feed — quadratic in the argument size).
+    fn scanned(&mut self) -> Scanned {
+        scan_into(&mut self.scan, &self.buf);
+        let lead = self.buf.chars().count() - self.buf.trim_start().chars().count();
+        let idx = if self.scan.open_idx >= 0 {
+            self.scan.open_idx - lead as isize
         } else {
             -1
         };
-        (st.stack, st.in_string, idx, st.open_is_key)
+        (
+            self.scan.stack.clone(),
+            self.scan.in_string,
+            idx,
+            self.scan.open_is_key,
+            self.scan.malformed,
+        )
     }
 
     /// Accumulate `fragment` and return the best-effort parsed value. Once
     /// the buffer reaches the cap, further fragments replace the tail of
     /// the buffer rather than appending.
     pub fn feed(&mut self, fragment: &str) -> Value {
-        if fragment.is_empty() {
+        let mut frag = fragment;
+        if frag.starts_with('\u{feff}') && self.buf.trim().is_empty() {
+            frag = frag.trim_start_matches('\u{feff}');
+        }
+        if frag.is_empty() {
             let scanned = self.scanned();
             return parse_partial(&self.buf, Some(scanned)).0;
         }
-        if fragment.chars().count() >= MAX_BUFFER_BYTES {
-            let tail: String = fragment
+        if frag.chars().count() >= MAX_BUFFER_BYTES {
+            let tail: String = frag
                 .chars()
                 .rev()
                 .take(MAX_BUFFER_BYTES)
@@ -427,7 +683,7 @@ impl PartialJSONParser {
             self.buf = tail;
             self.scan = ScanState::default();
         } else {
-            self.buf.push_str(fragment);
+            self.buf.push_str(frag);
             let overflow = self.buf.chars().count().saturating_sub(MAX_BUFFER_BYTES);
             if overflow > 0 {
                 self.buf = self.buf.chars().skip(overflow).collect();
@@ -553,5 +809,38 @@ mod tests {
         let huge = "x".repeat(MAX_BUFFER_BYTES + 100);
         p.feed(&huge);
         assert!(p.buf.chars().count() <= MAX_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn repair_heals_malformed_shapes() {
+        let parse = |src: &str| -> Value {
+            let r = repair_truncated_json(src, None);
+            serde_json::from_str(&r).unwrap_or_else(|e| panic!("unparseable {src:?} -> {r:?}: {e}"))
+        };
+        assert_eq!(parse(r#"{"a": 1,}"#)["a"], 1);
+        assert_eq!(parse(r#"{"a": [1, 2,]}"#)["a"][1], 2);
+        assert_eq!(parse(r#"{"a": [1,, 2]}"#)["a"][1], 2);
+        assert_eq!(parse("{\"a\": \"line1\nline2\"}")["a"], "line1\nline2");
+        assert_eq!(parse("{\"a\": \"tab\there\"}")["a"], "tab\there");
+        let v = parse(r#"{"a": "it\'s", "re": "\d+"}"#);
+        assert_eq!(v["a"], "it's");
+        assert_eq!(v["re"], r"\d+");
+        assert_eq!(parse(r#"{"a": "\uZZZZ"}"#)["a"], r"\uZZZZ");
+        assert_eq!(parse(r#"{"a": [1, 2}"#)["a"][1], 2);
+        assert_eq!(parse(r#"{"a": 1}} extra"#)["a"], 1);
+        assert_eq!(parse("\u{feff}{\"a\": 1}")["a"], 1);
+        assert_eq!(parse(r#"{"a": [1, 2,}"#)["a"][1], 2);
+    }
+
+    #[test]
+    fn parser_heals_malformed_input() {
+        let mut p = PartialJSONParser::new();
+        p.feed(r#"{"a": [1, 2"#);
+        p.feed(",]}");
+        assert_eq!(p.finalize()["a"][1], 2);
+
+        let mut bom = PartialJSONParser::new();
+        bom.feed("\u{feff}{\"a\": 1}");
+        assert_eq!(bom.finalize()["a"], 1);
     }
 }

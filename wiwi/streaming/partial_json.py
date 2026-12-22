@@ -1,9 +1,11 @@
 """Incremental JSON parser for streaming tool-call arguments.
 
 Ports the Vercel AI SDK ``partial-json`` approach: parse **incomplete** JSON
-streams so clients can render tool arguments as they arrive, and **auto-repair
-truncated JSON** at close time (append missing ``"``, ``]``, ``}``) instead of
-dropping args to ``{}``.
+streams so clients can render tool arguments as they arrive, **auto-repair
+truncated JSON** at close time (append missing ``"``, ``]``, ``}``), and
+**heal common malformed shapes** (trailing/duplicate commas, raw control
+characters in strings, invalid escapes, mismatched closers, trailing garbage,
+leading BOM) instead of dropping args to ``{}``.
 
 Usage:
     parser = PartialJSONParser()
@@ -42,10 +44,12 @@ class _ScanState:
     __slots__ = (
         "escaped",
         "in_string",
+        "malformed",
         "open_idx",
         "open_is_key",
         "pos",
         "prev_sig",
+        "root_done",
         "stack",
     )
 
@@ -57,13 +61,25 @@ class _ScanState:
         self.open_idx = -1
         self.open_is_key = False
         self.pos = 0
+        # ``malformed`` records anything the repair pass should heal once the
+        # text is closed: raw control characters inside strings, a trailing
+        # comma before a closer, a mismatched/extra closer, or trailing
+        # garbage after a completed top-level value. ``root_done`` is the
+        # incremental half of the trailing-garbage check.
+        self.malformed = False
+        self.root_done = False
 
 
 def _scan_into(st: _ScanState, text: str) -> None:
-    """Advance ``st`` over ``text[st.pos:]``. Same rules as ``_scan_json``."""
+    """Advance ``st`` over ``text[st.pos:]``.
+
+    The one scanner both :class:`PartialJSONParser` (incremental) and
+    ``_scan_json`` (whole-text) use, so the two cannot drift.
+    """
     stack = st.stack
     in_string, escaped, prev_sig = st.in_string, st.escaped, st.prev_sig
     open_idx, open_is_key = st.open_idx, st.open_is_key
+    malformed, root_done = st.malformed, st.root_done
     for idx in range(st.pos, len(text)):
         ch = text[idx]
         if in_string:
@@ -74,55 +90,14 @@ def _scan_into(st: _ScanState, text: str) -> None:
             elif ch == _QUOTE:
                 in_string = False
                 prev_sig = ch
+                if not stack:
+                    root_done = True
+            if ch < " ":
+                malformed = True
             continue
-        if ch == _QUOTE:
-            in_string = True
-            open_idx = idx
-            open_is_key = (prev_sig in ("{", ",") and bool(stack)
-                           and stack[-1] == "}")
-        elif ch in _OPEN_CLOSE:
-            if len(stack) < MAX_REPAIR_DEPTH:
-                stack.append(_OPEN_CLOSE[ch])
-            prev_sig = ch
-        elif ch in _CLOSE_CHARS and stack and stack[-1] == ch:
-            stack.pop()
-            prev_sig = ch
-        elif not ch.isspace():
-            prev_sig = ch
-    st.in_string, st.escaped, st.prev_sig = in_string, escaped, prev_sig
-    st.open_idx, st.open_is_key = open_idx, open_is_key
-    st.pos = len(text)
-
-
-def _scan_json(text: str) -> tuple[list[str], bool, int, bool]:
-    """Track JSON nesting and string state in one pass.
-
-    Returns ``(stack, in_string, open_idx, open_is_key)``: the closers still
-    owed (innermost last), whether the text ends inside a string, the index of
-    that string's opening quote (``-1`` when the text ends outside a string),
-    and whether that string sits where an object *key* belongs — a string at the
-    head of an object or right after a comma inside one, with no ``:`` yet.
-
-    Key detection needs the last significant character seen *outside* strings
-    (``prev_sig``), which is why it is tracked here rather than recovered later:
-    the difference between ``{"a":`` (a dangling key) and ``{"a": "b`` (a value
-    string worth closing) is exactly that character.
-    """
-    stack: list[str] = []
-    in_string = False
-    escaped = False
-    prev_sig = ""
-    open_idx = -1
-    open_is_key = False
-    for idx, ch in enumerate(text):
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == _QUOTE:
-                in_string = False
-                prev_sig = ch
+        if root_done:
+            if not ch.isspace():
+                malformed = True
             continue
         if ch == _QUOTE:
             in_string = True
@@ -136,11 +111,52 @@ def _scan_json(text: str) -> tuple[list[str], bool, int, bool]:
             # what we have but not balloon the suffix.
             prev_sig = ch
         elif ch in _CLOSE_CHARS and stack and stack[-1] == ch:
+            if prev_sig == ",":
+                malformed = True
             stack.pop()
             prev_sig = ch
+            if not stack:
+                root_done = True
+        elif ch in _CLOSE_CHARS:
+            malformed = True
+            prev_sig = ch
+        elif ch == ",":
+            if prev_sig in "{[,:":
+                malformed = True  # duplicate / leading / post-colon comma
+            prev_sig = ch
+        elif ch < " " and ch not in " \t\n\r":
+            malformed = True
         elif not ch.isspace():
             prev_sig = ch
-    return stack, in_string, open_idx, open_is_key
+        elif ch not in " \t\n\r":
+            malformed = True
+    st.in_string, st.escaped, st.prev_sig = in_string, escaped, prev_sig
+    st.open_idx, st.open_is_key = open_idx, open_is_key
+    st.malformed, st.root_done = malformed, root_done
+    st.pos = len(text)
+
+
+def _scan_json(text: str) -> tuple[list[str], bool, int, bool, bool]:
+    """Track JSON nesting and string state in one pass.
+
+    Returns ``(stack, in_string, open_idx, open_is_key, malformed)``: the
+    closers still owed (innermost last), whether the text ends inside a string,
+    the index of that string's opening quote (``-1`` when the text ends outside
+    a string), whether that string sits where an object *key* belongs — a
+    string at the head of an object or right after a comma inside one, with no
+    ``:`` yet — and whether the text carries a shape the heal pass fixes (raw
+    control characters in a string, a trailing comma before a closer, a
+    mismatched/extra closer, or trailing garbage after the root value).
+
+    Key detection needs the last significant character seen *outside* strings
+    (``prev_sig``), which is why it is tracked here rather than recovered later:
+    the difference between ``{"a":`` (a dangling key) and ``{"a": "b`` (a value
+    string worth closing) is exactly that character.
+    """
+    st = _ScanState()
+    _scan_into(st, text)
+    return (list(st.stack), st.in_string, st.open_idx, st.open_is_key,
+            st.malformed)
 
 
 # JSON's only bare literals. A truncated one is unambiguous — no other literal
@@ -276,17 +292,21 @@ def _trim_incomplete_value(text: str, stack: list[str]) -> str:
     every cut here removes a token, never a bracket.
     """
     while True:
-        text = text.rstrip()
+        # Drop trailing whitespace and separator/sign characters in one scan.
+        # Slicing once per character was quadratic on a long run (e.g. a
+        # pathological ``[[[[,,,,…`` tail).
+        end = len(text)
+        while True:
+            while end and text[end - 1].isspace():
+                end -= 1
+            if end and text[end - 1] in ",:+-":
+                end -= 1
+                continue
+            break
+        if end != len(text):
+            text = text[:end]
         if not text:
             return text
-        # A trailing separator carries no value of its own.
-        if text[-1] in ",:":
-            text = text[:-1]
-            continue
-        # A lone sign can only be a number that never started.
-        if text[-1] in "+-":
-            text = text[:-1]
-            continue
         # A number tail that cannot terminate must be tested BEFORE the literal
         # branch: an exponent's ``e`` is a letter, so a text ending ``1e`` would
         # otherwise look like a half-written literal and be returned as-is.
@@ -324,10 +344,171 @@ def _trim_incomplete_value(text: str, stack: list[str]) -> str:
         return text
 
 
+# Escapes JSON defines as a single backslash + char. ``u`` is handled
+# separately (four hex digits follow), so an invalid ``\u`` is detected too.
+_VALID_SIMPLE_ESCAPES = frozenset('"\\/bfnrt')
+_HEX_SET = frozenset("0123456789abcdefABCDEF")
+_CONTROL_ESCAPES = {
+    "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t",
+}
+
+
+def _has_invalid_escape(text: str) -> bool:
+    """True when *text* contains a backslash escape JSON cannot parse.
+
+    Walks only the backslash positions with ``str.find`` (C speed), so a tool
+    call with no backslashes pays one substring scan. Escaped backslashes are
+    skipped in pairs, which keeps ``"\\\\u1234"`` (a literal backslash followed
+    by ``u1234``) valid while still flagging a real ``"\\uZZZZ"``.
+    """
+    i = text.find("\\")
+    while i != -1:
+        if i + 1 >= len(text):
+            return True
+        nxt = text[i + 1]
+        if nxt == "\\":
+            i = text.find("\\", i + 2)
+            continue
+        if nxt == "u":
+            hexpart = text[i + 2:i + 6]
+            if len(hexpart) == 4 and all(c in _HEX_SET for c in hexpart):
+                i = text.find("\\", i + 6)
+                continue
+            return True
+        if nxt not in _VALID_SIMPLE_ESCAPES:
+            return True
+        i = text.find("\\", i + 2)
+    return False
+
+
+def _last_significant(out: list[str]) -> str:
+    for piece in reversed(out):
+        for ch in reversed(piece):
+            if not ch.isspace():
+                return ch
+    return ""
+
+
+def _heal_json_text(text: str) -> str:
+    """Best-effort repair of the malformed shapes real model output produces.
+
+    Runs only on text the scanner already flagged as malformed (or that carries
+    an invalid escape), so valid/truncated JSON never pays for the extra pass.
+    Heals, in one left-to-right string-aware walk:
+
+    * raw control characters inside strings (literal newlines/tabs) → escaped
+      ``\\n`` / ``\\t`` / ``\\u00XX``;
+    * invalid backslash escapes: ``\\'`` drops the backslash, any other
+      unknown escape keeps the backslash literally (``\\d`` → ``\\\\d``),
+      and an invalid ``\\uXXXX`` becomes literal ``\\\\u``;
+    * trailing commas before ``}``/``]`` (and duplicate/leading commas);
+    * mismatched closers: the missing inner closers are inserted before the
+      closer (``{"a": [1, 2}`` → ``{"a": [1, 2]}``), and unmatched extra
+      closers are dropped;
+    * trailing garbage after the root value is truncated away;
+    * non-JSON control whitespace outside strings becomes a plain space.
+
+    Every transformation only turns unparseable text into parseable JSON; the
+    function never raises and returns *text* unchanged when there is nothing to
+    heal.
+    """
+    out: list[str] = []
+    stack: list[str] = []
+    in_string = False
+    root_done = False
+    i = 0
+    n = len(text)
+    while i < n and not root_done:
+        ch = text[i]
+        if in_string:
+            if ch == '"':
+                in_string = False
+                out.append(ch)
+                if not stack:
+                    root_done = True
+                i += 1
+            elif ch == "\\":
+                if i + 1 >= n:
+                    i += 1  # dangling backslash: drop it
+                    continue
+                nxt = text[i + 1]
+                if nxt == "u":
+                    hexpart = text[i + 2:i + 6]
+                    if len(hexpart) == 4 and all(c in _HEX_SET for c in hexpart):
+                        out.append(text[i:i + 6])
+                        i += 6
+                    else:
+                        out.append("\\\\u")  # literal backslash + "u..."
+                        i += 2
+                    continue
+                if nxt in _VALID_SIMPLE_ESCAPES:
+                    out.append(ch)
+                    out.append(nxt)
+                    i += 2
+                    continue
+                if nxt == "'":
+                    out.append("'")  # \' inside a double-quoted string
+                    i += 2
+                    continue
+                out.append("\\\\")  # keep the backslash literally (\d -> \\d)
+                out.append(nxt)
+                i += 2
+            elif ch < " ":
+                out.append(_CONTROL_ESCAPES.get(ch) or f"\\u{ord(ch):04x}")
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+            out.append(ch)
+            i += 1
+        elif ch in "}]":
+            if stack and stack[-1] == ch:
+                stack.pop()
+                out.append(ch)
+            elif ch in stack:
+                while stack and stack[-1] != ch:
+                    out.append(stack.pop())
+                if stack:
+                    stack.pop()
+                    out.append(ch)
+            # else: unmatched extra closer — drop it
+            if not stack:
+                root_done = True
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < n and text[j].isspace():
+                j += 1
+            prev = _last_significant(out)
+            if (j >= n or text[j] in "}]") or prev in "{[,:":
+                i += 1  # trailing / duplicate / leading comma
+                continue
+            out.append(ch)
+            i += 1
+        elif ch == "\\":
+            i += 1  # stray backslash outside a string has no JSON meaning
+        elif ch not in " \t\n\r" and (ch < " " or ch.isspace()):
+            out.append(" ")
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    if in_string:
+        out.append('"')
+    return "".join(out)
+
+
 def _repair_truncated_json(
         text: str,
-        scanned: tuple[list[str], bool, int, bool] | None = None) -> str:
-    """Append missing closing characters for truncated JSON.
+        scanned: tuple[list[str], bool, int, bool, bool] | None = None) -> str:
+    """Append missing closing characters for truncated JSON, then heal.
 
     Tracks nesting depth and string state, then appends whatever closers
     are needed to produce valid JSON.  The container stack is bounded by
@@ -338,9 +519,18 @@ def _repair_truncated_json(
     the tail is also trimmed of a half-written token first (AUDIT #482), and a
     cut inside a *key* drops the pair rather than closing a key that can never
     be given a value.
+
+    When the scanner flagged a malformed shape (or the repaired text still
+    carries an invalid escape), :func:`_heal_json_text` fixes it — trailing
+    commas, raw control characters, bad escapes, mismatched closers and
+    trailing garbage are healed so the caller's strict ``json.loads`` /
+    ``orjson.loads`` succeeds (AUDIT #638).
     """
-    stack, in_string, open_idx, open_is_key = (
-        scanned if scanned is not None else _scan_json(text))
+    if scanned is None:
+        if text.startswith("\ufeff"):
+            text = text[1:].lstrip()
+        scanned = _scan_json(text)
+    stack, in_string, open_idx, open_is_key, malformed = scanned
     # A stream cut mid-key (``{"qu``) has no value to keep: closing the key's
     # quote yields ``{"qu"}``, which is not JSON either, so drop the pair and
     # re-scan. Each pass strictly shortens the text, so this terminates.
@@ -416,12 +606,16 @@ def _repair_truncated_json(
         text = _trim_incomplete_value(text, stack)
     # Close open containers in reverse order.
     suffix += "".join(reversed(stack))
-    return text + suffix
+    result = text + suffix
+    if malformed or ("\\" in result and _has_invalid_escape(result)):
+        result = _heal_json_text(result)
+    return result
 
 
 def parse_partial(
         text: str,
-        scanned: tuple[list[str], bool, int, bool] | None = None) -> tuple[Any, bool]:
+        scanned: tuple[list[str], bool, int, bool, bool] | None = None,
+) -> tuple[Any, bool]:
     """Parse potentially-incomplete JSON.
 
     Returns ``(value, complete)``.  When *complete* is ``False`` the JSON
@@ -435,15 +629,26 @@ def parse_partial(
     if not text or not text.strip():
         return {}, False
     text = text.strip()
-    try:
-        return json.loads(text), True
-    except json.JSONDecodeError:
-        pass
-    # Try repairing truncated JSON.
+    if scanned is None:
+        if text.startswith("\ufeff"):
+            text = text[1:].lstrip()
+            if not text:
+                return {}, False
+        scanned = _scan_json(text)
+    stack, in_string, _open_idx, _open_is_key, _malformed = scanned
+    # An unbalanced container or an open string cannot be complete JSON, so
+    # skip the doomed whole-buffer parse on the streaming hot path — the
+    # incremental scanner already walked the text.
+    if not stack and not in_string:
+        try:
+            return json.loads(text), True
+        except (json.JSONDecodeError, RecursionError):
+            pass
+    # Try repairing (and healing) truncated/malformed JSON.
     repaired = _repair_truncated_json(text, scanned)
     try:
         return json.loads(repaired), False
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return {}, False
 
 
@@ -461,7 +666,7 @@ class PartialJSONParser:
         self._buf = ""
         self._scan = _ScanState()
 
-    def _scanned(self) -> tuple[list[str], bool, int, bool]:
+    def _scanned(self) -> tuple[list[str], bool, int, bool, bool]:
         """The scan of ``self._buf.strip()``, resumed from the last feed.
 
         Leading whitespace is never inside a string, so stripping it only
@@ -471,7 +676,8 @@ class PartialJSONParser:
         st = self._scan
         lead = len(self._buf) - len(self._buf.lstrip())
         idx = st.open_idx - lead if st.open_idx >= 0 else -1
-        return list(st.stack), st.in_string, idx, st.open_is_key
+        return (list(st.stack), st.in_string, idx, st.open_is_key,
+                st.malformed)
 
     def feed(self, fragment: str) -> Any:
         """Accumulate *fragment* and return the best-effort parsed value.
@@ -486,6 +692,8 @@ class PartialJSONParser:
         not cause the head-trim to over-drop characters, and a single huge
         fragment must not exceed the bound after account for its tail.
         """
+        if fragment.startswith("\ufeff") and not self._buf.strip():
+            fragment = fragment.lstrip("\ufeff")
         if not fragment:
             return parse_partial(self._buf, self._scanned())[0]
         # Cheap check: if the fragment alone reaches the cap, only keep
@@ -510,7 +718,7 @@ class PartialJSONParser:
         repaired = _repair_truncated_json(self._buf.strip(), self._scanned())
         try:
             result = json.loads(repaired)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return {}
         if isinstance(result, dict):
             return result
