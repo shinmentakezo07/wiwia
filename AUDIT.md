@@ -50,6 +50,30 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 234: SSE decoding, admin-stream cursor, pre-content idle budget (2026-12-23)
+
+**Section status:** fixed — #685–#687 (round 234). Tests: `tests/test_fix_round234.py` plus Rust `wiwi-logging` / `wiwi-core` tests.
+
+### 685. Upstream SSE decoded with `resp.encoding` instead of UTF-8
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 234
+**Files:** `wiwi/core/gateway.py:1160` and `:2256` (the two `iter_sse_lines` callers); docstring `wiwi/streaming/sse.py:124-135`.
+**Trigger:** the SSE spec (WHATWG HTML §9.2.6) defines the wire encoding as always UTF-8 regardless of any `Content-Type` `charset` parameter, but both stream arms passed `resp.encoding`. An intermediary `charset=utf-16` / `utf-32` header crashed the incremental decoder with `UnicodeError: UTF-16 stream does not start with BOM` even with `errors="replace"`, killing the stream mid-flight; a `charset=windows-1251` header silently mojibake'd raw UTF-8 non-ASCII text (`héllo` → `hГ©llo`). Latent while upstreams declare `utf-8` or omit charset. The Rust `IncrementalUtf8` pump already decoded UTF-8 unconditionally. **Fix:** call `iter_sse_lines(resp.aiter_bytes())` with its default `"utf-8"` in both arms and document why `resp.encoding` must not be passed for SSE.
+
+### 686. `/admin/stream` live feed silently muted by a `Last-Event-ID` ahead of process seq
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 234
+**Files:** `wiwi/server/routers/admin_logs.py:166-169` (`/admin/stream` `gen()`); `wiwi/logging_core/subsystem.py:77-101` (`SSEBroadcastSink`); Rust ports `wiwi-rust/crates/wiwi-server/src/routers/admin.rs:1996` and `wiwi-rust/crates/wiwi-logging/src/subsystem.rs` (`replay_cursor`).
+**Trigger:** `SSEBroadcastSink._seq` restarts from 0 on every process restart, but `gen()` seeded `last_sent` from the client header unclamped. A browser tab reconnecting after a gateway restart/reload with its pre-restart `Last-Event-ID` (or any bogus large `Last-Event-ID`) got an open, keep-alive-pinging SSE stream whose every live `"request"` event matched `seq <= last_sent` and was dropped until `_seq` passed that stale value — potentially forever on a quiet gateway. **Fix:** `replay_cursor(stream, last_event_id)` resolves the cursor atomically under the sink lock, resetting cursors outside `[0, self._seq]` to `0` and returning the matching ring snapshot; `/admin/stream` and its Rust port seed `last_sent` from it.
+
+### 687. Empty content deltas shortened the pre-content upstream idle budget
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 234
+**Files:** `wiwi/core/gateway.py:1058-1068` (`_complete_via_stream` `_apply_event`) and `:2320-2326` (`_pump` `_apply_delta`); Rust port `wiwi-rust/crates/wiwi-core/src/gateway.rs:1858-1864`.
+**Trigger:** round 232 guarded the TTFT/TPS timers with `_delta_has_content`, but `saw_content` in `_pump` and `content` in `_apply_event` were still set on any `isinstance(d, (TextDelta, ThinkingDelta))`. One empty `TextDelta("")` or signature-only `ThinkingDelta` therefore flipped the idle budget from `stream_first_chunk_timeout_s` (default 300 s) down to `stream_idle_timeout_s` (default 30 s) before a single real token arrived, aborting long-silent thinking models after 30 s of quiet. **Fix:** gate both flags on `_delta_has_content(d)` (and Rust `delta_has_content`); `text_parts`/`think_stream` accumulation is unchanged.
+
+---
+
 ## ✅ Fixed — round 233: IR translation-helper totality (2026-12-23)
 
 **Section status:** fixed — #681–#684 (round 233). Tests: `tests/test_fix_round233.py` (a round-225 property invariant unsound for JSON `null`, #684, closed in the same gate).

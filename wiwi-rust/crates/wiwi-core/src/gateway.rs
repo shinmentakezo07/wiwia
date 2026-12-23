@@ -1856,12 +1856,12 @@ impl Gateway {
                         break;
                     }
                     other => {
-                        let content = matches!(
-                            &other,
-                            dl::IRStreamDelta::TextDelta(_)
-                                | dl::IRStreamDelta::ThinkingDelta(_)
-                                | dl::IRStreamDelta::ToolCallOpen(_)
-                        );
+                        // Empty TextDelta/ThinkingDelta (and signature-only
+                        // thinking blocks) are not model output and must not
+                        // cut the pre-content idle budget to `idle_s` — the
+                        // same `_delta_has_content` guard the timer uses
+                        // (AUDIT #687, Python round 234).
+                        let content = delta_has_content(&other);
                         match &other {
                             dl::IRStreamDelta::TextDelta(t) => {
                                 text_len += t.text.len();
@@ -2965,5 +2965,24 @@ mod tests {
         }
         assert!(saw_error);
         let _ = out.handle.await;
+    }
+
+    #[test]
+    fn empty_deltas_are_not_model_output_for_idle_budget() {
+        assert!(!delta_has_content(&dl::IRStreamDelta::TextDelta(
+            dl::TextDelta { text: String::new() }
+        )));
+        assert!(!delta_has_content(&dl::IRStreamDelta::ThinkingDelta(
+            dl::ThinkingDelta {
+                text: String::new(),
+                signature: Some("sig".into()),
+                block_type: None,
+                data: None,
+                encrypted_content: None,
+            }
+        )));
+        assert!(delta_has_content(&dl::IRStreamDelta::TextDelta(
+            dl::TextDelta { text: "x".into() }
+        )));
     }
 }

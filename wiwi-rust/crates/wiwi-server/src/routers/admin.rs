@@ -1993,12 +1993,11 @@ async fn admin_stream(State(state): State<SharedState>, headers: HeaderMap) -> R
         if tx.send(Ok(b": connected\n\n".to_vec())).await.is_err() {
             return;
         }
-        let mut last_sent = last_id;
-        for (seq, evt) in logs
+        let (mut last_sent, replay_items) = logs
             .sse
-            .replay(wiwi_logging::events::LogStream::Request, last_id)
-            .await
-        {
+            .replay_cursor(wiwi_logging::events::LogStream::Request, last_id)
+            .await;
+        for (seq, evt) in replay_items {
             if tx
                 .send(Ok(wiwi_logging::subsystem::encode_sse(seq, &evt)))
                 .await

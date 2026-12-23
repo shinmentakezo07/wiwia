@@ -144,7 +144,6 @@ def make_router(state, *, _err):
             q = await state.logs.sse.subscribe("request")
             pq = await state.logs.sse.subscribe("proxy")
             combined: asyncio.Queue = asyncio.Queue()
-            last_sent = last_id
             # Breaks the keepalive loop during app shutdown so this SSE
             # generator returns instead of blocking uvicorn's graceful
             # shutdown drain (which otherwise hangs at "Waiting for
@@ -164,7 +163,9 @@ def make_router(state, *, _err):
             # would otherwise hang its own response start.
             yield b": connected\n\n"
             try:
-                for seq, evt in await state.logs.sse.replay("request", last_id):
+                last_sent, replay_items = await state.logs.sse.replay_cursor(
+                    "request", last_id)
+                for seq, evt in replay_items:
                     yield encode_sse(seq, evt)
                     last_sent = max(last_sent, seq)
                 while True:

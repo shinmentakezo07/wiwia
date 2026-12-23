@@ -130,6 +130,32 @@ impl SSEBroadcastSink {
             .collect()
     }
 
+    /// Port of replay_cursor — resolve a client `Last-Event-ID` against THIS
+    /// process's sequence counter. `seq` restarts from 0 on every restart, so
+    /// a cursor ahead of `seq` (stale pre-restart cursor or bogus header)
+    /// resets to 0 rather than muting all future live frames (AUDIT #686).
+    pub async fn replay_cursor(
+        &self,
+        stream: LogStream,
+        last_event_id: u64,
+    ) -> (u64, Vec<(u64, LogEvent)>) {
+        let inner = self.inner.lock();
+        let cursor = if last_event_id <= inner.seq {
+            last_event_id
+        } else {
+            0
+        };
+        let items = inner
+            .rings
+            .get(&stream)
+            .into_iter()
+            .flatten()
+            .filter(|(i, _)| *i > cursor)
+            .cloned()
+            .collect();
+        (cursor, items)
+    }
+
     /// Port of publish — store a lightweight copy (request stream) in the
     /// ring, then fan the encoded frame out to subscribers. A slow admin
     /// client (full queue) is dropped, not backpressured.
@@ -640,5 +666,25 @@ mod tests {
         assert_eq!(logs.dropped_request_logs.load(Ordering::Relaxed), 0);
         assert_eq!(logs.failed_request_log_writes.load(Ordering::Relaxed), 0);
         logs.stop().await;
+    }
+
+    #[tokio::test]
+    async fn replay_cursor_resets_a_cursor_ahead_of_process_seq() {
+        let sink = SSEBroadcastSink::new(10);
+        for _ in 0..3 {
+            sink.publish(
+                LogStream::Request,
+                &LogEvent::new(LogStream::Request, now_epoch_s()),
+            )
+            .await;
+        }
+        let (cursor, items) = sink.replay_cursor(LogStream::Request, 1).await;
+        assert_eq!(cursor, 1);
+        assert_eq!(items.len(), 2);
+
+        // Ahead of seq (e.g. after a restart): resets to 0 instead of muting.
+        let (cursor, items) = sink.replay_cursor(LogStream::Request, 999).await;
+        assert_eq!(cursor, 0);
+        assert_eq!(items.len(), 3);
     }
 }

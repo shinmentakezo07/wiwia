@@ -123,8 +123,15 @@ async def iter_sse_lines(chunks: AsyncIterator[bytes],
 
     Decoding is incremental, so a multi-byte character split across two chunks
     is reassembled rather than mangled; ``errors="replace"`` matches what httpx
-    itself does. Pass ``resp.encoding`` so a non-UTF-8 body is decoded the way
-    the response declared.
+    itself does.
+
+    The SSE wire format is always UTF-8 (WHATWG HTML §9.2.6), regardless of any
+    ``Content-Type`` ``charset`` parameter, so SSE callers must leave
+    *encoding* at its ``"utf-8"`` default rather than passing ``resp.encoding``:
+    a non-UTF-8 charset header from an upstream or proxy would otherwise
+    mojibake every non-ASCII payload (``windows-1251``) or raise ``UnicodeError``
+    on the first frame (``utf-16``/``utf-32`` incremental decoders require a BOM
+    that a UTF-8 stream does not have).
     """
     decoder = codecs.getincrementaldecoder(encoding or "utf-8")(errors="replace")
     splitter = SSELineSplitter()

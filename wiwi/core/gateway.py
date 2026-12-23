@@ -1058,12 +1058,14 @@ class Gateway:
                 elif isinstance(d, dl.TextDelta):
                     text_parts.append(d.text)
                     think_stream.append(None)
-                    content = True
+                    if _delta_has_content(d):
+                        content = True
                     if loop_detector.feed(d.text):
                         loop_tripped = True
                 elif isinstance(d, dl.ThinkingDelta):
                     think_stream.append(d)
-                    content = True
+                    if _delta_has_content(d):
+                        content = True
                     # Reasoning text is fed too: a model can run away inside
                     # its thinking trace (AUDIT #280).
                     if loop_detector.feed(d.text):
@@ -1153,8 +1155,9 @@ class Gateway:
             # orjson emits. A reply containing one was torn into two half-lines,
             # both dropped by the adapter as bad JSON, so the client silently
             # lost that delta (AUDIT #566).
-            line_iter = iter_sse_lines(resp.aiter_bytes(),
-                                       resp.encoding or "utf-8").__aiter__()
+            # SSE is always UTF-8 on the wire (WHATWG §9.2.6), never whatever
+            # ``resp.encoding`` a non-UTF-8 ``charset`` header names (AUDIT #685).
+            line_iter = iter_sse_lines(resp.aiter_bytes()).__aiter__()
             # Content-bearing deltas seen so far. A streaming-only upstream that
             # answers a long reasoning turn produces nothing for minutes, so the
             # pre-content phase gets the generous budget while a gap *between*
@@ -2248,8 +2251,9 @@ class Gateway:
             # See the sibling comment on the other stream arm: httpx's own line
             # splitter tears any frame whose JSON payload carries a Unicode
             # line separator (AUDIT #566).
-            line_iter = iter_sse_lines(resp.aiter_bytes(),
-                                       resp.encoding or "utf-8").__aiter__()
+            # UTF-8 on the wire regardless of any non-UTF-8 charset header
+            # (AUDIT #685); matches the Rust IncrementalUtf8 pump.
+            line_iter = iter_sse_lines(resp.aiter_bytes()).__aiter__()
 
             async def _apply_delta(deltas: list[dl.IRStreamDelta]) -> bool:
                 """Route one decoded event's deltas; returns True = abort pump."""
@@ -2314,8 +2318,12 @@ class Gateway:
                                 ctx, _tool_schemas, _open_tools, _arg_bufs, d.index)
                         if not client_gone:
                             await _put_frame(d)
-                        if isinstance(d, (dl.TextDelta, dl.ThinkingDelta,
-                                          dl.ToolCallOpen)):
+                        # An empty TextDelta/ThinkingDelta (or a signature-only
+                        # thinking block) is not model output: stamping
+                        # ``saw_content`` here would switch the pre-content
+                        # idle budget (300s default) down to ``idle_s`` (30s)
+                        # before a single real token has arrived (AUDIT #687).
+                        if _delta_has_content(d):
                             saw_content = True
                 return False
 

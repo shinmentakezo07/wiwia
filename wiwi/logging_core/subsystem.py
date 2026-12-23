@@ -80,6 +80,22 @@ class SSEBroadcastSink:
         async with self._lock:
             return [(i, e) for i, e in self._rings[stream] if i > last_event_id]
 
+    async def replay_cursor(
+            self, stream: str, last_event_id: int
+    ) -> tuple[int, list[tuple[int, LogEvent]]]:
+        """Resolve a client's ``Last-Event-ID`` against THIS process's counter.
+
+        Returns ``(cursor, replay_items)``. ``_seq`` restarts from 0 on every
+        process restart, so a client reconnecting with a cursor from the
+        previous process (or a bogus huge header) would otherwise pin its live
+        cursor above every new event and silently receive nothing forever.
+        Cursors outside ``[0, self._seq]`` reset to 0.
+        """
+        async with self._lock:
+            cursor = last_event_id if 0 <= last_event_id <= self._seq else 0
+            items = [(i, e) for i, e in self._rings[stream] if i > cursor]
+            return cursor, items
+
     async def publish(self, stream: str, event: LogEvent) -> None:
         # Store a lightweight copy (prompt/response bodies stripped) in the
         # ring buffer and broadcast it to SSE subscribers. The original event
