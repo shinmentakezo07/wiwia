@@ -14,6 +14,8 @@ __pycache__/
 # Live config & secrets (tracked template: wiwi.yaml.example)
 wiwi.yaml
 key.md
+# Local deploy credentials (Railway API key); must never be committed.
+deploy.md
 # Same class as key.md: a plaintext scratch file of live OAuth
 # access/refresh tokens. It is not named after any convention this file
 # already covers, so `git add -A` would otherwise commit live credentials
