@@ -24,7 +24,12 @@ pub struct SSEEvent {
 /// delta (AUDIT #566).
 #[derive(Debug, Default)]
 pub struct SSELineSplitter {
-    buf: String,
+    // Current (unterminated) line as fragments. Appending a fragment is O(1);
+    // joining happens once when the terminator arrives, so a very long line
+    // split across many chunks is linear rather than O(n^2) in both copying
+    // and terminator scanning.
+    parts: Vec<String>,
+    pending_cr: bool,
 }
 
 impl SSELineSplitter {
@@ -32,59 +37,83 @@ impl SSELineSplitter {
         Self::default()
     }
 
+    fn take_line(&mut self) -> String {
+        std::mem::take(&mut self.parts).concat()
+    }
+
     /// Return every line completed by the text so far, holding back a
     /// trailing CR that may be the first half of a CRLF whose LF is still
     /// in flight.
     pub fn feed(&mut self, text: &str) -> Vec<String> {
-        self.buf.push_str(text);
         let mut out = Vec::new();
-        let bytes = self.buf.as_bytes();
+        let mut text = text;
+        if self.pending_cr {
+            if text.is_empty() {
+                return out;
+            }
+            // A CR at the end of the previous chunk is half of a CRLF only
+            // when this chunk starts with LF.
+            out.push(self.take_line());
+            self.pending_cr = false;
+            if let Some(rest) = text.strip_prefix('\n') {
+                text = rest;
+            }
+        }
+        let bytes = text.as_bytes();
         let mut start = 0usize;
         let mut i = 0usize;
         while i < bytes.len() {
-            let (is_end, len) = match bytes[i] {
-                b'\r' => (true, 1),
-                b'\n' => (true, 1),
-                _ => (false, 1),
-            };
-            if is_end {
-                // A CR at the very end may be half of a CRLF split across
-                // chunks; wait for the next feed rather than inventing a
-                // line boundary.
-                if bytes[i] == b'\r' && i + 1 == bytes.len() {
-                    break;
+            match bytes[i] {
+                b'\r' => {
+                    if i + 1 == bytes.len() {
+                        // A CR at the very end may be half of a CRLF split
+                        // across chunks; wait for the next feed rather than
+                        // inventing a line boundary.
+                        if i > start {
+                            self.parts.push(text[start..i].to_string());
+                        }
+                        self.pending_cr = true;
+                        start = bytes.len();
+                        break;
+                    }
+                    if i > start {
+                        self.parts.push(text[start..i].to_string());
+                    }
+                    // CRLF is one terminator.
+                    let end = if bytes[i + 1] == b'\n' { i + 2 } else { i + 1 };
+                    out.push(self.take_line());
+                    i = end;
+                    start = end;
                 }
-                // CRLF is one terminator.
-                let end = if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i + 2
-                } else {
-                    i + len
-                };
-                out.push(self.buf[start..i].to_string());
-                start = end;
-                i = end;
-            } else {
-                i += 1;
+                b'\n' => {
+                    if i > start {
+                        self.parts.push(text[start..i].to_string());
+                    }
+                    out.push(self.take_line());
+                    i += 1;
+                    start = i;
+                }
+                _ => i += 1,
             }
         }
-        let rest = self.buf.split_off(start);
-        self.buf = rest;
+        if start < bytes.len() {
+            self.parts.push(text[start..].to_string());
+        }
         out
     }
 
     /// Emit the final line, terminated or not (a body may end on its last
     /// `data:` line — DeepSeek/B.A.I close with `"data: [DONE]\n"`). A
-    /// trailing CR is a terminator once the body is over.
+    /// trailing CR is a terminator once the body is over; it emits the line
+    /// before it, even an empty one.
     pub fn flush(&mut self) -> Vec<String> {
-        let buf = std::mem::take(&mut self.buf);
-        if buf.is_empty() {
+        let had_pending_cr = self.pending_cr;
+        let parts = std::mem::take(&mut self.parts);
+        self.pending_cr = false;
+        if parts.is_empty() && !had_pending_cr {
             return Vec::new();
         }
-        let buf = buf.strip_suffix('\r').unwrap_or(&buf).to_string();
-        // By construction the flush remainder carries no interior terminator
-        // (feed consumed every complete line), so this yields [buf]; kept as
-        // a split to mirror the Python's defensive `_LINE_END.split`.
-        buf.split(['\r', '\n']).map(String::from).collect()
+        vec![parts.concat()]
     }
 }
 
@@ -339,7 +368,9 @@ fn sse_sanitize(value: &str) -> String {
 
 /// Port of `sse_frame` — build a single SSE frame. When `event_id` is
 /// provided, an `id:` line is included so clients can reconnect with
-/// `Last-Event-ID` to resume from where they left off.
+/// `Last-Event-ID` to resume from where they left off. Every line of a
+/// multiline payload gets its own `data:` prefix, so a raw payload cannot
+/// terminate the frame early or forge an event line.
 pub fn sse_frame(event: &str, payload: &[u8], event_id: Option<&str>) -> Vec<u8> {
     let mut parts: Vec<u8> = Vec::new();
     if let Some(id) = event_id {
@@ -348,9 +379,32 @@ pub fn sse_frame(event: &str, payload: &[u8], event_id: Option<&str>) -> Vec<u8>
     if !event.is_empty() {
         parts.extend_from_slice(format!("event: {}\n", sse_sanitize(event)).as_bytes());
     }
-    parts.extend_from_slice(b"data: ");
-    parts.extend_from_slice(payload);
-    parts.extend_from_slice(b"\n\n");
+    if !payload.contains(&b'\n') && !payload.contains(&b'\r') {
+        parts.extend_from_slice(b"data: ");
+        parts.extend_from_slice(payload);
+        parts.extend_from_slice(b"\n\n");
+    } else {
+        // Normalize the wire's terminators so CRLF/CR cannot leave a line
+        // unprefixed. An empty line still becomes `data: ` — never the blank
+        // line that ends a frame.
+        let mut normalized: Vec<u8> = Vec::with_capacity(payload.len());
+        let mut i = 0usize;
+        while i < payload.len() {
+            if payload[i] == b'\r' {
+                normalized.push(b'\n');
+                i += if i + 1 < payload.len() && payload[i + 1] == b'\n' { 2 } else { 1 };
+            } else {
+                normalized.push(payload[i]);
+                i += 1;
+            }
+        }
+        for line in normalized.split(|&b| b == b'\n') {
+            parts.extend_from_slice(b"data: ");
+            parts.extend_from_slice(line);
+            parts.push(b'\n');
+        }
+        parts.push(b'\n');
+    }
     parts
 }
 
@@ -503,5 +557,22 @@ mod tests {
         // CRLF injection is sanitized.
         let evil = sse_frame_str("done\r\nevil: x", "[DONE]", None);
         assert_eq!(evil, b"event: doneevil: x\ndata: [DONE]\n\n".to_vec());
+        // A multiline payload cannot terminate the frame or forge a field.
+        let multi = sse_frame_str("", "a\n\nevent: x\r\nb", None);
+        assert_eq!(
+            multi,
+            b"data: a\ndata: \ndata: event: x\ndata: b\n\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn splitter_long_line_is_linear_and_correct() {
+        let mut s = SSELineSplitter::new();
+        let mut lines = Vec::new();
+        for _ in 0..1000 {
+            lines.extend(s.feed("x"));
+        }
+        lines.extend(s.feed("\n"));
+        assert_eq!(lines, vec!["x".repeat(1000)]);
     }
 }

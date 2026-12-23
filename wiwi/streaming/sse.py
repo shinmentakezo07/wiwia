@@ -44,35 +44,62 @@ class SSELineSplitter:
     """
 
     def __init__(self) -> None:
-        self._buf = ""
+        # Current (unterminated) line as fragments. Appending a fragment is
+        # O(1); joining happens once when the terminator arrives, so a very
+        # long line split across many chunks is linear rather than O(n^2) in
+        # both copying and terminator scanning.
+        self._parts: list[str] = []
+        self._pending_cr = False
+
+    def _take_line(self) -> str:
+        line = "".join(self._parts)
+        self._parts.clear()
+        return line
 
     def feed(self, text: str) -> list[str]:
-        self._buf += text
         out: list[str] = []
+        if self._pending_cr:
+            if not text:
+                return out
+            # A CR at the end of the previous chunk is half of a CRLF only
+            # when this chunk starts with LF.
+            out.append(self._take_line())
+            self._pending_cr = False
+            text = text.removeprefix("\n")
         start = 0
         while True:
-            m = _LINE_END.search(self._buf, start)
+            m = _LINE_END.search(text, start)
             if m is None:
                 break
-            # A CR at the very end may be half of a CRLF split across chunks;
-            # wait for the next feed rather than inventing a line boundary.
-            if m.group() == "\r" and m.end() == len(self._buf):
+            if m.group() == "\r" and m.end() == len(text):
+                # A CR at the very end may be half of a CRLF split across
+                # chunks; wait for the next feed rather than inventing a line
+                # boundary.
+                if m.start() > start:
+                    self._parts.append(text[start:m.start()])
+                self._pending_cr = True
+                start = len(text)
                 break
-            out.append(self._buf[start:m.start()])
+            if m.start() > start:
+                self._parts.append(text[start:m.start()])
+            out.append(self._take_line())
             start = m.end()
-        self._buf = self._buf[start:]
+        if start < len(text):
+            self._parts.append(text[start:])
         return out
 
     def flush(self) -> list[str]:
         """Emit the final line, terminated or not (a body may end on its last
         ``data:`` line — DeepSeek/B.A.I close with ``"data: [DONE]\\n"``)."""
-        buf, self._buf = self._buf, ""
-        if not buf:
+        had_pending_cr = self._pending_cr
+        parts, self._parts = self._parts, []
+        self._pending_cr = False
+        if not parts and not had_pending_cr:
             return []
         # A trailing CR is a terminator once the body is over, not half of a
-        # CRLF that will never arrive.
-        buf = buf.removesuffix("\r")
-        return _LINE_END.split(buf)
+        # CRLF that will never arrive; it emits the line before it, even an
+        # empty one.
+        return ["".join(parts)]
 
 
 def split_sse_lines(text: str) -> list[str]:
@@ -265,6 +292,9 @@ def sse_frame(event: str, payload: str | bytes,
 
     When *event_id* is provided, an ``id:`` line is included so clients can
     reconnect with ``Last-Event-ID`` to resume from where they left off.
+
+    Every line of a multiline payload gets its own ``data:`` prefix, so a
+    raw payload cannot terminate the frame early or forge an event line.
     """
     parts: list[bytes] = []
     if event_id is not None:
@@ -272,7 +302,16 @@ def sse_frame(event: str, payload: str | bytes,
     if event:
         parts.append(f"event: {_sse_sanitize(event)}\n".encode())
     data = payload.encode() if isinstance(payload, str) else payload
-    parts.append(b"data: " + data + b"\n\n")
+    if b"\n" not in data and b"\r" not in data:
+        parts.append(b"data: " + data + b"\n\n")
+    else:
+        # Normalize the wire's terminators so CRLF/CR cannot leave a line
+        # unprefixed. An empty line still becomes ``data: `` — never the
+        # blank line that ends a frame.
+        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        for line in data.split(b"\n"):
+            parts.append(b"data: " + line + b"\n")
+        parts.append(b"\n")
     return b"".join(parts)
 
 

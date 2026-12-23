@@ -50,6 +50,24 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 231: SSE splitter scaling and multiline frame payloads (2026-12-23)
+
+**Section status:** fixed — #679–#680 (round 231). Test: `tests/test_fix_round231.py` plus the Rust `wiwi-streaming` tests.
+
+### 679. `SSELineSplitter` rescanned and recopied a growing line on every chunk
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 231
+**Files:** `wiwi/streaming/sse.py:46-103`; `wiwi-rust/crates/wiwi-streaming/src/sse.rs:25-118`.
+**Trigger:** a single long `data:` line split across many transport chunks (e.g. a large streamed tool-call argument) was appended to an immutable buffer and rescanned from index 0 on every feed, making the splitter O(n^2) in both copying and terminator scanning. **Fix:** accumulate the current line as fragments and scan only the new chunk, holding a trailing CR for the CRLF boundary; join once when the line terminates.
+
+### 680. `sse_frame` left raw payload newlines unprefixed
+
+**Severity:** ⚪ Low · **Status:** fixed — round 231
+**Files:** `wiwi/streaming/sse.py:290-316`; `wiwi-rust/crates/wiwi-streaming/src/sse.rs:369-409`.
+**Trigger:** `event`/`id` were sanitized but the payload was written after one `data: ` prefix; a future caller passing raw multiline bytes could terminate the frame early or forge an `event:`/`data:` line. All current callers pass single-line JSON, so it was latent. **Fix:** encode each payload line as its own `data:` line (normalizing CRLF/CR to LF), preserving the payload under SSE's multiline-data rules and preventing any forged frame.
+
+---
+
 ## ✅ Fixed — round 230: inbound wire codec hardening (2026-12-22)
 
 **Section status:** fixed — #672–#678 (round 230). Tests: `tests/test_fix_round230.py` plus the Rust `wiwi-wire` tests.
