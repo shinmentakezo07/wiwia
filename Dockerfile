@@ -44,7 +44,11 @@ WORKDIR /src
 # Copy the whole workspace: Cargo.toml lists every crate as a path member, so a
 # partial copy cannot resolve the manifest.
 COPY wiwi-rust/ /src/
-RUN cargo build --release -p wiwi-server --bin wiwi
+# wiwi-rust/.cargo/config.toml pins build.target-dir to an absolute host path
+# (the Lightning studio's cargo cache) so it survives studio restarts. That
+# path does not exist in this image, so cargo would write the binary outside
+# /src and the final COPY would miss it. Override it for the image build.
+RUN cargo build --release --target-dir /src/target -p wiwi-server --bin wiwi
 
 # Stage 4: Final runtime image
 FROM python:3.12-slim-bookworm
