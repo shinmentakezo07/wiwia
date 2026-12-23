@@ -175,7 +175,14 @@ def test_reparse_throttle_skips_redundant_parses(monkeypatch):
 def test_partial_json_never_raises_on_arbitrary_text(text):
     value, complete = parse_partial(text)
     assert isinstance(complete, bool)
-    assert value is not None or complete is False
+    if complete and value is None:
+        # JSON ``null`` is a complete document, so ``(None, True)`` is the
+        # correct result for it (AUDIT #684); a complete parse returning
+        # ``None`` for anything else would be a sentinel leak.
+        probe = text.lstrip()
+        if probe.startswith("\ufeff"):
+            probe = probe[1:].lstrip()
+        assert probe.split() == ["null"]
     # The repair seam is also never-raise.
     repaired = _repair_truncated_json(text)
     assert isinstance(repaired, str)

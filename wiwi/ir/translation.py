@@ -342,12 +342,19 @@ def drop_malformed(extras: dict[str, Any],
     output selector (``max_tool_calls``, ``include``) does not belong here:
     dropping it silently changes what the caller gets, which is why the
     output-token cap below is refused instead.
+
+    The helper is total (AUDIT #683): a non-dict ``extras`` carries nothing,
+    an unusable ``typed`` table keeps every key, and a non-callable table
+    entry is no predicate for the key it names.
     """
+    if not isinstance(extras, dict):
+        return {}
+    table = typed if isinstance(typed, Mapping) else None
     kept: dict[str, Any] = {}
     dropped: list[str] = []
     for k, v in extras.items():
-        check = typed.get(k) if isinstance(k, str) else None
-        if check is not None and not check(v):
+        check = table.get(k) if (table is not None and isinstance(k, str)) else None
+        if callable(check) and not check(v):
             dropped.append(k)
             continue
         kept[k] = v
@@ -377,23 +384,48 @@ def check_output_cap(cap: int | None, field: str) -> int | None:
     (AUDIT #629). ``0`` is in range on purpose: an explicit zero cap must
     survive provider encoding (UPDATE.md Round 198, AUDIT #584) — on Anthropic
     it is the documented cache pre-warm signal.
+
+    Total in its failure mode: a cap that is not an integer at all (a
+    hostile-body ``list``, a mis-wired caller's ``str``) raised
+    ``TypeError`` from the comparison — an unhandled 500 — where every
+    documented failure of this helper is a ``ValueError`` the surfaces
+    render as a 400 naming the field. Non-integer junk is now that
+    ``ValueError`` too, and an integral float widens by ``ir.coerce_int``'s
+    house rule (AUDIT #681). The wire-facing ``wire_output_cap`` coerces
+    first, so a malformed body value stays unset (Round 218); this guard
+    closes the class for the callers that resolve the cap themselves.
     """
     if cap is None:
         return None
-    if cap < 0:
-        msg = f"'{field}' must not be negative (got {cap})"
+    value = ir.coerce_int(cap)
+    if value is None:
+        msg = f"'{field}' must be an integer (got {cap!r})"
         raise ValueError(msg)
-    if cap > MAX_OUTPUT_TOKENS:
+    if value < 0:
+        msg = f"'{field}' must not be negative (got {value})"
+        raise ValueError(msg)
+    if value > MAX_OUTPUT_TOKENS:
         msg = (
-            f"'{field}' must be no greater than {MAX_OUTPUT_TOKENS} (got {cap})")
+            f"'{field}' must be no greater than {MAX_OUTPUT_TOKENS} (got {value})")
         raise ValueError(msg)
-    return cap
+    return value
 
 
 def wire_output_cap(value: Any, field: str) -> int | None:
     """The output-token cap: ``ir.coerce_int`` (None-drop when malformed),
     then :func:`check_output_cap`."""
     return check_output_cap(ir.coerce_int(value), field)
+
+
+def _wire_count(value: Any) -> int:
+    """A usage counter as the ``int`` the re-base arithmetic needs.
+
+    The adapters' ``_token_count`` rule (AUDIT #194): a typed-wrong counter
+    (a JSON ``null``, a string off a lenient proxy) is 0, never a value the
+    ``+``/``-`` of the re-base below raises on mid-encode.
+    """
+    n = ir.coerce_int(value)
+    return n if n is not None else 0
 
 
 def inclusive_prompt(prompt: int, cached: int,
@@ -406,10 +438,20 @@ def inclusive_prompt(prompt: int, cached: int,
     decoder recorded no convention and no deployment hint exists: emit
     verbatim rather than shift the total on a guess — an invented re-base
     billed the caller's cache reads into the prompt (round 213).
+
+    Total by construction (AUDIT #682): the counters are typed ``int`` but
+    ``Usage`` is a plain dataclass with no runtime enforcement and this
+    helper is exported, so a caller that skips the adapters' coercion can
+    hand it a typed-wrong value — which raised ``TypeError`` out of the
+    arithmetic in the middle of a usage encode. Junk degrades to 0 the way
+    the adapters' ``_token_count`` already degrades theirs (AUDIT #194), so
+    the re-base keeps working instead of crashing the encode.
     """
+    p = _wire_count(prompt)
+    c = _wire_count(cached)
     if cached_in_prompt is None:
-        return prompt
-    return prompt + (0 if cached_in_prompt else cached)
+        return p
+    return p + (0 if cached_in_prompt else c)
 
 
 def exclusive_prompt(prompt: int, cached: int,
@@ -419,10 +461,15 @@ def exclusive_prompt(prompt: int, cached: int,
     ``cached_in_prompt=True`` (an OpenAI-shaped upstream) means *prompt*
     includes them, so the cached count is subtracted. ``None`` — verbatim,
     for the same reason as ``inclusive_prompt``.
+
+    Total by construction, mirroring ``inclusive_prompt`` (AUDIT #682): a
+    typed-wrong counter degrades to 0 rather than raising mid-encode.
     """
+    p = _wire_count(prompt)
+    c = _wire_count(cached)
     if cached_in_prompt is None:
-        return prompt
-    return prompt - (cached if cached_in_prompt else 0)
+        return p
+    return p - (c if cached_in_prompt else 0)
 
 
 def _log_unmapped(raw: str) -> None:

@@ -8,6 +8,41 @@
 
 Each entry below records the before→after state, the exact files and lines changed, and the tests that cover it. When extending or modifying any of those areas, check this file for existing invariants before writing new code. When a new fix lands in one of these areas, add an entry to this file so a later agent does not rediscover and re-fix the same thing.
 
+## Round 233 — IR translation helpers made total on hostile arguments (AUDIT #681–#683) (2026-12-23)
+
+A hostile-input sweep over the exported helpers of `wiwi/ir/translation.py`
+found three that were not total: junk arguments raised `TypeError` or
+`AttributeError` — unhandled 500s — instead of the documented `ValueError`
+or a conservative default. All three were latent (every live caller
+pre-coerces), the same class as the IR totality precedents of round 202
+(AUDIT #591–#593), so each guard lives in the exported helper and closes
+the class for all callers, present and future.
+
+- **`check_output_cap` (AUDIT #681).** A non-integer cap raised `TypeError`
+  from the range comparison, and NaN/inf silently passed it. Now routed
+  through `ir.coerce_int`: non-integer junk raises `ValueError` naming the
+  field (a 400 the surfaces render in the caller dialect), an integral
+  float widens, `0` still passes (the Round 198 Anthropic cache pre-warm
+  signal), and the `wire_output_cap` None-drop for malformed body values
+  is unchanged (Round 218).
+- **`inclusive_prompt`/`exclusive_prompt` (AUDIT #682).** `Usage` is a plain
+  dataclass with no runtime enforcement; a typed-wrong counter raised
+  `TypeError` from the re-base arithmetic mid-encode. A module-private
+  `_wire_count` (coerce_int, junk → 0 — the `_token_count` rule of the
+  adapters, AUDIT #194) now feeds both counters. The round-213 convention
+  semantics (`None` → verbatim, per-convention add/subtract) are unchanged.
+- **`drop_malformed` (AUDIT #683).** A non-dict `extras` raised
+  `AttributeError` on `.items()`; a non-mapping table raised on `.get`; a
+  non-callable table entry raised `TypeError` on call. Now: non-dict
+  `extras` → `{}`; an unusable table keeps every key (the conservative
+  #593 denylist reading — losing an unmodelled body key is the defect this
+  family exists to prevent); a non-callable entry is no predicate for the
+  key it names. The Round 218 typed-wrong drop / well-typed carry contract
+  is unchanged.
+
+**Tests:** `tests/test_fix_round233.py` — hostile-argument totality for all
+three helpers, the junk → 0 counter rule, the unusable-table keep-every-key
+rule, and re-pins of the Round 213/218 contracts.
 ## Round 219 — the Messages-route predicate moved behind the adapter contract (AUDIT #630) (2026-12-16)
 
 `core/gateway.py` (`_speaks_messages`) and `logging_core/db_sink.py` (its

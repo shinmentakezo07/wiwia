@@ -50,6 +50,77 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 233: IR translation-helper totality (2026-12-23)
+
+**Section status:** fixed — #681–#684 (round 233). Tests: `tests/test_fix_round233.py` (a round-225 property invariant unsound for JSON `null`, #684, closed in the same gate).
+
+A hostile-input sweep over the exported helpers of `wiwi/ir/translation.py`
+found three that were not total: junk arguments raised `TypeError`/
+`AttributeError` (unhandled 500s) instead of the documented `ValueError`
+or a conservative default. All three latent — every live caller pre-coerces —
+the same class as the IR totality precedents #591–#593
+(`tests/test_fix_round202.py`), so the guards live in the exported helpers
+and close the class for all callers.
+
+### 681. `check_output_cap` raised `TypeError` on a non-integer cap
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 233
+**Files:** `wiwi/ir/translation.py:377-411` (`check_output_cap`), `:414-416`
+(`wire_output_cap`); direct caller `wiwi/wire/anthropic_messages.py:542`.
+**Trigger:** a cap that is not an integer (a hostile-body `list`, a mis-wired
+caller `str`) raised `TypeError` from the range comparison — an unhandled
+500 — where every documented failure of this helper is a `ValueError` the
+surfaces render as a 400; NaN/inf silently passed the comparisons. Latent:
+every live caller pre-coerces via `wire_output_cap`. **Fix:** route through
+`ir.coerce_int`: non-integer junk raises `ValueError` naming the field, an
+integral float widens, `0` still passes (Round 198 / #584), and
+the `wire_output_cap` None-drop is unchanged.
+
+### 682. `inclusive_prompt`/`exclusive_prompt` raised on junk usage counters
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 233
+**Files:** `wiwi/ir/translation.py:420-478` (`_wire_count`, `inclusive_prompt`,
+`exclusive_prompt`).
+**Trigger:** `Usage` is a plain dataclass with no runtime enforcement and
+these helpers are exported, so a caller that skips the adapter coercion
+handed a typed-wrong counter (a JSON `null`, a string off a lenient proxy)
+and the re-base arithmetic raised `TypeError` mid-encode. Latent: all live
+callers pass `Usage` fields pre-coerced by `_token_count` (AUDIT #194).
+**Fix:** a module-private `_wire_count` (coerce_int, junk → 0) applied to
+both counters; the round-213 re-base math is unchanged.
+
+### 683. `drop_malformed` crashed on hostile `extras`/`typed` arguments
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 233
+**Files:** `wiwi/ir/translation.py:327-363` (`drop_malformed`).
+**Trigger:** a non-dict `extras` raised `AttributeError` on `.items()`; a
+non-mapping table raised on `.get`; a non-callable table entry raised
+`TypeError` on call — each an unhandled 500 for a mis-wired caller. Latent:
+every live caller passes a dict and a real table. **Fix:** non-dict `extras`
+→ `{}`; an unusable table keeps every key (the conservative #593 reading —
+losing an unmodelled body key is the defect this family exists to prevent);
+a non-callable entry is no predicate for the key it names. The round-218
+contract is unchanged.
+
+### 684. The round-225 `parse_partial` property asserted an impossible invariant for JSON `null`
+
+**Severity:** ⚪ Low · **Status:** fixed — round 233 gate
+**Files:** `tests/test_fix_round225.py:174-179`
+(`test_partial_json_never_raises_on_arbitrary_text`);
+`wiwi/streaming/partial_json.py:1001-1046` (`parse_partial`, unchanged).
+**Trigger:** the Hypothesis property asserted `value is not None or complete
+is False`, but `null` is a complete JSON document and `parse_partial`
+correctly returns `(None, True)` for it (probe-verified:
+`parse_partial("null")` → `(None, True)`, `parse_partial("nul")` →
+`(None, False)`). Not a parser defect — `partial_json.py` imports only the
+stdlib and structlog, nothing from the round-233 change. Once the persistent
+`.hypothesis/` DB drew and cached `text='null'`, the suite failed
+deterministically on every run. **Fix:** the assertion now accepts
+`(None, True)` only when the input is whitespace around `null` (BOM-aware,
+trailing-whitespace-aware, matching what `json.loads` accepts); any other
+complete parse returning `None` is still a sentinel leak and still fails.
+
+---
 ## ✅ Fixed — round 231: SSE splitter scaling and multiline frame payloads (2026-12-23)
 
 **Section status:** fixed — #679–#680 (round 231). Test: `tests/test_fix_round231.py` plus the Rust `wiwi-streaming` tests.
