@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from typing import Any
 
 import orjson
@@ -143,6 +144,12 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                     and legacy_fc["name"]):
                 tool_calls = [{"id": _legacy_call_id(legacy_fc["name"]),
                                "function": legacy_fc}]
+        if role != "assistant":
+            # ``tool_calls`` is an assistant-only field. A user/system/tool
+            # message carrying one (malformed or shared-template junk) must
+            # not become a ToolUsePart in that role: adapters would emit a
+            # tool_use block inside a user turn, which Anthropic rejects.
+            tool_calls = []
         if isinstance(content, str):
             parts.append(ir.TextPart(content))
         elif isinstance(content, list):
@@ -163,6 +170,11 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         continue
                     if url.startswith("data:"):
                         header, _, b64 = url.partition(",")
+                        if not b64:
+                            # Empty data URL payload is not an image: it used
+                            # to reach the upstream as ``"data": ""`` (the
+                            # AUDIT #168 class, fixed on the other codecs).
+                            continue
                         mime = header[5:].split(";")[0] or "image/png"
                         parts.append(ir.ImagePart(b64=b64, mime=mime))
                     elif url:
@@ -213,9 +225,11 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         continue
                     if fraw.startswith("data:"):
                         header, _, b64 = fraw.partition(",")
-                        parts.append(ir.DocumentPart(
-                            b64=b64,
-                            mime=header[5:].split(";")[0] or "application/pdf"))
+                        if b64:
+                            parts.append(ir.DocumentPart(
+                                b64=b64,
+                                mime=header[5:].split(";")[0]
+                                or "application/pdf"))
                     else:
                         parts.append(ir.DocumentPart(url=fraw))
         if role == "assistant":
@@ -322,10 +336,18 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         continue
                     if url.startswith("data:"):
                         header, _, b64 = url.partition(",")
+                        if not b64:
+                            continue
                         mime = header[5:].split(";")[0] or "image/png"
                         tool_images.append(ir.ImagePart(b64=b64, mime=mime))
                     elif url:
                         tool_images.append(ir.ImagePart(url=url))
+            elif isinstance(content, dict):
+                # A dict payload is JSON, not Python repr: ``str({...})``
+                # produced ``{'a': 1}`` (single quotes) which is not valid JSON
+                # and which the upstream/model read as garbage. Matches the
+                # Rust port's ``py_str`` for objects.
+                tool_content = orjson.dumps(content).decode()
             else:
                 tool_content = str(content)
             # A tool message with no tool_call_id cannot be correlated to the
@@ -662,7 +684,7 @@ class ChatStreamEncoder:
         # sibling encoders do this (Anthropic since #156, Responses since #367);
         # this surface was the one that emitted text between two tool_calls
         # fragments, which a client reads as a call that already returned.
-        self._deferred: list[tuple[str, str]] = []
+        self._deferred: deque[tuple[str, str]] = deque()
         self._deferred_chars = 0
         # Chunk skeleton built once: id/object/created/model never change for
         # the life of the stream, so only `choices[0]` is mutated per delta
@@ -696,12 +718,12 @@ class ChatStreamEncoder:
         self._deferred.append((kind, text))
         total = self._deferred_chars + len(text)
         while total > MAX_DEFERRED_CHARS and self._deferred:
-            k, t = self._deferred.pop(0)
+            k, t = self._deferred.popleft()
             total -= len(t)
             if total < MAX_DEFERRED_CHARS:
                 keep = MAX_DEFERRED_CHARS - total
                 if keep > 0 and t:
-                    self._deferred.insert(0, (k, t[-keep:]))
+                    self._deferred.appendleft((k, t[-keep:]))
                     total += keep
                 break
         self._deferred_chars = total

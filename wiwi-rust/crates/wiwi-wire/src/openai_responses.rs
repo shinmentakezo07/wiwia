@@ -21,7 +21,7 @@
 //!   delta sequences; `UsageFinal` may repeat and may precede the last content
 //!   delta — buffered last-write-wins, emitted once from the terminal frame.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -116,6 +116,9 @@ fn decode_image(url: &Value) -> Option<ir::ImagePart> {
     }
     if let Some(rest) = url.strip_prefix("data:") {
         let (header, b64) = rest.split_once(',').unwrap_or((rest, ""));
+        if b64.is_empty() {
+            return None; // empty data URL payload: not an image (AUDIT #168)
+        }
         let mime = header.split(';').next().unwrap_or("");
         let mut part = ir::ImagePart::new();
         part.b64 = Some(b64.to_string());
@@ -152,6 +155,9 @@ fn decode_document(c: &Map<String, Value>) -> Option<ir::DocumentPart> {
     }
     if let Some(rest) = raw.strip_prefix("data:") {
         let (header, b64) = rest.split_once(',').unwrap_or((rest, ""));
+        if b64.is_empty() {
+            return None; // empty data URL payload: not a document
+        }
         let mime = header.split(';').next().unwrap_or("");
         let mut doc = ir::DocumentPart::new();
         doc.b64 = Some(b64.to_string());
@@ -239,7 +245,11 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
     // would raise. Only a string names a tool kind, so anything else takes
     // the same default as the type-omitted case.
     let ttype: Option<&str> = t.get("type").and_then(Value::as_str);
-    if ttype == Some("function") {
+    if ttype.is_none() || ttype == Some("function") {
+        // A missing/non-string type is the untyped function-tool default the
+        // sibling codecs take; the old branch only matched "function", so a
+        // typeless entry fell through to the unknown-hosted arm and lost its
+        // parameters/description.
         // A non-dict schema is otherwise stored verbatim and crashes arg
         // validation inside the stream pump (same empty-object default as
         // the missing case). A non-string `name`/`description` reaches the
@@ -1075,6 +1085,9 @@ pub fn builtin_call_item(
     query: &Value,
     builtin: Option<&str>,
 ) -> Map<String, Value> {
+    // The model's args are unvalidated JSON: `{"query": 5}` must not put a
+    // non-string into the item's string-typed query field.
+    let query = query.as_str().unwrap_or("");
     if builtin_is_tool_search(builtin) {
         return obj(vec![
             ("type", s("tool_search_call")),
@@ -1082,10 +1095,7 @@ pub fn builtin_call_item(
             ("status", s("completed")),
             ("execution", s("server")),
             ("call_id", Value::Null),
-            (
-                "arguments",
-                Value::Object(obj(vec![("query", query.clone())])),
-            ),
+            ("arguments", Value::Object(obj(vec![("query", s(query))]))),
         ]);
     }
     obj(vec![
@@ -1094,7 +1104,7 @@ pub fn builtin_call_item(
         ("status", s("completed")),
         (
             "action",
-            Value::Object(obj(vec![("type", s("search")), ("query", query.clone())])),
+            Value::Object(obj(vec![("type", s("search")), ("query", s(query))])),
         ),
     ])
 }
@@ -1353,7 +1363,7 @@ pub struct ResponsesStreamEncoder {
     /// output item on ToolCallClose, exactly as the Anthropic encoder's
     /// defer/flush pair does (AUDIT #367). This buffer used to not exist: the
     /// encoder returned None and the content was silently discarded.
-    pub deferred: Vec<DeferredEntry>,
+    pub deferred: VecDeque<DeferredEntry>,
     pub deferred_chars: usize,
     /// Streaming logprobs accumulator (AUDIT #326): LogprobsDelta has no
     /// Responses event, so the tokens collect here for the terminal object.
@@ -1381,7 +1391,7 @@ impl ResponsesStreamEncoder {
             think_blob: None,
             tools: BTreeMap::new(),
             open_tool: None,
-            deferred: Vec::new(),
+            deferred: VecDeque::new(),
             deferred_chars: 0,
             logprobs: None,
             output: Vec::new(),
@@ -1540,36 +1550,52 @@ impl ResponsesStreamEncoder {
         if text.is_empty() && encrypted_content.is_none_or(|b| b.is_empty()) {
             return;
         }
-        self.deferred.push(DeferredEntry {
+        self.deferred.push_back(DeferredEntry {
             kind,
             text: text.to_string(),
             blob: encrypted_content.map(String::from),
         });
-        let mut total = self.deferred_chars + text.chars().count();
+        // Charge the encrypted blob too: it is the largest part of a reasoning
+        // entry and was excluded from the cap, so a stream of blob-only
+        // thinking deltas behind an open tool could grow unbounded.
+        let blob_len = encrypted_content.map_or(0, |b| b.chars().count());
+        let mut total = self.deferred_chars + text.chars().count() + blob_len;
         while total > MAX_DEFERRED_CHARS && !self.deferred.is_empty() {
-            let entry = self.deferred.remove(0);
-            total -= entry.text.chars().count();
+            let entry = self.deferred.pop_front().expect("checked non-empty");
+            let entry_blob_len = entry.blob.as_deref().map_or(0, |b| b.chars().count());
+            total -= entry.text.chars().count() + entry_blob_len;
             if total < MAX_DEFERRED_CHARS {
-                let keep = MAX_DEFERRED_CHARS - total;
-                if keep > 0 && !entry.text.is_empty() {
-                    let trimmed: String = entry
+                let mut room = MAX_DEFERRED_CHARS - total;
+                let mut blob = entry.blob;
+                if let Some(b) = &blob {
+                    let blen = b.chars().count();
+                    if blen > room {
+                        blob = None;
+                    } else {
+                        room -= blen;
+                    }
+                }
+                let trimmed: String = if room > 0 && !entry.text.is_empty() {
+                    entry
                         .text
                         .chars()
                         .rev()
-                        .take(keep)
+                        .take(room)
                         .collect::<Vec<_>>()
                         .into_iter()
                         .rev()
-                        .collect();
-                    self.deferred.insert(
-                        0,
-                        DeferredEntry {
-                            kind: entry.kind,
-                            text: trimmed,
-                            blob: entry.blob,
-                        },
-                    );
-                    total += keep;
+                        .collect()
+                } else {
+                    String::new()
+                };
+                let kept_blob_len = blob.as_deref().map_or(0, |b| b.chars().count());
+                if !trimmed.is_empty() || blob.is_some() {
+                    total += trimmed.chars().count() + kept_blob_len;
+                    self.deferred.push_front(DeferredEntry {
+                        kind: entry.kind,
+                        text: trimmed,
+                        blob,
+                    });
                 }
                 break;
             }
@@ -4814,5 +4840,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(req.gen_params.max_tokens, Some(0));
+    }
+
+    #[test]
+    fn typeless_tool_is_decoded_as_function() {
+        let req = decode_request(
+            &m(json!({
+                "model": "m", "input": "hi",
+                "tools": [{
+                    "name": "foo", "description": "d",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}
+                }]
+            })),
+            None,
+        )
+        .unwrap();
+        let tool = &req.tools[0];
+        assert_eq!(tool.name, "foo");
+        assert_eq!(tool.description, "d");
+        assert!(tool.builtin.is_none());
+        assert_eq!(
+            tool.parameters_json_schema["properties"]["x"]["type"],
+            json!("string")
+        );
+    }
+
+    #[test]
+    fn builtin_query_is_coerced_to_string() {
+        let item = builtin_call_item("id", &json!(5), Some("web_search"));
+        assert_eq!(item["action"]["query"], json!(""));
+        let item = builtin_call_item("id", &json!("weather"), Some("web_search"));
+        assert_eq!(item["action"]["query"], json!("weather"));
+    }
+
+    #[test]
+    fn empty_data_url_payloads_are_skipped() {
+        assert!(decode_image(&json!("data:image/png;base64,")).is_none());
+        assert!(decode_document(&m(json!({
+            "file_data": "data:application/pdf;base64,"
+        })))
+        .is_none());
+        assert!(decode_image(&json!("data:image/png;base64,QQ==")).is_some());
+    }
+
+    #[test]
+    fn deferred_blob_entries_count_toward_cap() {
+        let mut enc = ResponsesStreamEncoder::new("m", "r");
+        enc.feed(&open(0, "id", "f"));
+        let blob = "b".repeat(10_000);
+        for _ in 0..20 {
+            enc.feed(&IRStreamDelta::ThinkingDelta(ThinkingDelta {
+                text: "".into(),
+                encrypted_content: Some(blob.clone()),
+                ..Default::default()
+            }));
+        }
+        assert!(enc.deferred_chars <= MAX_DEFERRED_CHARS);
+        assert!(enc.deferred.len() <= MAX_DEFERRED_CHARS / blob.len() + 1);
     }
 }

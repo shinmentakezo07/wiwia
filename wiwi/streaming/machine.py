@@ -85,16 +85,20 @@ class DeltaStreamState:
         return problem
 
     def _advance(self, d: dl.IRStreamDelta) -> str | None:
-        # StreamError is the one delta legal from ANY phase, including after a
-        # Finish: it is the abnormal terminal and replaces everything after the
-        # last emitted delta.
+        # A terminal phase accepts nothing further — not even a second
+        # StreamError or a StreamError after StreamEnd. The contract says
+        # "exactly one of StreamEnd | StreamError", and "may terminate at any
+        # point" means any point BEFORE that one terminal, not after it.
+        if self.terminal:
+            return (f"{type(d).__name__} after the stream already ended "
+                    f"(phase={self.phase})")
+        # StreamError is the one delta legal from any non-terminal phase,
+        # including after a Finish: it is the abnormal terminal and replaces
+        # everything after the last emitted delta.
         if isinstance(d, dl.StreamError):
             self.phase = "FAILED"
             self.open_tools.clear()
             return None
-        if self.terminal:
-            return (f"{type(d).__name__} after the stream already ended "
-                    f"(phase={self.phase})")
         if isinstance(d, dl.StreamStart):
             if self.phase == "BODY":
                 return "StreamStart repeated (the contract allows exactly one)"

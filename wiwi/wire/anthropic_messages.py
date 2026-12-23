@@ -977,31 +977,31 @@ class AnthropicStreamEncoder:
         dropping it whole — so the buffer always ends up within the cap, even
         when a single delta is itself larger than the cap.
         """
+        if not text and not sig:
+            return
         self._deferred.append((kind, text, sig))
-        total = self._deferred_chars + len(text)
+        # Charge the signature too: it is carried in memory like the text and
+        # an unbounded run of signature-only entries would otherwise bypass
+        # the cap entirely (the AUDIT #219 growth class).
+        total = self._deferred_chars + len(text) + len(sig or "")
         while total > MAX_DEFERRED_CHARS and self._deferred:
             k, t, s = self._deferred.popleft()
-            total -= len(t)
-            if total < MAX_DEFERRED_CHARS:
-                # This pop overshot the cap: put back the entry's TAIL (the
-                # newest part of it) so the buffer lands exactly at the cap
-                # instead of losing content it had room for.
-                keep = MAX_DEFERRED_CHARS - total
-                if keep > 0 and t:
-                    self._deferred.appendleft((k, t[-keep:], s))
-                    total += keep
-                break
-        # An entry with neither text nor signature leaves nothing to emit;
-        # drop empties so the flush loop never opens a block with no content.
-        # A signature-only entry is meaningful — it ends a buffered thinking
-        # run — so it survives. Eviction cannot create an empty
-        # (``t[-keep:]`` with ``keep > 0`` is non-empty, and ``popleft``
-        # removes rather than empties), so testing the incoming entry is
-        # equivalent to re-scanning the whole buffer on every append — which
-        # cost ~975 us at the 32 768-record cap and kept ``_defer``
-        # quadratic regardless of the running total.
-        if not text and not sig:
-            self._deferred = deque(e for e in self._deferred if e[1] or e[2])
+            total -= len(t) + len(s or "")
+            if total >= MAX_DEFERRED_CHARS:
+                continue
+            # This pop overshot the cap: put back the entry's TAIL (the newest
+            # part of it) so the buffer lands within the cap instead of losing
+            # content it had room for. The signature is opaque and cannot be
+            # trimmed; keep it only if it fits whole.
+            room = MAX_DEFERRED_CHARS - total
+            s_keep = s if s and len(s) <= room else None
+            if s_keep is not None:
+                room -= len(s_keep)
+            tail = t[-room:] if room > 0 and t else ""
+            if tail or s_keep:
+                self._deferred.appendleft((k, tail, s_keep))
+                total += len(tail) + len(s_keep or "")
+            break
         self._deferred_chars = total
 
     def _drain_deferred(self) -> list[bytes]:
@@ -1145,6 +1145,12 @@ class AnthropicStreamEncoder:
                                      {"type": "content_block_stop",
                                       "index": self._block_idx - 1}))
                 return b"".join(out)
+            # An empty thinking delta with no signature carries nothing: do
+            # not open a thinking block and emit an empty thinking_delta for
+            # it. Providers emit blank reasoning fragments; the Chat and
+            # Responses encoders already drop this shape.
+            if not d.text and not d.signature:
+                return None
             # A signature arriving behind an open tool block belongs to the
             # buffered thinking run, not to a block the client has not seen
             # open: defer it with the run so the flush ends the run there,
@@ -1477,19 +1483,44 @@ def _stream_error_type(d: dl.StreamError) -> str:
     vocabulary calls it ``timeout`` (AUDIT #478).
     """
     etype = dl.stream_error_type(d)
-    return _ANTHROPIC_STREAM_TYPES.get(etype, etype)
+    mapped = _ANTHROPIC_ERROR_TYPES.get(etype)
+    if mapped is not None:
+        return mapped
+    # Unknown vendor etype: with an observed status, render it exactly as the
+    # sync error_body does (status vocabulary); without one, preserve the
+    # vendor's own type rather than flattening it to api_error.
+    if d.status is not None:
+        return _ANTHROPIC_TYPE_BY_STATUS.get(d.status, "api_error")
+    return etype
 
 
-# wiwi's vocabulary -> Anthropic's, for the names the two spell differently.
-# ``api_connection_error`` is wiwi's own classification (deltas.
-# stream_error_type) for 408/500/502/503; Anthropic has no such type and the
-# sync ``error_body`` maps it to ``api_error`` — leaving it unmapped here made
-# a mid-stream 503 arrive as a type Anthropic never emits while the identical
-# pre-first-byte 503 rendered ``api_error``.
-_ANTHROPIC_STREAM_TYPES: dict[str, str] = {
-    "timeout": "timeout_error",
-    "api_connection_error": "api_error",
+# wiwi's and Anthropic's vocabulary -> Anthropic's canonical spelling. Shared
+# by the sync ``error_body`` and the streaming ``_stream_error_type`` so the
+# two surfaces cannot disagree about the same failure. ``api_connection_error``
+# is wiwi's own classification (deltas.stream_error_type) for 408/500/502/503;
+# Anthropic has no such type and maps it to ``api_error``.
+_ANTHROPIC_ERROR_TYPES: dict[str, str] = {
+    "authentication_error": "authentication_error",
+    "permission_error": "permission_error",
+    "rate_limit_error": "rate_limit_error",
+    "invalid_request_error": "invalid_request_error",
+    "not_found_error": "not_found_error",
+    "api_error": "api_error",
     "service_unavailable": "overloaded_error",
+    "overloaded_error": "overloaded_error",
+    # Anthropic's own vocabulary, all of which Claude Code switches on.
+    "billing_error": "billing_error",
+    "invalid_tool_use": "invalid_tool_use",
+    "request_too_large": "request_too_large",
+    "timeout_error": "timeout_error",
+    "api_connection_error": "api_error",
+    # wiwi's own vocabulary spells a timeout ``timeout``
+    # (``providers/base.py`` returns ``WiwiError(504, "timeout", …)``);
+    # Anthropic spells the same failure ``timeout_error``.
+    "timeout": "timeout_error",
+    "budget_exceeded": "permission_error",
+    "context_window_exceeded": "invalid_request_error",
+    "content_policy_violation": "invalid_request_error",
 }
 
 
@@ -1538,35 +1569,7 @@ def error_body(status: int, etype: str, message: str,
     failures correctly on the streaming path — the two surfaces must not
     disagree about what went wrong.
     """
-    amap = {"authentication_error": "authentication_error",
-            "permission_error": "permission_error",
-            "rate_limit_error": "rate_limit_error",
-            "invalid_request_error": "invalid_request_error",
-            "not_found_error": "not_found_error",
-            "api_error": "api_error",
-            "service_unavailable": "overloaded_error",
-            "overloaded_error": "overloaded_error",
-            # Anthropic's own vocabulary, all of which Claude Code switches on.
-            # These used to arrive only on ``upstream_type``; flattening them to
-            # api_error stripped the only signal the client had to act on.
-            "billing_error": "billing_error",
-            "invalid_tool_use": "invalid_tool_use",
-            "request_too_large": "request_too_large",
-            "timeout_error": "timeout_error",
-            "api_connection_error": "api_error",
-            # wiwi's own vocabulary spells a timeout ``timeout``
-            # (``providers/base.py`` returns ``WiwiError(504, "timeout", …)``);
-            # Anthropic spells the same failure ``timeout_error``. Mapping the
-            # two apart made the pre-first-byte path render the identical
-            # failure as an opaque ``api_error`` while the streaming path
-            # rendered ``timeout_error`` — the mirror of the 529 defect above,
-            # one line down the same table, where the streaming twin was again
-            # the one that had it right (AUDIT #484).
-            "timeout": "timeout_error",
-            "budget_exceeded": "permission_error",
-            "context_window_exceeded": "invalid_request_error",
-            "content_policy_violation": "invalid_request_error"}
-    mapped = amap.get(etype)
+    mapped = _ANTHROPIC_ERROR_TYPES.get(etype)
     if mapped is None:
         mapped = _ANTHROPIC_TYPE_BY_STATUS.get(status, "api_error")
     body: dict[str, Any] = {

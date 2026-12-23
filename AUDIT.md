@@ -50,6 +50,90 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 230: inbound wire codec hardening (2026-12-22)
+
+**Section status:** fixed — #672–#678 (round 230). Tests: `tests/test_fix_round230.py` plus the Rust `wiwi-wire` tests.
+
+### 672. Chat decoded `tool_calls` on non-assistant messages
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 230
+**Files:** `wiwi/wire/openai_chat.py:147`; `wiwi-rust/crates/wiwi-wire/src/openai_chat.rs:414`.
+**Trigger:** a user/system/tool message carrying a `tool_calls` field (malformed or shared-template junk) became a `ToolUsePart` in that role, which adapters render as a `tool_use` block inside a user turn and Anthropic rejects; a tool-role entry without an `id` even raised. **Fix:** decode `tool_calls` only for assistant messages.
+
+### 673. Empty `data:` URL payloads became empty image/document parts
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 230
+**Files:** `wiwi/wire/openai_chat.py:174`, `:225`, `:336`; `wiwi/wire/openai_responses.py:50-100`; `wiwi-rust/crates/wiwi-wire/src/openai_chat.rs:100`; `wiwi-rust/crates/wiwi-wire/src/openai_responses.rs:112-160`.
+**Trigger:** `data:image/png;base64,` (empty payload) was forwarded upstream as an empty blob instead of being dropped, the AUDIT #168 class on the two remaining decoders. **Fix:** require a non-empty payload before constructing `ImagePart`/`DocumentPart`.
+
+### 674. Anthropic streaming error type disagreed with sync `error_body`
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 230
+**Files:** `wiwi/wire/anthropic_messages.py:1471-1524`, `:1572`; `wiwi-rust/crates/wiwi-wire/src/anthropic_messages.rs:2402-2440`.
+**Trigger:** an unknown vendor etype with an observed status was preserved verbatim on the stream path while the sync body mapped it from the status, so the same failure rendered two different Anthropic error types. **Fix:** one shared mapping table; unknown etypes fall back to the status vocabulary, and are preserved only when no status was observed.
+
+### 675. Anthropic opened a block for an empty thinking delta
+
+**Severity:** ⚪ Low · **Status: fixed** — round 230
+**Files:** `wiwi/wire/anthropic_messages.py:1148-1153`; `wiwi-rust/crates/wiwi-wire/src/anthropic_messages.rs:1959`.
+**Trigger:** a provider emitting an empty `ThinkingDelta` with no signature opened an empty thinking block and a `thinking_delta` frame; the Chat and Responses encoders already dropped this shape. **Fix:** return `None` for an empty unsigned thinking delta.
+
+### 676. Responses dropped the schema of a typeless tool entry
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 230
+**Files:** `wiwi/wire/openai_responses.py:143`; `wiwi-rust/crates/wiwi-wire/src/openai_responses.rs:248`.
+**Trigger:** the function-tool branch matched only `type == "function"` (or absent), but the wire permits a typeless function tool; a typeless tool lost its `description`/`parameters` into the generic branch. **Fix:** treat absent type and `"function"` alike, matching the comment and the Rust port.
+
+### 677. Responses copied a non-string hosted-call query
+
+**Severity:** ⚪ Low · **Status: fixed** — round 230
+**Files:** `wiwi/wire/openai_responses.py:697-707`; `wiwi-rust/crates/wiwi-wire/src/openai_responses.rs:1083`.
+**Trigger:** a `web_search_call` whose arguments carried a non-string `query` (e.g. an integer) was copied into the Responses item, violating the item schema. **Fix:** coerce a non-string query to `""` in `_builtin_call_item` / `builtin_call_item`, covering sync and streaming paths.
+
+### 678. Deferred buffers: quadratic eviction and uncounted opaque payloads
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 230
+**Files:** `wiwi/wire/openai_chat.py:687`; `wiwi/wire/anthropic_messages.py:972-1005`; `wiwi/wire/openai_responses.py:992-1020`; `wiwi-rust/crates/wiwi-wire/src/anthropic_messages.rs:1705`; `wiwi-rust/crates/wiwi-wire/src/openai_responses.rs:1549`.
+**Trigger:** Chat and Responses evicted deferred content from a list with `pop(0)` (quadratic under sustained backpressure); Anthropic and Responses did not charge thinking signatures / encrypted blobs against the deferred byte cap, letting an unbounded run of opaque payloads bypass the bound. **Fix:** use `deque`/`VecDeque`; count signatures and blobs toward the cap and trim them on eviction.
+
+---
+
+## ✅ Fixed — round 229: streaming hardening — contract terminals, journal records, tape sizing, partial JSON (2026-12-22)
+
+**Section status:** fixed — #667–#671 (round 229). Test: `tests/test_fix_round229.py`.
+
+### 667. `DeltaStreamState` accepted `StreamError` after a terminal phase
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 229
+**Files:** `wiwi/streaming/machine.py:87-101`; `wiwi-rust/crates/wiwi-streaming/src/machine.rs:85-104`.
+**Trigger:** the contract says "exactly one of `StreamEnd | StreamError`", but `_advance` checked `StreamError` before the `terminal` guard, so a second `StreamError` or a `StreamError` after `StreamEnd` was accepted and silently rewrote the phase to `FAILED`. **Fix:** check `terminal` first, so only a non-terminal phase accepts the abnormal terminal.
+
+### 668. Journal reader crashed on malformed lines
+
+**Severity:** 🟠 Medium · **Status: fixed** — round 229
+**Files:** `wiwi/streaming/tape_store.py:184-218` (`JournalTail.read_next`), `:757-782` (`JournalStore._parse_records`).
+**Trigger:** a syntactically valid JSON line that was not an object (`123`, `[]`), a non-string `data`, or invalid base64 raised `AttributeError`/`binascii.Error` out of the reconnect gate (`replay_state`/`owner_of`/`read_after`) and the tail loop. The Rust port already skipped such lines. **Fix:** require a record object, a non-bool int `seq`/`fs`, a string `data`, and strict base64 decoding; skip anything else as a torn line.
+
+### 669. `StreamTape` sizing raised on unserializable logprobs
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 229
+**Files:** `wiwi/streaming/resume.py:283-298`.
+**Trigger:** `_delta_size` called `orjson.dumps(delta.logprobs)` unguarded inside `StreamTape.append` on the live stream loop; a lone surrogate in provider logprobs raised `TypeError` and aborted the response. **Fix:** catch serialization failures and charge 0, matching the Rust port's `unwrap_or(0)`.
+
+### 670. Partial-JSON parsers stripped trailing spaces from open strings
+
+**Severity:** ⚪ Low · **Status: fixed** — round 229
+**Files:** `wiwi/streaming/partial_json.py:1015-1023` (`parse_partial`), `:1136-1138` (`PartialJSONParser.finalize`); `wiwi-rust/crates/wiwi-streaming/src/partial_json.rs:955-961`, `:1113-1117`.
+**Trigger:** both entry points did `text.strip()` / `text.trim()`, so an unterminated string value ending in spaces (`{"a": "hello  `) lost them in the partial view and in `finalize()`; `repair_to_object` preserved them, so the two paths disagreed. **Fix:** strip leading whitespace only; trailing whitespace outside a string is already handled by the repair pass and `json.loads`.
+
+### 671. Journal byte-cap dropped the terminal done marker
+
+**Severity:** 🟡 Medium · **Status: fixed** — round 229
+**Files:** `wiwi/streaming/tape_store.py:344-352` (`StreamJournal.append`), `:376-396` (`_write_locked`); `wiwi-rust/crates/wiwi-streaming/src/tape_store.rs:522-530`, `:564-593`.
+**Trigger:** once a journal crossed `max_bytes`, `_write_locked` rejected every later write including the tiny `done` record, so a reconnecting tail loop (`server/app.py:_replay_iter`) waited for the full journal TTL instead of terminating. **Fix:** let the terminal record bypass the data cap while data records remain capped; also update `last_seq` on the done write.
+
+---
+
 ## ✅ Fixed — round 228: server observability and structured operational logs (2026-12-22)
 
 **Section status:** fixed — #663–#666 (round 228). Test: `tests/test_fix_round228.py`.

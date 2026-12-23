@@ -10,6 +10,7 @@ are documented in docs/API_REFERENCE.md; AUDIT #213 tracked the old gap.
 from __future__ import annotations
 
 import time
+from collections import deque
 from typing import Any
 
 import orjson
@@ -65,6 +66,8 @@ def _decode_image(url: Any) -> ir.ImagePart | None:
         return None
     if url.startswith("data:"):
         header, _, b64 = url.partition(",")
+        if not b64:
+            return None  # empty data URL payload: not an image (AUDIT #168)
         mime = header[5:].split(";")[0] or "image/png"
         return ir.ImagePart(b64=b64, mime=mime)
     return ir.ImagePart(url=url)
@@ -85,6 +88,8 @@ def _decode_document(c: dict[str, Any]) -> ir.DocumentPart | None:
     # #184). The field is optional, so junk becomes absent rather than "".
     if raw.startswith("data:"):
         header, _, b64 = raw.partition(",")
+        if not b64:
+            return None  # empty data URL payload: not a document
         return ir.DocumentPart(b64=b64,
                                mime=header[5:].split(";")[0] or "application/pdf",
                                name=name)
@@ -144,7 +149,12 @@ def _decode_tool(t: dict[str, Any]) -> ir.Tool:
         # kind, so treat anything else as an untyped function tool — the same
         # default the type-omitted case already takes.
         ttype = None
-    if ttype == "function":
+    if ttype in (None, "function"):
+        # A missing/non-string type is the untyped function-tool default the
+        # sibling codecs (Chat, Anthropic) take — the comment above already
+        # promised it, but the branch below only matched "function", so a
+        # typeless entry fell through to the unknown-hosted arm and lost its
+        # parameters/description.
         raw_params = t.get("parameters")
         raw_name = t.get("name")
         raw_desc = t.get("description")
@@ -700,6 +710,10 @@ def _builtin_call_item(item_id: str, query: str,
     ``action.query``. Labelling a tool-search step as a web search told the
     client a search that never happened had run, and hid the real one.
     """
+    if not isinstance(query, str):
+        # The model's args are unvalidated JSON: ``{"query": 5}`` must not
+        # put a non-string into the item's string-typed query field.
+        query = ""
     if _builtin_is_tool_search(builtin):
         return {"type": "tool_search_call", "id": item_id, "status": "completed",
                 "execution": "server", "call_id": None,
@@ -863,7 +877,7 @@ class ResponsesStreamEncoder:
         # This buffer used to not exist: the encoder returned None and the
         # content was silently discarded, while a comment claimed the policy
         # "mirrors the Anthropic encoder" — which in fact preserves it.
-        self._deferred: list[tuple[str, str, str | None]] = []
+        self._deferred: deque[tuple[str, str, str | None]] = deque()
         self._deferred_chars = 0
         # Streaming logprobs accumulator (AUDIT #326): LogprobsDelta has no
         # Responses event, so the tokens collect here for the terminal object.
@@ -998,16 +1012,25 @@ class ResponsesStreamEncoder:
         if not text and not encrypted_content:
             return
         self._deferred.append((kind, text, encrypted_content))
-        total = self._deferred_chars + len(text)
+        # Charge the encrypted blob too: it is the largest part of a reasoning
+        # entry and was excluded from the cap, so a stream of blob-only
+        # thinking deltas behind an open tool could grow unbounded.
+        total = (self._deferred_chars + len(text)
+                 + len(encrypted_content or ""))
         while total > MAX_DEFERRED_CHARS and self._deferred:
-            k, t, b = self._deferred.pop(0)
-            total -= len(t)
-            if total < MAX_DEFERRED_CHARS:
-                keep = MAX_DEFERRED_CHARS - total
-                if keep > 0 and t:
-                    self._deferred.insert(0, (k, t[-keep:], b))
-                    total += keep
-                break
+            k, t, b = self._deferred.popleft()
+            total -= len(t) + len(b or "")
+            if total >= MAX_DEFERRED_CHARS:
+                continue
+            room = MAX_DEFERRED_CHARS - total
+            b_keep = b if b and len(b) <= room else None
+            if b_keep is not None:
+                room -= len(b_keep)
+            tail = t[-room:] if room > 0 and t else ""
+            if tail or b_keep:
+                self._deferred.appendleft((k, tail, b_keep))
+                total += len(tail) + len(b_keep or "")
+            break
         self._deferred_chars = total
 
     def _flush_deferred(self) -> list[bytes]:

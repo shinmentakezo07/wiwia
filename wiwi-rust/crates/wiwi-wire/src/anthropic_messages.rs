@@ -1703,46 +1703,52 @@ impl AnthropicStreamEncoder {
     /// than dropping it whole — so the buffer always ends up within the cap,
     /// even when a single delta is itself larger than the cap.
     fn defer(&mut self, kind: DeferredKind, text: String, sig: Option<String>) {
+        if text.is_empty() && sig.as_deref().unwrap_or("").is_empty() {
+            return;
+        }
         let text_len = text.len();
+        let sig_len = sig.as_ref().map_or(0, |s| s.len());
         self.deferred.push_back(DeferredEntry { kind, text, sig });
-        let mut total = self.deferred_chars + text_len;
+        // Charge the signature too: it is carried in memory like the text and
+        // an unbounded run of signature-only entries would otherwise bypass
+        // the cap entirely (the AUDIT #219 growth class).
+        let mut total = self.deferred_chars + text_len + sig_len;
         while total > MAX_DEFERRED_CHARS && !self.deferred.is_empty() {
             let Some(popped) = self.deferred.pop_front() else {
                 break;
             };
-            total -= popped.text.len();
+            let popped_sig_len = popped.sig.as_ref().map_or(0, |s| s.len());
+            total -= popped.text.len() + popped_sig_len;
             if total < MAX_DEFERRED_CHARS {
                 // This pop overshot the cap: put back the entry's TAIL (the
-                // newest part of it) so the buffer lands exactly at the cap
-                // instead of losing content it had room for.
-                let keep = MAX_DEFERRED_CHARS - total;
-                if keep > 0 && !popped.text.is_empty() {
-                    let tail = tail_bytes(&popped.text, keep);
-                    total += tail.len();
+                // newest part of it) so the buffer lands within the cap
+                // instead of losing content it had room for. The signature is
+                // opaque and cannot be trimmed; keep it only if it fits whole.
+                let mut room = MAX_DEFERRED_CHARS - total;
+                let mut keep_sig = popped.sig;
+                if let Some(s) = &keep_sig {
+                    if s.len() > room {
+                        keep_sig = None;
+                    } else {
+                        room -= s.len();
+                    }
+                }
+                let tail = if room > 0 && !popped.text.is_empty() {
+                    tail_bytes(&popped.text, room)
+                } else {
+                    String::new()
+                };
+                let kept_sig_len = keep_sig.as_ref().map_or(0, |s| s.len());
+                if !tail.is_empty() || keep_sig.is_some() {
+                    total += tail.len() + kept_sig_len;
                     self.deferred.push_front(DeferredEntry {
                         kind: popped.kind,
                         text: tail,
-                        sig: popped.sig,
+                        sig: keep_sig,
                     });
                 }
                 break;
             }
-        }
-        // An entry with neither text nor signature leaves nothing to emit;
-        // drop empties so the flush loop never opens a block with no content.
-        // A signature-only entry is meaningful — it ends a buffered thinking
-        // run — so it survives. Eviction cannot create an empty entry, so
-        // testing the incoming entry is equivalent to re-scanning the whole
-        // buffer on every append (which was quadratic, AUDIT #335).
-        if text_len == 0
-            && self
-                .deferred
-                .back()
-                .map(|e| e.sig.is_none())
-                .unwrap_or(false)
-        {
-            self.deferred
-                .retain(|e| !e.text.is_empty() || e.sig.is_some());
         }
         self.deferred_chars = total;
     }
@@ -1949,6 +1955,12 @@ impl AnthropicStreamEncoder {
                         json!({"type": "content_block_stop", "index": self.block_idx - 1}),
                     ));
                     return Some(out);
+                }
+                if t.text.is_empty() && t.signature.as_deref().unwrap_or("").is_empty() {
+                    // Empty thinking delta with no signature: do not open a
+                    // thinking block (and emit an empty thinking_delta) for
+                    // it; the Chat and Responses encoders already drop it.
+                    return None;
                 }
                 // Anything else arriving behind an open tool block — thinking
                 // text, or a signature on its own — belongs to the buffered
@@ -2389,12 +2401,46 @@ impl AnthropicStreamEncoder {
 /// calls it `timeout` (AUDIT #478).
 pub fn stream_error_type(d: &dl::StreamError) -> String {
     let etype = dl::stream_error_type(d);
-    match etype.as_str() {
-        "timeout" => "timeout_error".to_string(),
-        "api_connection_error" => "api_error".to_string(),
-        "service_unavailable" => "overloaded_error".to_string(),
-        _ => etype,
+    if let Some(mapped) = anthropic_error_type(&etype) {
+        return mapped.to_string();
     }
+    // Unknown vendor etype: with an observed status, render it exactly as the
+    // sync error_body does (status vocabulary); without one, preserve the
+    // vendor's own type rather than flattening it to api_error.
+    if let Some(status) = d.status {
+        return anthropic_type_by_status(status).to_string();
+    }
+    etype
+}
+
+/// wiwi's / Anthropic's vocabulary -> Anthropic's canonical spelling. Shared
+/// by `error_body` and `stream_error_type` so the two surfaces cannot
+/// disagree about the same failure.
+fn anthropic_error_type(etype: &str) -> Option<&'static str> {
+    Some(match etype {
+        "authentication_error" => "authentication_error",
+        "permission_error" => "permission_error",
+        "rate_limit_error" => "rate_limit_error",
+        "invalid_request_error" => "invalid_request_error",
+        "not_found_error" => "not_found_error",
+        "api_error" => "api_error",
+        "service_unavailable" => "overloaded_error",
+        "overloaded_error" => "overloaded_error",
+        // Anthropic's own vocabulary, all of which Claude Code switches on.
+        "billing_error" => "billing_error",
+        "invalid_tool_use" => "invalid_tool_use",
+        "request_too_large" => "request_too_large",
+        "timeout_error" => "timeout_error",
+        "api_connection_error" => "api_error",
+        // wiwi's own vocabulary spells a timeout `timeout`
+        // (`providers/base.py` returns `WiwiError(504, "timeout", …)`);
+        // Anthropic spells the same failure `timeout_error`.
+        "timeout" => "timeout_error",
+        "budget_exceeded" => "permission_error",
+        "context_window_exceeded" => "invalid_request_error",
+        "content_policy_violation" => "invalid_request_error",
+        _ => return None,
+    })
 }
 
 /// Port of `_ANTHROPIC_TYPE_BY_STATUS` — fallback when the etype is one the
@@ -2443,37 +2489,8 @@ fn anthropic_type_by_status(status: i64) -> &'static str {
 /// correctly on the streaming path — the two surfaces must not disagree
 /// about what went wrong.
 pub fn error_body(status: i64, etype: &str, message: &str, request_id: &str) -> Map<String, Value> {
-    let mapped: &str = match etype {
-        "authentication_error" => "authentication_error",
-        "permission_error" => "permission_error",
-        "rate_limit_error" => "rate_limit_error",
-        "invalid_request_error" => "invalid_request_error",
-        "not_found_error" => "not_found_error",
-        "api_error" => "api_error",
-        "service_unavailable" => "overloaded_error",
-        "overloaded_error" => "overloaded_error",
-        // Anthropic's own vocabulary, all of which Claude Code switches on.
-        // These used to arrive only on `upstream_type`; flattening them to
-        // api_error stripped the only signal the client had to act on.
-        "billing_error" => "billing_error",
-        "invalid_tool_use" => "invalid_tool_use",
-        "request_too_large" => "request_too_large",
-        "timeout_error" => "timeout_error",
-        "api_connection_error" => "api_error",
-        // wiwi's own vocabulary spells a timeout `timeout`
-        // (`providers/base.py` returns `WiwiError(504, "timeout", …)`);
-        // Anthropic spells the same failure `timeout_error`. Mapping the two
-        // apart made the pre-first-byte path render the identical failure as
-        // an opaque `api_error` while the streaming path rendered
-        // `timeout_error` — the mirror of the 529 defect above, one line down
-        // the same table, where the streaming twin was again the one that
-        // had it right (AUDIT #484).
-        "timeout" => "timeout_error",
-        "budget_exceeded" => "permission_error",
-        "context_window_exceeded" => "invalid_request_error",
-        "content_policy_violation" => "invalid_request_error",
-        _ => anthropic_type_by_status(status),
-    };
+    let mapped: &str =
+        anthropic_error_type(etype).unwrap_or_else(|| anthropic_type_by_status(status));
     let mut err = Map::new();
     err.insert("type".to_string(), json!(mapped));
     err.insert("message".to_string(), json!(message));
@@ -5273,5 +5290,63 @@ mod tests {
         assert!(err.0.contains("must be no greater than"), "{}", err.0);
         let req = decode(json!({"model": "m", "messages": [], "max_tokens": 0})).unwrap();
         assert_eq!(req.gen_params.max_tokens, Some(0));
+    }
+
+    #[test]
+    fn stream_error_type_agrees_with_error_body_on_status() {
+        for status in [400, 403, 429, 504, 529] {
+            let d = dl::StreamError {
+                message: "x".into(),
+                etype: Some("something_new".into()),
+                status: Some(status),
+                kind: "unknown".into(),
+            };
+            assert_eq!(
+                stream_error_type(&d),
+                error_body(status, "something_new", "x", "r")["error"]["type"]
+                    .as_str()
+                    .unwrap()
+            );
+        }
+        let unknown = dl::StreamError {
+            message: "x".into(),
+            etype: Some("FreeTierError".into()),
+            status: None,
+            kind: "unknown".into(),
+        };
+        assert_eq!(stream_error_type(&unknown), "FreeTierError");
+    }
+
+    #[test]
+    fn empty_thinking_delta_does_not_open_a_block() {
+        let mut enc = AnthropicStreamEncoder::new("m", "r");
+        enc.feed(&dl::IRStreamDelta::StreamStart(dl::StreamStart {
+            model: "m".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(enc
+            .feed(&dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "".into(),
+                ..Default::default()
+            }))
+            .is_none());
+        assert!(enc.explain().starts_with("open=none"));
+    }
+
+    #[test]
+    fn deferred_signature_entries_count_toward_cap() {
+        let mut enc = AnthropicStreamEncoder::new("m", "r");
+        let _ = enc.feed(&open(0, "id", "f"));
+        let big = "s".repeat(10_000);
+        for _ in 0..40 {
+            let _ = enc.feed(&dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: "".into(),
+                signature: Some(big.clone()),
+                ..Default::default()
+            }));
+        }
+        assert!(enc.deferred_chars <= MAX_DEFERRED_CHARS);
+        assert!(enc.deferred.len() <= MAX_DEFERRED_CHARS / big.len() + 1);
     }
 }

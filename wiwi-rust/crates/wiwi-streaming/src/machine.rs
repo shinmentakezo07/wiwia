@@ -83,20 +83,24 @@ impl DeltaStreamState {
     }
 
     fn advance(&mut self, d: &IRStreamDelta) -> Option<String> {
-        // StreamError is the one delta legal from ANY phase, including after
-        // a Finish: it is the abnormal terminal and replaces everything after
-        // the last emitted delta.
-        if let IRStreamDelta::StreamError(_) = d {
-            self.phase = Phase::Failed;
-            self.open_tools.clear();
-            return None;
-        }
+        // A terminal phase accepts nothing further — not even a second
+        // StreamError or a StreamError after StreamEnd. The contract says
+        // "exactly one of StreamEnd | StreamError", and "may terminate at any
+        // point" means any point BEFORE that one terminal, not after it.
         if self.terminal() {
             return Some(format!(
                 "{} after the stream already ended (phase={})",
                 d.type_name(),
                 self.phase.as_str()
             ));
+        }
+        // StreamError is the one delta legal from any non-terminal phase,
+        // including after a Finish: it is the abnormal terminal and replaces
+        // everything after the last emitted delta.
+        if let IRStreamDelta::StreamError(_) = d {
+            self.phase = Phase::Failed;
+            self.open_tools.clear();
+            return None;
         }
         if let IRStreamDelta::StreamStart(_) = d {
             if self.phase == Phase::Body {
@@ -366,6 +370,27 @@ mod tests {
             mk_err(),
         ];
         assert_eq!(validate_stream(&deltas), None);
+    }
+
+    #[test]
+    fn stream_error_after_terminal_is_a_violation() {
+        let mk_err = || {
+            IRStreamDelta::StreamError(StreamError {
+                message: "late".into(),
+                ..Default::default()
+            })
+        };
+        let after_end = vec![
+            start(),
+            IRStreamDelta::Finish(Finish::default()),
+            IRStreamDelta::StreamEnd,
+            mk_err(),
+        ];
+        assert!(validate_stream(&after_end)
+            .unwrap()
+            .contains("already ended"));
+        let twice = vec![start(), mk_err(), mk_err()];
+        assert!(validate_stream(&twice).unwrap().contains("already ended"));
     }
 
     #[test]

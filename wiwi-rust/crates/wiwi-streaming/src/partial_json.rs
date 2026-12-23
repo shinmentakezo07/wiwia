@@ -955,7 +955,10 @@ pub fn parse_partial(text: &str, scanned: Option<Scanned>) -> (Value, bool) {
     if text.trim().is_empty() {
         return (Value::Object(empty), false);
     }
-    let mut text = text.trim();
+    // Strip LEADING whitespace only: trailing whitespace inside an
+    // unterminated string is content, and stripping it lost those spaces from
+    // the streamed partial view and `finalize()`.
+    let mut text = text.trim_start();
     let scanned_val = match scanned {
         Some(s) => s,
         None => {
@@ -1111,7 +1114,7 @@ impl PartialJSONParser {
             return Value::Object(serde_json::Map::new());
         }
         let scanned = self.scanned();
-        let repaired = repair_truncated_json(self.buf.trim(), Some(scanned));
+        let repaired = repair_truncated_json(self.buf.trim_start(), Some(scanned));
         match serde_json::from_str::<Value>(&repaired) {
             Ok(v) if v.is_object() => v,
             Ok(v) => serde_json::json!({"value": v}),
@@ -1284,6 +1287,20 @@ mod tests {
             serde_json::json!(123)
         );
         assert!(parse_repaired_json("").is_none());
+    }
+
+    #[test]
+    fn parse_partial_preserves_trailing_spaces_in_open_string() {
+        let (v, complete) = parse_partial(r#"{"a": "hello  "#, None);
+        assert!(!complete);
+        assert_eq!(v["a"], "hello  ");
+        let mut p = PartialJSONParser::new();
+        p.feed(r#"{"a": "hello  "#);
+        p.feed(r#"world"}"#);
+        assert_eq!(p.finalize()["a"], "hello  world");
+        let (v, complete) = parse_partial("{\"a\": 1}   \n", None);
+        assert!(complete);
+        assert_eq!(v["a"], 1);
     }
 
     #[test]

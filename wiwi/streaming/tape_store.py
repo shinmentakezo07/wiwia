@@ -181,8 +181,10 @@ class JournalTail:
                 rec = orjson.loads(line)
             except ValueError:
                 continue
+            if not isinstance(rec, dict):
+                continue
             seq = rec.get("seq")
-            if not isinstance(seq, int):
+            if not isinstance(seq, int) or isinstance(seq, bool):
                 continue
             done = bool(rec.get("done", False))
             if seq == 0 and not done:
@@ -197,13 +199,21 @@ class JournalTail:
             # caller's fixed ``last_seq`` rather than an advancing cursor.
             if not done and seq <= self._last_seq:
                 continue
-            chunk = base64.b64decode(rec.get("data", ""))
+            raw_data = rec.get("data", "")
+            if not isinstance(raw_data, str):
+                raw_data = ""
+            try:
+                chunk = base64.b64decode(raw_data, validate=True)
+            except (ValueError, TypeError):
+                # Our own writes are always valid base64; a line that fails
+                # to decode is not one of ours — treat it like a torn tail.
+                continue
             if done:
                 self._last_seq = max(self._last_seq, seq)
                 out.append((seq, chunk, True))
                 continue
             first = rec.get("fs")
-            if not isinstance(first, int):
+            if not isinstance(first, int) or isinstance(first, bool):
                 first = seq
             frames = _frames_after(chunk, first, self._last_seq)
             if not frames:
@@ -334,9 +344,11 @@ class StreamJournal:
             if done:
                 # Terminal: everything before it must land first, then the
                 # done marker is written directly (it must never sit behind
-                # a full buffer when the reader checks completion).
+                # a full buffer when the reader checks completion). It also
+                # bypasses the byte cap (see ``_write_locked``).
                 await self._flush_locked()
-                await self._write_locked(record)
+                await self._write_locked(record, terminal=True)
+                self._last_seq = seq
                 return
             self._buf.extend(record)
             now = time.monotonic()
@@ -361,19 +373,22 @@ class StreamJournal:
         self._buf_since = 0.0
         await self._write_locked(payload)
 
-    async def _write_locked(self, payload: bytes) -> None:
+    async def _write_locked(self, payload: bytes, terminal: bool = False) -> None:
         def _write(fh, path, size) -> int:
-            # Per-journal byte cap: once exceeded, stop appending for the rest
-            # of the stream. Replay degrades to the first max_bytes of chunks
-            # (the done record never lands, so tail-followers expire by TTL).
-            if self._overflow:
+            # Per-journal byte cap: once exceeded, stop appending DATA for the
+            # rest of the stream. Replay degrades to the first max_bytes of
+            # chunks. The terminal done marker is tiny and is still written
+            # past the cap: dropping it left a reconnecting tail loop waiting
+            # for the TTL instead of terminating (the done record is the only
+            # completion signal the tail loop has).
+            if self._overflow and not terminal:
                 return size
             if size is None:
                 try:
                     size = path.stat().st_size
                 except OSError:
                     size = 0
-            if size + len(payload) > self._max_bytes:
+            if size + len(payload) > self._max_bytes and not terminal:
                 self._overflow = True
                 return size
             fh.write(payload)
@@ -739,18 +754,30 @@ class JournalStore:
                 rec = orjson.loads(line)
             except ValueError:
                 continue  # torn tail from a concurrent append
+            if not isinstance(rec, dict):
+                # A syntactically valid JSON line that is not a record (e.g.
+                # a foreign or corrupted file): skip it rather than letting
+                # ``rec.get`` raise out of the reconnect gate.
+                continue
             seq = rec.get("seq")
-            if not isinstance(seq, int) or seq <= last_seq:
+            if (not isinstance(seq, int) or isinstance(seq, bool)
+                    or seq <= last_seq):
                 continue
             owner = rec.get("owner")
             first = rec.get("fs")
-            if not isinstance(first, int):
+            if not isinstance(first, int) or isinstance(first, bool):
                 # A record written before the field existed: a single frame.
                 first = seq
-            out.append((seq,
-                        base64.b64decode(rec.get("data", "")),
-                        bool(rec.get("done", False)),
-                        first,
+            raw_data = rec.get("data", "")
+            if not isinstance(raw_data, str):
+                raw_data = ""
+            try:
+                chunk = base64.b64decode(raw_data, validate=True)
+            except (ValueError, TypeError):
+                # Our own writes are always valid base64; skip anything else
+                # rather than crash the reader on a line we never wrote.
+                continue
+            out.append((seq, chunk, bool(rec.get("done", False)), first,
                         owner if isinstance(owner, str) else None))
         return out
 

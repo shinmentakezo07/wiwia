@@ -1302,3 +1302,32 @@ UTF-8 round-trip per frame. Also removed `wire/openai_completions.error_body`,
 a byte-identical duplicate of the chat dialect's: both `app._error_body_for`
 and `errors.error_body_for` already route the `completions` surface to
 `openai_chat.error_body`, so nothing could reach it.
+
+## Round 230 — inbound wire codec hardening (2026-12-22)
+
+**Full register: AUDIT #672–#678.** Tests: `tests/test_fix_round230.py`, plus
+the Rust `wiwi-wire` suite. Every Python change is mirrored in
+`wiwi-rust/crates/wiwi-wire/`.
+
+**Chat decode (AUDIT #672, #673).** `tool_calls` is decoded only for assistant
+messages — a user/system/tool message carrying one no longer produces a
+`ToolUsePart` in that role (and a tool-role entry without an `id` no longer
+raises). A dict tool-message content payload is serialized as JSON, not Python
+repr. Empty `data:` URL payloads are dropped instead of forwarding an empty
+blob (the AUDIT #168 class).
+
+**Anthropic (AUDIT #674, #675).** One shared error-type table backs sync
+`error_body` and streaming `_stream_error_type`; an unknown vendor etype with
+an observed status maps from the status exactly as the sync body does, and is
+preserved only when no status was observed. An empty unsigned `ThinkingDelta`
+no longer opens an empty thinking block.
+
+**Responses (AUDIT #676, #677).** A typeless tool entry decodes as a function
+tool with its description/parameters intact, matching the Rust port. A
+non-string hosted-call `query` is coerced to `""` in the item built for both
+sync and streaming paths.
+
+**Deferred buffers (AUDIT #678).** Chat and Responses use a deque instead of a
+list for deferred content (no more `pop(0)` quadratic eviction), and Anthropic
+and Responses charge signatures / encrypted blobs against the deferred cap,
+trimming opaque payloads on eviction.

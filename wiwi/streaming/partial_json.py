@@ -1014,7 +1014,13 @@ def parse_partial(
     """
     if not text or not text.strip():
         return {}, False
-    text = text.strip()
+    # Strip LEADING whitespace only. Trailing whitespace inside an
+    # unterminated string is content (``{"a": "x  `` is the model writing a
+    # value that ends in spaces); stripping it here lost those spaces from
+    # both the streamed partial view and ``finalize()``. Trailing whitespace
+    # outside a string is handled by the repair pass and accepted by
+    # ``json.loads``, so there is nothing to gain by stripping it.
+    text = text.lstrip()
     if scanned is None:
         if text.startswith("\ufeff"):
             text = text[1:].lstrip()
@@ -1059,7 +1065,7 @@ class PartialJSONParser:
         self._min_interval_s = max(0.0, min_interval_ms) / 1000.0
 
     def _scanned(self) -> tuple[list[str], bool, int, bool, bool]:
-        """The scan of ``self._buf.strip()``, resumed from the last feed.
+        """The scan of ``self._buf.lstrip()``, resumed from the last feed.
 
         Leading whitespace is never inside a string, so stripping it only
         shifts ``open_idx``; trailing whitespace changes no field returned.
@@ -1129,7 +1135,7 @@ class PartialJSONParser:
         """Repair and parse the accumulated buffer. Always returns a dict."""
         if not self._buf.strip():
             return {}
-        repaired = _repair_truncated_json(self._buf.strip(), self._scanned())
+        repaired = _repair_truncated_json(self._buf.lstrip(), self._scanned())
         try:
             result = json.loads(repaired)
         except (json.JSONDecodeError, RecursionError):

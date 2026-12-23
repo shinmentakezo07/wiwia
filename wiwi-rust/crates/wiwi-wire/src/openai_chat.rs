@@ -97,6 +97,11 @@ fn now_unix() -> i64 {
 /// `default_mime` (`image/png` for images, `application/pdf` for documents).
 fn data_url(url: &str, default_mime: &str) -> Option<(String, String)> {
     let (header, b64) = url.split_once(',')?;
+    if b64.is_empty() {
+        // An empty data URL payload is not an image/document: it used to
+        // reach the upstream as `"data": ""` (the AUDIT #168 class).
+        return None;
+    }
     let raw = header.get(5..).unwrap_or("");
     let mime = raw.split(';').next().unwrap_or("");
     Some((
@@ -406,7 +411,12 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             }
         }
 
-        decode_tool_calls(&tool_calls, &mut parts)?;
+        if role == ir::Role::Assistant {
+            // `tool_calls` is an assistant-only field. A user/system/tool
+            // message carrying one must not become a ToolUsePart in that
+            // role (adapters would emit a tool_use block inside a user turn).
+            decode_tool_calls(&tool_calls, &mut parts)?;
+        }
 
         if role == ir::Role::Tool {
             // OpenAI spec: tool message content is a string. Coerce the other
@@ -1765,5 +1775,42 @@ mod tests {
         })))
         .unwrap();
         assert_eq!(req.gen_params.max_tokens, Some(0));
+    }
+
+    #[test]
+    fn non_assistant_tool_calls_are_ignored() {
+        let req = decode_request(&m(json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": {"a": 1}, "tool_calls": [{"function": {"name": "g"}}]}
+            ]
+        })))
+        .unwrap();
+        assert!(!req.messages[0]
+            .parts
+            .iter()
+            .any(|p| matches!(p, ir::Part::ToolUse(_))));
+        match &req.messages[1].parts[0] {
+            ir::Part::ToolResult(t) => assert_eq!(t.content, r#"{"a":1}"#),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_data_url_payloads_are_skipped() {
+        assert!(data_url("data:image/png;base64,", "image/png").is_none());
+        let req = decode_request(&m(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}},
+                {"type": "file", "file": {"file_data": "data:application/pdf;base64,"}}
+            ]}]
+        })))
+        .unwrap();
+        assert!(!req.messages[0]
+            .parts
+            .iter()
+            .any(|p| matches!(p, ir::Part::Image(_) | ir::Part::Document(_))));
     }
 }

@@ -522,9 +522,11 @@ impl StreamJournal {
         if done {
             // Terminal: everything before it must land first, then the done
             // marker is written directly (it must never sit behind a full
-            // buffer when the reader checks completion).
+            // buffer when the reader checks completion). It also bypasses the
+            // byte cap (see `write_locked`).
             self.flush_locked(&mut st).await?;
-            self.write_locked(&mut st, &record).await?;
+            self.write_locked(&mut st, &record, true).await?;
+            self.last_seq.store(seq, Ordering::Release);
             return Ok(());
         }
         st.buf.extend_from_slice(&record);
@@ -556,11 +558,16 @@ impl StreamJournal {
         }
         let payload = std::mem::take(&mut st.buf);
         st.buf_since = None;
-        self.write_locked(st, &payload).await
+        self.write_locked(st, &payload, false).await
     }
 
-    async fn write_locked(&self, st: &mut JournalState, payload: &[u8]) -> std::io::Result<()> {
-        if st.overflow {
+    async fn write_locked(
+        &self,
+        st: &mut JournalState,
+        payload: &[u8],
+        terminal: bool,
+    ) -> std::io::Result<()> {
+        if st.overflow && !terminal {
             return Ok(());
         }
         if st.fh.is_none() {
@@ -583,7 +590,7 @@ impl StreamJournal {
                 .map(|m| m.len() as i64)
                 .unwrap_or(0),
         };
-        if size + payload.len() as i64 > self.max_bytes {
+        if size + payload.len() as i64 > self.max_bytes && !terminal {
             // The Python writes each record as it arrives, so records before
             // the overflow stay replayable. Here the payload is a batch, so
             // land the largest whole-record prefix that still fits (a partial
@@ -1290,6 +1297,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn journal_overflow_still_writes_done_marker() {
+        let tmp = TempDir::new();
+        let s = JournalStore::new(tmp.0.join("journals"), 600.0, 1024);
+        let j = s.open("overflow", Some("kid")).await;
+        j.append(1, b"data: ok\n\n", false, None).await.unwrap();
+        j.flush().await.unwrap();
+        j.append(2, &[b'x'; 2000], false, None).await.unwrap();
+        j.finish(2).await.unwrap();
+        assert_eq!(j.last_seq(), 2);
+        assert!(s.is_complete("overflow"));
+        let recs = s.read_after("overflow", 0);
+        assert_eq!(recs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[tokio::test]
     async fn journal_tolerates_torn_line() {
         let tmp = TempDir::new();
         let s = store(&tmp);
@@ -1307,6 +1329,30 @@ mod tests {
             fh.write_all(br#"{"seq":2,"ts":"#).unwrap();
         }
         let recs = s.read_after("req2", 0);
+        assert_eq!(recs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn journal_skips_non_record_and_bad_base64_lines() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let rid = "corrupt";
+        let path = s.path_for(rid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&StreamJournal::owner_record("kid"));
+        raw.extend_from_slice(b"123\n");
+        raw.extend_from_slice(b"{\"seq\": true, \"data\": \"\"}\n");
+        raw.extend_from_slice(b"{\"seq\": 2, \"data\": \"!!!not-base64!!!\"}\n");
+        raw.extend_from_slice(&StreamJournal::encode_record(
+            1,
+            b"data: hi\n\n",
+            false,
+            Some(1),
+        ));
+        std::fs::write(&path, raw).unwrap();
+        assert_eq!(s.owner_of(rid), Some("kid".to_string()));
+        let recs = s.read_after(rid, 0);
         assert_eq!(recs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
     }
 
@@ -1710,8 +1756,10 @@ mod tests {
         j.append(1, &big, false, None).await.unwrap();
         j.append(2, &big, false, None).await.unwrap(); // pushes past 1 KiB
         j.finish(2).await.unwrap();
-        // Replay degrades to the records that fit: the done record never lands.
-        assert!(!s.is_complete("cap"));
+        // Replay degrades to the data records that fit, but the tiny terminal
+        // done marker still lands past the cap so a reconnecting tail loop
+        // terminates instead of waiting for the TTL (round 229).
+        assert!(s.is_complete("cap"));
         assert_eq!(s.read_after("cap", 0).len(), 1);
     }
 

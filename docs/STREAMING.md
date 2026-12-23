@@ -47,7 +47,9 @@ help from the gateway and the encoders' buffering:
   last-write-wins and emit once from their terminal frame, so the client sees a
   single usage figure.
 - **`StreamError` may terminate at any point** — it is the abnormal-path
-  terminal and needs no preceding `Finish`.
+  terminal and needs no preceding `Finish`. It is still one of the two
+  terminals: a second `StreamError` or a `StreamError` after `StreamEnd` is a
+  contract violation.
 
 All delta variants are `@dataclass(frozen=True)` — adapters hold mutable per-stream decode state on the adapter instance, never on deltas.
 
@@ -58,9 +60,10 @@ invisible rather than loud, the contract is also implemented as a state machine
 in `wiwi/streaming/machine.py`:
 
 - **`DeltaStreamState`** — a pure observer. `observe(delta)` advances the phase
-  (`START → BODY → FINISHED → DONE`, with `FAILED` reachable from anywhere) and
-  returns the **first** problem or `None`. It never raises, so it is safe on a
-  live path.
+  (`START → BODY → FINISHED → DONE`, with `FAILED` reachable from any
+  non-terminal phase) and returns the **first** problem or `None`. It never
+  raises, so it is safe on a live path. Once `DONE` or `FAILED` is reached, any
+  further delta (including another `StreamError`) is a violation.
 - **`validate_stream(deltas)`** — the test-facing form; returns the first
   violation or `None`. Both terminal outcomes are accepted (`DONE` from
   `Finish`+`StreamEnd`, `FAILED` from `StreamError` with no `StreamEnd`).

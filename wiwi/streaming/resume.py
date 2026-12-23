@@ -287,9 +287,15 @@ def _delta_size(delta: dl.IRStreamDelta) -> int:
         # them accumulate past the budget without ever triggering eviction —
         # a 20k-token response with ``logprobs`` retained ~5 MB against a
         # ``bytes == 0`` accounting. Charge their real size so the bound holds.
+        # ``orjson`` rejects a lone surrogate / over-deep value, and this runs
+        # inside ``append`` on the live stream loop: a sizing failure must
+        # never abort the response. The Rust port charges 0 in the same case.
         if not delta.logprobs:
             return 0
-        return len(orjson.dumps(delta.logprobs))
+        try:
+            return len(orjson.dumps(delta.logprobs))
+        except (TypeError, ValueError, RecursionError):
+            return 0
     if isinstance(delta, dl.UsageFinal):
         return 32
     if isinstance(delta, dl.Finish):
