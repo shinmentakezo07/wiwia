@@ -45,8 +45,8 @@ pub fn percentile(values: &[f64], p: f64) -> f64 {
     percentile_sorted(&v, p)
 }
 
-/// Port of `tps_sample_ratio`.
-pub fn tps_sample_ratio(samples: i64, requests: i64) -> f64 {
+/// Port of `sample_ratio`.
+pub fn sample_ratio(samples: i64, requests: i64) -> f64 {
     if requests == 0 {
         0.0
     } else {
@@ -113,8 +113,9 @@ pub fn overview(events: &[LogEvent], minutes: i64, now: f64) -> Value {
         "cache_hit_rate": if requests > 0 { round_to(cache_hits as f64 / requests as f64, 4) } else { 0.0 },
         "tps_avg": if tps_values.is_empty() { 0.0 } else { round_to(tps_values.iter().sum::<f64>() / tps_values.len() as f64, 2) },
         "tps_p95": round_to(p95(&tps_values), 2),
-        "tps_sample_ratio": tps_sample_ratio(tps_values.len() as i64, requests),
+        "tps_sample_ratio": sample_ratio(tps_values.len() as i64, requests),
         "ttft_p95_ms": round_to(p95(&ttft_values), 1),
+        "ttft_sample_ratio": sample_ratio(ttft_values.len() as i64, requests),
         "latency_p95_ms": round_to(p95(&latency), 1),
         "cost": round_to(win.iter().map(|e| e.cost).sum::<f64>(), 6),
         "cache_savings": round_to(win.iter().map(|e| e.cache_savings).sum::<f64>(), 6),
@@ -195,7 +196,7 @@ pub fn timeseries(
                     "t": first_t + i as i64 * size,
                     "tps_avg": if v.is_empty() { 0.0 } else { round_to(v.iter().sum::<f64>() / v.len() as f64, 2) },
                     "tps_p95": round_to(p95(v), 2),
-                    "tps_sample_ratio": tps_sample_ratio(v.len() as i64, req_buckets[i]),
+                    "tps_sample_ratio": sample_ratio(v.len() as i64, req_buckets[i]),
                 })
             })
             .collect()

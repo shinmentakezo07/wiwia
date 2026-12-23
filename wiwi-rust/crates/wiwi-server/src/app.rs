@@ -470,6 +470,10 @@ pub async fn run_chat_like(
     headers: &HeaderMap,
     body_len: usize,
 ) -> Result<Response, APIError> {
+    // TTFT/latency are measured from handler entry, so they include decode,
+    // auth, rate-limit and budget admission — the same origin the Python
+    // `_chat_like` uses after the admission-boundary fix.
+    let request_started = std::time::Instant::now();
     let codec = codec_for(surface);
     let surf = surface;
     // Server-held Responses history (key-scoped; an id is never a capability).
@@ -582,6 +586,7 @@ pub async fn run_chat_like(
         if !ok {
             state.limiter.release(&info.key_id, &request_id);
             let mut refused = RequestContext::new(surf, ir_req.clone());
+            refused.started = request_started;
             refused.request_id = request_id.clone();
             refused.auth = Some(Arc::new(info.clone()));
             refused.group = Some(group.clone());
@@ -601,6 +606,7 @@ pub async fn run_chat_like(
         reserved = est_spend;
     }
     let mut ctx = RequestContext::new(surf, ir_req.clone());
+    ctx.started = request_started;
     ctx.request_id = request_id.clone();
     ctx.auth = Some(Arc::new(info.clone()));
     ctx.group = Some(group.clone());

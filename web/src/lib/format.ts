@@ -62,8 +62,13 @@ export function mean(xs: number[]): number {
   return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0;
 }
 
-export function p95(xs: number[]): number {
+/** Nearest-rank percentile (matches backend `percentile_sorted`). */
+export function percentile(xs: number[], q: number): number {
   if (!xs.length) return 0;
   const s = [...xs].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.floor(s.length * 0.95))];
+  return s[Math.min(s.length - 1, Math.max(0, Math.ceil(s.length * q) - 1))];
+}
+
+export function p95(xs: number[]): number {
+  return percentile(xs, 0.95);
 }

@@ -4,7 +4,7 @@
 //! * [`events`] — `LogEvent` for the three streams (request / proxy / audit).
 //!   Never mixed.
 //! * [`hist`] — compact log-scale histograms for percentile rollups.
-//! * [`stats`] — `VALID_METRICS` + `tps_sample_ratio`, defined locally (the
+//! * [`stats`] — `VALID_METRICS` + `sample_ratio`, defined locally (the
 //!   Python lives in `wiwi.server.stats`; the Rust crate graph forbids this
 //!   crate depending on wiwi-server, which depends on this crate).
 //! * [`db_sink`] — the SQLAlchemy async DB sink ported to `sqlx` (SQLite

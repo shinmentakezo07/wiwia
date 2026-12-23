@@ -54,7 +54,7 @@ import type {
   ShareRow,
 } from "@/components/console-visuals";
 import { fmtInt, fmtPct, fmtTime, fmtTokens, fmtUsd, groupBy, mean } from "@/lib/format";
-import { deltaVsPrevHour, hourlySeries } from "@/lib/dashboard-metrics";
+import { deltaVsPrevHour, hourlyPercentileSeries, hourlySeries } from "@/lib/dashboard-metrics";
 
 const LIVE_WINDOW = 30;
 /** Trailing window the per-second pulse meter keeps in memory. */
@@ -365,7 +365,14 @@ export function DashboardPage() {
     () => hourlySeries(mkPoints(logs, (l) => (l.status >= 400 ? 1 : 0)), Date.now()),
     [logs],
   );
-  const ttftSpark = useMemo(() => hourlySeries(mkPoints(logs, (l) => l.ttft_ms), Date.now()), [logs]);
+  const ttftSpark = useMemo(
+    () =>
+      hourlyPercentileSeries(
+        mkPoints(logs.filter((l) => l.ttft_ms > 0), (l) => l.ttft_ms),
+        Date.now(),
+      ),
+    [logs],
+  );
 
   // Current vs previous hour totals for the delta chips. The request-log ring
   // holds ~500 events, enough to cover both windows at personal-gateway volume.
@@ -526,6 +533,8 @@ export function DashboardPage() {
   // wording rather than printing NaN%.
   const tpsSharePct =
     typeof o?.tps_sample_ratio === "number" ? Math.round(o.tps_sample_ratio * 100) : null;
+  const ttftSharePct =
+    typeof o?.ttft_sample_ratio === "number" ? Math.round(o.ttft_sample_ratio * 100) : null;
 
   const healthyCount = healthItems.filter((h) => h.ok).length;
   const healthTone =
@@ -630,7 +639,13 @@ export function DashboardPage() {
           value={o ? `${Math.round(o.ttft_p95_ms)} ms` : "—"}
           numeric={o?.ttft_p95_ms}
           format={(v) => `${Math.round(v)} ms`}
-          sub={o ? `p95 latency ${fmtInt(o.latency_p95_ms)} ms` : undefined}
+          sub={
+            o
+              ? `p95 latency ${fmtInt(o.latency_p95_ms)} ms${
+                  ttftSharePct === null ? "" : ` · ${ttftSharePct}% sampled`
+                }`
+              : undefined
+          }
           spark={ttftSpark}
           waiting={!hasTraffic}
         />

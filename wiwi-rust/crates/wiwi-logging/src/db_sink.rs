@@ -33,7 +33,7 @@ use sqlx::Row;
 
 use crate::events::{now_epoch_s, LogEvent};
 use crate::hist::{self, Hist};
-use crate::stats::{round_to, tps_sample_ratio, VALID_METRICS};
+use crate::stats::{round_to, sample_ratio, VALID_METRICS};
 
 // ---------------------------------------------------------------------------
 // dialect-neutral plumbing (SQLAlchemy AsyncEngine -> LogDb)
@@ -1762,6 +1762,7 @@ impl DBSink {
                    SUM(CASE WHEN usage_estimated = 1 THEN 1 ELSE 0 END) AS estimated_requests, \
                    SUM(CASE WHEN cache_hit = 1 OR tok_cached > 0 THEN 1 ELSE 0 END) AS cache_hits, \
                    SUM(CASE WHEN tps > 0 THEN 1 ELSE 0 END) AS tps_samples, \
+                   SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END) AS ttft_samples, \
                    COALESCE(SUM(cost), 0) AS cost, \
                    COALESCE(SUM(cache_savings), 0) AS cache_savings \
                    FROM request_logs "
@@ -1781,8 +1782,9 @@ impl DBSink {
         let estimated_requests = row.opt_int(7)?.unwrap_or(0);
         let cache_hits = row.opt_int(8)?.unwrap_or(0);
         let tps_samples_raw = row.opt_int(9)?.unwrap_or(0);
-        let cost = row.opt_real(10)?.unwrap_or(0.0);
-        let cache_savings = row.opt_real(11)?.unwrap_or(0.0);
+        let ttft_samples_raw = row.opt_int(10)?.unwrap_or(0);
+        let cost = row.opt_real(11)?.unwrap_or(0.0);
+        let cache_savings = row.opt_real(12)?.unwrap_or(0.0);
 
         // Rolled-up rows must still count, or the dashboard silently
         // shrinks every time the cap pruned.
@@ -1902,14 +1904,23 @@ impl DBSink {
         // per-window count, not the size of the capped sample.
         m.insert(
             "tps_sample_ratio".into(),
-            num(tps_sample_ratio(
-                tps_samples_raw + roll.tps_count,
-                requests_total,
-            )),
+            num(sample_ratio(tps_samples_raw + roll.tps_count, requests_total)),
         );
         m.insert(
             "ttft_p95_ms".into(),
             num(round_to(pct(&ttft_values, "ttft_ms"), 1)),
+        );
+        let ttft_samples_roll: i64 = roll
+            .hist
+            .get("ttft_ms")
+            .map(|h| h.values().sum())
+            .unwrap_or(0);
+        m.insert(
+            "ttft_sample_ratio".into(),
+            num(sample_ratio(
+                ttft_samples_raw + ttft_samples_roll,
+                requests_total,
+            )),
         );
         m.insert(
             "latency_p95_ms".into(),
@@ -2364,7 +2375,7 @@ impl DBSink {
                 b.insert(
                     "tps_sample_ratio".into(),
                     num(if let Some(a) = &r {
-                        tps_sample_ratio(a.tps_count, a.req_count)
+                        sample_ratio(a.tps_count, a.req_count)
                     } else {
                         0.0
                     }),
@@ -3074,6 +3085,7 @@ fn zero_overview(minutes: i64) -> Map<String, Value> {
     m.insert("tps_p95".into(), num(0.0));
     m.insert("tps_sample_ratio".into(), num(0.0));
     m.insert("ttft_p95_ms".into(), num(0.0));
+    m.insert("ttft_sample_ratio".into(), num(0.0));
     m.insert("latency_p95_ms".into(), num(0.0));
     m.insert("cost".into(), num(0.0));
     m.insert("cache_savings".into(), num(0.0));
@@ -3354,10 +3366,10 @@ mod tests {
     #[tokio::test]
     async fn overview_and_timeseries_shapes() {
         let s = sink().await;
-        // empty key scope: zero aggregate, same 21-key shape
+        // empty key scope: zero aggregate, same 22-key shape
         let zero = s.read_overview(60, Some(&[])).await.unwrap();
         assert_eq!(zero["requests"], json!(0));
-        assert_eq!(zero.keys().count(), 21);
+        assert_eq!(zero.keys().count(), 22);
         assert_eq!(zero["window_minutes"], json!(60));
 
         s.write_requests(&[evt(now_epoch_s())]).await.unwrap();

@@ -19,7 +19,7 @@ import structlog
 from wiwi.logging_core import hist as hist_mod
 from wiwi.logging_core.events import LogEvent
 from wiwi.providers.registry import speaks_messages
-from wiwi.server.stats import VALID_METRICS, tps_sample_ratio
+from wiwi.server.stats import VALID_METRICS, sample_ratio
 
 log = structlog.get_logger("wiwi.db_sink")
 
@@ -1585,6 +1585,7 @@ class DBSink:
                 "tps_p95": 0.0,
                 "tps_sample_ratio": 0.0,
                 "ttft_p95_ms": 0.0,
+                "ttft_sample_ratio": 0.0,
                 "latency_p95_ms": 0.0,
                 "cost": 0.0,
                 "cache_savings": 0.0,
@@ -1631,6 +1632,7 @@ class DBSink:
                        SUM(CASE WHEN usage_estimated = 1 THEN 1 ELSE 0 END) AS estimated_requests,
                        SUM(CASE WHEN cache_hit = 1 OR tok_cached > 0 THEN 1 ELSE 0 END) AS cache_hits,
                        SUM(CASE WHEN tps > 0 THEN 1 ELSE 0 END) AS tps_samples,
+                       SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END) AS ttft_samples,
                        COALESCE(SUM(cost), 0) AS cost,
                        COALESCE(SUM(cache_savings), 0) AS cache_savings
                 FROM request_logs
@@ -1650,6 +1652,7 @@ class DBSink:
             # precisely on the high-traffic gateways the field exists to
             # describe honestly.
             tps_samples_raw = row.tps_samples or 0
+            ttft_samples_raw = row.ttft_samples or 0
 
             # Rows already rolled up and deleted must still count: without this
             # the dashboard would silently shrink every time the cap pruned.
@@ -1708,6 +1711,10 @@ class DBSink:
 
         tps_sum = sum(tps_values) + roll["tps_sum"]
         tps_n = len(tps_values) + roll["tps_count"]
+        # Rolled-up buckets keep the ttft distribution in the histogram; its
+        # total count is the exact rolled-up sample count, so the ratio stays
+        # honest after retention pruning without a new rollup column.
+        ttft_samples_roll = sum((roll_hist.get("ttft_ms") or {}).values())
         return {
             "window_minutes": minutes,
             "generated_at": now,
@@ -1728,9 +1735,11 @@ class DBSink:
             # Coverage of the tps_avg above: only streaming requests with a
             # measurable generation window carry a sample. The numerator is
             # the exact per-window count, not the size of the capped sample.
-            "tps_sample_ratio": tps_sample_ratio(
+            "tps_sample_ratio": sample_ratio(
                 tps_samples_raw + roll["tps_count"], requests),
             "ttft_p95_ms": round(_pct(ttft_values, "ttft_ms"), 1),
+            "ttft_sample_ratio": sample_ratio(
+                ttft_samples_raw + ttft_samples_roll, requests),
             "latency_p95_ms": round(_pct(lat_values, "latency_ms"), 1),
             "cost": round((row.cost or 0) + roll["cost"], 6),
             "cache_savings": round((row.cache_savings or 0) + roll["cache_savings"], 6),
@@ -1863,7 +1872,7 @@ class DBSink:
 
         minutes == 0 means all-time (no ts cutoff).
         For metric="tps", tps_p95 is approximated as max(tps) in the bucket,
-        and tps_sample_ratio is exact per bucket.
+        and sample_ratio is exact per bucket.
 
         Note on the rollup half of the window: raw rows are filtered by
         ``ts >= cutoff`` exactly, but a rollup row is included or excluded
@@ -2074,7 +2083,7 @@ class DBSink:
                 {"t": t,
                  "tps_avg": round(r.tps_sum / r.tps_count, 2) if r and r.tps_count else 0.0,
                  "tps_p95": round(r.tps_max or 0.0, 2) if r else 0.0,
-                 "tps_sample_ratio": tps_sample_ratio(
+                 "tps_sample_ratio": sample_ratio(
                      r.tps_count or 0, r.req_count or 0) if r else 0.0}
                 for t, r in sorted(by_t.items())
             ]

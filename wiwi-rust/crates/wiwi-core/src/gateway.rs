@@ -395,6 +395,28 @@ pub async fn usage_fallback(
     }
 }
 
+/// True when *d* carries actual model output, not just a control frame.
+///
+/// Empty content deltas are emitted by some providers (Anthropic
+/// `signature_delta` → `ThinkingDelta("")`, Gemini empty text parts). They
+/// must not stamp the first/last-token timers: TTFT would be recorded before
+/// the model produced a token, and an empty tail frame would widen the
+/// generation window used for TPS.
+fn delta_has_content(d: &dl::IRStreamDelta) -> bool {
+    match d {
+        dl::IRStreamDelta::TextDelta(t) => !t.text.is_empty(),
+        dl::IRStreamDelta::ThinkingDelta(t) => {
+            !t.text.is_empty()
+                || t.data.as_deref().is_some_and(|s| !s.is_empty())
+                || t.encrypted_content
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+        }
+        dl::IRStreamDelta::ToolCallOpen(_) => true,
+        _ => false,
+    }
+}
+
 /// Port of `build_log_event`.
 pub fn build_log_event(ctx: &RequestContext) -> LogEvent {
     let latency_ms = ctx.started.elapsed().as_secs_f64() * 1000.0;
@@ -923,6 +945,9 @@ impl Gateway {
         let mut logprobs: Option<Map<String, Value>> = None;
         let tool_schemas = tool_schemas(ctx);
         while let Some(d) = q_rx.recv().await {
+            if ctx.first_token_at.is_none() && delta_has_content(&d) {
+                ctx.first_token_at = Some(std::time::Instant::now());
+            }
             match d {
                 dl::IRStreamDelta::StreamStart(s) => {
                     ctx.stream_start_usage = Some(usage_final_from_start(&s));
@@ -1246,28 +1271,26 @@ impl Gateway {
                 }
                 started = true;
             }
-            if first
-                && matches!(
-                    d,
-                    dl::IRStreamDelta::TextDelta(_)
-                        | dl::IRStreamDelta::ThinkingDelta(_)
-                        | dl::IRStreamDelta::ToolCallOpen(_)
-                )
-            {
+            let has_content = delta_has_content(&d);
+            if first && has_content {
                 ctx.first_token_at = Some(std::time::Instant::now());
                 first = false;
             }
             match &d {
                 dl::IRStreamDelta::TextDelta(_) | dl::IRStreamDelta::ThinkingDelta(_) => {
-                    ctx.last_token_at = Some(std::time::Instant::now());
-                    content_flowed = true;
+                    if has_content {
+                        ctx.last_token_at = Some(std::time::Instant::now());
+                        content_flowed = true;
+                    }
                 }
                 dl::IRStreamDelta::ToolCallOpen(_) => {
                     content_flowed = true;
                     ctx.last_token_at = Some(std::time::Instant::now());
                 }
-                dl::IRStreamDelta::ToolCallArgsDelta(_) => {
-                    ctx.last_token_at = Some(std::time::Instant::now());
+                dl::IRStreamDelta::ToolCallArgsDelta(a) => {
+                    if !a.args_fragment.is_empty() {
+                        ctx.last_token_at = Some(std::time::Instant::now());
+                    }
                 }
                 _ => {}
             }

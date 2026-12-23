@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use wiwi_logging::events::LogEvent;
 use wiwi_logging::subsystem::RequestTotals;
 
-use crate::stats::{percentile_sorted, tps_sample_ratio};
+use crate::stats::{percentile_sorted, sample_ratio};
 
 const HEADER: &str = r#"# HELP wiwi_requests_total Total number of requests.
 # TYPE wiwi_requests_total counter
@@ -49,6 +49,8 @@ const HEADER: &str = r#"# HELP wiwi_requests_total Total number of requests.
 # TYPE wiwi_tps summary
 # HELP wiwi_tps_sample_ratio Share of window requests that carry a measurable TPS sample.
 # TYPE wiwi_tps_sample_ratio gauge
+# HELP wiwi_ttft_sample_ratio Share of window requests that carry a measurable TTFT sample.
+# TYPE wiwi_ttft_sample_ratio gauge
 "#;
 
 fn escape_label(value: &str) -> String {
@@ -199,7 +201,11 @@ pub fn render_metrics(
     }
     lines.push(format!(
         "wiwi_tps_sample_ratio {}",
-        tps_sample_ratio(tps_values.len() as i64, total as i64)
+        sample_ratio(tps_values.len() as i64, total as i64)
+    ));
+    lines.push(format!(
+        "wiwi_ttft_sample_ratio {}",
+        sample_ratio(ttfts.len() as i64, total as i64)
     ));
     lines.push(format!("# ts {}", wiwi_recovery::wall_clock()));
     lines.join("\n") + "\n"

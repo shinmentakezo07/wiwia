@@ -1,9 +1,17 @@
 // Pure derivations for dashboard tiles: hourly sparkline series + prev-hour
 // deltas. Kept free of React so they stay trivially testable.
 
+import { percentile } from "./format";
+
 export interface Delta {
   pct: number | null;
   dir: "up" | "down" | "flat";
+}
+
+function slotIndex(t: number, nowMin: number): number | null {
+  const age = nowMin - Math.floor(t / 60); // 0 = current 5-min slot
+  if (age < 0 || age >= 60) return null;
+  return 11 - Math.floor(age / 5);
 }
 
 /** Sum `points` into twelve 5-minute buckets covering the last hour
@@ -15,12 +23,27 @@ export function hourlySeries(
   const nowMin = Math.floor(nowMs / 60_000);
   const sums = new Array<number>(12).fill(0);
   for (const p of points) {
-    const m = Math.floor(p.t / 60);
-    const age = nowMin - m; // 0 = current 5-min slot
-    if (age < 0 || age >= 60) continue;
-    sums[11 - Math.floor(age / 5)] += p.v;
+    const idx = slotIndex(p.t, nowMin);
+    if (idx !== null) sums[idx] += p.v;
   }
   return sums;
+}
+
+/** Nearest-rank percentile per 5-minute bucket over the last hour (oldest
+ *  first). Empty buckets are 0. Used for latency/TTFT sparklines, where
+ *  summing values would turn traffic volume into a fake latency spike. */
+export function hourlyPercentileSeries(
+  points: Array<{ t: number; v: number }>,
+  nowMs = Date.now(),
+  q = 0.95,
+): number[] {
+  const nowMin = Math.floor(nowMs / 60_000);
+  const buckets: number[][] = Array.from({ length: 12 }, () => []);
+  for (const p of points) {
+    const idx = slotIndex(p.t, nowMin);
+    if (idx !== null) buckets[idx].push(p.v);
+  }
+  return buckets.map((vals) => percentile(vals, q));
 }
 
 /** Signed percent change vs the previous hour. Null when there is no previous

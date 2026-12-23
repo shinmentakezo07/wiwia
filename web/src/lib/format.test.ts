@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fmtAgo, fmtInt, fmtPct, fmtTokens, fmtUsd, groupBy, mean, p95 } from "./format";
+import { fmtAgo, fmtInt, fmtPct, fmtTokens, fmtUsd, groupBy, mean, p95, percentile } from "./format";
 
 describe("fmtTokens", () => {
   it("keeps counts under a thousand exact", () => {
@@ -77,6 +77,7 @@ describe("mean / p95", () => {
 
   it("averages and takes the nearest-rank 95th percentile", () => {
     expect(mean([1, 2, 3])).toBe(2);
-    expect(p95([...Array(100).keys()])).toBe(95);
+    expect(p95([...Array(100).keys()])).toBe(94);
+    expect(percentile([1, 2, 3, 4], 0.5)).toBe(2);
   });
 });

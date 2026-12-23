@@ -2,6 +2,8 @@
 // (components/console-visuals.tsx renders the results; this module holds the
 // derivations so pages can build profiles without pulling components in).
 
+import { percentile } from "./format";
+
 export interface LatencyProfile {
   buckets: { label: string; count: number }[];
   p50: number;
@@ -33,12 +35,10 @@ export function latencyProfile(
     label,
     count: clean.filter((v) => v >= bounds[i][0] && v < bounds[i][1]).length,
   }));
-  const at = (q: number) =>
-    clean.length ? clean[Math.min(clean.length - 1, Math.floor(clean.length * q))] : 0;
   return {
     buckets,
-    p50: at(0.5),
-    p95: at(0.95),
+    p50: percentile(clean, 0.5),
+    p95: percentile(clean, 0.95),
     max: clean.length ? clean[clean.length - 1] : 0,
     samples: clean.length,
   };

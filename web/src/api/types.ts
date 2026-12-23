@@ -229,6 +229,9 @@ export interface OverviewStats {
    *  tps figures actually describe. */
   tps_sample_ratio: number;
   ttft_p95_ms: number;
+  /** Share of requests in the window carrying a measurable TTFT sample. Only
+   *  streaming (and streamed-upstream) requests have a first-token boundary. */
+  ttft_sample_ratio: number;
   latency_p95_ms: number;
   cost: number;
   cache_savings: number;

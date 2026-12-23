@@ -3,9 +3,9 @@
 Pure functions over LogEvent lists so the math is unit-testable with
 deterministic synthetic rings (no DB schema migration in v1). Events with
 tps == 0 or ttft_ms == 0 (non-streaming / missing timing) are excluded from
-those aggregates only — and because TPS is generation-phase throughput, that
-exclusion is no longer silent: every TPS aggregate is published with the
-``tps_sample_ratio`` of the traffic it was computed over.
+those aggregates only — and that exclusion is not silent: TPS and TTFT
+aggregates are published with the ``tps_sample_ratio`` / ``ttft_sample_ratio``
+of the traffic they were computed over.
 """
 
 from __future__ import annotations
@@ -62,13 +62,13 @@ def percentile(values: list[float], p: float = 0.95) -> float:
     return percentile_sorted(sorted(values), p) if values else 0.0
 
 
-def tps_sample_ratio(samples: int, requests: int) -> float:
-    """Share of *requests* that carry a measurable TPS sample.
+def sample_ratio(samples: int, requests: int) -> float:
+    """Share of *requests* that carry a measurable sample.
 
-    TPS is generation-phase throughput, so only streaming requests with a
-    measurable generation window produce one. Reporting the coverage alongside
-    the aggregate keeps an operator from reading a p50 computed over a tenth of
-    their traffic as if it described all of it.
+    Used for TPS (generation-phase throughput, streaming only) and TTFT
+    (streaming or streamed-upstream requests). Reporting the coverage alongside
+    the aggregate keeps an operator from reading a percentile computed over a
+    tenth of their traffic as if it described all of it.
     """
     return round(samples / requests, 4) if requests else 0.0
 
@@ -127,8 +127,11 @@ def overview(events: list[LogEvent], minutes: int,
         "tps_avg": round(sum(tps_values) / len(tps_values), 2) if tps_values else 0.0,
         "tps_p95": round(_p95(tps_values), 2),
         # How much of the window the tps_avg/tps_p95 above actually describe.
-        "tps_sample_ratio": tps_sample_ratio(len(tps_values), requests),
+        "tps_sample_ratio": sample_ratio(len(tps_values), requests),
         "ttft_p95_ms": round(_p95(ttft_values), 1),
+        # Coverage of ttft_p95_ms: non-streaming responses have no first-token
+        # boundary, so only streaming (and streamed-upstream) rows contribute.
+        "ttft_sample_ratio": sample_ratio(len(ttft_values), requests),
         "latency_p95_ms": round(_p95([e.latency_ms for e in win if e.latency_ms > 0]), 1),
         "cost": round(sum(e.cost for e in win), 6),
         "cache_savings": round(sum(e.cache_savings for e in win), 6),
@@ -216,7 +219,7 @@ def timeseries(events: list[LogEvent], bucket: str, metric: str, minutes: int,
         buckets = [
             {"t": first_t + i * size, "tps_avg": round(sum(v) / len(v), 2) if v else 0.0,
              "tps_p95": round(_p95(v), 2),
-             "tps_sample_ratio": tps_sample_ratio(len(v), req_buckets[i])}
+             "tps_sample_ratio": sample_ratio(len(v), req_buckets[i])}
             for i, v in enumerate(tps_buckets)
         ]
     return {"bucket_seconds": size, "metric": metric, "buckets": buckets}

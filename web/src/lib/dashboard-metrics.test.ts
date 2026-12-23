@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deltaVsPrevHour, hourlySeries } from "./dashboard-metrics";
+import { deltaVsPrevHour, hourlyPercentileSeries, hourlySeries } from "./dashboard-metrics";
 
 describe("hourlySeries", () => {
   const nowMs = 1_700_000_000_000; // arbitrary fixed instant, ms
@@ -40,6 +40,28 @@ describe("hourlySeries", () => {
       nowMs,
     );
     expect(series.reduce((a, b) => a + b, 0)).toBe(0);
+  });
+});
+
+describe("hourlyPercentileSeries", () => {
+  const nowMs = 1_700_000_000_000;
+  const nowMin = Math.floor(nowMs / 60_000);
+
+  it("takes the p95 of samples in a bucket, not their sum", () => {
+    const points = [100, 200, 300, 400, 500].map((v) => ({ t: nowMin * 60, v }));
+    const series = hourlyPercentileSeries(points, nowMs);
+    expect(series[11]).toBe(500);
+    expect(series[10]).toBe(0);
+  });
+
+  it("keeps low-volume and high-volume buckets on the same latency scale", () => {
+    const points = [
+      ...Array.from({ length: 100 }, () => ({ t: nowMin * 60, v: 100 })),
+      { t: (nowMin - 5) * 60, v: 100 },
+    ];
+    const series = hourlyPercentileSeries(points, nowMs);
+    expect(series[11]).toBe(100);
+    expect(series[10]).toBe(100);
   });
 });
 

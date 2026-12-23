@@ -8,6 +8,7 @@ Exposes gateway metrics in the Prometheus text exposition format:
 - ``wiwi_ttft_ms``: quantile summary of time-to-first-token
 - ``wiwi_tps``: quantile summary of output generation speed (streaming only)
 - ``wiwi_tps_sample_ratio``: gauge for the share of the window that wiwi_tps describes
+- ``wiwi_ttft_sample_ratio``: gauge for the share of the window that wiwi_ttft_ms describes
 - ``wiwi_stream_errors_total``: counter of mid-stream failures
 - ``wiwi_request_logs_dropped_total``: counter of request-log events dropped
   because the logging queue was full
@@ -69,7 +70,7 @@ from collections import Counter
 
 from wiwi.logging_core.events import LogEvent
 from wiwi.logging_core.subsystem import RequestTotals
-from wiwi.server.stats import percentile_sorted, tps_sample_ratio
+from wiwi.server.stats import percentile_sorted, sample_ratio
 
 
 def _escape_label(value: str) -> str:
@@ -208,7 +209,11 @@ def render_metrics(events: list[LogEvent],
     # measurable generation window contribute to wiwi_tps. Without this gauge
     # a p50 computed over a tenth of the window's traffic is indistinguishable
     # from one computed over all of it.
-    lines.append(f"wiwi_tps_sample_ratio {tps_sample_ratio(len(tps_values), total)}")
+    lines.append(f"wiwi_tps_sample_ratio {sample_ratio(len(tps_values), total)}")
+    # TTFT is measured only for streaming/streamed-upstream requests; publish
+    # the same coverage signal so a p95 over a small slice is not read as the
+    # whole window.
+    lines.append(f"wiwi_ttft_sample_ratio {sample_ratio(len(ttfts), total)}")
 
     lines.append(f"# ts {time.time()}")
     return "\n".join(lines) + "\n"
@@ -256,4 +261,6 @@ _HEADER = """# HELP wiwi_requests_total Total number of requests.
 # TYPE wiwi_tps summary
 # HELP wiwi_tps_sample_ratio Share of window requests that carry a measurable TPS sample.
 # TYPE wiwi_tps_sample_ratio gauge
+# HELP wiwi_ttft_sample_ratio Share of window requests that carry a measurable TTFT sample.
+# TYPE wiwi_ttft_sample_ratio gauge
 """

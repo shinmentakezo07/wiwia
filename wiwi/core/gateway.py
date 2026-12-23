@@ -1046,6 +1046,8 @@ class Gateway:
             nonlocal logprobs, loop_tripped
             content = False
             for d in adapter.decode_stream_event(evt.event, evt.data):
+                if ctx.first_token_at is None and _delta_has_content(d):
+                    ctx.first_token_at = time.monotonic()
                 if isinstance(d, dl.StreamStart):
                     # Providers that report prompt/cache usage up front
                     # (Anthropic's ``message_start``) put it here, and a
@@ -1521,11 +1523,10 @@ class Gateway:
                     yield dl.StreamStart(model=ctx.ir_req.model,
                                          group=ctx.group or "")
                     started = True
-                if first and isinstance(d, (dl.TextDelta, dl.ThinkingDelta,
-                                             dl.ToolCallOpen)):
+                if first and _delta_has_content(d):
                     ctx.first_token_at = time.monotonic()
                     first = False
-                if isinstance(d, (dl.TextDelta, dl.ThinkingDelta)):
+                if isinstance(d, (dl.TextDelta, dl.ThinkingDelta)) and _delta_has_content(d):
                     ctx.last_token_at = time.monotonic()
                     content_flowed = True
                 if isinstance(d, dl.ToolCallOpen):
@@ -1540,19 +1541,19 @@ class Gateway:
                     # TPS from every aggregate while still counting it in
                     # ``tps_sample_ratio``'s denominator (round 133).
                     ctx.last_token_at = time.monotonic()
-                if isinstance(d, dl.ToolCallArgsDelta):
-                    # Args fragments bound the window too (round 155). Leaving
-                    # them out was defensible for the *window* — each is one SSE
-                    # frame, not one model token — but not for the *ratio*:
-                    # ``build_log_event`` divides the provider's
-                    # ``completion_tokens``, which counts every token of a tool
-                    # call's arguments, by this window. A call whose args carry
-                    # the bulk of the output therefore divided 8000 tokens by
-                    # the few hundred milliseconds up to the open and reported
-                    # a rate above the request's own round-trip rate — a figure
-                    # no generation could produce, growing without bound as the
-                    # args grew while the window did not. The window must cover
-                    # the tokens it is charged for.
+                # Args fragments bound the window too (round 155). Leaving
+                # them out was defensible for the *window* — each is one SSE
+                # frame, not one model token — but not for the *ratio*:
+                # ``build_log_event`` divides the provider's
+                # ``completion_tokens``, which counts every token of a tool
+                # call's arguments, by this window. A call whose args carry
+                # the bulk of the output therefore divided 8000 tokens by
+                # the few hundred milliseconds up to the open and reported
+                # a rate above the request's own round-trip rate — a figure
+                # no generation could produce, growing without bound as the
+                # args grew while the window did not. The window must cover
+                # the tokens it is charged for.
+                if isinstance(d, dl.ToolCallArgsDelta) and d.args_fragment:
                     ctx.last_token_at = time.monotonic()
                 # ``ToolCallClose`` deliberately stays out of the bound:
                 # providers batch the closes of sibling calls at
@@ -2894,6 +2895,22 @@ async def estimate_request_tokens(ctx: RequestContext, model: str | None) -> int
     """
     text = await estimate_tokens_async(flatten_request_text(ctx), model)
     return text + media_tokens(ctx)
+
+
+def _delta_has_content(d: dl.IRStreamDelta) -> bool:
+    """True when *d* carries actual model output, not just a control frame.
+
+    Empty content deltas are emitted by some providers (Anthropic
+    ``signature_delta`` → ``ThinkingDelta("")``, Gemini empty text parts).
+    They must not stamp the first/last-token timers: TTFT would be recorded
+    before the model produced a token, and an empty tail frame would widen the
+    generation window used for TPS.
+    """
+    if isinstance(d, dl.TextDelta):
+        return bool(d.text)
+    if isinstance(d, dl.ThinkingDelta):
+        return bool(d.text or d.data or d.encrypted_content)
+    return isinstance(d, dl.ToolCallOpen)
 
 
 def build_log_event(ctx: RequestContext) -> LogEvent:

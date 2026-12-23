@@ -1,7 +1,7 @@
 //! Locally-defined ports of two symbols that live in `wiwi/server/stats.py`
 //! in the Python tree.
 //!
-//! `db_sink.py` imports `VALID_METRICS` and `tps_sample_ratio` from
+//! `db_sink.py` imports `VALID_METRICS` and `sample_ratio` from
 //! `wiwi.server.stats`, but the Rust crate graph forbids wiwi-logging from
 //! depending on wiwi-server (wiwi-server depends on wiwi-logging for its
 //! sinks — the edge would be a cycle). The bodies below are ported verbatim;
@@ -11,14 +11,9 @@
 /// accepts. Python: `("tokens", "tps")`.
 pub const VALID_METRICS: &[&str] = &["tokens", "tps"];
 
-/// Port of `stats.tps_sample_ratio` — share of requests that carry a
-/// measurable TPS sample.
-///
-/// TPS is generation-phase throughput, so only streaming requests with a
-/// measurable generation window produce one. Reporting the coverage alongside
-/// the aggregate keeps an operator from reading a p50 computed over a tenth of
-/// their traffic as if it described all of it.
-pub fn tps_sample_ratio(samples: i64, requests: i64) -> f64 {
+/// Port of `stats.sample_ratio` — share of requests that carry a measurable
+/// sample (TPS or TTFT).
+pub fn sample_ratio(samples: i64, requests: i64) -> f64 {
     // Python: `round(samples / requests, 4) if requests else 0.0` — any
     // non-zero requests is truthy there, including negatives.
     if requests != 0 {
@@ -64,12 +59,12 @@ mod tests {
     }
 
     #[test]
-    fn tps_ratio_matches_python_rounding() {
-        assert_eq!(tps_sample_ratio(0, 0), 0.0);
-        assert_eq!(tps_sample_ratio(1, 2), 0.5);
-        assert_eq!(tps_sample_ratio(1, 3), 0.3333);
-        assert_eq!(tps_sample_ratio(7, 8), 0.875);
-        assert_eq!(tps_sample_ratio(5, 0), 0.0);
+    fn sample_ratio_matches_python_rounding() {
+        assert_eq!(sample_ratio(0, 0), 0.0);
+        assert_eq!(sample_ratio(1, 2), 0.5);
+        assert_eq!(sample_ratio(1, 3), 0.3333);
+        assert_eq!(sample_ratio(7, 8), 0.875);
+        assert_eq!(sample_ratio(5, 0), 0.0);
     }
 
     #[test]

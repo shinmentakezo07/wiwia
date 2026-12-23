@@ -511,8 +511,12 @@ execute_with_retries(router, ctx, call_one)
 
 Constructs a `LogEvent` from the context after the request completes:
 
-- `latency_ms`: wall time from `ctx.started` to now.
-- `ttft_ms`: time to first token (streaming only).
+- `latency_ms`: wall time from request-handler entry (`ctx.started`, before
+  decode/auth/admission) to now.
+- `ttft_ms`: time to the first non-empty content delta from `ctx.started`.
+  Streaming requests and force-stream upstreams answering a non-streaming
+  caller have a first-token boundary; ordinary non-streaming responses leave
+  it at 0.
 - `tps`: `completion_tokens / stream_duration` (if stream > 0.05s), where the
   window is first-to-last content-bearing delta — text, thinking, a tool-call
   open or a tool-call arguments fragment. See §13 for which deltas bound it and
@@ -914,7 +918,7 @@ SQLite persistence with two tables:
 
 Pure functions over `LogEvent` lists — unit-testable without a DB.
 
-- `overview(events, minutes)`: Request count, error rate, RPM, token breakdown (in/cached/reasoning/output), cache hit rate, TPS avg/p95, TTFT p95, latency p95, total cost, cache savings.
+- `overview(events, minutes)`: Request count, error rate, RPM, token breakdown (in/cached/reasoning/output), cache hit rate, TPS avg/p95, TTFT p95, latency p95, total cost, cache savings, plus `tps_sample_ratio` / `ttft_sample_ratio` coverage shares.
 - `timeseries(events, bucket, metric, minutes)`: Bucketed series (minute granularity). Token metric returns 4 stacked sums (in/cached/reasoning/output). TPS metric returns avg + p95 per bucket.
 
 Events with `tps == 0` or `ttft_ms == 0` (non-streaming or missing timing) are excluded from those specific aggregates only.
@@ -950,7 +954,8 @@ land in one instant and the floor drops it.
 
 Because the exclusion is structural rather than incidental, every TPS
 aggregate ships with a `tps_sample_ratio` (0–1) stating what share of the
-window that figure actually describes.
+window that figure actually describes. TTFT is likewise streaming-only for
+ordinary requests, so every TTFT aggregate ships with `ttft_sample_ratio`.
 
 ---
 

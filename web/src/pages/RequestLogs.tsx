@@ -1304,7 +1304,7 @@ function LogDetail(props: { log: RequestLogEntry; onClose: () => void }) {
               dim={l.tps === 0}
             />
           </div>
-          {!l.was_stream && (
+          {!l.was_stream && l.ttft_ms === 0 && (
             <p className="mt-2 text-[11px] leading-relaxed text-[var(--admin-text-dim)]">
               Non-streaming response — there is no first-token boundary, so the whole duration sits
               in generation time.

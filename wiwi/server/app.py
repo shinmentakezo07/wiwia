@@ -2301,11 +2301,17 @@ def create_app(config: WiwiConfig) -> FastAPI:
                          bearer_token: str | None, codec_history,
                          store_response: bool, req_span, handed_off: list[bool]):
         state_ = app.state.wiwi
+        # TTFT/latency are measured from the request handler's entry, so they
+        # include decode, auth, rate-limit and budget admission — the same
+        # origin ``x-wiwi-timings`` reports. Starting the clock at the
+        # RequestContext (after admission) made logged TTFT under-report what
+        # the client actually waited for.
+        request_started = time.monotonic()
         # Optional per-stage timings (``x-wiwi-timings``) for bench.py. The
         # marks are monotonic timestamps; the header renders deltas between
         # consecutive stages.
         _perf = config.wiwi_settings.perf_timings
-        _marks: dict[str, float] = {"start": time.monotonic()} if _perf else {}
+        _marks: dict[str, float] = {"start": request_started} if _perf else {}
 
         def _timings() -> dict[str, str]:
             if not _perf or not _marks:
@@ -2485,7 +2491,8 @@ def create_app(config: WiwiConfig) -> FastAPI:
                         await state.limiter.release(info.key_id, request_id)
                     refused = RequestContext(
                         surface=surface, ir_req=ir_req, auth=info, group=group,
-                        request_id=request_id, status=402)
+                        request_id=request_id, status=402,
+                        started=request_started)
                     refused.error = WiwiError(402, "budget_exceeded",
                                               "budget exhausted at admission")
                     state_.logs.log_request(build_log_event(refused))
@@ -2497,7 +2504,8 @@ def create_app(config: WiwiConfig) -> FastAPI:
         ctx = RequestContext(surface=surface, ir_req=ir_req, auth=info, group=group,
                              request_id=request_id,
                              forward_headers=_forward_headers(request),
-                             session_id=_session_id(request))
+                             session_id=_session_id(request),
+                             started=request_started)
         ctx.span = req_span
         ctx.budget_reserved = reserved
         success_headers = {"x-wiwi-request-id": request_id}
