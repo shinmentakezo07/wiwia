@@ -44,6 +44,10 @@ case "${backend}" in
 esac
 
 if [ "${backend}" = "rust" ]; then
+  if ! command -v wiwi-rs >/dev/null 2>&1; then
+    echo "ERROR: WIWI_BACKEND=rust but this image was built without the Rust backend (rebuild with --build-arg WIWI_BACKEND=rust)" >&2
+    exit 1
+  fi
   # The Rust binary is the same CLI shape as the Python one, but it does NOT
   # consult PORT itself (only the explicit --port flag). Resolve the platform
   # port here so a Railway/Render/Fly deployment still answers where it is told,

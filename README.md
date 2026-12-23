@@ -199,10 +199,12 @@ docker compose up --build
 
 Postgres 16 + Redis + wiwi together, a `wiwi_data` volume, `DATABASE_URL` defaulted to the bundled Postgres.
 Override with `DATABASE_URL=sqlite+aiosqlite:///…` to stay on SQLite. The four-stage build installs Python deps,
-builds the SPA, compiles the Rust backend, then produces one runtime image that runs as non-root `wiwi` (uid 10001).
+builds the SPA, compiles the Rust backend (only when the `WIWI_BACKEND` build arg selects `rust`), then produces
+one runtime image that runs as non-root `wiwi` (uid 10001).
 
-The image carries **both** backends. Pick which one serves with `WIWI_BACKEND` in `.env` (or the environment) —
-`python` (default) or `rust` — then `docker compose up -d`. No rebuild: the entrypoint selects the binary at start.
+Pick the backend with `WIWI_BACKEND` in `.env` (or the environment) — `python` (default) or `rust`.
+Compose passes it as the build arg, so the Rust binary is only compiled for a Rust deployment;
+switching backends needs a rebuild (`docker compose build`), and the entrypoint selects the binary at start.
 
 ```bash
 # .env

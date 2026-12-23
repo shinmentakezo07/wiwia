@@ -1,14 +1,20 @@
-# wiwi — multi-stage build producing the runtime image for BOTH backends.
+# wiwi — multi-stage build producing the runtime image for the selected backend.
 #
 # The repo carries two implementations of the same gateway (same routes, same
 # dialects, same wiwi.yaml): the Python/FastAPI one in wiwi/ and the Rust/axum
-# port in wiwi-rust/. This image builds both and carries both binaries; the
-# entrypoint (docker/entrypoint-backend.sh) picks which one to run at container
-# start from WIWI_BACKEND (.env: `python` default, or `rust`). Switching
-# backends is therefore a restart with a different env value — no rebuild.
+# port in wiwi-rust/. The entrypoint (docker/entrypoint-backend.sh) picks which
+# one to run at container start from WIWI_BACKEND (.env: `python` default, or
+# `rust`).
+#
+# The Rust backend is built only when the build arg WIWI_BACKEND is `rust`/`rs`
+# (default: `python`), so a Python deployment does not pay the ~2 minute cargo
+# build. Pass `--build-arg WIWI_BACKEND=rust` (docker compose passes it from
+# the environment, see docker-compose.yml) to ship the Rust binary as well.
 #
 # The admin SPA is built once and served by either backend from
 # /app/wiwi/server/static (both read WIWI_STATIC_DIR).
+
+ARG WIWI_BACKEND=python
 
 # Stage 1: Python dependencies + package install
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS py-builder
@@ -40,15 +46,23 @@ RUN npm run build
 # rusqlite is built with `bundled` (compiles sqlite3 from C) and reqwest/sqlx
 # use rustls + webpki roots, so no system OpenSSL or CA bundle is needed.
 FROM rust:1-bookworm AS rust-builder
+ARG WIWI_BACKEND
 WORKDIR /src
 # Copy the whole workspace: Cargo.toml lists every crate as a path member, so a
 # partial copy cannot resolve the manifest.
 COPY wiwi-rust/ /src/
-# wiwi-rust/.cargo/config.toml pins build.target-dir to an absolute host path
-# (the Lightning studio's cargo cache) so it survives studio restarts. That
-# path does not exist in this image, so cargo would write the binary outside
-# /src and the final COPY would miss it. Override it for the image build.
-RUN cargo build --release --target-dir /src/target -p wiwi-server --bin wiwi
+# Build the Rust binary only when the requested backend is rust; otherwise the
+# stage still runs (the final stage COPYs from it unconditionally) but produces
+# an empty /out directory. wiwi-rust/.cargo/config.toml pins build.target-dir
+# to an absolute host path (the Lightning studio's cargo cache), so pass
+# --target-dir explicitly or the binary lands outside /src.
+RUN backend="$(printf '%s' "${WIWI_BACKEND:-python}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"; \
+    case "$backend" in \
+      rust|rs) cargo build --release --target-dir /src/target -p wiwi-server --bin wiwi ;; \
+      *) echo "==> WIWI_BACKEND=${WIWI_BACKEND:-python}: skipping Rust backend build" ;; \
+    esac; \
+    mkdir -p /out; \
+    if [ -f /src/target/release/wiwi ]; then cp /src/target/release/wiwi /out/wiwi; fi
 
 # Stage 4: Final runtime image
 FROM python:3.12-slim-bookworm
@@ -58,9 +72,12 @@ WORKDIR /app
 # Python venv from the builder
 COPY --from=py-builder /app/.venv /app/.venv
 
-# Rust binary from the builder, under a distinct name (see stage 3).
-COPY --from=rust-builder /src/target/release/wiwi /usr/local/bin/wiwi-rs
-RUN chmod +x /usr/local/bin/wiwi-rs
+# Rust binary from the builder, under a distinct name (see stage 3). Present
+# only when the image was built with WIWI_BACKEND=rust.
+COPY --from=rust-builder /out/ /opt/wiwi-rs/
+RUN if [ -f /opt/wiwi-rs/wiwi ]; then \
+      install -m 0755 /opt/wiwi-rs/wiwi /usr/local/bin/wiwi-rs; \
+    fi
 
 # Built web assets — the vite build outputs to wiwi/server/static/
 # Set WIWI_STATIC_DIR so both app.py and the Rust spa_static find them.
