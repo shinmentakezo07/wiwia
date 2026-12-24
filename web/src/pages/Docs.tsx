@@ -1,11 +1,12 @@
 // Docs — the public wire reference for the gateway.
 //
 // A reference manual, not a marketing page, so the composition is typographic
-// rather than decorative: a masthead that states the thesis as a wire strip
-// (five inbound surfaces → one canonical IR → twelve provider types), a nav
-// that is a sticky vertical rail on desktop and a sticky horizontal chip bar
-// on narrow viewports, and eight numbered sections built from hairlines, mono
-// labels and real tables.
+// rather than decorative: a masthead that states the thesis inside a framed
+// wire terminal (five inbound surfaces → one canonical IR → the provider
+// types, counted off the tables below so the number can never drift), a nav
+// that is a sticky vertical rail on desktop and a sticky pill bar on narrow
+// viewports, and eight numbered sections built from ghost numerals, hairlines,
+// mono labels and real tables.
 //
 // Everything asserted here is read off the code — the endpoint list from
 // server/routers/, the retryable set from providers/base.py:RETRYABLE_STATUS, the
@@ -146,6 +147,9 @@ function CodeBlock(props: { code: string; label: string; lang?: Lang; gutter?: b
   return (
     <div className="docs-code">
       <div className="docs-code-head">
+        <span className="docs-code-dots" aria-hidden>
+          <i /><i /><i />
+        </span>
         <span className="docs-code-lang">
           <span className={"docs-dot " + LANG_DOT[lang]} aria-hidden />
           {props.label}
@@ -205,7 +209,6 @@ function SectionHead(props: { id: string; num: string; title: string; lede: stri
     <header className="docs-head">
       <div className="docs-head-meta">
         <span className="docs-head-num">{props.num}</span>
-        <span className="docs-head-rule" aria-hidden />
       </div>
       <h2 className="docs-head-title">
         {props.title}
@@ -218,9 +221,9 @@ function SectionHead(props: { id: string; num: string; title: string; lede: stri
   );
 }
 
-function Note(props: { label: string; children: ReactNode }) {
+function Note(props: { label: string; tone?: "info" | "warn"; children: ReactNode }) {
   return (
-    <div className="docs-note">
+    <div className="docs-note" data-tone={props.tone}>
       <p className="docs-note-label">{props.label}</p>
       <div className="docs-note-body">{props.children}</div>
     </div>
@@ -263,46 +266,57 @@ const INBOUND = [
 
 function WireStrip() {
   return (
-    <div className="docs-wire">
-      <div className="docs-wire-cell">
-        <p className="docs-wire-label">Inbound</p>
-        <ul className="docs-wire-list">
-          {INBOUND.map((s) => (
-            <li key={s.path} className="docs-wire-chip">
-              <span className="docs-wire-method">POST</span>
-              <span className="docs-wire-path">{s.path}</span>
-              <span className="docs-wire-body">{s.body}</span>
-            </li>
-          ))}
-        </ul>
-        <p className="docs-wire-note">Decoded by the wire codec for that dialect.</p>
+    <div className="docs-wire-panel">
+      <div className="docs-wire-titlebar">
+        <span className="docs-wire-dots" aria-hidden>
+          <i /><i /><i />
+        </span>
+        <span className="docs-wire-title">~/wire</span>
+        <span className="docs-wire-meta">
+          {INBOUND.length} in · {PROVIDERS.length} out
+        </span>
       </div>
-
-      <span className="docs-wire-arrow" aria-hidden>→</span>
-
-      <div className="docs-wire-cell docs-wire-cell-core">
-        <p className="docs-wire-label">Canonical</p>
-        <div className="docs-wire-node">
-          <img src="/wiwi-logo.png" alt="" className="docs-wire-node-logo" />
-          <span className="docs-wire-node-text">wiwi IR</span>
+      <div className="docs-wire">
+        <div className="docs-wire-cell">
+          <p className="docs-wire-label">Inbound</p>
+          <ul className="docs-wire-list">
+            {INBOUND.map((s) => (
+              <li key={s.path} className="docs-wire-chip">
+                <span className="docs-wire-method">POST</span>
+                <span className="docs-wire-path">{s.path}</span>
+                <span className="docs-wire-body">{s.body}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="docs-wire-note">Decoded by the wire codec for that dialect.</p>
         </div>
-        <p className="docs-wire-note">
-          One request type. No dialect and no provider name reaches core.
-        </p>
-      </div>
 
-      <span className="docs-wire-arrow" aria-hidden>→</span>
+        <span className="docs-wire-arrow" aria-hidden>→</span>
 
-      <div className="docs-wire-cell">
-        <p className="docs-wire-label">Outbound</p>
-        <div className="docs-wire-out">
-          <span className="docs-wire-count">13</span>
-          <span className="docs-wire-out-text">
-            provider types
-            <span className="docs-wire-out-sub">chat wire · native · SSE-only</span>
-          </span>
+        <div className="docs-wire-cell">
+          <p className="docs-wire-label">Canonical</p>
+          <div className="docs-wire-node">
+            <img src="/wiwi-logo.png" alt="" className="docs-wire-node-logo" />
+            <span className="docs-wire-node-text">wiwi IR</span>
+          </div>
+          <p className="docs-wire-note">
+            One request type. No dialect and no provider name reaches core.
+          </p>
         </div>
-        <p className="docs-wire-note">One adapter per type, behind one registry branch.</p>
+
+        <span className="docs-wire-arrow" aria-hidden>→</span>
+
+        <div className="docs-wire-cell">
+          <p className="docs-wire-label">Outbound</p>
+          <div className="docs-wire-out">
+            <span className="docs-wire-count">{PROVIDERS.length}</span>
+            <span className="docs-wire-out-text">
+              provider types
+              <span className="docs-wire-out-sub">chat wire · native · SSE-only</span>
+            </span>
+          </div>
+          <p className="docs-wire-note">One adapter per type, behind one registry branch.</p>
+        </div>
       </div>
     </div>
   );
@@ -776,7 +790,9 @@ export function DocsPage() {
             <span className="docs-kicker-dot" aria-hidden />
             Wire reference
             <span className="docs-kicker-sep" aria-hidden />
-            <span className="docs-kicker-mono">/v1</span>
+            <span className="docs-kicker-mono">
+              {INBOUND.length} surfaces in · {PROVIDERS.length} provider types out
+            </span>
           </p>
 
           <h1 className="docs-display">
@@ -1089,7 +1105,7 @@ claude`}
                 />
               </div>
 
-              <Note label="Refusals are deliberate">
+              <Note label="Refusals are deliberate" tone="warn">
                 <p>
                   A key over budget is <code>402</code>, not <code>429</code>: a cap does not clear
                   on retry, and <code>429</code> tells an SDK to back off and try again. Rate-limit

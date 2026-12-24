@@ -1307,20 +1307,30 @@ select.admin-input option {
 }
 }
 
-/* ── docs page: the wire reference ───────────────────────────────────────
-   A public reference manual, not a console screen and not a marketing page.
-   The composition is typographic: a masthead that states the thesis as a wire
-   strip (inbound surfaces → IR → provider types), a rail that tracks the
-   reader on desktop and becomes a sticky chip bar on narrow viewports, and
-   eight numbered sections separated by hairlines. Every colour comes from the
-   shared admin design system (--admin-*), so the page belongs to the site
-   rather than importing a second look. */
+/* ─── Docs page: the wire reference ─────────────────────────────────────────
+   The public /docs page in the /guides vocabulary: a mono eyebrow, a display
+   line that fades toward white/24, white pill actions, framed #050607
+   terminals, oversized ghost numerals on section heads, and hairline
+   ledgers over real tables. It stays a reference manual — the one live
+   moment is the masthead's wire terminal, where the inbound rows light in
+   sequence and packets cross the arrows, so the thesis (dialect → IR →
+   provider) is the page's own motion. Every animation is transform/opacity/
+   background only and gated on both the OS reduced-motion preference and
+   the console's .reduce-motion class; nothing is hover-only, and the 44px
+   touch floors live in the base rules, not behind pointer-fine media.
+
+   Class names belong to pages/Docs.tsx alone. The .tok-* palette near the
+   bottom is shared with the detail-page code block and must stay
+   byte-identical to it. */
 
 .docs-page {
   --docs-hair: rgba(255, 255, 255, 0.07);
   --docs-hair-2: rgba(255, 255, 255, 0.13);
   --docs-sky: #93c5fd;
   --docs-violet: #a78bfa;
+  --docs-mint: #6ee7b7;
+  --docs-amber: #fcd34d;
+  --docs-panel: #050607;
   --docs-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   position: relative;
 }
@@ -1360,6 +1370,24 @@ select.admin-input option {
     radial-gradient(42rem 18rem at 92% -6%, rgba(124, 58, 237, 0.11), transparent 72%),
     var(--admin-bg);
 }
+.docs-masthead::after {
+  /* Faint engineering grid behind the masthead, faded out toward the edges so
+     it reads as paper texture rather than decoration. */
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    linear-gradient(var(--docs-hair) 1px, transparent 1px),
+    linear-gradient(90deg, var(--docs-hair) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: radial-gradient(60rem 22rem at 30% 0%, #000 10%, transparent 75%);
+  -webkit-mask-image: radial-gradient(60rem 22rem at 30% 0%, #000 10%, transparent 75%);
+  opacity: 0.55;
+  /* Rasterise once on its own layer so scrolling never repaints the mask. */
+  transform: translateZ(0);
+}
 .docs-masthead-inner {
   max-width: 1180px;
   margin-inline: auto;
@@ -1369,44 +1397,44 @@ select.admin-input option {
 .docs-kicker {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.18em;
+  gap: 10px;
+  font-family: var(--docs-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.2em;
   text-transform: uppercase;
   color: var(--admin-text-muted);
 }
 .docs-kicker-dot {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   background: var(--docs-sky);
   box-shadow: 0 0 0 3px rgba(147, 197, 253, 0.14);
 }
 .docs-kicker-sep {
   width: 1px;
-  height: 9px;
+  height: 10px;
   background: var(--docs-hair-2);
 }
 .docs-kicker-mono {
-  font-family: var(--docs-mono);
-  letter-spacing: 0.06em;
+  letter-spacing: 0.14em;
   color: var(--admin-text-dim);
 }
 
+/* The guides display treatment: a solid first line, the second fading
+   white/78 → white/24 — the accent is the type, not a colour wash. */
 .docs-display {
-  margin-top: 1rem;
-  font-size: clamp(2rem, 6.6vw, 3.5rem);
-  font-weight: 600;
-  line-height: 1.03;
-  letter-spacing: -0.035em;
+  margin-top: 1.1rem;
+  font-size: clamp(2.35rem, 6.2vw, 4.1rem);
+  font-weight: 700;
+  line-height: 1.0;
+  letter-spacing: -0.042em;
   color: var(--admin-text);
   text-wrap: balance;
 }
-/* The accent line carries the same blue → violet axis as the rail spine and
-   the progress bar, so the page has one accent idea rather than three. */
 .docs-display-accent {
-  background: linear-gradient(92deg, #bfdbfe 0%, #a5b4fc 46%, #c4b5fd 100%);
+  background: linear-gradient(92deg, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.24) 96%);
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
@@ -1415,7 +1443,7 @@ select.admin-input option {
 
 .docs-lead {
   max-width: 46rem;
-  margin-top: 1.15rem;
+  margin-top: 1.2rem;
   font-size: 15px;
   line-height: 1.75;
   color: var(--admin-text-muted);
@@ -1431,58 +1459,101 @@ select.admin-input option {
   display: flex;
   flex-wrap: wrap;
   gap: 0.6rem;
-  margin-top: 1.6rem;
+  margin-top: 1.7rem;
 }
+/* A white pill and a hairline ghost pill — the guides action pair. */
 .docs-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-height: 44px;
-  padding: 0 1.15rem;
+  padding: 0 1.35rem;
   border: 1px solid transparent;
-  border-radius: 10px;
+  border-radius: 999px;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   text-decoration: none;
-  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease,
+    transform 0.18s ease;
 }
 .docs-btn-primary {
-  background: #f8fafc;
-  color: #0a0a0a;
+  background: #ffffff;
+  color: #08080a;
+}
+.docs-btn-ghost {
+  border-color: rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--admin-text);
 }
 @media (hover: hover) {
   .docs-btn-primary:hover {
-    background: #ffffff;
+    background: #e9e9ee;
   }
-}
-.docs-btn-ghost {
-  border-color: var(--docs-hair-2);
-  background: rgba(255, 255, 255, 0.02);
-  color: var(--admin-text-muted);
-}
-@media (hover: hover) {
   .docs-btn-ghost:hover {
-    border-color: rgba(255, 255, 255, 0.22);
-    color: var(--admin-text);
+    border-color: rgba(255, 255, 255, 0.26);
+    background: rgba(255, 255, 255, 0.045);
   }
 }
 .docs-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.4);
 }
+.docs-btn:active {
+  transform: translateY(1px) scale(0.985);
+}
 
-/* ── wire strip ───────────────────────────────────────────────────────────
-   The product's thesis drawn as a ledger rather than a diagram: what comes in,
-   what it becomes, what it can leave as. Each cell is a small table of real
-   routes, so the strip is also the page's table of contents for /v1. */
+/* ── wire terminal ─────────────────────────────────────────────────────────
+   The thesis as a framed #050607 inspector: traffic dots, a ~/wire title
+   bar, the five inbound surfaces as ledger rows flowing into the IR node
+   and out to the provider types. */
+
+.docs-wire-panel {
+  margin-top: clamp(1.9rem, 4.5vw, 2.9rem);
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  background: var(--docs-panel);
+}
+.docs-wire-titlebar {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 42px;
+  padding: 0.4rem 0.95rem;
+  border-bottom: 1px solid var(--docs-hair);
+  background: rgba(255, 255, 255, 0.02);
+}
+.docs-wire-dots {
+  display: flex;
+  flex: none;
+  gap: 5px;
+}
+.docs-wire-dots i {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+}
+.docs-wire-title {
+  font-family: var(--docs-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--admin-text-muted);
+}
+.docs-wire-meta {
+  margin-left: auto;
+  font-family: var(--docs-mono);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  font-variant-numeric: tabular-nums;
+  color: var(--admin-text-dim);
+}
 
 .docs-wire {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 1rem;
-  margin-top: clamp(2rem, 5vw, 3rem);
-  padding-top: 1.4rem;
-  border-top: 1px solid var(--docs-hair);
+  gap: 1.25rem;
+  padding: clamp(1.1rem, 2.6vw, 1.6rem);
 }
 @media (min-width: 900px) {
   .docs-wire {
@@ -1496,6 +1567,7 @@ select.admin-input option {
   min-width: 0;
 }
 .docs-wire-label {
+  font-family: var(--docs-mono);
   font-size: 9.5px;
   font-weight: 600;
   letter-spacing: 0.16em;
@@ -1505,25 +1577,30 @@ select.admin-input option {
 .docs-wire-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin: 0.6rem 0 0;
+  gap: 4px;
+  margin: 0.7rem 0 0;
   padding: 0;
   list-style: none;
 }
+/* One route per row: method tag, path, and the body field that decides
+   whether a given client can talk to the gateway at all. */
 .docs-wire-chip {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
   font-family: var(--docs-mono);
   font-size: 11px;
-  line-height: 1.4;
+  line-height: 1.45;
 }
 .docs-wire-method {
   flex: none;
   border: 1px solid var(--docs-hair);
-  border-radius: 4px;
+  border-radius: 5px;
   padding: 0 4px;
   /* 9.5px is the smallest step that stays legible at this weight; the label is
      decorative (every chip is also a path) so it never carries meaning alone. */
@@ -1540,17 +1617,18 @@ select.admin-input option {
   color: var(--admin-text-dim);
 }
 .docs-wire-note {
-  margin-top: 0.6rem;
+  margin-top: 0.7rem;
   max-width: 32ch;
   font-size: 11px;
   line-height: 1.6;
   color: var(--admin-text-dim);
 }
 .docs-wire-arrow {
+  position: relative;
   display: none;
-  font-size: 13px;
-  color: var(--admin-text-dim);
   align-self: center;
+  font-size: 15px;
+  color: var(--admin-text-dim);
 }
 @media (min-width: 900px) {
   .docs-wire-arrow {
@@ -1561,12 +1639,12 @@ select.admin-input option {
 .docs-wire-node {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 0.6rem;
+  gap: 9px;
+  margin-top: 0.7rem;
 }
 .docs-wire-node-logo {
-  width: 26px;
-  height: 26px;
+  width: 27px;
+  height: 27px;
   flex: none;
   border-radius: 999px;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
@@ -1580,14 +1658,15 @@ select.admin-input option {
 .docs-wire-out {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-top: 0.55rem;
+  gap: 11px;
+  margin-top: 0.7rem;
 }
 .docs-wire-count {
-  font-size: 28px;
+  font-family: var(--docs-mono);
+  font-size: 30px;
   font-weight: 600;
   line-height: 1;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.04em;
   font-variant-numeric: tabular-nums;
   color: var(--admin-text);
 }
@@ -1606,8 +1685,8 @@ select.admin-input option {
 
 /* ── chip nav (narrow viewports) ──────────────────────────────────────────
    The rail is desktop furniture; below 1024px the same order becomes a
-   horizontal strip that stays under the site header. The active chip is
-   scrolled into view by the page, not by the browser's anchor behaviour. */
+   horizontal strip of pills that stays under the site header. The active
+   chip is scrolled into view by the page, not by the browser's anchors. */
 
 /* 74px clears the site header, which measures 74px at this width and is
    sticky at z-40 — a bar at top:0 would slide under it and disappear. */
@@ -1616,7 +1695,7 @@ select.admin-input option {
   top: 74px;
   z-index: 30;
   display: flex;
-  gap: 3px;
+  gap: 4px;
   margin-inline: -0.25rem;
   padding: 0.45rem 0.25rem;
   overflow-x: auto;
@@ -1633,11 +1712,11 @@ select.admin-input option {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-height: 44px;
-  padding: 0 0.7rem;
+  padding: 0 0.95rem;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 999px;
   font-size: 12.5px;
   color: var(--admin-text-dim);
   text-decoration: none;
@@ -1648,12 +1727,17 @@ select.admin-input option {
   font-family: var(--docs-mono);
   font-size: 9.5px;
   letter-spacing: 0.06em;
-  opacity: 0.75;
+  opacity: 0.7;
 }
 .docs-chip[data-active="true"] {
-  color: var(--admin-text);
-  border-color: var(--docs-hair-2);
-  background: rgba(255, 255, 255, 0.06);
+  color: #0a0a0c;
+  border-color: #ffffff;
+  background: #ffffff;
+  font-weight: 600;
+}
+.docs-chip[data-active="true"] .docs-chip-num {
+  color: rgba(10, 10, 12, 0.55);
+  opacity: 1;
 }
 .docs-chip:focus-visible {
   outline: none;
@@ -1711,6 +1795,7 @@ select.admin-input option {
   padding: 0 8px 0.7rem;
 }
 .docs-rail-title {
+  font-family: var(--docs-mono);
   font-size: 9.5px;
   font-weight: 600;
   letter-spacing: 0.16em;
@@ -1761,14 +1846,15 @@ select.admin-input option {
   padding: 0;
   list-style: none;
 }
+/* 44px in the base rule: the rail is a nav, and a nav is touchable. */
 .docs-rail-item {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 6px 8px;
-  border-radius: 7px;
+  gap: 9px;
+  min-height: 44px;
+  padding: 5px 10px;
+  border-radius: 10px;
   font-size: 12.5px;
   line-height: 1.25;
   color: var(--admin-text-dim);
@@ -1863,12 +1949,12 @@ select.admin-input option {
   align-items: center;
   min-height: 44px;
   margin-top: 10px;
-  padding: 0 10px;
+  padding: 0 1rem;
   border: 1px solid var(--docs-hair);
-  border-radius: 8px;
+  border-radius: 999px;
   background: rgba(255, 255, 255, 0.02);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--admin-text-muted);
   text-decoration: none;
   transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
@@ -1905,42 +1991,52 @@ select.admin-input option {
   }
 }
 
+/* The guides category-head treatment: an oversized ghost numeral sharing a
+   baseline with the title, so the section number is furniture you read
+   past, not a label you parse. */
+.docs-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: clamp(0.85rem, 2vw, 1.25rem);
+  align-items: baseline;
+}
 .docs-head-meta {
+  grid-column: 1;
+  grid-row: 1;
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
 }
 .docs-head-num {
   font-family: var(--docs-mono);
-  font-size: 10px;
+  font-size: clamp(2rem, 4.5vw, 2.9rem);
   font-weight: 600;
-  letter-spacing: 0.1em;
-  color: var(--docs-violet);
-}
-.docs-head-rule {
-  width: 34px;
-  height: 1px;
-  background: linear-gradient(90deg, rgba(167, 139, 250, 0.7), rgba(167, 139, 250, 0));
+  line-height: 0.95;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.13);
+  user-select: none;
 }
 .docs-head-title {
+  grid-column: 2;
+  grid-row: 1;
   display: flex;
   align-items: baseline;
   gap: 0.4rem;
-  margin-top: 0.55rem;
-  font-size: clamp(1.45rem, 3vw, 1.9rem);
+  font-size: clamp(1.5rem, 3.2vw, 2.05rem);
   font-weight: 600;
-  line-height: 1.15;
-  letter-spacing: -0.025em;
+  line-height: 1.12;
+  letter-spacing: -0.032em;
   color: var(--admin-text);
 }
 .docs-head-anchor {
   flex: none;
   padding: 0 4px;
-  font-size: 0.72em;
+  font-size: 0.7em;
+  font-weight: 500;
   color: var(--docs-sky);
   text-decoration: none;
   opacity: 0;
-  transition: opacity 0.15s ease;
+  transition: opacity 0.18s ease, transform 0.18s ease;
 }
 .docs-head-title:hover .docs-head-anchor,
 .docs-head-anchor:focus-visible {
@@ -1960,6 +2056,8 @@ select.admin-input option {
   }
 }
 .docs-head-lede {
+  grid-column: 2;
+  grid-row: 2;
   max-width: 62ch;
   margin-top: 0.6rem;
   font-size: 13.5px;
@@ -2015,28 +2113,48 @@ select.admin-input option {
   word-break: break-word;
 }
 
-/* ── request path ─────────────────────────────────────────────────────────── */
+/* ── request path: the guide-detail step timeline ─────────────────────────── */
 
 .docs-steps {
   margin: 0;
   padding: 0;
   list-style: none;
-  border-top: 1px solid var(--docs-hair);
 }
 .docs-step {
+  position: relative;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 0.9rem;
-  padding: 0.95rem 0;
-  border-bottom: 1px solid var(--docs-hair);
+  grid-template-columns: 2.25rem minmax(0, 1fr);
+  column-gap: 1rem;
+  padding: 0 0 1.5rem;
+}
+.docs-step:last-child {
+  padding-bottom: 0.25rem;
+}
+/* The connector threads the circles, the way a request threads the stages. */
+.docs-step:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 2.25rem;
+  bottom: 0;
+  left: 1.125rem;
+  width: 1px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.04));
 }
 .docs-step-num {
-  padding-top: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
   font-family: var(--docs-mono);
-  font-size: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
   font-variant-numeric: tabular-nums;
-  letter-spacing: 0.06em;
-  color: var(--admin-text-dim);
+  color: var(--docs-sky);
 }
 .docs-step-title {
   display: flex;
@@ -2050,7 +2168,7 @@ select.admin-input option {
 .docs-step-name {
   padding: 1px 5px;
   border: 1px solid rgba(147, 197, 253, 0.2);
-  border-radius: 4px;
+  border-radius: 999px;
   background: rgba(147, 197, 253, 0.08);
   font-family: var(--docs-mono);
   font-size: 10px;
@@ -2060,13 +2178,13 @@ select.admin-input option {
 }
 .docs-step-desc {
   max-width: 68ch;
-  margin-top: 0.35rem;
+  margin-top: 0.4rem;
   font-size: 12.5px;
   line-height: 1.65;
   color: var(--admin-text-muted);
 }
 .docs-step-mod {
-  margin-top: 0.35rem;
+  margin-top: 0.4rem;
   font-family: var(--docs-mono);
   font-size: 10px;
   color: var(--admin-text-dim);
@@ -2088,7 +2206,7 @@ select.admin-input option {
 }
 .docs-def {
   min-width: 0;
-  padding: 0.8rem 0;
+  padding: 0.9rem 0;
   border-bottom: 1px solid var(--docs-hair);
 }
 .docs-def-term {
@@ -2114,6 +2232,9 @@ select.admin-input option {
 
 .docs-qs {
   display: grid;
+  /* One constrained track: without it the implicit auto column sizes to the
+     widest code line and blows the 375px viewport out to ~507px. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.6rem;
   margin: 0;
   padding: 0;
@@ -2148,29 +2269,40 @@ select.admin-input option {
   color: var(--admin-text-muted);
 }
 
-/* ── code ─────────────────────────────────────────────────────────────────── */
+/* ── code: the terminal treatment ────────────────────────────────────────── */
 
 .docs-code {
   margin-top: 0.75rem;
   overflow: hidden;
-  border: 1px solid var(--docs-hair);
-  border-radius: 10px;
-  background: #08080a;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  background: var(--docs-panel);
 }
 .docs-code-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.3rem 0.45rem 0.3rem 0.8rem;
+  gap: 0.65rem;
+  padding: 0.35rem 0.45rem 0.35rem 0.85rem;
   border-bottom: 1px solid var(--docs-hair);
-  background: rgba(255, 255, 255, 0.015);
+  background: rgba(255, 255, 255, 0.02);
+}
+.docs-code-dots {
+  display: flex;
+  flex: none;
+  gap: 5px;
+}
+.docs-code-dots i {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
 }
 .docs-code-lang {
   display: inline-flex;
   align-items: center;
   gap: 7px;
   min-width: 0;
+  flex: 1;
   font-family: var(--docs-mono);
   font-size: 10px;
   letter-spacing: 0.08em;
@@ -2222,12 +2354,6 @@ select.admin-input option {
 @media (hover: none) {
   .docs-code-copy {
     min-width: 44px;
-    min-height: 44px;
-  }
-  .docs-rail-item {
-    min-height: 44px;
-  }
-  .docs-tab {
     min-height: 44px;
   }
 }
@@ -2316,16 +2442,22 @@ select.admin-input option {
   color: #67e8f9;
 }
 
+/* Tabs attach to the terminal below them: the active tab shares its border
+   and background, so the two read as one window. */
 .docs-tabbed {
   margin-top: 0.75rem;
+}
+.docs-tabbed .docs-code {
+  margin-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 .docs-tabs {
   display: flex;
   gap: 2px;
-  margin-bottom: 0.6rem;
+  margin-bottom: -1px;
   overflow-x: auto;
   scrollbar-width: none;
-  border-bottom: 1px solid var(--docs-hair);
 }
 .docs-tabs::-webkit-scrollbar {
   display: none;
@@ -2338,8 +2470,9 @@ select.admin-input option {
   padding: 0 0.75rem;
   border: 1px solid transparent;
   border-bottom: 0;
-  border-radius: 8px 8px 0 0;
-  font-size: 12px;
+  border-radius: 10px 10px 0 0;
+  font-family: var(--docs-mono);
+  font-size: 11.5px;
   color: var(--admin-text-dim);
   white-space: nowrap;
   transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
@@ -2351,21 +2484,21 @@ select.admin-input option {
 }
 .docs-tab[data-active="true"] {
   color: var(--admin-text);
-  border-color: var(--docs-hair);
-  background: #08080a;
+  border-color: rgba(255, 255, 255, 0.09);
+  background: var(--docs-panel);
 }
 .docs-tab:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 2px rgba(96, 165, 250, 0.45);
 }
 
-/* ── tables ───────────────────────────────────────────────────────────────── */
+/* ── tables: editorial ledger ─────────────────────────────────────────────── */
 
 .docs-table-wrap {
   margin-top: 1.25rem;
   overflow-x: auto;
   border: 1px solid var(--docs-hair);
-  border-radius: 10px;
+  border-radius: 12px;
 }
 .docs-table {
   width: 100%;
@@ -2376,7 +2509,7 @@ select.admin-input option {
 }
 .docs-table th,
 .docs-table td {
-  padding: 0.7rem 0.9rem;
+  padding: 0.8rem 0.95rem;
   border-bottom: 1px solid var(--docs-hair);
   vertical-align: top;
 }
@@ -2384,6 +2517,7 @@ select.admin-input option {
   border-bottom: 0;
 }
 .docs-table thead th {
+  font-family: var(--docs-mono);
   font-size: 9.5px;
   font-weight: 600;
   letter-spacing: 0.14em;
@@ -2424,7 +2558,7 @@ select.admin-input option {
 .docs-wire-tag {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border: 1px solid;
   border-radius: 999px;
   font-family: var(--docs-mono);
@@ -2460,7 +2594,7 @@ select.admin-input option {
 .docs-status-retry {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border: 1px solid;
   border-radius: 999px;
   font-family: var(--docs-mono);
@@ -2501,9 +2635,9 @@ select.admin-input option {
   align-items: center;
   gap: 0.5rem;
   min-height: 44px;
-  padding: 0 0.7rem;
+  padding: 0 0.9rem;
   border: 1px solid var(--docs-hair);
-  border-radius: 9px;
+  border-radius: 999px;
   background: rgba(255, 255, 255, 0.02);
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
@@ -2539,7 +2673,7 @@ select.admin-input option {
   width: 18px;
   height: 18px;
   border: 1px solid var(--docs-hair);
-  border-radius: 4px;
+  border-radius: 5px;
   font-family: var(--docs-mono);
   font-size: 10px;
   color: var(--admin-text-dim);
@@ -2587,7 +2721,7 @@ select.admin-input option {
   list-style: none;
 }
 .docs-ep {
-  padding: 0.85rem 0;
+  padding: 1rem 0;
   border-bottom: 1px solid var(--docs-hair);
 }
 .docs-ep:last-child {
@@ -2599,16 +2733,17 @@ select.admin-input option {
   align-items: center;
   gap: 0.55rem;
 }
+/* Mono method pills in the dialect's own tone. */
 .docs-method {
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  min-width: 46px;
-  height: 20px;
-  padding: 0 7px;
+  min-width: 48px;
+  height: 21px;
+  padding: 0 8px;
   border: 1px solid;
-  border-radius: 5px;
+  border-radius: 999px;
   font-family: var(--docs-mono);
   font-size: 9.5px;
   font-weight: 700;
@@ -2640,34 +2775,41 @@ select.admin-input option {
   font-weight: 600;
   color: var(--admin-text);
   word-break: break-word;
+  transition: color 0.2s ease;
 }
+/* Pointer-fine: quiet until the row is aimed at. Touch: always on, 44px. */
 .docs-pathcopy {
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   border: 1px solid var(--docs-hair);
-  border-radius: 7px;
+  border-radius: 999px;
   background: rgba(255, 255, 255, 0.02);
   color: var(--admin-text-dim);
-  transition: color 0.16s ease, border-color 0.16s ease;
+  opacity: 0.6;
+  transition: color 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
 }
 @media (hover: hover) {
+  .docs-ep-top:hover .docs-pathcopy,
   .docs-pathcopy:hover {
+    opacity: 1;
     color: var(--docs-sky);
     border-color: rgba(147, 197, 253, 0.32);
   }
 }
 .docs-pathcopy:focus-visible {
   outline: none;
+  opacity: 1;
   box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.45);
 }
 @media (hover: none) {
   .docs-pathcopy {
     width: 44px;
     height: 44px;
+    opacity: 1;
   }
 }
 .docs-ep-desc {
@@ -2682,7 +2824,7 @@ select.admin-input option {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.4rem 0.9rem;
-  margin-top: 0.5rem;
+  margin-top: 0.55rem;
 }
 .docs-ep-auth {
   display: inline-flex;
@@ -2722,7 +2864,7 @@ select.admin-input option {
   margin-top: 1.25rem;
   padding: 2rem 1rem;
   border: 1px dashed var(--docs-hair-2);
-  border-radius: 10px;
+  border-radius: 12px;
   text-align: center;
 }
 .docs-empty-title {
@@ -2733,11 +2875,12 @@ select.admin-input option {
 .docs-empty-reset {
   min-height: 44px;
   margin-top: 0.75rem;
-  padding: 0 1rem;
+  padding: 0 1.1rem;
   border: 1px solid var(--docs-hair-2);
-  border-radius: 8px;
+  border-radius: 999px;
   background: rgba(255, 255, 255, 0.03);
   font-size: 12.5px;
+  font-weight: 600;
   color: var(--admin-text);
 }
 .docs-empty-reset:focus-visible {
@@ -2745,21 +2888,34 @@ select.admin-input option {
   box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.45);
 }
 
-/* ── callout ──────────────────────────────────────────────────────────────── */
+/* ── callouts ───────────────────────────────────────────────────────────────
+   A note records a deliberate decision, so it reads as "this is on
+   purpose": emerald by default, amber where the deliberate thing is a
+   refusal a client must not retry. */
 
 .docs-note {
   margin-top: 1.5rem;
-  padding: 0.9rem 1rem;
-  border-left: 2px solid rgba(167, 139, 250, 0.55);
-  border-radius: 0 10px 10px 0;
-  background: linear-gradient(90deg, rgba(139, 92, 246, 0.09), rgba(139, 92, 246, 0) 76%);
+  padding: 0.95rem 1.1rem;
+  border: 1px solid rgba(52, 211, 153, 0.16);
+  border-left: 2px solid rgba(52, 211, 153, 0.5);
+  border-radius: 10px;
+  background: rgba(52, 211, 153, 0.045);
+}
+.docs-note[data-tone="warn"] {
+  border-color: rgba(251, 191, 36, 0.16);
+  border-left-color: rgba(251, 191, 36, 0.5);
+  background: rgba(251, 191, 36, 0.05);
 }
 .docs-note-label {
+  font-family: var(--docs-mono);
   font-size: 9.5px;
   font-weight: 600;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: #c4b5fd;
+  color: var(--docs-mint);
+}
+.docs-note[data-tone="warn"] .docs-note-label {
+  color: var(--docs-amber);
 }
 .docs-note-body {
   margin-top: 0.45rem;
@@ -2813,54 +2969,14 @@ select.admin-input option {
   color: #fff;
 }
 
-/* Motion is decorative here — the meters and the rail fill snap instead. */
-@media (prefers-reduced-motion: reduce) {
-  .docs-progress-fill,
-  .docs-rail-fill,
-  .docs-rail-tick,
-  .docs-rail-item,
-  .docs-rail-cta,
-  .docs-chip,
-  .docs-tab,
-  .docs-backtop {
-    transition: none;
-  }
-}
+/* ── surfaces: lift on hover only where hover exists; focus-within mirrors ── */
 
-/* ── docs: motion & surface refinement ─────────────────────────────────────
-   One idea, applied consistently: the page assembles itself in reading order
-   (masthead → wire strip → sections), and the wire strip shows the request
-   actually travelling left → right. Everything is transform/opacity only (no
-   layout cost), 150–600 ms, and gated on both the OS preference and the
-   console's .reduce-motion toggle. */
-
-.docs-masthead::after {
-  /* Faint engineering grid behind the masthead, faded out toward the edges so
-     it reads as paper texture rather than decoration. */
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background-image:
-    linear-gradient(var(--docs-hair) 1px, transparent 1px),
-    linear-gradient(90deg, var(--docs-hair) 1px, transparent 1px);
-  background-size: 32px 32px;
-  mask-image: radial-gradient(60rem 22rem at 30% 0%, #000 10%, transparent 75%);
-  -webkit-mask-image: radial-gradient(60rem 22rem at 30% 0%, #000 10%, transparent 75%);
-  opacity: 0.55;
-  /* Rasterise once on its own layer so scrolling never repaints the mask. */
-  transform: translateZ(0);
-}
-
-/* Surfaces: lift on hover only where hover exists; focus-within mirrors it so
-   keyboard users get the same affordance. */
 .docs-wire-chip,
 .docs-ep,
-.docs-step,
 .docs-code,
 .docs-table-wrap,
-.docs-note {
+.docs-note,
+.docs-def {
   transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.2s ease;
 }
 .docs-code:focus-within,
@@ -2876,10 +2992,7 @@ select.admin-input option {
     background: rgba(255, 255, 255, 0.018);
   }
   .docs-ep:hover .docs-path {
-    color: var(--admin-text);
-  }
-  .docs-step:hover .docs-step-num {
-    color: var(--docs-sky);
+    color: #ffffff;
   }
   .docs-code:hover,
   .docs-table-wrap:hover {
@@ -2888,14 +3001,19 @@ select.admin-input option {
   .docs-table tbody tr:hover > * {
     background: rgba(255, 255, 255, 0.02);
   }
+  .docs-def:hover {
+    background: rgba(255, 255, 255, 0.018);
+  }
 }
-.docs-step-num,
-.docs-path {
-  transition: color 0.2s ease;
-}
-.docs-head-anchor {
-  transition: opacity 0.18s ease, transform 0.18s ease;
-}
+
+/* ── motion: one orchestrated moment ───────────────────────────────────────
+   The masthead assembles in reading order, the wire terminal then lights
+   its inbound rows one by one, and packets cross the arrows on a slow loop
+   — the request visibly travelling inbound → IR → outbound. State changes
+   the reader causes (a copy, a tab switch, a filter result) ease. There are
+   deliberately no per-block scroll reveals: a reference manual is read,
+   not performed. Everything is transform/opacity/background only, and gated
+   on both the OS preference and the console's .reduce-motion toggle. */
 
 @keyframes docs-rise {
   from { opacity: 0; transform: translateY(12px); }
@@ -2906,6 +3024,12 @@ select.admin-input option {
   50% { transform: translateX(3px); opacity: 1; }
   100% { transform: translateX(-4px); opacity: 0.35; }
 }
+@keyframes docs-packet {
+  0% { transform: translateX(-14px); opacity: 0; }
+  20% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { transform: translateX(14px); opacity: 0; }
+}
 @keyframes docs-node-ring {
   0%, 100% { box-shadow: 0 0 0 0 rgba(147, 197, 253, 0); }
   50% { box-shadow: 0 0 0 4px rgba(147, 197, 253, 0.08); }
@@ -2914,92 +3038,6 @@ select.admin-input option {
   0% { transform: scale(0.92); }
   60% { transform: scale(1.06); }
   100% { transform: scale(1); }
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  /* Masthead assembles in reading order. */
-  .docs-kicker,
-  .docs-display,
-  .docs-lead,
-  .docs-hero-actions,
-  .docs-wire > * {
-    animation: docs-rise 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
-  }
-  .docs-display { animation-delay: 60ms; }
-  .docs-lead { animation-delay: 120ms; }
-  .docs-hero-actions { animation-delay: 180ms; }
-  .docs-wire > :nth-child(1) { animation-delay: 240ms; }
-  .docs-wire > :nth-child(2) { animation-delay: 300ms; }
-  .docs-wire > :nth-child(3) { animation-delay: 340ms; }
-  .docs-wire > :nth-child(4) { animation-delay: 400ms; }
-  .docs-wire > :nth-child(5) { animation-delay: 440ms; }
-
-  /* Inbound chips stagger in as a list, not as one block. */
-  .docs-wire-chip { animation: docs-rise 0.45s cubic-bezier(0.22, 1, 0.36, 1) both; }
-  .docs-wire-chip:nth-child(1) { animation-delay: 300ms; }
-  .docs-wire-chip:nth-child(2) { animation-delay: 340ms; }
-  .docs-wire-chip:nth-child(3) { animation-delay: 380ms; }
-  .docs-wire-chip:nth-child(4) { animation-delay: 420ms; }
-  .docs-wire-chip:nth-child(5) { animation-delay: 460ms; }
-
-  /* The arrows carry the thesis: traffic moves left → right. */
-  .docs-wire-arrow {
-    animation: docs-flow 2.4s ease-in-out 0.9s infinite;
-    will-change: transform, opacity;
-  }
-
-  /* Copy confirmation: a tiny pop so the state change is felt, not just read. */
-  .docs-code-copy[aria-label$="copied"] svg,
-  .docs-pathcopy[aria-label$="copied"] svg {
-    animation: docs-copied 0.28s ease-out;
-  }
-
-  @media (hover: hover) {
-    .docs-head-anchor { transform: translateX(-3px); }
-    .docs-head-title:hover .docs-head-anchor,
-    .docs-head-anchor:focus-visible { transform: none; }
-  }
-
-}
-
-.reduce-motion .docs-page *,
-.reduce-motion .docs-page *::before,
-.reduce-motion .docs-page *::after {
-  animation: none !important;
-}
-@media (prefers-reduced-motion: reduce) {
-  .docs-wire-chip,
-  .docs-ep,
-  .docs-step,
-  .docs-code,
-  .docs-table-wrap,
-  .docs-note,
-  .docs-head-anchor {
-    transition: none;
-  }
-}
-
-/* ── docs: motion pass 2 ───────────────────────────────────────────────────
-   Three additions on the same axis as pass 1, nothing new in the palette:
-   (1) content reveals as it scrolls into view, driven by the scroll timeline
-   so there is no JS observer and no layout cost; (2) the wire strip shows a
-   packet actually travelling through each arrow, and the IR node breathes;
-   (3) state changes (rail dot, tab switch, filter results) ease instead of
-   snapping. Browsers without animation-timeline simply show the content. */
-
-@keyframes docs-reveal {
-  from { opacity: 0; transform: translateY(16px); }
-  to { opacity: 1; transform: none; }
-}
-@keyframes docs-rule-draw {
-  from { transform: scaleX(0); }
-  to { transform: scaleX(1); }
-}
-@keyframes docs-packet {
-  0% { transform: translateX(-14px); opacity: 0; }
-  20% { opacity: 1; }
-  80% { opacity: 1; }
-  100% { transform: translateX(14px); opacity: 0; }
 }
 @keyframes docs-dot-in {
   from { transform: scale(0); }
@@ -3010,45 +3048,40 @@ select.admin-input option {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
 }
-@keyframes docs-sheen {
-  from { background-position: 0% 50%; }
-  to { background-position: 200% 50%; }
-}
-
-.docs-wire-arrow {
-  position: relative;
-}
-.docs-head-rule {
-  transform-origin: left;
-}
-.docs-display-accent {
-  background-size: 200% 100%;
+@keyframes docs-row-lit {
+  0%, 100% { background: transparent; border-color: transparent; }
+  35%, 65% { background: rgba(147, 197, 253, 0.07); border-color: rgba(147, 197, 253, 0.2); }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  /* (1) scroll reveal, in reading order within each block. */
-  @supports (animation-timeline: view()) {
-    .docs-head,
-    .docs-prose,
-    .docs-sub,
-    .docs-step,
-    .docs-def,
-    .docs-qs-step,
-    .docs-ep,
-    .docs-table-wrap,
-    .docs-note {
-      animation: docs-reveal linear both;
-      animation-timeline: view();
-      animation-range: entry 0% entry 55%;
-    }
-    .docs-head-rule {
-      animation: docs-rule-draw linear both;
-      animation-timeline: view();
-      animation-range: entry 10% cover 30%;
-    }
+  /* Masthead assembles in reading order. */
+  .docs-kicker,
+  .docs-display,
+  .docs-lead,
+  .docs-hero-actions,
+  .docs-wire-panel {
+    animation: docs-rise 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
   }
+  .docs-display { animation-delay: 60ms; }
+  .docs-lead { animation-delay: 120ms; }
+  .docs-hero-actions { animation-delay: 180ms; }
+  .docs-wire-panel { animation-delay: 240ms; }
 
-  /* (2) a packet crosses each arrow, IR node breathes. */
+  /* The five inbound rows light in the order traffic arrives, then settle. */
+  .docs-wire-chip {
+    animation: docs-row-lit 0.9s ease-out both;
+  }
+  .docs-wire-chip:nth-child(1) { animation-delay: 0.95s; }
+  .docs-wire-chip:nth-child(2) { animation-delay: 1.2s; }
+  .docs-wire-chip:nth-child(3) { animation-delay: 1.45s; }
+  .docs-wire-chip:nth-child(4) { animation-delay: 1.7s; }
+  .docs-wire-chip:nth-child(5) { animation-delay: 1.95s; }
+
+  /* The arrows carry the thesis: traffic moves left → right. */
+  .docs-wire-arrow {
+    animation: docs-flow 2.4s ease-in-out 1s infinite;
+    will-change: transform, opacity;
+  }
   .docs-wire-arrow::after {
     content: "";
     position: absolute;
@@ -3069,11 +3102,14 @@ select.admin-input option {
   .docs-wire-node-logo {
     animation: docs-node-ring 3.2s ease-in-out 1s infinite;
   }
-  .docs-display-accent {
-    animation: docs-sheen 9s linear infinite alternate;
+
+  /* Copy confirmation: a tiny pop so the state change is felt, not just read. */
+  .docs-code-copy[aria-label$="copied"] svg,
+  .docs-pathcopy[aria-label$="copied"] svg {
+    animation: docs-copied 0.28s ease-out;
   }
 
-  /* (3) state changes ease. */
+  /* State changes the reader causes ease rather than snap. */
   .docs-rail-item[data-active="true"]::before {
     animation: docs-dot-in 0.32s cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -3083,27 +3119,37 @@ select.admin-input option {
   .docs-ep-group {
     animation: docs-fade 0.25s ease-out;
   }
-  .docs-btn-primary,
-  .docs-btn-ghost {
-    transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease,
-      transform 0.18s ease;
-  }
-  .docs-btn:active {
-    transform: translateY(1px) scale(0.98);
+
+  @media (hover: hover) {
+    .docs-head-anchor { transform: translateX(-3px); }
+    .docs-head-title:hover .docs-head-anchor,
+    .docs-head-anchor:focus-visible { transform: none; }
   }
 }
 
-/* Surface lift for blocks the reader acts on; hover only where hover exists. */
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
-  .docs-btn-primary:hover,
-  .docs-btn-ghost:hover {
-    transform: translateY(-1px);
-  }
-  .docs-def {
-    transition: background-color 0.2s ease;
-  }
-  .docs-def:hover {
-    background: rgba(255, 255, 255, 0.018);
+.reduce-motion .docs-page *,
+.reduce-motion .docs-page *::before,
+.reduce-motion .docs-page *::after {
+  animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .docs-progress-fill,
+  .docs-rail-fill,
+  .docs-rail-tick,
+  .docs-rail-item,
+  .docs-rail-cta,
+  .docs-chip,
+  .docs-tab,
+  .docs-backtop,
+  .docs-btn,
+  .docs-wire-chip,
+  .docs-ep,
+  .docs-code,
+  .docs-table-wrap,
+  .docs-note,
+  .docs-def,
+  .docs-head-anchor {
+    transition: none;
   }
 }
 
