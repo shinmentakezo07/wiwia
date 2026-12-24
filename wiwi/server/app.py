@@ -297,6 +297,8 @@ from wiwi.cache import build_response_cache
 from wiwi.cache.hit_rebase import rebase_cached_body
 from wiwi.cache.interface import CacheBackend, CacheEntry
 from wiwi.cache.keygen import is_cacheable_request, response_cache_key
+from wiwi.cache.policy import should_xfetch_recompute
+from wiwi.cache.semantic import OpenAIEmbedder, SemanticCache, semantic_prompt_text
 from wiwi.cache.singleflight import FlightResult, SingleFlight
 from wiwi.config import (
     PROVIDER_TYPES,
@@ -333,6 +335,7 @@ from wiwi.server.errors import render as render_error
 from wiwi.server.errors import validation_message as _validation_message
 from wiwi.server.observability import request_fields
 from wiwi.server.routers import admin_backup as admin_backup_router
+from wiwi.server.routers import admin_cache as admin_cache_router
 from wiwi.server.routers import admin_cline_settings as admin_cline_settings_router
 from wiwi.server.routers import admin_keys as admin_keys_router
 from wiwi.server.routers import admin_logs as admin_logs_router
@@ -1027,6 +1030,35 @@ class AppState:
         self.response_cache: CacheBackend | None = (
             build_response_cache(cs, redis_url)
             if cs.enabled else None)
+        # Background cache-refresh tasks (stale-while-revalidate). Tracked so
+        # they are neither GC'd mid-flight nor left running past shutdown.
+        self.cache_refresh_tasks: set[asyncio.Task] = set()
+        self._cache_refreshing: set[str] = set()
+        # Opt-in semantic cache: reuses the exact-match backend for bodies and
+        # holds a bounded in-memory embedding index for paraphrase matches.
+        self.semantic_cache: SemanticCache | None = None
+        self._semantic_embedder: OpenAIEmbedder | None = None
+        if cs.semantic_enabled:
+            if self.response_cache is None:
+                structlog.get_logger().warning(
+                    "semantic_cache_needs_response_cache",
+                    note="cache_settings.semantic_enabled requires "
+                         "cache_settings.enabled; semantic cache disabled")
+            elif not (cs.semantic_base_url and cs.semantic_api_key
+                      and cs.semantic_embedding_model):
+                structlog.get_logger().warning(
+                    "semantic_cache_missing_config",
+                    note="semantic_base_url, semantic_api_key and "
+                         "semantic_embedding_model are all required; "
+                         "semantic cache disabled")
+            else:
+                self._semantic_embedder = OpenAIEmbedder(
+                    cs.semantic_base_url, cs.semantic_api_key,
+                    cs.semantic_embedding_model, cs.semantic_timeout_s)
+                self.semantic_cache = SemanticCache(
+                    self.response_cache, self._semantic_embedder,
+                    threshold=cs.semantic_threshold,
+                    max_entries=cs.semantic_max_entries, ttl_s=cs.ttl_s)
         # Concurrent identical non-streaming requests share one upstream call
         # when enabled. Off by default: it changes billing (one charge for N
         # served requests) and should be an explicit operator choice.
@@ -1400,6 +1432,15 @@ class AppState:
                 await close_limiter()
         for g in self.gateways.values():
             await g.aclose()
+        if self.cache_refresh_tasks:
+            tasks = list(self.cache_refresh_tasks)
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.cache_refresh_tasks.clear()
+        if self._semantic_embedder is not None:
+            with contextlib.suppress(Exception):
+                await self._semantic_embedder.aclose()
         if self.response_cache is not None:
             await self.response_cache.aclose()
         await self.logs.stop()
@@ -2766,10 +2807,69 @@ def create_app(config: WiwiConfig) -> FastAPI:
         if config.wiwi_settings.store_prompts_in_spend_logs:
             ctx.metadata["request_body"] = body
         cache = state_.response_cache
+        cs_cache = config.cache_settings
         cache_bypass = (cache is not None
-                        and request.headers.get(config.cache_settings.bypass_header)
+                        and request.headers.get(cs_cache.bypass_header)
                         not in (None, "", "0", "false"))
         cache_key = ""
+        cache_tags: tuple[str, ...] = ()
+        served = None
+        cache_served_kind = "HIT"
+        semantic = getattr(state_, "semantic_cache", None)
+        sem_namespace = f"{surface}:{group or ''}"
+        sem_key_id = getattr(info, "key_id", "")
+        sem_vector: tuple[float, ...] | None = None
+        sem_text = ""
+        dispatch_t0 = time.monotonic()
+
+        def _schedule_stale_refresh(key: str, source_ctx: RequestContext) -> None:
+            """Recompute an expired-but-served stale entry once in background."""
+            if key in state_._cache_refreshing:
+                return
+            state_._cache_refreshing.add(key)
+            refresh_ctx = RequestContext(
+                surface=surface, ir_req=ir_req, auth=info, group=group,
+                forward_headers=dict(source_ctx.forward_headers),
+                session_id=source_ctx.session_id)
+            refresh_ctx.metadata["cache_background_refresh"] = True
+
+            async def _worker() -> None:
+                t0 = time.monotonic()
+                try:
+                    t = await gateway.complete(refresh_ctx)
+                    new_payload = codec_encode_response(
+                        refresh_ctx, t, resp_model, refresh_ctx.request_id)
+                    if info is not None and info.key_type != "master":
+                        await record_spend(info.key_id, refresh_ctx.cost,
+                                           refresh_ctx)
+                    await _record_tpm_usage(info, refresh_ctx)
+                    refresh_ctx.status = 200
+                    await cache.set(
+                        key,
+                        CacheEntry(
+                            payload=orjson.dumps(new_payload),
+                            media_headers={"content-type": "application/json"},
+                            stored_at=time.time(),
+                            request_id=refresh_ctx.request_id,
+                            model=resp_model, tags=cache_tags))
+                    if hasattr(cache, "record_fill"):
+                        cache.record_fill(time.monotonic() - t0)
+                    state_.logs.log_request(build_log_event(refresh_ctx))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001 — keep serving old cache next TTL
+                    structlog.get_logger().warning(
+                        "cache_background_refresh_failed",
+                        request_id=refresh_ctx.request_id,
+                        detail=f"{type(e).__name__}: {e}")
+                finally:
+                    state_._cache_refreshing.discard(key)
+
+            task = asyncio.create_task(
+                _worker(), name=f"wiwi-cache-refresh-{source_ctx.request_id}")
+            state_.cache_refresh_tasks.add(task)
+            task.add_done_callback(state_.cache_refresh_tasks.discard)
+
         if (cache is not None and not cache_bypass and not ir_req.stream
                 and not any(t.builtin for t in ir_req.tools)
                 # Sampling makes the output non-reproducible: an identical
@@ -2781,19 +2881,37 @@ def create_app(config: WiwiConfig) -> FastAPI:
                 ir_req, group, surface, getattr(info, "key_id", ""),
                 # Header-coupled to the body on the Anthropic surface.
                 request.headers.get("anthropic-beta", ""))
-            entry = await _release_admission_on_cancel(cache.get(cache_key))
-            served = None
+            cache_tags = tuple(sorted({
+                f"model:{ir_req.model}", f"model:{resp_model}",
+                *( [f"group:{group}"] if group else [] )}))
+            grace = cs_cache.stale_grace_s if cs_cache.stale_grace_s > 0 else 0.0
+            if grace > 0 and hasattr(cache, "get_for_freshness"):
+                entry, freshness = await _release_admission_on_cancel(
+                    cache.get_for_freshness(cache_key, stale_grace_s=grace))
+            else:
+                entry = await _release_admission_on_cancel(cache.get(cache_key))
+                freshness = "fresh" if entry is not None else "miss"
+            if (entry is not None and freshness == "fresh"
+                    and cs_cache.xfetch_enabled and cs_cache.xfetch_beta > 0):
+                remaining = ((entry.stored_at + cs_cache.ttl_s - time.time())
+                             if entry.stored_at > 0 else cs_cache.ttl_s)
+                avg_fill = (cache.stats_snapshot().get("avg_fill_s", 1.0)
+                            if hasattr(cache, "stats_snapshot") else 1.0)
+                if should_xfetch_recompute(remaining, avg_fill,
+                                           cs_cache.xfetch_beta):
+                    # Probabilistic early expiry: skip the cached answer and
+                    # fall through to upstream (coalesced by singleflight).
+                    entry = None
+                    ctx.metadata["xfetch_revalidate"] = True
             if entry is not None:
                 # A cache is advisory: a backend that stored something that is
                 # not a JSON object (a foreign writer sharing the Redis
                 # namespace, an entry from an older format, a partial restore)
                 # must degrade to a MISS, never raise into the request path.
-                # This decode used to run unguarded, outside the try below, so
-                # a corrupt entry surfaced as an undialected 500 with no
-                # request-log row and an un-refunded admission reservation.
                 try:
                     parsed = _cached_payload_object(entry.payload)
                     served = rebase_cached_body(parsed, ctx.request_id)
+                    cache_served_kind = ("STALE" if freshness == "stale" else "HIT")
                 except Exception as e:  # noqa: BLE001 — corrupt entry = miss
                     served = None
                     structlog.get_logger().warning(
@@ -2803,14 +2921,36 @@ def create_app(config: WiwiConfig) -> FastAPI:
                         note="dropping the entry and dispatching upstream")
                     with contextlib.suppress(Exception):
                         await cache.delete(cache_key)
+            elif semantic is not None:
+                # Exact miss: try a high-threshold paraphrase match scoped to
+                # the same virtual key + surface + model group.
+                sem_text = semantic_prompt_text(ir_req)
+                if sem_text:
+                    sem_res = await _release_admission_on_cancel(
+                        semantic.lookup(sem_text, namespace=sem_namespace,
+                                        key_id=sem_key_id))
+                    sem_vector = sem_res.vector
+                    if sem_res.entry is not None:
+                        try:
+                            parsed = _cached_payload_object(sem_res.entry.payload)
+                            served = rebase_cached_body(parsed, ctx.request_id)
+                            cache_served_kind = "SEMANTIC"
+                        except Exception:  # noqa: BLE001 — corrupt entry = miss
+                            served = None
             if served is not None:
                 ctx.status = 200
                 # cache_hit stays False: LogEvent.cache_hit means a provider
                 # prompt-cache hit; a gateway response-cache hit is not one
                 # and would inflate wiwi_prompt_cache_hits_total.
                 ctx.metadata["response_cache_hit"] = True
-                state_.logs.log_proxy("info", "response cache hit",
-                                      ctx.request_id)
+                if cache_served_kind == "STALE":
+                    ctx.metadata["response_cache_stale"] = True
+                elif cache_served_kind == "SEMANTIC":
+                    ctx.metadata["semantic_cache_hit"] = True
+                state_.logs.log_proxy(
+                    "info",
+                    f"response cache {cache_served_kind.lower()} served",
+                    ctx.request_id)
                 # The body now carries THIS request's id, so that id must name
                 # a stored object or the caller holds a dangling handle:
                 # ``GET /v1/responses/{id}`` and ``previous_response_id`` both
@@ -2837,15 +2977,18 @@ def create_app(config: WiwiConfig) -> FastAPI:
                 # estimated reservation taken at admission must be refunded.
                 await _release_tpm_reservation(info, ctx)
                 tracer.close(ctx.span, **{"wiwi.status": 200, "wiwi.cache_hit": True})
+                if cache_served_kind == "STALE" and cache_key:
+                    _schedule_stale_refresh(cache_key, ctx)
                 return ORJSONResponse(
                     served,
-                    headers={**success_headers, "x-wiwi-cache": "HIT"})
+                    headers={**success_headers, "x-wiwi-cache": cache_served_kind})
         # Singleflight identity. Reuse the cache key when the cache computed
         # one; otherwise derive the same digest, which is exactly the
         # request-equivalence relation (and includes key_id, so different
         # virtual keys never share a result).
         flight_key = ""
-        if (state_.singleflight is not None and not ir_req.stream
+        if (state_.singleflight is not None and not cache_bypass
+                and not ir_req.stream
                 and not any(t.builtin for t in ir_req.tools)
                 and is_cacheable_request(ir_req)):
             flight_key = cache_key or response_cache_key(
@@ -2980,7 +3123,13 @@ def create_app(config: WiwiConfig) -> FastAPI:
                     ctx.cost = 0.0
                     ctx.status = 200
                     ctx.metadata["singleflight_joined"] = True
-                    served = rebase_cached_body(result.payload, ctx.request_id)
+                    # Shallow copy per waiter: result.payload is the SAME dict
+                    # shared by the leader and every waiter. Mutating it in
+                    # place (which rebase_cached_body does) crossed response
+                    # ids between callers across the response_store await
+                    # below (AUDIT #626). Top-level keys are all it rewrites.
+                    served = rebase_cached_body(dict(result.payload),
+                                                ctx.request_id)
                     if (store_response and state_.response_store is not None
                             and body.get("store") is not False):
                         try:
@@ -3048,7 +3197,13 @@ def create_app(config: WiwiConfig) -> FastAPI:
                         stored_at=time.time(),
                         request_id=ctx.request_id,
                         model=resp_model,
+                        tags=cache_tags,
                     ))
+                if hasattr(cache, "record_fill"):
+                    cache.record_fill(time.monotonic() - dispatch_t0)
+                if semantic is not None and sem_vector is not None:
+                    semantic.record(cache_key, sem_vector,
+                                    namespace=sem_namespace, key_id=sem_key_id)
             if (store_response and state_.response_store is not None
                     and body.get("store") is not False):
                 # Persist the dialect response object so GET replays it verbatim,
@@ -3589,6 +3744,7 @@ def create_app(config: WiwiConfig) -> FastAPI:
     # unchanged (pricing GET/PUT/DELETE and the alert-rules storage pair).
     app.include_router(admin_pricing_router.make_router(
         state, json_body=json_body, _err=_err))
+    app.include_router(admin_cache_router.make_router(state, _err=_err))
     # -- admin: users ----------------------------------------------------------
     # Extracted to ``wiwi/server/routers/admin_users.py``; behaviour unchanged.
     app.include_router(admin_users_router.make_router(

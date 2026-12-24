@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from typing import Any
 
 from wiwi.logging_core.events import LogEvent
 from wiwi.logging_core.subsystem import RequestTotals
@@ -85,7 +86,9 @@ def render_metrics(events: list[LogEvent],
                    dropped_proxy_logs: int = 0,
                    failed_audit_log_writes: int = 0,
                    spend_charge_failures: int = 0,
-                   realtime_usage_missing: int = 0) -> str:
+                   realtime_usage_missing: int = 0,
+                   cache_backend_stats: dict[str, Any] | None = None,
+                   semantic_cache_stats: dict[str, Any] | None = None) -> str:
     """Render Prometheus-format metrics from a list of LogEvents.
 
     *events* is the request-stream ring window: it is the only source for the
@@ -126,6 +129,31 @@ def render_metrics(events: list[LogEvent],
         # `rate()`/`increase()` return nothing for a healthy gateway.
         f"wiwi_realtime_usage_missing_total {int(realtime_usage_missing)}",
     ]
+    # Response-cache backend counters/gauges come from the backend's lifetime
+    # stats (never the ring), so they are exported even before the first request.
+    if cache_backend_stats is not None:
+        cb = cache_backend_stats
+        backend_label = _escape_label(str(cb.get("backend", "unknown")))
+        lines.extend([
+            f'wiwi_response_cache_backend_lookups_total{{backend="{backend_label}",result="hit"}} {int(cb.get("hits", 0))}',
+            f'wiwi_response_cache_backend_lookups_total{{backend="{backend_label}",result="stale_hit"}} {int(cb.get("stale_hits", 0))}',
+            f'wiwi_response_cache_backend_lookups_total{{backend="{backend_label}",result="miss"}} {int(cb.get("misses", 0))}',
+            f'wiwi_response_cache_backend_stores_total{{backend="{backend_label}"}} {int(cb.get("stores", 0))}',
+            f'wiwi_response_cache_backend_invalidations_total{{backend="{backend_label}"}} {int(cb.get("invalidations", 0))}',
+            f'wiwi_response_cache_backend_errors_total{{backend="{backend_label}"}} {int(cb.get("errors", 0))}',
+            f'wiwi_response_cache_backend_degraded{{backend="{backend_label}"}} {1 if cb.get("degraded") else 0}',
+            f'wiwi_response_cache_backend_entries{{backend="{backend_label}"}} {int(cb.get("entries", 0))}',
+            f'wiwi_response_cache_backend_bytes{{backend="{backend_label}"}} {int(cb.get("bytes", 0))}',
+            f'wiwi_response_cache_avg_fill_seconds{{backend="{backend_label}"}} {float(cb.get("avg_fill_s", 0.0)):.4f}',
+        ])
+    if semantic_cache_stats is not None:
+        ss = semantic_cache_stats
+        lines.extend([
+            f'wiwi_semantic_cache_lookups_total{{result="hit"}} {int(ss.get("hits", 0))}',
+            f'wiwi_semantic_cache_lookups_total{{result="miss"}} {int(ss.get("misses", 0))}',
+            f'wiwi_semantic_cache_embed_errors_total {int(ss.get("embed_errors", 0))}',
+            f'wiwi_semantic_cache_indexed {int(ss.get("indexed", 0))}',
+        ])
     if total == 0 and totals is None:
         lines.append("# wiwi no requests in window")
         return "\n".join(lines) + "\n"
@@ -253,6 +281,28 @@ _HEADER = """# HELP wiwi_requests_total Total number of requests.
 # TYPE wiwi_spend_charge_failures_total counter
 # HELP wiwi_realtime_usage_missing_total Realtime sessions that ended without a usage event (served but not priced).
 # TYPE wiwi_realtime_usage_missing_total counter
+# HELP wiwi_response_cache_backend_lookups_total Response-cache lookups by result (hit, stale_hit, miss).
+# TYPE wiwi_response_cache_backend_lookups_total counter
+# HELP wiwi_response_cache_backend_stores_total Response entries stored in the backend.
+# TYPE wiwi_response_cache_backend_stores_total counter
+# HELP wiwi_response_cache_backend_invalidations_total Response entries removed by invalidation or clear.
+# TYPE wiwi_response_cache_backend_invalidations_total counter
+# HELP wiwi_response_cache_backend_errors_total Redis backend operation failures.
+# TYPE wiwi_response_cache_backend_errors_total counter
+# HELP wiwi_response_cache_backend_degraded 1 when the response-cache backend is degraded (e.g. Redis unreachable).
+# TYPE wiwi_response_cache_backend_degraded gauge
+# HELP wiwi_response_cache_backend_entries Entries currently held by the memory response cache.
+# TYPE wiwi_response_cache_backend_entries gauge
+# HELP wiwi_response_cache_backend_bytes Payload bytes currently held by the memory response cache.
+# TYPE wiwi_response_cache_backend_bytes gauge
+# HELP wiwi_response_cache_avg_fill_seconds EWMA of upstream response fill latency in seconds (used by XFetch).
+# TYPE wiwi_response_cache_avg_fill_seconds gauge
+# HELP wiwi_semantic_cache_lookups_total Semantic response-cache lookups by result.
+# TYPE wiwi_semantic_cache_lookups_total counter
+# HELP wiwi_semantic_cache_embed_errors_total Embedding calls that failed during semantic-cache lookups.
+# TYPE wiwi_semantic_cache_embed_errors_total counter
+# HELP wiwi_semantic_cache_indexed Vectors currently in the semantic-cache index.
+# TYPE wiwi_semantic_cache_indexed gauge
 # HELP wiwi_request_duration_ms Request latency in milliseconds (scrape-time quantiles).
 # TYPE wiwi_request_duration_ms summary
 # HELP wiwi_ttft_ms Time to first token in milliseconds (scrape-time quantiles).

@@ -203,3 +203,16 @@ All motion is gated behind `@media (prefers-reduced-motion: no-preference)` and 
 ### Screenshots
 
 `docs/assets/shots/` holds the four console screenshots embedded in the root `README.md` (dashboard, request logs, providers, virtual keys). They were captured from a **scrubbed copy** of a local database — provider account names, base URLs, key labels, and key secrets are replaced with neutral placeholders before capture, so nothing identifying ships with the repo. Regenerate with Playwright against a throwaway DB rather than a live one; `.verify/` is gitignored and is the right scratch space.
+
+## Response cache operations
+
+Two admin routes manage the gateway response cache (master bearer key or admin session cookie):
+
+- `GET /admin/cache/stats` — backend type, lifetime counters (`hits`, `stale_hits`, `misses`, `stores`, `errors`, `invalidations`), memory byte/entry gauges, Redis `degraded` state, semantic-cache counters, and singleflight counters (`leaders`, `joined`, `bypassed`).
+- `POST /admin/cache/invalidate` — purge cached entries without restarting. Query params (one required, else 400):
+  - `model=<name>` — invalidate entries tagged `model:<name>` (tags include both requested alias and serving model name, plus `group:<group>` tags for tag-based purge).
+  - `tag=<tag>` — invalidate an explicit tag (e.g. `tag=group:my-group`; `tag=*` clears everything).
+  - `all=true` — clear the whole response-cache namespace.
+  Invalidation also clears the in-memory semantic index and writes a `cache.invalidate` audit-log row. Returns `{"enabled", "backend", "scope", "invalidated": <count>}`.
+
+`/health` includes a `response_cache` block (`enabled`, `backend`, `degraded`, hit/miss counters). Prometheus (`/metrics` when enabled) exports `wiwi_response_cache_backend_lookups_total`, `wiwi_response_cache_backend_stores_total`, `wiwi_response_cache_backend_invalidations_total`, `wiwi_response_cache_backend_errors_total`, `wiwi_response_cache_backend_degraded`, `wiwi_response_cache_backend_entries`, `wiwi_response_cache_backend_bytes`, `wiwi_response_cache_avg_fill_seconds`, and (when semantic cache is on) `wiwi_semantic_cache_*`.

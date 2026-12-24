@@ -15,6 +15,24 @@ from wiwi.server.dependencies import AdminUser
 from wiwi.server.metrics import render_metrics
 
 
+def _response_cache_health(state) -> dict:
+    rc = getattr(state, "response_cache", None)
+    if rc is None:
+        return {"enabled": False}
+    if hasattr(rc, "stats_snapshot"):
+        snap = rc.stats_snapshot()
+        return {
+            "enabled": True,
+            "backend": snap.get("backend", "unknown"),
+            "degraded": bool(snap.get("degraded", False)),
+            "hits": int(snap.get("hits", 0)),
+            "stale_hits": int(snap.get("stale_hits", 0)),
+            "misses": int(snap.get("misses", 0)),
+            "entries": int(snap.get("entries", 0)),
+        }
+    return {"enabled": True, "degraded": False}
+
+
 def make_router(state, config, *, metrics_path, _rt_counters):
     """Build the health/metrics router bound to the per-app helpers."""
     api = APIRouter(tags=["system"])
@@ -80,6 +98,10 @@ def make_router(state, config, *, metrics_path, _rt_counters):
             # derived from the ring, since an unpriced session is the one row
             # whose counts are not provider-reported.
             "realtime_usage_missing": _rt_counters["usage_missing"],
+            # Response-cache health: a configured Redis backend that cannot
+            # connect degrades every request to a miss; surface that state
+            # without failing the liveness check (200 stays 200).
+            "response_cache": _response_cache_health(state),
         }
 
     # -- metrics ---------------------------------------------------------------
@@ -116,6 +138,8 @@ def make_router(state, config, *, metrics_path, _rt_counters):
         # restart. Both are passed in from the subsystem that owns them.
         # ``_rt_counters`` is the same object /health reads, so the two
         # operator surfaces cannot disagree (AUDIT #347).
+        rc = getattr(state, "response_cache", None)
+        sc = getattr(state, "semantic_cache", None)
         text = render_metrics(
             events,
             state.logs.dropped_request_logs,
@@ -124,7 +148,11 @@ def make_router(state, config, *, metrics_path, _rt_counters):
             state.logs.dropped_proxy_logs,
             state.logs.failed_audit_log_writes,
             state.spend_charge_failures,
-            _rt_counters["usage_missing"])
+            _rt_counters["usage_missing"],
+            cache_backend_stats=(
+                rc.stats_snapshot() if rc is not None and
+                hasattr(rc, "stats_snapshot") else None),
+            semantic_cache_stats=(sc.stats_snapshot() if sc is not None else None))
         return PlainTextResponse(text, media_type="text/plain; version=0.0.4")
 
     return api

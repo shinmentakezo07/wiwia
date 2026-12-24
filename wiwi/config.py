@@ -556,8 +556,37 @@ class CacheSettings(BaseModel):
     enabled: bool = False
     ttl_s: float = 3600.0
     max_entries: int = 1024
-    # Request header that forces a cache bypass for one call.
+    # Request header that forces a cache bypass for one call (and skips
+    # singleflight and the semantic cache for that call too).
     bypass_header: str = "x-wiwi-no-cache"
+    # Byte budget for the in-memory backend (0 = only max_entries applies).
+    # Bounds RAM when cached completions are long. Oversized single entries
+    # above max_bytes are not stored.
+    max_bytes: int = 0
+    # Stale-while-revalidate grace window in seconds (0 = off). Entries older
+    # than ttl_s but within ttl_s + stale_grace_s are served immediately as
+    # `x-wiwi-cache: STALE` and refreshed once in the background.
+    stale_grace_s: float = 0.0
+    # XFetch probabilistic early refresh (off by default). Recomputes a fresh
+    # entry shortly before TTL expiry instead of letting a hot key expire
+    # synchronously for everyone; uses the observed average fill latency.
+    xfetch_enabled: bool = False
+    xfetch_beta: float = 1.0
+    # Compress Redis payload bodies >= this many bytes with zlib (0 disables).
+    # Pure stdlib — no new dependency; uncompressed entries still decode.
+    compress_min_bytes: int = 1024
+    # Semantic cache (off by default): serves a cached answer when an incoming
+    # prompt's embedding is at least semantic_threshold cosine-similar to a
+    # previous prompt's, scoped to the same virtual key + surface + group and
+    # admitted by is_cacheable_request. Requires an OpenAI-compatible
+    # /embeddings endpoint and response caching enabled.
+    semantic_enabled: bool = False
+    semantic_threshold: float = 0.96
+    semantic_max_entries: int = 256
+    semantic_base_url: str = ""
+    semantic_api_key: str = ""
+    semantic_embedding_model: str = ""
+    semantic_timeout_s: float = 10.0
 
 
 class HealerSettings(BaseModel):

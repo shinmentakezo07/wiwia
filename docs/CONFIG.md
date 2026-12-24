@@ -289,6 +289,18 @@ cache_settings:
   ttl_s: 3600.0                          # cache TTL in seconds
   max_entries: 1024                      # LRU cap
   bypass_header: x-wiwi-no-cache         # request header forcing a one-call bypass
+  max_bytes: 0                           # optional byte budget for memory backend (0 = off)
+  stale_grace_s: 0.0                     # stale-while-revalidate window (0 = off)
+  xfetch_enabled: false                  # probabilistic early refresh before TTL expiry
+  xfetch_beta: 1.0                       # XFetch aggressiveness multiplier
+  compress_min_bytes: 1024               # zlib-compress Redis payloads >= this size (0 = off)
+  semantic_enabled: false                # opt-in paraphrase cache (requires embeddings endpoint)
+  semantic_threshold: 0.96               # min cosine similarity for a semantic hit
+  semantic_max_entries: 256              # in-memory vector index size cap
+  semantic_base_url: ""                  # OpenAI-compatible base URL, e.g. https://api.openai.com/v1
+  semantic_api_key: ""                   # supports os.environ/EMBEDDINGS_API_KEY
+  semantic_embedding_model: ""           # embedding model name for POST /embeddings
+  semantic_timeout_s: 10.0               # embedding HTTP timeout
 ```
 
 | Field | Default | Notes |
@@ -296,7 +308,12 @@ cache_settings:
 | `enabled` | `false` | Response cache is off by default. |
 | `ttl_s` | `3600.0` | Time-to-live for cached responses. `<= 0` disables the cache (never serve, never store) and logs one `response_cache_disabled_by_ttl` warning at startup. |
 | `max_entries` | `1024` | LRU eviction cap (memory backend only). |
-| `bypass_header` | `x-wiwi-no-cache` | Send this header to skip the cache for one call. |
+| `bypass_header` | `x-wiwi-no-cache` | Send this header to skip exact cache, semantic cache, and singleflight for one call. |
+| `max_bytes` | `0` | Total cached-payload byte budget for the memory backend (LRU eviction under budget; single oversized entries are skipped). |
+| `stale_grace_s` | `0.0` | When > 0, an entry older than `ttl_s` but within `ttl_s + stale_grace_s` is served immediately as `x-wiwi-cache: STALE` and refreshed once in the background (billed/accounted like a normal upstream request). |
+| `xfetch_enabled` / `xfetch_beta` | `false` / `1.0` | XFetch probabilistic early refresh using observed average fill latency; a recomputing caller refreshes upstream and overwrites the entry. |
+| `compress_min_bytes` | `1024` | Redis backend compresses larger payload bodies with stdlib `zlib` (`"comp": "zlib"` marker). Uncompressed/legacy entries still decode. |
+| `semantic_*` | off | Serves paraphrased prompts on semantic similarity >= `semantic_threshold` (cosine of last user message embeddings). Scoped to the same virtual key + surface + model group, admitted by `is_cacheable_request`, checked fresh-only against the exact backend, and rebased to the serving request's `id`. Requires `enabled: true` plus all three of `semantic_base_url`, `semantic_api_key`, `semantic_embedding_model` (otherwise logs a startup warning and stays off). |
 
 The response cache is exact-match: same normalized IR + group + surface + key id → same cached response. Not used for streaming requests or requests with builtin tools.
 

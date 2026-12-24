@@ -70,7 +70,9 @@ class SingleFlight:
                     return await factory(), False
                 self._waiters[key] = self._waiters.get(key, 0) + 1
                 try:
-                    return await asyncio.shield(fut), True
+                    result = await asyncio.shield(fut)
+                    self.joined += 1
+                    return result, True
                 except asyncio.CancelledError:
                     # Distinguish "the leader died" from "this waiter was
                     # cancelled". Only the former is retried.
@@ -103,7 +105,12 @@ class SingleFlight:
                     fut.cancel()
                 raise
             except BaseException as e:
-                if not fut.done():
+                # Only hand the exception to the shared future when at least
+                # one waiter is still awaiting it: the leader re-raises below
+                # and never awaits fut itself, so with zero waiters nothing
+                # ever retrieves the exception and asyncio logs "Future
+                # exception was never retrieved" on GC.
+                if not fut.done() and self._waiters.get(key, 0) > 0:
                     fut.set_exception(e)
                 raise
             else:

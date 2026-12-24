@@ -57,7 +57,7 @@ stage (carries `surface`, params, auth, and the chosen dialect encoder).
 `GET /public/models`, `GET /health`, a configurable Prometheus path (`server/metrics.py`),
 `/admin/*` (master key), `/auth/*` (user sessions), `/cline/oauth/callback`.
 
-That is **9 routes under `/v1` and 55 under `/admin`** (measured; the parity
+That is **9 routes under `/v1` and 57 under `/admin`** (measured; the parity
 script below is truth, not this number). Every route handler lives in
 `wiwi/server/routers/` — one module per surface — and `create_app` mounts each
 with `include_router`, so a grep over `app.py` under-counts them. Count them

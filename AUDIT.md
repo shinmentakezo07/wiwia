@@ -2567,3 +2567,69 @@ version modules run under a module test lock; CI runs `cargo fmt --check`,
 workspace is now formatted, clippy-clean (162 warning lines before), carries no
 unused dependency, and the std lock-poison `unwrap()`s are gone (those files use
 `parking_lot`).
+
+---
+
+### 626. Singleflight callers crossed response ids by mutating a shared payload dict
+
+**Severity:** 🔴 High · **Status: fixed**
+**Files:** `wiwi/server/app.py` (singleflight waiter branch), `wiwi/cache/hit_rebase.py`
+
+**Trigger:** two or more concurrent identical non-streaming Responses requests
+coalesced by `singleflight`. Leader and every waiter received the *same*
+`FlightResult.payload` dict in memory; each waiter ran in-place
+`rebase_cached_body(result.payload, ctx.request_id)` and then awaited
+`response_store.put(...)` before `ORJSONResponse(served)` serialized it. Across
+that await another waiter (or a later woken waiter racing the leader's own
+`cache.set` / `response_store.put` awaits before `ORJSONResponse(payload)`)
+re-overwrote `id`, handing a caller someone else's `resp_...` id — a dangling
+or wrong-owner handle for `GET /v1/responses/{id}` and `previous_response_id`.
+**Fix:** the singleflight waiter path passes `dict(result.payload)` (a fresh
+shallow copy; rebase only rewrites top-level `id`/`created`/`created_at`), so
+`result.payload` itself is never mutated after publication. Regression:
+`tests/test_fix_round236.py::test_singleflight_callers_get_their_own_response_ids`.
+
+---
+
+### 627. Cache-bypass header still joined singleflight
+
+**Severity:** 🟡 Low · **Status: fixed**
+**Files:** `wiwi/server/app.py` (`flight_key` admission)
+
+**Trigger:** a request carrying `cache_settings.bypass_header` (`x-wiwi-no-cache`)
+skipped the response-cache read, but `flight_key` was still computed, so it
+joined an in-flight flight (or led one for a concurrent non-bypassing caller)
+instead of making its own upstream call.
+**Fix:** `and not cache_bypass` added to the `flight_key` condition. Regression:
+`tests/test_fix_round236.py::test_cache_bypass_header_also_bypasses_singleflight`.
+
+---
+
+### 628. Singleflight logged "Future exception was never retrieved" on unjoined failures
+
+**Severity:** 🟢 Trivial · **Status: fixed**
+**Files:** `wiwi/cache/singleflight.py` (`SingleFlight.run` leader error branch)
+
+**Trigger:** a singleflight leader raised an upstream error with zero current
+waiters. The leader called `fut.set_exception(e)` and re-raised `e` directly
+(never awaiting `fut`), leaving the future's exception unretrieved for asyncio's
+GC callback.
+**Fix:** `fut.set_exception(e)` runs only when `self._waiters.get(key, 0) > 0`
+(no task switch between the check and `set_exception`). Regression:
+`tests/test_fix_round236.py::test_leader_failure_without_waiters_sets_no_unretrieved_exception`.
+
+---
+
+### 629. Memory response cache TTL used wall-clock time
+
+**Severity:** 🟢 Trivial · **Status: fixed**
+**Files:** `wiwi/cache/response_cache.py` (`MemoryResponseCache`)
+
+**Trigger:** a backward system clock step (`NTP` correction or `settimeofday`)
+made `time.time() - entry.stored_at > ttl_s` stay false indefinitely, keeping
+expired cache entries alive past their TTL.
+**Fix:** expiry is tracked as a per-key `time.monotonic()` deadline computed at
+`set()` time from `ttl_s` minus any already-elapsed age from `entry.stored_at`
+(preserving backdated-`stored_at` insertion semantics); deadlines are removed
+on every eviction/delete/clear path. Regression:
+`tests/test_fix_round236.py::test_memory_cache_ttl_survives_backward_wall_clock_jump`.

@@ -16,6 +16,7 @@ from typing import Any
 import orjson
 import structlog
 
+from wiwi.cache.prefix_index import PrefixAffinityIndex, prefix_hashes
 from wiwi.config import PROVIDER_TYPES, ModelAliasEntry, RouterSettings, WiwiConfig
 from wiwi.core.context import RequestContext
 from wiwi.core.recovery import Backoff
@@ -863,7 +864,7 @@ class Router:
         # provider's own prompt cache stays warm. A preference only — the pin
         # is honoured only while the deployment passes every health/cap/lane
         # filter, exactly like the session pin above.
-        self._prefix_affinity: dict[str, tuple[int, float]] = {}
+        self._prefix_index = PrefixAffinityIndex(max_entries=4096)
         # Consecutive-success counters for ``cycle_every_n``. These MUST live on
         # the router, not in ``ctx.metadata``: the context is per-request, so
         # counters kept there reset to 0 before every pick and the cadence
@@ -1110,38 +1111,41 @@ class Router:
             ctx.metadata["_prefix_key"] = key
         return key
 
+    def _prefix_hashes_for(self, ctx: RequestContext) -> list[str]:
+        cached = ctx.metadata.get("_prefix_hashes")
+        if isinstance(cached, list):
+            return cached
+        req = getattr(ctx, "ir_req", None)
+        hashes = prefix_hashes(req) if req is not None else []
+        if isinstance(getattr(ctx, "metadata", None), dict):
+            ctx.metadata["_prefix_hashes"] = hashes
+        return hashes
+
     def _prefix_pin(self, ctx: RequestContext, avail: list[Deployment],
                     exclude: set[int], auth: Any | None) -> Deployment | None:
         if not self.settings.prefix_affinity:
             return None
-        key = self._prefix_key(ctx)
-        if not key:
+        hashes = self._prefix_hashes_for(ctx)
+        if not hashes:
             return None
-        entry = self._prefix_affinity.get(key)
-        if entry is None:
-            return None
-        dep_id, expiry = entry
-        if expiry <= time.monotonic():
-            self._prefix_affinity.pop(key, None)
-            return None
-        for d in avail:
-            if id(d) == dep_id and id(d) not in exclude and d.available:
-                ceiling = _lane_ceiling(d, self.settings, auth)
-                if ceiling is None or d.inflight < ceiling:
-                    return d
+        # Walk longest shared prefix first so a multi-turn conversation pins
+        # to the deployment serving its closest earlier turn, not just its
+        # system prompt.
+        for dep_id in self._prefix_index.iter_candidates(hashes):
+            for d in avail:
+                if id(d) == dep_id and id(d) not in exclude and d.available:
+                    ceiling = _lane_ceiling(d, self.settings, auth)
+                    if ceiling is None or d.inflight < ceiling:
+                        return d
         return None
 
     def _pin_prefix(self, ctx: RequestContext, chosen: Deployment) -> None:
         if not self.settings.prefix_affinity:
             return
-        key = self._prefix_key(ctx)
-        if not key:
-            return
-        if len(self._prefix_affinity) >= 4096:
-            # Bounded: insertion-ordered dict, drop the oldest pin.
-            self._prefix_affinity.pop(next(iter(self._prefix_affinity)), None)
-        self._prefix_affinity[key] = (
-            id(chosen), time.monotonic() + self.settings.prefix_affinity_ttl_s)
+        hashes = self._prefix_hashes_for(ctx)
+        if hashes:
+            self._prefix_index.record(
+                hashes, id(chosen), self.settings.prefix_affinity_ttl_s)
 
     def _choose(self, avail: list[Deployment], deps: list[Deployment],
                 strategy: str) -> Deployment:

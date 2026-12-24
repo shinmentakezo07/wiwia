@@ -52,6 +52,14 @@ def build_response_cache(settings, redis_url: str = "") -> CacheBackend:
         except ImportError as e:
             log.warning("redis_cache_unavailable", detail=str(e))
         else:
-            return RedisResponseCache(url=redis_url, ttl_s=settings.ttl_s)
+            # Pass only the original constructor arguments and set newer knobs
+            # on the instance: callers/subclasses monkeypatching ``__init__``
+            # with the legacy signature must not break on added kwargs.
+            rc = RedisResponseCache(url=redis_url, ttl_s=settings.ttl_s)
+            rc.stale_grace_s = max(0.0, getattr(settings, "stale_grace_s", 0.0))
+            rc.compress_min_bytes = max(
+                0, getattr(settings, "compress_min_bytes", 1024))
+            return rc
     return MemoryResponseCache(ttl_s=settings.ttl_s,
-                               max_entries=settings.max_entries)
+                               max_entries=settings.max_entries,
+                               max_bytes=getattr(settings, "max_bytes", 0))
