@@ -33,7 +33,6 @@ import {
   RefreshCcw,
   Search,
   Send,
-  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -46,6 +45,7 @@ import { Link } from "react-router-dom";
 import { Button, Drawer, IconButton, Spinner } from "@/components/ui";
 import { Markdown } from "@/components/Markdown";
 import { HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
+import { ReasoningBlock } from "@/components/ReasoningBlock";
 import { HERO_BEAMS_COMPACT } from "@/components/hero-beams";
 import {
   heroSuggestionGroupNames,
@@ -1960,11 +1960,11 @@ function MessageBubble(props: {
           {msg.reasoning ? (
             <ReasoningBlock
               text={msg.reasoning}
-              live={isStreamingThis && !msg.content}
+              phase={msg.failed ? "interrupted" : isStreamingThis ? msg.content ? "responding" : "thinking" : "complete"}
               caret={isStreamingThis && !msg.content}
             />
           ) : null}
-          {isStreamingThis && !msg.content ? (
+          {isStreamingThis && !msg.content && !msg.reasoning ? (
             <TypingDots />
           ) : (
             <Markdown content={msg.content} caret={isStreamingThis && !!msg.content} />
@@ -2020,52 +2020,5 @@ function TypingDots() {
       <span className="pg-typing-dot" />
       <span className="pg-typing-dot" />
     </div>
-  );
-}
-
-/** Collapsible model reasoning trace.
- *
- *  Thinking models can spend tens of seconds in this phase before their first
- *  visible token, so it is shown live while it is the only sign of progress and
- *  collapses once the answer arrives. Native `<details>` gives keyboard and
- *  screen-reader semantics for free. */
-function ReasoningBlock({ text, live, caret }: { text: string; live: boolean; caret?: boolean }) {
-  // Open follows `live` — open while thinking, collapsed once the answer
-  // arrives — unless the user works the disclosure themselves, after which
-  // their choice wins and later renders leave it alone.
-  const [open, setOpen] = useState(live);
-  const userToggled = useRef(false);
-  useEffect(() => {
-    if (!userToggled.current) setOpen(live);
-  }, [live]);
-  return (
-    <details
-      className="pg-reasoning mb-2"
-      open={open}
-      data-live={live ? "true" : "false"}
-      onToggle={(e) => {
-        // `toggle` also fires for our own programmatic `open` changes, so only
-        // a user-initiated flip may claim control.
-        if (userToggled.current) setOpen(e.currentTarget.open);
-      }}
-    >
-      <summary
-        className="pg-reasoning-summary"
-        onClick={() => {
-          userToggled.current = true;
-        }}
-      >
-        <span className="pg-reasoning-label">
-          <Sparkles size={11} aria-hidden />
-          {live ? "Thinking…" : "Reasoning"}
-        </span>
-      </summary>
-      <div className="pg-reasoning-body">
-        <p className="pg-reasoning-text">
-          {text}
-          {caret && <span className="pg-caret" aria-hidden />}
-        </p>
-      </div>
-    </details>
   );
 }
