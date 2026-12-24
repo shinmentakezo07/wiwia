@@ -2228,6 +2228,12 @@ def create_app(config: WiwiConfig) -> FastAPI:
             return am.error_body
         if surface == "responses":
             return orp.error_body
+        if surface == "completions":
+            # The legacy /v1/completions surface answers in Chat's envelope
+            # by design: its byte-identical error_body duplicate was removed
+            # in UPDATE.md Round 214 and this routing is the recorded
+            # contract, not a fallthrough gap.
+            return oc.error_body
         return oc.error_body
 
     # -- session / user resolution ----------------------------------------------

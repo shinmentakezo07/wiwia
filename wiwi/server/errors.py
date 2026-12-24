@@ -81,6 +81,14 @@ def error_body_for(surface: str):
         from wiwi.wire import openai_responses as orp
 
         return orp.error_body
+    if surface == "completions":
+        # The legacy /v1/completions surface answers in Chat's envelope by
+        # design: its byte-identical error_body duplicate was removed in
+        # UPDATE.md Round 214 and this routing is the recorded contract, not
+        # a fallthrough gap.
+        from wiwi.wire import openai_chat as oc
+
+        return oc.error_body
     from wiwi.wire import openai_chat as oc
 
     return oc.error_body
