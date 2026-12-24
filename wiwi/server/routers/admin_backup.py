@@ -149,9 +149,10 @@ def make_router(state, config, *, json_body, _err, _apply_cline_default_models):
                                 error_type=exc.etype, dry_run=dry_run)
             return _err(exc.status, exc.etype, exc.message, request)
         cline_models = result.pop("cline_default_models", None)
-        if cline_models is not None:
+        if cline_models is not None and "settings" in sections:
             # Reconciling Cline default models is an app.py-owned reconciler
-            # that mutates the router; backup.py must not reach across.
+            # that mutates the router; backup.py must not reach across. It is
+            # part of the settings section and never runs when deselected.
             await _apply_cline_default_models(state, cline_models)
         await audit_admin(state, actor=actor.username, action="backup.import", target="",
                           diff=result, sections=len(sections),

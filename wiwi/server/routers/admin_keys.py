@@ -68,16 +68,17 @@ def make_router(service: KeyAdminService) -> APIRouter:
     @api.post("/{key_id}/disable", response_model=KeyDisableResponse)
     async def admin_disable_key(
         key_id: str,
-        body: KeyDisableRequest,
         actor: CurrentUser,
+        body: KeyDisableRequest | None = None,
     ):
         """Disable or re-enable a key without revoking it."""
-        await service.set_disabled(actor, key_id, body)
+        req = body if body is not None else KeyDisableRequest()
+        await service.set_disabled(actor, key_id, req)
         await audit_admin(service.state,
                           actor=actor.username,
-                          action="key.disable" if body.disabled else "key.enable",
+                          action="key.disable" if req.disabled else "key.enable",
                           target=key_id)
-        return KeyDisableResponse(key_id=key_id, disabled=body.disabled)
+        return KeyDisableResponse(key_id=key_id, disabled=req.disabled)
 
     @api.patch("/{key_id}", response_model=KeyPatchResponse,
                response_model_exclude_unset=True)

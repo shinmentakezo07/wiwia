@@ -50,6 +50,250 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — round 235: deep audit of `wiwi/ir/` and `wiwi/server/` (39 defects) (2026-12-24)
+
+**Section status:** fixed — #688–#726 (round 235). Tests: `tests/test_fix_round235.py` (and updated `tests/test_fix_round18.py` alias-chain bound).
+
+Multi-pass audit over `wiwi/ir/` and `wiwi/server/` (cross-checked against `wiwi/wire/` and `wiwi/providers/` callers). Every entry below was reproduced on the pre-fix tree (live ASGI app, real SQLite persistence/restart, or a real uvicorn socket) and covered by a failing-first regression test before the fix. All 39 are fixed in this round.
+
+---
+
+### 688. Deleted YAML provider key resurrects after restart when it had a DB override
+
+**Severity:** 🟠 High · **Status:** fixed — round 235
+**Files:** `wiwi/server/config_store.py:615-640` (`delete_key`).
+**Trigger & fix:** A YAML key given a DB override row (secret rotation / OAuth token write) and then deleted ran `DELETE` and returned on `rowcount == 1` without a `detached=1` tombstone, so the deleted upstream credential resurrected on restart. Fix: default tombstone upsert (`detached=1, enabled=0, secret=''`) for every key delete, plus `hard=True` physical delete for Hermes OAuth's DB-only pool cleanup. **Verification:** Tombstone keys are never re-added to the pool (verified across restart) and carry no secret.
+
+### 689. Cancelled requests leak admission budget reservations into permanent false 402s
+
+**Severity:** 🟠 High · **Status:** fixed — round 235
+**Files:** `wiwi/server/app.py:1946, 2000, 2579, 2638, 2780, 2893, 3077-3102` (`_chat_like` / `_release_admission_on_cancel`).
+**Trigger & fix:** Cancelling an in-flight non-stream task (`task.cancel()` during `gateway.complete`) or stream connect bypassed `except Exception` (only `finally` closing the span ran), stranding `ctx.budget_reserved` in SQLite permanently (only zeroed at startup) and holding limiter slots — follow-up requests got false 402 `budget exhausted` with `$0` spend. Fix: shielded cancellation cleanup releasing budget + limiter reservations (and settling priced partial usage instead of refunding it), closing failed streams/journals, idempotent via `budget_reserved` zeroing. **Verification:** `except asyncio.CancelledError` runs shielded `_settle_partial_or_release` and stream/journal close before re-raising.
+
+### 690. Backup partial/scoped price import zeroes DB base rates and bills $0 after restart
+
+**Severity:** 🟠 High · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:2220-2254` (`_apply_prices`), `wiwi/server/config_store.py` (`upsert_price` 0-defaults).
+**Trigger & fix:** Importing a price entry missing base input/output rates (cache-only or pure-scope entry) wrote the unmerged partial `base` to `upsert_price`, zeroing `model_prices` base rates in DB while memory kept merged rates — after restart base tokens billed at $0, and scoped-only imports flipped unpriced models to priced-at-$0 (bypassing `unpriced_model_policy: reject`). Fix: merge over existing DB base row for `upsert_price` and never write a base row when neither DB nor import carries base rates. **Verification:** Partial cache-only import keeps $15 per-1M cost after restart; pure scoped import writes no `model_prices` row.
+
+### 691. Unversioned Anthropic tool-search calls emitted as fake `web_search_call` on `/v1/responses`
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/ir/builtin_tools.py:142` (`canonical_for`), `wiwi/wire/openai_responses.py:725-749, 821, 969`.
+**Trigger & fix:** Anthropic emits `server_tool_use` with unversioned `name` `tool_search_tool_regex` / `tool_search_tool_bm25` (per official Tool Search docs), but `canonical_for('anthropic', ...)` only matched `stem_*` versioned wire types — so Responses clients got a fabricated `web_search_call` with empty `query` instead of `tool_search_call` (sync and stream), and regex `pattern` input was dropped. Fix: match exact stem or `stem_` prefix (preserving first-declared `_REVERSE` ownership and boundary check) and fall back to `pattern` for tool-search query extraction only. **Verification:** `canonical_for('anthropic', 'tool_search_tool_regex') == 'tool_search_regex'`; Responses emits `tool_search_call` with `arguments.query` from `pattern`/`query`.
+
+### 692. 401-digit `thinking.budget_tokens` string raises `OverflowError` into a live HTTP 500
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/ir/types.py:498` (`thinking_budget_to_effort`), entry `wiwi/wire/anthropic_messages.py:511-514`.
+**Trigger & fix:** `POST /v1/messages` `thinking.budget_tokens` as a 401-digit numeric string passed `isdigit()` `int()` coercion, then `math.isfinite(budget)` raised `OverflowError: int too large to convert to float` inside `effective_reasoning_effort()` during adapter encode (outside retry/failover) — HTTP 500 with 0 upstream calls on a healthy provider. Fix: run `math.isfinite` only on floats and compare ints directly on the existing ladder (huge positive int → `'xhigh'`). **Verification:** Threshold pins unchanged (`test_fix_round124.py`); 401-digit budget string returns 200 with upstream called.
+
+### 693. Non-streaming errors discard gateway-priced partial usage and refund its reservation
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/app.py:1946-1960, 2000, 2880, 3110, 3118` (`_settle_partial_or_release`).
+**Trigger & fix:** `Gateway._complete_via_stream._bill_partial()` prices partial tokens into `ctx.usage`/`ctx.cost` before raising, but non-stream error branches called `_release_tpm_reservation` (which released `budget_reserved` before checking `ctx.usage`), refunding budget and never charging `record_spend` while logging the cost in `request_logs`. Fix: settle `record_spend` + `_record_tpm_usage` when `ctx.usage` is set, release reservation only when usage is None. **Verification:** Real-gateway forced stream cut off mid-generation returns 502 and charges `spend_to_date` matching logged cost.
+
+### 694. `reserve_budget` DB outage misreported as 402 `budget_exceeded` on a funded key
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/app.py:2515-2532` (`reserve_budget` admission gate).
+**Trigger & fix:** A transient DB error raising out of `state.auth.reserve_budget` was caught and logged as 'admission gate degrades to post-hoc' but set `ok=False`, returning HTTP 402 `budget exhausted (0.0000/100.0)` on a funded key with 0 upstream calls (telling SDKs not to retry). Fix: on exception admit with `reserved=0.0` (`ctx.budget_reserved=0.0`) for post-hoc budget settlement; genuine `False` return still refuses with 402. **Verification:** Patched `reserve_budget` raising on a $100-budget key now serves 200 and accrues post-hoc spend.
+
+### 695. Non-stream `/v1/responses` `response_store.put` failure turns a billed turn into a 500
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/app.py:3052-3071` (non-stream `/v1/responses` store put).
+**Trigger & fix:** `await state_.response_store.put(...)` was unguarded on the fresh non-stream Responses path, so a `stored_responses` write failure threw into the generic 500 handler AFTER `record_spend` had charged the caller — causing paid-for 500s and duplicate upstream retries on client retry. Fix: best-effort `try/except Exception` with `log_proxy` error + structlog warning, still returning 200 (matching the 3 sibling sites from #574). **Verification:** With `stored_responses` table dropped, `POST /v1/responses` returns 200 with normal body and `spend_to_date` charged once.
+
+### 696. SPA history fallback serves `200 text/html` on API 404s and wrong-method GETs
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/app.py:3620-3700` (`SPAStaticFiles._api_404`).
+**Trigger & fix:** The root-mounted SPA `index.html` history fallback served unmatched `/v1/*`, `/admin/*`, `/auth/*`, `/public/*`, `/health*` and metrics paths with `200 text/html` (unauthenticated, and for wrong-method GETs like `GET /v1/chat/completions` that should be 404/405) — same class as #349 fixed only for the metrics path. Fix: API-namespace paths never use SPA fallback and return JSON 404 (`/v1` in the caller's dialect, `Cache-Control: no-store`). **Verification:** `/login`, `/playground`, `/docs` still serve SPA HTML; `/v1/does-not-exist` and `/admin/does-not-exist` return JSON 404.
+
+### 697. Partial `PUT /admin/pricing` drops cache rates and token limits after restart
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_pricing.py:157` (`admin_put_pricing`).
+**Trigger & fix:** A base-rate PUT merged `entry` over `existing` for live `state.cost.prices` but persisted the unmerged `entry` via `upsert_price`, writing NULL for omitted `cache_read`/`cache_creation`/`max_input_tokens`/`max_output_tokens`/`mode` columns — cache rates vanished after restart and cache reads billed at full input rate. Fix: pass `updated_entry` minus `providers` to `upsert_price` so persisted base row matches live merged base. **Verification:** Partial base PUT retains cache rates, token caps and mode after app restart.
+
+### 698. Scoped-only prices omitted from whole-gateway backups and lost on restore
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:629-651` (`_export_prices`).
+**Trigger & fix:** `_export_prices` iterated only `load_prices()` (`model_prices` base rows), omitting models priced only via `PUT /admin/pricing/{m}?provider=...` (`model_price_scopes`) — backup `prices` was `[]` and restore lost scoped pricing (cost became $0 on target). Fix: iterate union of base model IDs and `scopes_by_model` keys and emit pure-scope entries without base fields (pairs with #690 on import). **Verification:** Scoped-only PUT exports its `providers` entry and restores to a fresh gateway with correct scoped cost.
+
+### 699. Backup import accepts negative prices and negative deployment `rpm`/`tpm`
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:300-315, 1183-1233, 1391-1445` (`_as_int`, `_as_float`, `_validate_deployments`, `_validate_prices`).
+**Trigger & fix:** Backup price and deployment limit validators omitted `minimum` (and max int bounds), accepting negative rates (`cost=-3.0` logged to `request_logs.cost` while `update_spend` skipped budget charge — contradicting #657's claim) and negative `rpm`/`tpm` (`rate_limited()` always True on an empty window, permanently blackholing the deployment), plus SQLite `OverflowError` on huge ints. Fix: rates `minimum=0.0`, token caps/`rpm`/`tpm`/`max_tokens` `minimum=1` and `maximum=MAX_INT64`, `timeout` positive, and validate `mode` as `str`. **Verification:** Admin PUT rules and backup import validation now agree; negative inputs are rejected 400.
+
+### 700. Backup `aliases` import bypasses `/admin/aliases` rules and shadows model groups
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:1252-1340` (`_validate_aliases`).
+**Trigger & fix:** Backup `aliases` validation only called `coerce_alias_value`, bypassing `/admin/aliases` rules — importing `{"gpt-4o": "cheap"}` returned 200 and hijacked the `gpt-4o` model group's traffic to `cheap` (persisted in settings across restart), and cycles / `fork: true` were accepted. Fix: validate against `router.groups`, provider aliases, rich-entry shape/`fork`, self-loops and merged-map cycles via `seen` walk, honoring `None` removals. **Verification:** Shadowing alias, cycle and `fork: true` all 400 via backup import just as via `/admin/aliases`; `None` removal still works.
+
+### 701. Backup `alias_id` cross-account moves silently dropped and name collisions allowed
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:1040-1127, 1869-1931` (`_validate_providers`, `_apply_providers`).
+**Trigger & fix:** (a) Moving `alias_id` between providers in alphabetical order `[b-prov(alias=X), a-prov(alias=None)]` claimed `X` on `b` before clearing `a`, hit swallowed `ValueError` and ended with both aliases `None` in memory and DB despite 200. (b) `alias_id` equal to another live provider's name passed validation. Fix: clear claims for all `alias_id_set` imported providers first, then apply claims and persist actual `acct.alias_id`, raise `BackupError(409)` on conflict instead of swallowing, and reject `alias_id` colliding with another provider's name. **Verification:** Cross-account alias move lands on `b-prov` in memory and DB after restart; name-collision alias rejected 400/409.
+
+### 702. Deselected `settings` section still creates and persists Cline default deployments
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:1811`, `wiwi/server/routers/admin_backup.py:151-156`.
+**Trigger & fix:** `_validate_settings` populated `plan['cline_default_models']` from the document even when `settings` was not in `sections`, and `apply_backup` returned it (popped and applied by the route), so `POST /admin/backup/import?sections=providers` created and persisted `cline:*` model-group deployments invisibly — not shown in dry-run preview counts or response. Fix: gate `cline_default_models` production/application on `'settings' in selected` (plus only validating selected sections, #719). **Verification:** Deselecting `settings` leaves Cline groups, `deployments` rows and `cline_settings` untouched.
+
+### 703. `include_secrets=False` backup export leaks `extra_headers` credentials
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:434-469, 1892-1896` (`_export_providers`, `_apply_providers`).
+**Trigger & fix:** `_export_providers` ignored `include_secrets` and exported `extra_headers` verbatim, leaking static upstream `Authorization`/`x-api-key` credentials into files labelled `include_secrets: false` (contradicting `docs/API_REFERENCE.md`'s 'The only live credentials in the file' and UI 'no secrets'). Fix: omit `_SECRET_HEADER_NAMES` case-insensitively when `include_secrets=False` (verbatim when True), and merge exported `extra_headers` over existing target headers on import so omitted redacted headers are not wiped. **Verification:** Serialized no-secrets export contains no header secret; merge-import preserves target's existing secret headers after restart.
+
+### 704. Non-admin self-assigns operator-only priority lane via key generation
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/services/key_admin.py:96-99` (`KeyAdminService.generate`).
+**Trigger & fix:** Non-admin tenants could pass `priority` to `POST /admin/keys/generate` and self-assign an operator-only `priority_lanes` lane that `PATCH /admin/keys/{id}` refused with 403 (violating the lane-boundary rationale in `OWNER_FACING_FIELDS`). Fix: raise `APIError(403, 'permission_error', ...)` in `generate` when `body.priority is not None` and `actor.role != 'admin'`. **Verification:** Non-admin generate with `priority` returns 403 and mints no key; admin generate with lane and non-admin without lane both succeed.
+
+### 705. Concurrent cold-cache playground requests mint rival live keys past the cap of 1
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/services/playground.py:34-44, 128-134` (`playground_bearer`).
+**Trigger & fix:** Cold-cache playground key lookup ran count → drop → mint across awaits without per-user serialization, so 20 concurrent `POST /auth/playground-key` requests minted 20 distinct live `playground` keys (all 200), breaking `MAX_PLAYGROUND_KEYS_PER_USER = 1` and splitting per-key budget/RPM accounting. Fix: per-actor lock via weak-valued `WeakValueDictionary` (same pattern as `AuthService._owner_lock`) around re-check and mint. **Verification:** 20 concurrent requests return one shared plaintext and exactly one live playground `vkeys` row.
+
+### 706. Cline OAuth connect/auto-connect overwrites non-Cline provider pool secrets
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/cline_oauth.py:175-178, 237-239, 293-295`.
+**Trigger & fix:** `POST /admin/cline/oauth/connect` and `auto-connect` checked only provider existence — running Cline connect on an `openai` provider overwrote its pool key in memory and DB with a Cline OAuth access token, sending that Cline token to `api.openai.com` on subsequent requests. Fix: reject `provider_type != 'cline'` with 400 in `connect`/`auto-connect` and guard `/cline/oauth/callback` before token exchange/storage. **Verification:** Cline connect on `openai` provider returns 400 with original pool and DB secret untouched; real Cline flow unaffected.
+
+### 707. Hermes `/poll` ignores `single_poll=True` on slow_down/429/5xx and loops forever
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/providers/hermes_oauth.py:119-131` (`poll_token`), caller `wiwi/server/routers/hermes_oauth.py:201`.
+**Trigger & fix:** `poll_token(..., single_poll=True)` looped on `while single_poll or ...` and slept + continued on `slow_down` and HTTP 408/429/5xx, so one `POST /admin/hermes/oauth/poll` could sleep repeatedly or loop forever during a Nous outage, leaking `asyncio.to_thread` workers shared with PBKDF2 password verification. Fix: return `None` immediately with no sleep on those branches when `single_poll=True` (route already maps `None` to 200 `{'pending': True}`); `single_poll=False` unchanged. **Verification:** One `/poll` on persistent 503/slow_down makes 1 upstream POST, 0 sleeps and returns pending promptly.
+
+### 708. Provider rename onto a deleted tombstoned name crashes with 500 UNIQUE violation
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/config_store.py:377-400` (`update_provider` rename branch).
+**Trigger & fix:** Deleting provider `victim` left `detached=1` tombstone rows in `providers`, `provider_keys` and `deployments`; `admin_patch_provider` only checked live `router.providers`, so renaming `other` → `victim` crashed with unhandled HTTP 500 `UNIQUE constraint failed: providers.name` (or deployment tombstone collision). Fix: inside the same transaction, delete `detached=1` tombstone rows for target name `nn` before moving child rows and renaming. **Verification:** Create→delete `victim` then rename `other` to `victim` succeeds (200) and survives restart with `other`'s keys and deployments.
+
+### 709. `/admin/providers/import` fails to persist provider fields on YAML-defined accounts
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_providers.py:1040-1062` (`/admin/providers/import`).
+**Trigger & fix:** For an existing YAML-defined account, provider import called `update_provider` which raised `ConfigStoreNotFound` and only logged 'in-memory only', so `base_url`/`enabled` reverted to YAML on restart while imported keys persisted — pairing new secrets with old endpoints. Fix: on `ConfigStoreNotFound`, persist full desired-state override via `add_provider` (mirroring `admin_patch_provider`'s fallback). **Verification:** Imported `base_url`/`enabled` and imported key secret all survive restart on a YAML-defined account.
+
+### 710. `/admin/providers/import` mutates live router before DB and overflows weight to 500
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_providers.py:929-933, 966-970, 1014-1126`.
+**Trigger & fix:** `/admin/providers/import` mutated `router.providers`/`router.groups` before DB writes and accepted unbounded `weight` (`10**30`), so a SQLite `OverflowError` on `add_deployment` returned 500 with the provider and deployment group already live in memory (or vice versa). Fix: bound weights via `integer(..., maximum=MAX_INT64)` returning 400 (preserving `weight=0`→1 clamp) and persist each provider/key/deployment to DB before applying the corresponding live router change. **Verification:** `weight=10**30` returns 400 with no live side effects; simulated DB failure leaves no unpersisted group/provider in `router`.
+
+### 711. `/admin/stream` leaks SSE subscriptions and child tasks on close/cancellation
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_logs.py:144-222` (`/admin/stream` `gen()`).
+**Trigger & fix:** Subscriptions, `forward` tasks and the first `yield` ran before `try:`, and `finally` neither awaited `fwd_tasks` nor cancelled per-iteration `Queue.get`/`Event.wait` tasks — closing the SSE stream after the first chunk leaked subscriptions (`+1` request, `+1` proxy in `_subs`) and 2 tasks; cancelling mid-wait leaked loop tasks. Fix: wrap all setup/yields in `try`, bound and await-cancel all spawned tasks in `finally`, and unsubscribe cleanly. **Verification:** After `aclose()` post-first-chunk or mid-wait cancel, subscriber deltas are `(0, 0)` and no spawned tasks remain running.
+
+### 712. `/admin/stream` unbounded merge queue defeats slow-client drop protection
+
+**Severity:** 🟡 Medium · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_logs.py:155-170`.
+**Trigger & fix:** `/admin/stream` drained the bounded 1,000-event subscriber queues via two `forward` tasks into an unbounded `combined: asyncio.Queue()`, so a stalled admin SSE client accumulated unbounded memory (4,999 items buffered after 5,000 publishes while source queues stayed at 0, never triggering `QueueFull` drops). Fix: bound `combined` (`maxsize=1000`) and use `await combined.put(...)` backpressure so blocked forwarders cancel cleanly on teardown. **Verification:** Burst of 5,000 events to a non-reading consumer keeps `combined.qsize()` ≤ 1000 and teardown still cleans up.
+
+### 713. Early Content-Length 413 on `/v1/messages` returns OpenAI error envelope (old #236)
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/app.py:105-122, 179-194` (`RequestIdMiddleware` early 413, module-level `_surface_for_path`).
+**Trigger & fix:** Content-Length early 413 rejection hardcoded the OpenAI `{'error': {...}}` envelope, so oversized `POST /v1/messages` bodies returned OpenAI shape on the standard path and Anthropic `{'type': 'error', ...}` shape on chunked requests (previously filed as AUDIT #236 and accidentally dropped unfixed by the #340 register split). Fix: module-level `_surface_for_path` shared by middleware/handlers and per-dialect `error_body` (`am` with `request_id`, `orp` for `/v1/responses`, `oc` otherwise). **Verification:** Content-Length and chunked 413 bodies on `/v1/messages` and `/v1/responses` match field-for-field.
+
+### 714. `x-wiwi-unpriced-model` header carries CR/LF/C0 controls and crashes wire response
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/app.py:662, 2604` (`_latin1_header_value`).
+**Trigger & fix:** `x-wiwi-unpriced-model` coerced to latin-1 but left C0/DEL control characters from an operator model-group/alias name containing `\r\n`/`\x00`, causing uvicorn/h11 to raise `RuntimeError: Invalid HTTP header value` AFTER upstream execution and billing (client saw dropped connection while log recorded 200). Fix: shared `_latin1_header_value` replacing C0/DEL with spaces and stripping leading/trailing spaces/tabs (h11 rule), used by both warning and unpriced headers. **Verification:** CRLF/NUL group names produce a valid h11 header value and a completed 200 response on real uvicorn.
+
+### 715. `_validate_alias_batch` keeps obsolete 8-hop cap removed from `Router.resolve_group`
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/app.py:742, 827-847` (`_validate_alias_batch`).
+**Trigger & fix:** Admin alias validation still enforced the 8-hop chain budget that `Router.resolve_group` removed in #304 (runtime walks `while True` with `seen` cycle set), rejecting valid 9+ hop acyclic chains with 400 while YAML config and router resolved them. Fix: remove `_ALIAS_CHAIN_MAX_HOPS` cutoff and validate cycles via `seen` walk matching `resolve_group` (and update `tests/test_fix_round18.py` which pinned the obsolete 8-hop rejection). **Verification:** 9–12 hop acyclic alias chains accepted via `POST /admin/aliases` and resolve to target group; cycles still 400.
+
+### 716. `coerce_float` and `wire_number` raise `OverflowError` on huge ints (latent)
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/ir/translation.py:214-218` (`coerce_float`), `:277-283` (`wire_number`).
+**Trigger & fix:** `coerce_float(10**400)` (`float(value)`) and `wire_number(10**400)` (`math.isfinite(value)`) raised `OverflowError`, breaking their exported totality contracts (`drop_malformed` / `wire_number_map` too) for hand-built internal callers. Latent over HTTP because `orjson.loads` turns >u64 ints into finite floats and rejects >f64 numbers as invalid JSON (400). Fix: catch `OverflowError` in `coerce_float` → `None`; short-circuit non-`bool` `int` in `wire_number` → `True` and run `math.isfinite` only on floats. **Verification:** Hostile huge-int helpers return `None`/`True`/keep-keys without raising.
+
+### 717. Provider PATCH `name`/`alias_id` namespace collision guards broken
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_providers.py:595-604, 650-654` (`admin_patch_provider`).
+**Trigger & fix:** PATCH `name` guard tested `new_name in alias_to_provider.values()` (owner names) instead of alias keys, letting provider `p2` rename to `p1`'s alias `shared-alias` (200, so that name resolved to `p1`); `alias_id` branch also allowed an alias equal to another provider's name. Fix: check `alias_to_provider.get(new_name)` owner != current provider and reject `new_alias` in `router.providers` for another account with 409. **Verification:** Both collision PATCHes return 409 leaving maps unchanged; own-alias and non-colliding PATCHes still succeed.
+
+### 718. Model-group weight keys misparsed for provider names containing `/`
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_models.py:253-256` (`admin_patch_model_group`).
+**Trigger & fix:** Weight update persisted `ident.split('/', 1)` as `(provider_name, model_id)` — for provider `team/p` serving model `m/x` it updated live weight but persisted bogus `('team', 'p/m/x')` DB row, reverting after restart. Fix: look up `dep = idents[ident]` and persist `dep.provider.name` and `dep.model_id`. **Verification:** Weight 7 for `team/p/m/x` persists as `('team/p', 'm/x', 7)` and survives restart.
+
+### 719. Backup section selection ignored during validation and cross-reference resolution
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:936-1015, 1934-1940, 2032-2040` (`validate_backup`, `_apply_keys`, `_apply_deployments`).
+**Trigger & fix:** All 12 backup validators ran regardless of `sections` selection and cross-references included `plan['providers']` even when unselected — so an invalid unselected `prices` entry 400-blocked `?sections=keys` imports, while deployments referencing a provider only in unselected `providers` passed validation and silently skipped (`200 {'deployments': 0}`). Fix: pre-seed empty plans and only run validators for selected sections; resolve `known`/`valid_scopes` against live router unless `providers` is selected; raise `BackupError` naming missing provider instead of silent `continue`. **Verification:** Keys-only import ignores bad unselected prices; deployments-only referencing an absent provider fails with a clear 400.
+
+### 720. Backup `_apply_users` source `id` collision causes unhandled 500 mid-section
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:2255-2328` (`_apply_users`).
+**Trigger & fix:** `_apply_users` inserted source `u['id']` in per-user transactions, so a source user id already belonging to a different username on target raised raw `IntegrityError` → HTTP 500 after earlier users had already committed (and left `id_map` unresolved for vkeys). Fix: single transaction for the section, re-key colliding source ids to collision-free target ids and map `id_map` to the actual new id, wrapping `IntegrityError` in `BackupError`. **Verification:** Colliding `id` for new username `bob` alongside existing `alice`/`u-shared` imports cleanly with `bob` owning imported vkeys.
+
+### 721. Backup log rows keep caller `id`, causing PK collision 500 / Postgres sequence desync
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:1575-1610` (`_validate_logs`).
+**Trigger & fix:** Hand-edited log rows kept caller-supplied `id` through validation into `_insert_rows`, causing `request_logs.id` PK-collision 500s even when merge-key `request_id` was new — and on Postgres inserting explicit IDs without advancing `SERIAL` would later drop live request logs on sequence collision. Fix: `entry.pop('id', None)` in `_validate_logs` so target assigns surrogate ids. **Verification:** Import with colliding explicit `id` but fresh `request_id` inserts with fresh auto-assigned id and 200.
+
+### 722. Backup merge resets target `prompt_cache=True` to `False`
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/backup.py:501-532, 1236-1242` (`_export_deployments`, `_validate_deployments`).
+**Trigger & fix:** `prompt_cache` defaulted `False` on `Deployment` so every export carried `'prompt_cache': False` and `None` was coerced to `False`, overwriting target `prompt_cache=True` to `False` on merge — violating 'Absent means unknown, never reset'. Fix: export `prompt_cache` only when `True` and omit `None`/absent on validation/import (explicit boolean `False` in a hand-edited doc still disables). **Verification:** Target `prompt_cache=True` survives merge of backups that never enabled it; explicit `False` still applies.
+
+### 723. Above-int64 integers cause unhandled `OverflowError` 500s on key/log/pricing routes
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/services/key_admin.py:101-105, 165-173`, `wiwi/server/routers/admin_logs.py:45`, `wiwi/server/routers/admin_pricing.py:133`, `wiwi/server/validation.py:48-64`.
+**Trigger & fix:** Integers above SQLite's signed 64-bit integer domain (`10**30`) raised unhandled `OverflowError` → HTTP 500 on `PATCH`/`POST` key `rpm`/`tpm`, `GET /admin/logs/requests?offset=...` (also for non-admin `CurrentUser` callers), and pricing `max_input_tokens`/`max_output_tokens`. Fix: `integer(..., maximum=MAX_INT64)` + `except (ValueError, OverflowError)` → 400 on keys/pricing (preserving pinned `rpm must be > 0` message) and clamp `offset` to `MAX_INT64`. **Verification:** `10**30` inputs return clean 400 on key/pricing writes and 200 on log pagination.
+
+### 724. `POST /admin/keys/{id}/disable` without a body returns 400 despite docs
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_keys.py:68-80` (`admin_disable_key`).
+**Trigger & fix:** `body: KeyDisableRequest` was required, so `POST /admin/keys/{id}/disable` with no body returned 400 despite the schema docstring (`disabled: bool = True`) and `docs/API_REFERENCE.md` no-body curl promising disable. Fix: optional body defaulting to `KeyDisableRequest()` when absent. **Verification:** Bodyless POST disables (200 `disabled=True`), `{'disabled': False}` re-enables, and ownership checks are unchanged.
+
+### 725. Deployment on a `model_group_alias` name creates a persisted unreachable group
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/admin_models.py:108-115` (`admin_add_deployment`).
+**Trigger & fix:** Adding a deployment to a name held by `model_group_alias` (`shared` → `real-group`) returned 201 and persisted a literal `groups['shared']`, but `resolve_group('shared')` always walked `model_group_alias` first — an unreachable group that survived restart. Fix: reject creating a new deployment group whose `gname` is in `model_group_alias` with 400. **Verification:** POST on alias name returns 400 with no group or DB row; POST on real group still returns 201.
+
+### 726. Hermes `/device-code` malformed upstream body 500s and leaves orphan `hermes:pending` account
+
+**Severity:** ⚪ Low · **Status:** fixed — round 235
+**Files:** `wiwi/server/routers/hermes_oauth.py:101-200` (`hermes_device_code`).
+**Trigger & fix:** `/admin/hermes/oauth/device-code` created an enabled bootstrap provider and active `hermes:pending` pool key (in memory and DB) BEFORE calling Nous, then caught only `httpx.HTTPError` — so an upstream 200 with malformed/missing fields (`interval`, URLs, `device_code`), bad interval, or malformed JSON returned 500 and left a dead `hermes:pending` account live. Fix: fetch and validate all device fields into locals before bootstrap creation, mapping transport/`HermesAuthError`/`ValueError`/`KeyError`/`TypeError` failures to clean 502 with zero side effects. **Verification:** All malformed upstream device responses return 502 with no `router.providers` entry and no `providers`/`provider_keys`/`oauth_pending` rows.
+
+---
+
 ## ✅ Fixed — round 234: SSE decoding, admin-stream cursor, pre-content idle budget (2026-12-23)
 
 **Section status:** fixed — #685–#687 (round 234). Tests: `tests/test_fix_round234.py` plus Rust `wiwi-logging` / `wiwi-core` tests.

@@ -115,9 +115,10 @@ _ALIASES: dict[str, dict[str, str]] = {
 def canonical_for(surface: str, wire_type: str) -> str | None:
     """Map a surface's wire tool type to the canonical builtin name.
 
-    Accepts the Anthropic versioned family (any ``web_search_*`` string) so
-    future tool versions decode without a registry change. Returns None for
-    wire types that are not a known builtin on that surface.
+    Accepts the Anthropic family stem and versioned members (``web_search``
+    and ``web_search_*``, likewise the tool-search variants) so unversioned
+    spellings and future tool versions decode without a registry change.
+    Returns None for wire types that are not a known builtin on that surface.
 
     Total by construction, like ``is_builtin_name`` below: a truthy non-``str``
     wire type used to reach the reverse-map lookup (an unhashable ``list``/
@@ -138,8 +139,8 @@ def canonical_for(surface: str, wire_type: str) -> str | None:
         for canonical, row in BUILTIN_TOOL_TYPES.items():
             family = row.get("anthropic")
             if isinstance(family, str):
-                prefix = family.rsplit("_", 1)[0] + "_"
-                if wire_type.startswith(prefix):
+                stem = family.rsplit("_", 1)[0]
+                if wire_type == stem or wire_type.startswith(stem + "_"):
                     return canonical
     return None
 

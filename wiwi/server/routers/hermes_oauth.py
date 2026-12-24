@@ -99,6 +99,56 @@ def make_router(state, *, json_body, _err):
             return _err(400, "invalid_request_error",
                         "provider is required", request)
         acct = state.router.providers.get(provider)
+        if acct is not None and acct.provider_type != "hermes":
+            return _err(400, "invalid_request_error",
+                        f"provider '{provider}' is not a Hermes account", request)
+        if acct is not None and not acct.keys:
+            return _err(400, "invalid_request_error",
+                        f"provider '{provider}' has no keys — add a pool key "
+                        "first, then connect", request)
+        try:
+            # Sync httpx with a 30 s timeout, on a worker thread: inline this
+            # POST would stall the uvicorn event loop for the whole portal
+            # round-trip, blocking every in-flight completion and stream. AUDIT
+            # #426 threaded the /poll and /refresh call sites but missed this
+            # one — the FIRST endpoint of the connect flow, so the stall landed
+            # on the very request the operator was waiting on.
+            device = await asyncio.to_thread(hermes_oauth.request_device_code)
+        except (httpx.HTTPError, hermes_oauth.HermesAuthError, ValueError) as e:
+            return _err(502, "upstream_error",
+                        f"Nous Portal device-code request failed: {e}", request)
+        # Validate and extract every field BEFORE bootstrapping a placeholder
+        # provider: a malformed upstream payload must never leave an enabled
+        # ``hermes:pending`` placeholder account behind in router or DB, nor
+        # surface as a 500 from int()/dict indexing below.
+        try:
+            if not isinstance(device, dict):
+                raise TypeError("response is not a JSON object")
+            dc = device["device_code"]
+            user_code = device["user_code"]
+            ver_uri = device["verification_uri"]
+            ver_uri_full = device["verification_uri_complete"]
+            for label, val in (
+                ("device_code", dc), ("user_code", user_code),
+                ("verification_uri", ver_uri),
+                ("verification_uri_complete", ver_uri_full),
+            ):
+                if not isinstance(val, str) or not val:
+                    raise ValueError(f"invalid or missing {label}")
+            raw_interval = device["interval"]
+            if isinstance(raw_interval, bool):
+                raise TypeError("interval must be a positive integer")
+            interval = int(raw_interval)
+            if interval <= 0:
+                raise ValueError("interval must be a positive integer")
+            raw_exp = device["expires_in"]
+            if isinstance(raw_exp, bool):
+                raise TypeError("expires_in must be an integer")
+            expires_in = int(raw_exp)
+        except (KeyError, TypeError, ValueError) as e:
+            return _err(502, "upstream_error",
+                        f"Invalid Nous Portal device-code response: {e}",
+                        request)
         if acct is None:
             # OAuth bootstraps the account: there is nothing to add a key *to*
             # yet, which is the entire point of device-code login. Create a
@@ -129,24 +179,6 @@ def make_router(state, *, json_body, _err):
                     "hermes_oauth_bootstrap_db_write_failed provider=%s err=%s",
                     name, e)
             acct = state.router.providers[name]
-        if acct.provider_type != "hermes":
-            return _err(400, "invalid_request_error",
-                        f"provider '{provider}' is not a Hermes account", request)
-        if not acct.keys:
-            return _err(400, "invalid_request_error",
-                        f"provider '{provider}' has no keys — add a pool key "
-                        "first, then connect", request)
-        try:
-            # Sync httpx with a 30 s timeout, on a worker thread: inline this
-            # POST would stall the uvicorn event loop for the whole portal
-            # round-trip, blocking every in-flight completion and stream. AUDIT
-            # #426 threaded the /poll and /refresh call sites but missed this
-            # one — the FIRST endpoint of the connect flow, so the stall landed
-            # on the very request the operator was waiting on.
-            device = await asyncio.to_thread(hermes_oauth.request_device_code)
-        except httpx.HTTPError as e:
-            return _err(502, "upstream_error",
-                        f"Nous Portal device-code request failed: {e}", request)
         # Stash the device code so /poll can exchange it; TTL 10 minutes,
         # matching the Cline pending-session window.
         state.evict_expired_pending()
@@ -154,19 +186,19 @@ def make_router(state, *, json_body, _err):
         state.oauth_pending[token] = {
             "kind": "hermes_device_code",
             "provider": provider,
-            "device_code": device["device_code"],
-            "interval": int(device["interval"]),
+            "device_code": dc,
+            "interval": interval,
             "created_at": time.time(),
             "ttl_s": 600.0,
         }
         return ORJSONResponse({
             "state": token,
             "provider": provider,
-            "user_code": device["user_code"],
-            "verification_uri": device["verification_uri"],
-            "verification_uri_complete": device["verification_uri_complete"],
-            "expires_in": int(device["expires_in"]),
-            "interval": int(device["interval"]),
+            "user_code": user_code,
+            "verification_uri": ver_uri,
+            "verification_uri_complete": ver_uri_full,
+            "expires_in": expires_in,
+            "interval": interval,
         })
 
     @api.post("/poll")
@@ -238,7 +270,8 @@ def make_router(state, *, json_body, _err):
             acct.keys[:] = [k for k in acct.keys if k.label != gone]
             try:
                 if state.config_store:
-                    await state.config_store.delete_key(provider, gone)
+                    await state.config_store.delete_key(provider, gone,
+                                                       hard=True)
             except Exception as e:  # noqa: BLE001 — YAML/DB path varies
                 structlog.get_logger("wiwi.hermes_oauth").warning(
                     "hermes_oauth_placeholder_db_delete_failed provider=%s "
@@ -436,7 +469,8 @@ def make_router(state, *, json_body, _err):
             # back after a restart.
             for gone in removed_labels:
                 try:
-                    await state.config_store.delete_key(provider, gone)
+                    await state.config_store.delete_key(provider, gone,
+                                                       hard=True)
                 except Exception as e:  # noqa: BLE001 — YAML/DB path varies
                     structlog.get_logger("wiwi.hermes_oauth").warning(
                         "hermes_oauth_delete_key_failed provider=%s key=%s "

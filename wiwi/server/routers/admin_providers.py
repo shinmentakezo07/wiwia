@@ -51,7 +51,7 @@ from wiwi.server.config_store import ConfigStoreNotFound
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
 from wiwi.server.observability import audit_admin
 from wiwi.server.routers import cline_oauth as cline_oauth_router
-from wiwi.server.validation import finite_float, integer
+from wiwi.server.validation import MAX_INT64, finite_float, integer
 
 _provider_log = structlog.get_logger("wiwi.admin.providers")
 
@@ -592,11 +592,12 @@ def make_router(state, *, json_body, _err,
             if new_name != name and new_name in state.router.providers:
                 return _err(409, "invalid_request_error",
                             f"provider '{new_name}' already exists", request)
-            if new_name != name and new_name in state.router.alias_to_provider.values():
-                # alias_to_provider is keyed by provider name, so renaming onto
-                # a name another provider's alias already resolves to would
-                # leave the two disagreeing about who owns it — resolve_group()
-                # consults the alias map first.
+            alias_owner = state.router.alias_to_provider.get(new_name)
+            if (new_name != name and alias_owner is not None
+                    and alias_owner != name):
+                # alias_to_provider maps alias_id -> owning provider name.
+                # Renaming onto an alias owned by another account collides with
+                # that alias (and a provider alias of our own is fine to adopt).
                 return _err(409, "invalid_request_error",
                             f"name '{new_name}' is already an alias of another"
                             f" provider", request)
@@ -646,6 +647,11 @@ def make_router(state, *, json_body, _err,
                 return _err(409, "invalid_request_error",
                             f"alias_id '{new_alias}' already used by provider"
                             f" '{prior}'", request)
+            if (new_alias is not None and new_alias != name
+                    and new_alias in state.router.providers):
+                return _err(409, "invalid_request_error",
+                            f"alias_id '{new_alias}' is the name of an existing"
+                            " provider — pick a different alias", request)
             alias_change = (new_alias, True)
         # Persist first, mutate second (AUDIT #181): a failed DB write must
         # leave the running gateway's routing state exactly as it was, so the
@@ -920,10 +926,11 @@ def make_router(state, *, json_body, _err,
                                 f"providers[{i}].keys[{j}]: secret is "
                                 "required", request)
                 try:
-                    weight = max(1, int(rk.get("weight") or 1))
-                except (TypeError, ValueError):
-                    return _err(400, "invalid_request_error",
-                                "weight must be an integer", request)
+                    weight = max(1, integer(rk.get("weight") or 1, "weight",
+                                            maximum=MAX_INT64,
+                                            allow_string=True))
+                except ValueError as exc:
+                    return _err(400, "invalid_request_error", str(exc), request)
                 if "enabled" in rk and not isinstance(rk["enabled"], bool):
                     return _err(400, "invalid_request_error",
                                 "enabled must be a boolean", request)
@@ -956,10 +963,11 @@ def make_router(state, *, json_body, _err,
                                 "model_id must not contain whitespace",
                                 request)
                 try:
-                    dweight = max(1, int(rd.get("weight") or 1))
-                except (TypeError, ValueError):
-                    return _err(400, "invalid_request_error",
-                                "weight must be an integer", request)
+                    dweight = max(1, integer(rd.get("weight") or 1, "weight",
+                                             maximum=MAX_INT64,
+                                             allow_string=True))
+                except ValueError as exc:
+                    return _err(400, "invalid_request_error", str(exc), request)
                 if (gname, model_id) in seen_deps:
                     return _err(400, "invalid_request_error",
                                 f"duplicate deployment {gname}/{model_id} "
@@ -1003,31 +1011,69 @@ def make_router(state, *, json_body, _err,
         # -- apply (validation already passed) --------------------------------
         n_keys = 0
         n_deps = 0
+        # Persist-before-mutate per unit (AUDIT #181): every DB row a unit
+        # needs is written before its live counterpart changes, so a failed
+        # write leaves no unpersisted provider/key/group in the live router.
         for p in parsed:
             name = p["name"]
             acct = state.router.providers.get(name)
+            eff_base_url = p["base_url"] or _default_base_url(p["provider_type"])
+            eff_timeout_s = p["timeout_s"] or 120.0
+            eff_extra_headers = dict(p["extra_headers"] or {})
+            eff_rr = (p["round_robin"]
+                      if p["round_robin"] is not None else True)
+            eff_enabled = (p["enabled"]
+                           if p["enabled"] is not None else True)
+            eff_alias = p["alias_id"] if p["alias_id_set"] else None
+            if state.config_store:
+                if acct is None:
+                    await state.config_store.add_provider(
+                        name, p["provider_type"], eff_base_url,
+                        timeout_s=eff_timeout_s,
+                        extra_headers=eff_extra_headers,
+                        round_robin=eff_rr,
+                        enabled=eff_enabled,
+                        alias_id=eff_alias)
+                else:
+                    try:
+                        await state.config_store.update_provider(
+                            name, provider_type=p["provider_type"],
+                            base_url=p["base_url"], timeout_s=p["timeout_s"],
+                            extra_headers=p["extra_headers"],
+                            round_robin=p["round_robin"],
+                            enabled=p["enabled"],
+                            alias_id=(p["alias_id"] if p["alias_id_set"]
+                                      else None),
+                            alias_id_set=p["alias_id_set"])
+                    except ConfigStoreNotFound:
+                        # YAML-defined account with no DB row yet: insert an
+                        # override row carrying its full desired state so the
+                        # import survives a restart (same fallback as PATCH).
+                        await state.config_store.add_provider(
+                            name, p["provider_type"],
+                            (p["base_url"] if p["base_url"] is not None
+                             else acct.base_url),
+                            timeout_s=(p["timeout_s"] if p["timeout_s"] is not None
+                                       else acct.timeout_s),
+                            extra_headers=(dict(p["extra_headers"])
+                                           if p["extra_headers"] is not None
+                                           else acct.extra_headers),
+                            round_robin=(p["round_robin"]
+                                         if p["round_robin"] is not None
+                                         else acct.round_robin),
+                            enabled=(p["enabled"] if p["enabled"] is not None
+                                     else acct.enabled),
+                            alias_id=(p["alias_id"] if p["alias_id_set"]
+                                      else acct.alias_id))
             if acct is None:
                 acct = ProviderAccount(
                     name=name, provider_type=p["provider_type"],
-                    base_url=p["base_url"]
-                    or _default_base_url(p["provider_type"]),
-                    timeout_s=p["timeout_s"] or 120.0,
-                    extra_headers=dict(p["extra_headers"] or {}),
-                    round_robin=(p["round_robin"]
-                                 if p["round_robin"] is not None else True),
-                    enabled=(p["enabled"] if p["enabled"] is not None else True),
-                    alias_id=p["alias_id"] if p["alias_id_set"] else None)
+                    base_url=eff_base_url, timeout_s=eff_timeout_s,
+                    extra_headers=eff_extra_headers, round_robin=eff_rr,
+                    enabled=eff_enabled, alias_id=eff_alias)
                 state.router.providers[name] = acct
                 if acct.alias_id is not None:
                     state.router.alias_to_provider[acct.alias_id] = name
-                if state.config_store:
-                    await state.config_store.add_provider(
-                        name, p["provider_type"], acct.base_url,
-                        timeout_s=acct.timeout_s,
-                        extra_headers=dict(acct.extra_headers),
-                        round_robin=acct.round_robin,
-                        enabled=acct.enabled,
-                        alias_id=acct.alias_id)
             else:
                 acct.provider_type = p["provider_type"]
                 if p["base_url"] is not None:
@@ -1048,28 +1094,11 @@ def make_router(state, *, json_body, _err,
                         state.router.alias_to_provider[p["alias_id"]] = (
                             acct.name)
                     acct.alias_id = p["alias_id"]
-                if state.config_store:
-                    try:
-                        await state.config_store.update_provider(
-                            name, provider_type=p["provider_type"],
-                            base_url=p["base_url"], timeout_s=p["timeout_s"],
-                            extra_headers=p["extra_headers"],
-                            round_robin=p["round_robin"],
-                            enabled=p["enabled"],
-                            alias_id=(p["alias_id"] if p["alias_id_set"]
-                                      else None),
-                            alias_id_set=p["alias_id_set"])
-                    except ConfigStoreNotFound:
-                        # The import upserted a provider the DB has no row for
-                        # (a YAML-defined account). In-memory state is already
-                        # correct; the import simply cannot be persisted for
-                        # it (AUDIT #319).
-                        _provider_log.warning(
-                            "provider_import_not_persisted", provider=name,
-                            reason="provider is YAML-defined; import is "
-                                   "in-memory only for this account")
             for k in p["keys"]:
-                n_keys += 1
+                if state.config_store:
+                    await state.config_store.add_key(
+                        name, k["label"], k["secret"], k["weight"],
+                        k["enabled"])
                 ek = acct.get_key(k["label"])
                 if ek is None:
                     acct.keys.append(ProviderKey(
@@ -1079,12 +1108,11 @@ def make_router(state, *, json_body, _err,
                     ek.secret = k["secret"]
                     ek.weight = k["weight"]
                     ek.enabled = k["enabled"]
-                if state.config_store:
-                    await state.config_store.add_key(
-                        name, k["label"], k["secret"], k["weight"],
-                        k["enabled"])
+                n_keys += 1
             for d in p["deps"]:
-                n_deps += 1
+                if state.config_store:
+                    await state.config_store.add_deployment(
+                        d["group_name"], name, d["model_id"], d["weight"])
                 bucket = state.router.groups.setdefault(d["group_name"], [])
                 match = next((x for x in bucket
                               if x.provider.name == name
@@ -1095,9 +1123,7 @@ def make_router(state, *, json_body, _err,
                         model_id=d["model_id"], weight=d["weight"]))
                 else:
                     match.weight = d["weight"]
-                if state.config_store:
-                    await state.config_store.add_deployment(
-                        d["group_name"], name, d["model_id"], d["weight"])
+                n_deps += 1
         state.router.rebuild_cross_provider_pools()
         await audit_admin(state, actor=actor.username, action="provider.import",
                           target="",

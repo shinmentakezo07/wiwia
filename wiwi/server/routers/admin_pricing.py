@@ -19,7 +19,7 @@ from fastapi import APIRouter, Request
 from wiwi.config import PROVIDER_TYPES
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
 from wiwi.server.observability import audit_admin
-from wiwi.server.validation import finite_float, integer
+from wiwi.server.validation import MAX_INT64, finite_float, integer
 
 
 def make_router(state, *, json_body, _err):
@@ -129,7 +129,8 @@ def make_router(state, *, json_body, _err):
             if raw is None:
                 continue
             try:
-                entry[field] = integer(raw, f"'{field}'", minimum=1)
+                entry[field] = integer(raw, f"'{field}'", minimum=1,
+                                       maximum=MAX_INT64)
             except ValueError as exc:
                 return _err(400, "invalid_request_error", str(exc), request)
         if isinstance(body.get("mode"), str):
@@ -153,7 +154,9 @@ def make_router(state, *, json_body, _err):
         # what survives a restart.
         if state.config_store:
             if scope is None:
-                await state.config_store.upsert_price(model_id, entry)
+                base_entry = {k: v for k, v in updated_entry.items()
+                              if k != "providers"}
+                await state.config_store.upsert_price(model_id, base_entry)
             else:
                 await state.config_store.upsert_price_scope(model_id, scope, entry)
         state.cost.prices[model_id] = updated_entry

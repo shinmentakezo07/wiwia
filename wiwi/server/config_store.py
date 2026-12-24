@@ -375,6 +375,31 @@ class ConfigStore:
             # on provider_keys/deployments is not violated when we change
             # the parent's name.
             if new_name is not None and new_name != name:
+                # A previously deleted account (or deleted YAML deployment or
+                # key) leaves ``detached=1`` tombstone rows under the target
+                # name. Moving the live account's children and primary key
+                # onto that name collides with those tombstones on their
+                # UNIQUE constraints. Remove ONLY detached rows (and child
+                # rows belonging to a detached provider tombstone) first —
+                # never a live row. The target provider tombstone itself goes
+                # too, so the renamed row's PK update cannot collide.
+                tombstone_owner = (
+                    "provider_name IN (SELECT name FROM providers"
+                    " WHERE detached = 1)")
+                await conn.execute(
+                    sa.text(f"DELETE FROM provider_keys"
+                            f" WHERE provider_name = :nn"
+                            f" AND (detached = 1 OR {tombstone_owner})"),
+                    {"nn": new_name})
+                await conn.execute(
+                    sa.text(f"DELETE FROM deployments"
+                            f" WHERE provider_name = :nn"
+                            f" AND (detached = 1 OR {tombstone_owner})"),
+                    {"nn": new_name})
+                await conn.execute(
+                    sa.text("DELETE FROM providers"
+                            " WHERE name = :nn AND detached = 1"),
+                    {"nn": new_name})
                 await conn.execute(
                     sa.text("UPDATE provider_keys SET provider_name = :nn"
                             " WHERE provider_name = :name"),
@@ -587,27 +612,32 @@ class ConfigStore:
                  "w": weight if weight is not None else 1,
                  "e": int(enabled) if enabled is not None else 1})
 
-    async def delete_key(self, provider_name: str, label: str) -> None:
-        """Delete a key, or tombstone a YAML-defined one.
+    async def delete_key(self, provider_name: str, label: str, *,
+                         hard: bool = False) -> None:
+        """Tombstone a deleted key so neither a DB override nor YAML resurrects it.
 
-        A hard DELETE only removes admin-created rows; a key that exists only in
-        ``wiwi.yaml`` had nothing to delete, so it reappeared on the next
-        restart (AUDIT #319). A zero-row match therefore writes a ``detached``
-        tombstone, which startup applies to the YAML pool.
+        A hard DELETE removed the DB row — including an override row written
+        over a YAML key — leaving the YAML key to come back on the next
+        restart (AUDIT #319). Writing a ``detached`` tombstone keeps the
+        deletion durable for YAML-defined and admin-created keys alike. The
+        tombstone's ``secret`` is cleared so no credential stays on disk.
+        ``hard=True`` physically removes a DB-only row instead — used by
+        Hermes OAuth pool cleanup for its own OAuth/placeholder keys (no YAML
+        counterpart) so disconnecting wipes the row rather than tombstoning it.
         """
         async with self.engine.begin() as conn:
-            res = await conn.execute(
-                sa.text("DELETE FROM provider_keys"
-                        " WHERE provider_name = :p AND label = :l"),
-                {"p": provider_name, "l": label})
-            if res.rowcount == 1:
+            if hard:
+                await conn.execute(sa.text(
+                    "DELETE FROM provider_keys"
+                    " WHERE provider_name = :p AND label = :l"),
+                    {"p": provider_name, "l": label})
                 return
             await conn.execute(sa.text(
                 "INSERT INTO provider_keys"
                 " (provider_name, label, secret, weight, enabled, detached)"
                 " VALUES (:p,:l,'',1,0,1)"
                 " ON CONFLICT (provider_name, label) DO UPDATE SET"
-                " detached=1, enabled=0"),
+                " detached=1, enabled=0, secret=''"),
                 {"p": provider_name, "l": label})
 
     # -- deployments ------------------------------------------------------------

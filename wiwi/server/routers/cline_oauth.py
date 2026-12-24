@@ -172,6 +172,10 @@ def make_router(state, config, *, json_body, _err):
         if provider not in state.router.providers:
             return _err(404, "not_found_error",
                         f"unknown provider '{provider}'", request)
+        acct = state.router.providers[provider]
+        if acct.provider_type != "cline":
+            return _err(400, "invalid_request_error",
+                        f"provider '{provider}' is not a Cline account", request)
         try:
             tokens = cline_oauth.exchange_code(code)
         except ValueError as e:
@@ -179,7 +183,6 @@ def make_router(state, config, *, json_body, _err):
                         f"invalid Cline code: {e}", request)
         # Reject an empty pool BEFORE persisting anything: the OAuth state must
         # not survive a connect that had nowhere to land the token.
-        acct = state.router.providers[provider]
         if not acct.keys:
             return _err(400, "invalid_request_error",
                         f"provider '{provider}' has no keys — add a pool key "
@@ -231,6 +234,9 @@ def make_router(state, config, *, json_body, _err):
         if provider not in state.router.providers:
             return _err(404, "not_found_error",
                         f"unknown provider '{provider}'", request)
+        if state.router.providers[provider].provider_type != "cline":
+            return _err(400, "invalid_request_error",
+                        f"provider '{provider}' is not a Cline account", request)
         # Guard against open redirect: only allow relative /console paths.
         if not return_path.startswith("/console/") and return_path != "/console":
             return_path = "/console/oauth"
@@ -284,6 +290,9 @@ def make_router(state, config, *, json_body, _err):
         if provider not in state.router.providers:
             return _cline_callback_redirect(return_path, provider,
                                              error="provider no longer exists")
+        if state.router.providers[provider].provider_type != "cline":
+            return _cline_callback_redirect(
+                return_path, provider, error="provider is not a Cline account")
         try:
             tokens = cline_oauth.exchange_code(code)
         except ValueError as e:

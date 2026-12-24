@@ -8,6 +8,46 @@
 
 Each entry below records the before→after state, the exact files and lines changed, and the tests that cover it. When extending or modifying any of those areas, check this file for existing invariants before writing new code. When a new fix lands in one of these areas, add an entry to this file so a later agent does not rediscover and re-fix the same thing.
 
+## Round 235 — IR totality, tool-search builtin mapping, and Hermes single-poll (AUDIT #691, #692, #707, #716) (2026-12-24)
+
+- **Anthropic builtin stems and Responses `tool_search_call` (AUDIT #691).**
+  `wiwi/ir/builtin_tools.py:canonical_for` now matches the Anthropic family stem
+  itself as well as `stem_*` versions, so the unversioned `name` Anthropic puts
+  in `server_tool_use` (`tool_search_tool_regex`, `tool_search_tool_bm25`) and in
+  tool definitions (`web_search`) decode canonically while first-declared
+  `_REVERSE` ownership on Responses (`tool_search` → `tool_search_bm25`) is
+  unchanged. `wiwi/wire/openai_responses.py` tool-search query extraction (sync
+  and stream close) falls back to `args["pattern"]` when `args["query"]` is
+  absent — regex tool search uses `pattern` on Anthropic — and never for web
+  search. The SDK `tool_search_call` item shape (`arguments: {"query": ...}`)
+  is unchanged.
+- **Thinking-budget inverse never widens ints to float (AUDIT #692).**
+  `wiwi/ir/types.py:thinking_budget_to_effort` runs `math.isfinite` only on
+  floats and compares Python `int`s directly on the existing `<=` ladder: a
+  huge digit-string `budget_tokens` coerced to `int` (e.g. 401 digits on
+  `/v1/messages`) now maps to `"xhigh"` instead of raising `OverflowError`
+  out of `effective_reasoning_effort()` into an unhandled 500. All threshold
+  pins (Round 124) are unchanged.
+- **Numeric coercion predicates stay total on huge ints (AUDIT #716).**
+  `wiwi/ir/translation.py:coerce_float` catches `OverflowError` from float
+  conversion and returns `None` (never a non-finite float); `wire_number`
+  returns `True` for non-`bool` ints directly (ints are finite by definition)
+  and calls `math.isfinite` only on floats, keeping `wire_number_map` and
+  `drop_malformed` total on values like `10**400`.
+- **`hermes_oauth.poll_token` honours `single_poll=True` on transient responses (AUDIT #707).**
+  Previously `single_poll=True` only returned `None` on `authorization_pending`;
+  `slow_down` and HTTP 408/429/5xx still ran `time.sleep(...)` and continued on
+  `while single_poll or ...`, so a single `POST /admin/hermes/oauth/poll` could
+  hang indefinitely while Nous Portal rate-limited or was down. Now
+  `single_poll=True` returns `None` immediately (no sleep, one upstream POST)
+  on `slow_down` and 408/429/5xx, which the route maps to its existing
+  non-consuming HTTP 200 `{"pending": True}` response. `single_poll=False`
+  keeps the prior backoff-and-continue loop unchanged.
+
+**Tests:** `tests/test_fix_round235.py` (tool-search sync/stream/live Responses
+repros, live 401-digit budget route test, huge-int totality, Hermes `single_poll`
+and non-single-poll behaviour).
+
 ## Round 233 — IR translation helpers made total on hostile arguments (AUDIT #681–#683) (2026-12-23)
 
 A hostile-input sweep over the exported helpers of `wiwi/ir/translation.py`

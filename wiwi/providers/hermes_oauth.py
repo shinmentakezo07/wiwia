@@ -89,9 +89,10 @@ def poll_token(device_code: str, *, client_id: str | None = None,
     rather than aborting a login the user may still be completing.
 
     With ``single_poll=True`` exactly one request is made and ``None`` is
-    returned on ``authorization_pending`` (the caller drives the retry cadence
-    instead of wiwi holding the request open); the ``expires_in`` deadline is
-    ignored.
+    returned on ``authorization_pending`` or a transient response
+    (``slow_down`` / 408 / 429 / 5xx) without sleeping, so the caller drives
+    the retry cadence instead of wiwi holding the request open or looping
+    indefinitely; the ``expires_in`` deadline is ignored.
     """
     client_id = client_id or CLIENT_ID
     interval = max(1, min(int(poll_interval or 1), 5))
@@ -120,10 +121,14 @@ def poll_token(device_code: str, *, client_id: str | None = None,
                 time.sleep(interval)
                 continue
             if code == "slow_down":
+                if single_poll:
+                    return None
                 interval = min(interval + 1, 30)
                 time.sleep(interval)
                 continue
             if resp.status_code >= 500 or resp.status_code in (408, 429):
+                if single_poll:
+                    return None
                 time.sleep(min(interval * 2, 30))
                 continue
             desc = str(err.get("error_description") or "") \

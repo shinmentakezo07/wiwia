@@ -206,12 +206,16 @@ def coerce_float(value: Any) -> float | None:
     nothing the caller misused, or silently ignores it. A genuine ``bool`` is
     rejected even though ``isinstance(True, int)`` is True: ``temperature:
     true`` is a client bug, not ``1.0``. An int is widened (the wire type is
-    float and every provider accepts ``1`` for ``1.0``).
+    float and every provider accepts ``1`` for ``1.0``); an int too large for
+    a finite float returns None rather than raising ``OverflowError``.
     """
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        result = float(value)
+        try:
+            result = float(value)
+        except OverflowError:
+            return None
         return result if math.isfinite(result) else None
     return None
 
@@ -271,9 +275,11 @@ def wire_int(value: Any) -> bool:
 
 
 def wire_number(value: Any) -> bool:
-    """A finite wire number (the penalties)."""
+    """A finite wire number (the penalties). Python ints are always finite."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
+    if isinstance(value, int):
+        return True
     return math.isfinite(value)
 
 

@@ -45,12 +45,17 @@ def finite_float(value: Any, field: str, *, minimum: float | None = None,
     return out
 
 
+MAX_INT64 = 2 ** 63 - 1
+
+
 def integer(value: Any, field: str, *, minimum: int | None = None,
-            allow_string: bool = False) -> int:
+            maximum: int | None = None, allow_string: bool = False) -> int:
     """Return *value* as an integer, rejecting bools and non-finite floats.
 
     Integral floats are accepted because JSON producers occasionally emit
     ``1.0`` for an integer field; fractional and non-finite floats are not.
+    ``maximum`` bounds values that bind into SQLite INTEGER columns so an
+    oversized int is a ``ValueError`` (400) rather than a driver ``OverflowError``.
     """
     if isinstance(value, bool):
         msg = f"{field} must be an integer"
@@ -73,6 +78,9 @@ def integer(value: Any, field: str, *, minimum: int | None = None,
         raise ValueError(msg)
     if minimum is not None and out < minimum:
         msg = f"{field} must be at least {minimum}"
+        raise ValueError(msg)
+    if maximum is not None and out > maximum:
+        msg = f"{field} must be at most {maximum}"
         raise ValueError(msg)
     return out
 

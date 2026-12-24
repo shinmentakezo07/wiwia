@@ -722,7 +722,25 @@ def _builtin_call_item(item_id: str, query: str,
             "action": {"type": "search", "query": query}}
 
 
-def _builtin_query(arguments: str) -> str:
+def _query_from_args(args: Any, tool_search: bool) -> str:
+    """Read ``query`` from hosted-tool args, falling back to regex ``pattern``.
+
+    Anthropic's regex tool-search variant sends ``input={"pattern": ...}``
+    (BM25 uses ``query``); the Responses ``tool_search_call`` item shape still
+    carries that string under ``arguments["query"]``. Web search never reads
+    ``pattern``. A non-string ``query`` (or null) falls back to a string
+    ``pattern`` on tool search, else ``""``.
+    """
+    if not isinstance(args, dict):
+        return ""
+    q = args.get("query")
+    if isinstance(q, str):
+        return q
+    pat = args.get("pattern") if tool_search else None
+    return pat if isinstance(pat, str) else ""
+
+
+def _builtin_query(arguments: str, tool_search: bool = False) -> str:
     """Extract the search query from a hosted call's raw argument string."""
     try:
         args = orjson.loads(arguments) if arguments else {}
@@ -731,11 +749,8 @@ def _builtin_query(arguments: str) -> str:
     # A well-formed JSON *scalar* or array parses cleanly but has no .get: an
     # upstream that streamed `[1]`, `5` or `"abc"` as the arguments crashed
     # the encoder mid-stream, after content had already been sent (AUDIT
-    # #165). The sync path above reads a parsed dict and needs no guard; only
-    # a JSON object can carry a query.
-    if not isinstance(args, dict):
-        return ""
-    return args.get("query", "")
+    # #165). Only a JSON object can carry a query or pattern.
+    return _query_from_args(args, tool_search)
 
 
 # Params decode_request maps onto the IR; everything else rides Request.extras
@@ -807,8 +822,8 @@ def encode_response(ctx: RequestContext, turn: ir.AssistantTurn, model: str,
             # Keyed on the flag, not the name (AUDIT #156).
             # Read the parsed dict, not raw_args: providers set both, but a
             # raw_args that failed to parse must not blank an available query.
-            output.append(_builtin_call_item(t.id, t.args.get("query", ""),
-                                             t.builtin))
+            query = _query_from_args(t.args, _builtin_is_tool_search(t.builtin))
+            output.append(_builtin_call_item(t.id, query, t.builtin))
         else:
             output.append(_function_call_item(f"fc_{req_id}_{out_id}", t.id, t.name,
                                               orjson.dumps(t.args).decode()))
@@ -955,7 +970,7 @@ class ResponsesStreamEncoder:
             # Stream path has only the accumulated raw argument string.
             item = _builtin_call_item(
                 self._hosted_item_id(n, t["call_id"], t.get("builtin")),
-                _builtin_query(args),
+                _builtin_query(args, _builtin_is_tool_search(t.get("builtin"))),
                 t.get("builtin"))
             out = [self._item_done(idx, item)]
         else:

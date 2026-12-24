@@ -27,6 +27,7 @@ from wiwi.server.schemas.admin_keys import (
     KeyGenerateRequest,
     KeyPatchRequest,
 )
+from wiwi.server.validation import MAX_INT64, integer
 
 
 class KeyAdminService:
@@ -92,16 +93,29 @@ class KeyAdminService:
         # the Playground path (round 107).
         owner_id = key_owner_id(actor)
         priority = body.priority
+        if priority is not None and actor.role != "admin":
+            raise APIError(
+                403, "permission_error",
+                "field 'priority' may only be set by an admin")
         self._validate_lane(priority)
         try:
+            rpm_val = body.rpm
+            tpm_val = body.tpm
+            for name, val in (("rpm", rpm_val), ("tpm", tpm_val)):
+                if val is not None:
+                    coerced = integer(val, name, maximum=MAX_INT64, allow_string=True)
+                    if name == "rpm":
+                        rpm_val = coerced
+                    else:
+                        tpm_val = coerced
             return await self._auth.create_key(
                 alias=str(body.name or body.alias or ""),
                 models=body.models, max_budget=body.max_budget,
-                rpm=body.rpm, tpm=body.tpm,
+                rpm=rpm_val, tpm=tpm_val,
                 ttl_seconds=body.ttl_seconds,
                 custom_key=body.custom_key, owner_id=owner_id,
                 priority=priority)
-        except ValueError as e:
+        except (ValueError, OverflowError) as e:
             # The per-owner cap ("key limit reached"), the custom-key length
             # rule and the numeric-limit rules all arrive as ValueError.
             raise APIError(400, "invalid_request_error", str(e)) from e
@@ -153,8 +167,14 @@ class KeyAdminService:
                     403, "permission_error",
                     f"field '{refused[0]}' may only be set by an admin")
         try:
+            # rpm/tpm bind into SQLite INTEGER columns (int64). Reject values
+            # above int64 before the DB driver raises OverflowError (500).
+            for name in ("rpm", "tpm"):
+                if fields.get(name) is not None:
+                    fields[name] = integer(fields[name], name, maximum=MAX_INT64,
+                                           allow_string=True)
             updated = await self._auth.update_key(key_id, fields, allow)
-        except ValueError as e:
+        except (ValueError, OverflowError) as e:
             # Malformed limit/model values used to escape as an uncaught
             # ValueError/TypeError (HTTP 500); report them as a client error.
             raise APIError(400, "invalid_request_error", str(e)) from e

@@ -102,6 +102,23 @@ def _maybe_renew_session_cookie(headers: list[tuple[bytes, bytes]]) -> str:
 _RENEW_MASTER_KEY: list[str] = []
 
 
+def _surface_for_path(path: str) -> str:
+    """Dialect to report errors in, when the codec has not run yet.
+
+    Mirrors the route table: `/v1/responses` speaks the Responses dialect,
+    and everything under `/v1/messages` (including `count_tokens`, which
+    does not *end* with `/messages`) speaks Anthropic's. Admin routes are
+    not a dialect surface and keep the OpenAI-shaped error.
+    """
+    if path.startswith("/v1/messages"):
+        return "messages"
+    if path.startswith("/v1/responses"):
+        return "responses"
+    if path.startswith("/v1/completions"):
+        return "completions"
+    return "chat"
+
+
 class RequestIdMiddleware:
     """Pure ASGI middleware: request ID, body-size guard, latency header,
 
@@ -124,6 +141,7 @@ class RequestIdMiddleware:
     def __init__(self, app: ASGIApp, *, max_body_mb: float,
                  trusted_proxies: list[str] | tuple[str, ...] = ()) -> None:
         self.app = app
+        self.max_body_mb = max_body_mb
         self.max_body_bytes = int(max_body_mb * 1024 * 1024)
         self.unlimited_body_paths = self.UNLIMITED_BODY_PATHS
         self.trusted_proxies = tuple(trusted_proxies)
@@ -162,11 +180,19 @@ class RequestIdMiddleware:
                               method=scope.get("method", ""), path=path[:200],
                               content_length=int(cl),
                               limit_bytes=self.max_body_bytes)
-            body = orjson.dumps(
-                {"error": {"message": f"request body exceeds {self.max_body_bytes // (1024 * 1024)} MiB",
-                           "type": "invalid_request_error",
-                           "code": "invalid_request_error"}}
-            )
+            msg = f"request body exceeds {self.max_body_mb:g} MiB"
+            # Render the same dialect envelope json_body's chunked-body 413
+            # returns: an Anthropic client must not get an OpenAI dict (or
+            # miss ``request_id``) just because it sent Content-Length.
+            surface = _surface_for_path(scope.get("path", ""))
+            if surface == "messages":
+                payload = am.error_body(413, "invalid_request_error", msg,
+                                        request_id=rid)
+            elif surface == "responses":
+                payload = orp.error_body(413, "invalid_request_error", msg)
+            else:
+                payload = oc.error_body(413, "invalid_request_error", msg)
+            body = orjson.dumps(payload)
             await send({"type": "http.response.start", "status": 413,
                         "headers": [(b"content-type", b"application/json"),
                                     (b"content-length", str(len(body)).encode()),
@@ -617,12 +643,6 @@ def _provider_models_url(provider_type: str, base_url: str) -> str:
     return f"{base}/models"  # openai/compatible, anthropic, and gemini share the path
 
 
-# Alias-chain walk bound. Must match `Router.resolve_group` (router.py) so a
-# legal-but-truncated chain can't degrade silently at runtime — if this number
-# changes in the router, update the validation below and the bound there too.
-_ALIAS_CHAIN_MAX_HOPS = 8
-
-
 def _alias_first_hop(entry_map: dict, name: str) -> str | ModelAliasEntry | None:
     """Look up the entry the client typed (first hop only). Returns
     ``None`` if the name is not a direct alias. Used to decide whether the
@@ -637,6 +657,21 @@ def _alias_first_hop(entry_map: dict, name: str) -> str | ModelAliasEntry | None
 # (``LogEvent.translation_warnings``), so truncation loses nothing that is
 # not recoverable.
 _MAX_WARNING_HEADER = 900
+
+
+def _latin1_header_value(value: str) -> str:
+    """Coerce *value* to latin-1 and replace C0/DEL control chars with spaces.
+
+    Safe for any caller-supplied or operator-supplied string placed in an HTTP
+    header: Starlette encodes with latin-1 at construction time, and CR/LF/NUL
+    in the raw value would make uvicorn/h11 reject the response on the wire.
+    """
+    value = value.encode("latin-1", "replace").decode("latin-1")
+    cleaned = "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch
+                      for ch in value)
+    # RFC 7230 forbids leading/trailing whitespace in field values, and h11
+    # enforces it on the wire (a trailing C0 replaced by space would trip it).
+    return cleaned.strip(" \t")
 
 
 def _warning_header_value(raw: object) -> str:
@@ -668,9 +703,7 @@ def _warning_header_value(raw: object) -> str:
     # time). Coerce rather than let the response constructor raise, and strip
     # C0 controls (CR/LF/NUL) so a warning derived from model/tool metadata
     # cannot split or poison the HTTP response headers.
-    value = value.encode("latin-1", "replace").decode("latin-1")
-    return "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch
-                   for ch in value)
+    return _latin1_header_value(value)
 
 
 def _with_warnings(headers: dict[str, str], ctx: RequestContext) -> dict[str, str]:
@@ -719,7 +752,8 @@ def _validate_alias_batch(current: dict, set_map: object, unset: object,
     Returns ``(new_live_map, None)`` on success or ``(None, error_message)`` on
     the first violation. Validation order: type/shape, then shadow / provider
     alias / self-loop rejections (so the error messages are most informative),
-    then cycle/depth checks against the merged map.
+    then cycle checks against the merged map. Chain length is unbounded (with
+    ``seen`` cycle detection), matching ``Router.resolve_group`` (AUDIT #304).
 
     Atomicity: if any single entry in the batch is invalid, the whole batch
     is rejected and the live map is not touched.
@@ -793,11 +827,14 @@ def _validate_alias_batch(current: dict, set_map: object, unset: object,
                 return None, f"alias '{k}' points to itself"
             coerced[k] = entry
     live.update(coerced)
-    # Cycle + depth check on every touched key against the merged map.
+    # Cycle check on every touched key against the merged map. No hop budget:
+    # ``Router.resolve_group`` resolves arbitrarily long acyclic chains with a
+    # ``seen`` cycle set (AUDIT #304), so rejecting >8 hops here refused chains
+    # the runtime would have served.
     for k in set_map:
         seen: set[str] = set()
         name = k
-        for _ in range(_ALIAS_CHAIN_MAX_HOPS + 1):
+        while True:
             if name in seen:
                 return None, f"alias cycle detected starting at '{k}'"
             seen.add(name)
@@ -808,9 +845,6 @@ def _validate_alias_batch(current: dict, set_map: object, unset: object,
             if nxt == name:
                 break
             name = nxt
-        else:
-            return None, (f"alias chain from '{k}' exceeds"
-                          f" {_ALIAS_CHAIN_MAX_HOPS} hops")
     return live, None
 
 
@@ -1912,13 +1946,20 @@ def create_app(config: WiwiConfig) -> FastAPI:
     async def _release_tpm_reservation(info, ctx) -> None:
         """Refund the estimated RPM/TPM slot a request reserved at admission.
 
-        Called on every non-success exit so a request whose upstream never
-        consumed tokens (5xx, 429, all-keys-cooling, any WiwiError before
-        usage is known) does not throttle unrelated later requests for the
-        rest of the rate-limit window (AUDIT #70). Safe to call after
-        ``_record_tpm_usage`` too: :meth:`RateLimiter.release` only removes
-        still-estimated reservations, never confirmed usage.
+        Called on every non-success exit with no usage so a request whose
+        upstream never consumed tokens (5xx, 429, all-keys-cooling, any
+        WiwiError before usage is known) does not throttle unrelated later
+        requests for the rest of the rate-limit window (AUDIT #70). Safe to
+        call after ``_record_tpm_usage`` too: :meth:`RateLimiter.release`
+        only removes still-estimated reservations, never confirmed usage.
+
+        Never refunds a request that already has ``ctx.usage``: its cost is
+        settled via ``record_spend`` (``_settle_partial_or_release``), which
+        releases the budget reservation itself — refunding it as unused
+        would drop real upstream spend.
         """
+        if ctx.usage is not None:
+            return
         if info is not None and ctx.budget_reserved > 0:
             # The budget reservation is admission-scoped exactly like the
             # rate-limit slot: a request that died before producing usage
@@ -1955,6 +1996,35 @@ def create_app(config: WiwiConfig) -> FastAPI:
             return
         with contextlib.suppress(Exception):
             await state.limiter.release(info.key_id, request_id=ctx.request_id)
+
+    async def _settle_partial_or_release(info, ctx) -> None:
+        """Settle partial usage or refund admission reservations on error exit.
+
+        Mirrors ``_stream_response._teardown_tail``: when the gateway priced
+        partial usage into ``ctx.usage``/``ctx.cost`` before failing, those
+        tokens were really consumed and billed upstream, so they are charged
+        through ``record_spend`` (which releases ``ctx.budget_reserved``
+        itself) and confirmed with ``_record_tpm_usage`` rather than refunded
+        as unused. Only a turn with no usage refunds both reservations.
+        Idempotent via ``ctx._spend_settled`` (and ``ctx.budget_reserved`` on the
+        pure-refund path): once the turn is settled — on the success path or by
+        an earlier teardown — a later teardown never charges spend or logs
+        usage a second time.
+        """
+        if getattr(ctx, "_spend_settled", False):
+            return
+        if ctx.usage is not None:
+            await _record_tpm_usage(info, ctx)
+            if info is not None and info.key_type != "master":
+                await record_spend(info.key_id, ctx.cost or 0.0, ctx)
+            elif info is not None and ctx.budget_reserved > 0:
+                with contextlib.suppress(Exception):
+                    await state.auth.release_budget_reservation(
+                        info.key_id, ctx.budget_reserved)
+                    ctx.budget_reserved = 0.0
+            ctx._spend_settled = True
+            return
+        await _release_tpm_reservation(info, ctx)
 
     async def _persist_journal_owner(state_, journal, journal_id, info) -> bool:
         """Make a journal's ownership line durable before data flows (AUDIT #320).
@@ -2110,22 +2180,6 @@ def create_app(config: WiwiConfig) -> FastAPI:
                               "request body must be a JSON object",
                               request, surface)
         return body, None
-
-    def _surface_for_path(path: str) -> str:
-        """Dialect to report errors in, when the codec has not run yet.
-
-        Mirrors the route table: `/v1/responses` speaks the Responses dialect,
-        and everything under `/v1/messages` (including `count_tokens`, which
-        does not *end* with `/messages`) speaks Anthropic's. Admin routes are
-        not a dialect surface and keep the OpenAI-shaped error.
-        """
-        if path.startswith("/v1/messages"):
-            return "messages"
-        if path.startswith("/v1/responses"):
-            return "responses"
-        if path.startswith("/v1/completions"):
-            return "completions"
-        return "chat"
 
     def _error_body_for(surface: str):
         """Per-dialect error body — the error-path mirror of `_encoder_for`."""
@@ -2470,7 +2524,14 @@ def create_app(config: WiwiConfig) -> FastAPI:
                         "error",
                         f"budget reservation failed for key {info.key_id};"
                         " admission gate degrades to post-hoc", request_id)
-                    ok = False
+                    # Degrade to post-hoc budget settlement with NO DB
+                    # reservation held: an outage is not over-budget (402 on a
+                    # funded key was the bug), and no dollars were written so
+                    # ``reserved`` stays 0 and nothing tries to release them.
+                    ok = True
+                    reserved = 0.0
+                else:
+                    reserved = est_spend if ok else 0.0
                 if not ok:
                     # Refused at the cap: same contract as the pre-flight
                     # branch in authenticate() — 402, never 429.
@@ -2500,7 +2561,6 @@ def create_app(config: WiwiConfig) -> FastAPI:
                                 f"budget exhausted ({info.spend_to_date:.4f}"
                                 f"/{info.max_budget})", request, surface,
                                 span=req_span)
-                reserved = est_spend
         ctx = RequestContext(surface=surface, ir_req=ir_req, auth=info, group=group,
                              request_id=request_id,
                              forward_headers=_forward_headers(request),
@@ -2508,6 +2568,31 @@ def create_app(config: WiwiConfig) -> FastAPI:
                              started=request_started)
         ctx.span = req_span
         ctx.budget_reserved = reserved
+        stream = None
+        journal = None
+
+        async def _close_failed_connect(stream_, journal_, journal_id_) -> None:
+            """Best-effort pump/journal close for a stream not handed off."""
+            if stream_ is not None:
+                with contextlib.suppress(Exception):
+                    await stream_.aclose()
+            if journal_ is not None:
+                with contextlib.suppress(Exception):
+                    await _abandon_journal(state_, journal_, journal_id_)
+
+        async def _release_admission_on_cancel(awaitable):
+            """Run a pre-dispatch await; refund admission if it is cancelled.
+
+            Replay-state and cache lookups run after admission reserved the
+            budget/limiter slots but before the main dispatch ``try`` block.
+            """
+            try:
+                return await awaitable
+            except asyncio.CancelledError:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(_settle_partial_or_release(info, ctx))
+                raise
+
         success_headers = {"x-wiwi-request-id": request_id}
         # Telemetry (spec C): a caller can quote the trace id to an operator to
         # pull the exact trace. Present only when tracing is enabled.
@@ -2516,11 +2601,12 @@ def create_app(config: WiwiConfig) -> FastAPI:
             success_headers["x-wiwi-trace-id"] = _trace_id
         if unpriced_model:
             # A model-group name is operator-defined and may carry any
-            # Unicode; a response header is latin-1 on the wire, so coerce
-            # rather than let the response constructor raise (same class as
-            # the warning-header truncation bug).
-            success_headers["x-wiwi-unpriced-model"] = (
-                unpriced_model.encode("latin-1", "replace").decode("latin-1"))
+            # Unicode or C0 control (CR/LF/NUL included); coerce to latin-1
+            # and replace controls with spaces so neither Starlette's header
+            # encoding nor uvicorn/h11's header validation raises after the
+            # upstream was already billed.
+            success_headers["x-wiwi-unpriced-model"] = _latin1_header_value(
+                unpriced_model)
         # Per-deployment tpm admission needs the request's size up front. The
         # same body-size estimate that feeds the virtual-key limiter is good
         # enough for a sliding-window cap and costs nothing extra; it is
@@ -2553,7 +2639,8 @@ def create_app(config: WiwiConfig) -> FastAPI:
             # One off-loop read answers the whole gate (AUDIT #237): the old
             # four calls did three whole-file ``read_bytes()`` on the event
             # loop per reconnect.
-            rstate = await state_.journals.replay_state(replay_id, replay_after)
+            rstate = await _release_admission_on_cancel(
+                state_.journals.replay_state(replay_id, replay_after))
             jowner = rstate.owner
             caller_kid = getattr(info, "key_id", None)
             # AUDIT #320: ``jowner is None`` used to mean legacy-and-open.
@@ -2694,7 +2781,7 @@ def create_app(config: WiwiConfig) -> FastAPI:
                 ir_req, group, surface, getattr(info, "key_id", ""),
                 # Header-coupled to the body on the Anthropic surface.
                 request.headers.get("anthropic-beta", ""))
-            entry = await cache.get(cache_key)
+            entry = await _release_admission_on_cancel(cache.get(cache_key))
             served = None
             if entry is not None:
                 # A cache is advisory: a backend that stored something that is
@@ -2794,7 +2881,7 @@ def create_app(config: WiwiConfig) -> FastAPI:
                     state_.logs.log_request(build_log_event(ctx))
                     await stream.aclose()  # release pump resources, if any
                     await _abandon_journal(state_, journal, journal_id)
-                    await _release_tpm_reservation(info, ctx)
+                    await _settle_partial_or_release(info, ctx)
                     resp = _err(e.status, e.etype, e.message, request, surface,
                                span=ctx.span)
                     # The window the upstream stated rides along, exactly as on
@@ -2808,10 +2895,14 @@ def create_app(config: WiwiConfig) -> FastAPI:
                             int(max(1.0, e.retry_after)))
                     return resp
                 except BaseException:
-                    # Non-WiwiError failure: release the pump's upstream
-                    # connection before letting the outer handler deal with it.
-                    await stream.aclose()
-                    await _abandon_journal(state_, journal, journal_id)
+                    # Non-WiwiError failure (including CancelledError from
+                    # anext(stream)): release the pump's upstream connection
+                    # and journal before the outer handler runs. Shielded so
+                    # cancellation cannot interrupt the close; the outer
+                    # handler settles/refunds the admission reservations.
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(_close_failed_connect(
+                            stream, journal, journal_id))
                     raise
                 # The upstream connected and the first delta exists: this
                 # journal WILL carry client-visible data, so its ownership
@@ -2937,10 +3028,13 @@ def create_app(config: WiwiConfig) -> FastAPI:
                     # Log exactly once: the over-budget status replaces the
                     # success event, so the request is not double-counted in
                     # stats/rollups (AUDIT #90).
+                    ctx._spend_settled = True
                     state_.logs.log_request(build_log_event(ctx))
+                    ctx._request_logged = True
                     return _err(402, "budget_exceeded",
                                 "virtual key budget exhausted", request, surface,
                                 span=ctx.span)
+            ctx._spend_settled = True
             # Cache only AFTER the budget decision (AUDIT #116): caching above
             # this point stored the payload of a request that is about to be
             # refused with 402, and the hit path serves it as a free 200 with
@@ -2962,25 +3056,69 @@ def create_app(config: WiwiConfig) -> FastAPI:
                 # rebuilt. ``store: false`` opts out per request.
                 with tracer.span("wiwi.persist", context=context_of(req_span),
                                  **{"wiwi.store_id": f"resp_{ctx.request_id}"}):
-                    await state_.response_store.put(
-                        f"resp_{ctx.request_id}",
-                        info.key_id if info is not None else "master",
-                        group or ir_req.model, _stored_input_items(body), payload)
+                    try:
+                        await state_.response_store.put(
+                            f"resp_{ctx.request_id}",
+                            info.key_id if info is not None else "master",
+                            group or ir_req.model, _stored_input_items(body),
+                            payload)
+                    except Exception as e:  # noqa: BLE001 — turn served & billed; store is best-effort
+                        # A store failure after billing must not turn a 200
+                        # into a 500 (same rule as the cache-hit, singleflight
+                        # and streaming persist sites): the id just won't be
+                        # retrievable via GET /v1/responses/{id}.
+                        state_.logs.log_proxy(
+                            "error",
+                            f"response store persist failed: {type(e).__name__}: {e}",
+                            ctx.request_id)
+                        structlog.get_logger().warning(
+                            "response_store_put_failed",
+                            request_id=ctx.request_id,
+                            detail=f"{type(e).__name__}: {e}")
             state_.logs.log_request(build_log_event(ctx))
+            ctx._request_logged = True
             tracer.close(ctx.span, **{"wiwi.status": ctx.status,
                                       "wiwi.cost": ctx.cost or None})
             success_headers.update(_timings())
             return ORJSONResponse(payload, headers=_with_warnings(success_headers,
                                                                   ctx))
+        except asyncio.CancelledError:
+            # Cancelled mid-dispatch or before stream handoff: CancelledError
+            # is a BaseException and skips ``except Exception``, which used
+            # to leave the budget reservation and TPM/RPM slot held in the DB
+            # forever (later requests on the funded key then got 402 with
+            # spend_to_date=0). Shield the cleanup so the DB release itself
+            # cannot be interrupted; if the gateway priced partial usage
+            # before cancelling, settle it via _settle_partial_or_release.
+            if not handed_off[0]:
+                settled = getattr(ctx, "_spend_settled", False)
+                if not settled and ctx.status in (None, 0, 200):
+                    ctx.status = 499
+                if ctx.error is None and not settled:
+                    ctx.error = WiwiError(499, "request_cancelled",
+                                         "client request cancelled")
+
+                async def _cancel_cleanup() -> None:
+                    with contextlib.suppress(BaseException):
+                        await _close_failed_connect(stream, journal, journal_id)
+                    if not getattr(ctx, "_request_logged", False):
+                        with contextlib.suppress(Exception):
+                            state_.logs.log_request(build_log_event(ctx))
+                    await _settle_partial_or_release(info, ctx)
+
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(_cancel_cleanup())
+            raise
         except Exception as e:  # noqa: BLE001
             if isinstance(e, WiwiError):
                 ctx.status = e.status
                 ctx.error = e
                 state_.logs.log_request(build_log_event(ctx))
-                # The upstream failed before delivering usage: refund the
-                # admission-time reservation so it cannot throttle later
-                # requests (AUDIT #70).
-                await _release_tpm_reservation(info, ctx)
+                # The upstream failed; if it produced gateway-priced partial
+                # usage before failing, that spend is recorded (and the budget
+                # reservation released by record_spend); otherwise the unused
+                # admission reservation is refunded (AUDIT #70).
+                await _settle_partial_or_release(info, ctx)
                 resp = _err(e.status, e.etype, e.message, request, surface,
                             span=ctx.span)
                 if e.retry_after:
@@ -2988,8 +3126,8 @@ def create_app(config: WiwiConfig) -> FastAPI:
                 return resp
             ctx.status = 500
             state_.logs.log_proxy("error", f"internal error: {e}", ctx.request_id)
+            await _settle_partial_or_release(info, ctx)
             state_.logs.log_request(build_log_event(ctx))
-            await _release_tpm_reservation(info, ctx)
             return _err(500, "api_error", "internal gateway error", request, surface,
                         span=ctx.span)
         finally:
@@ -3495,9 +3633,45 @@ def create_app(config: WiwiConfig) -> FastAPI:
 
         Missing assets never use the history fallback. Returning index.html
         for a removed JavaScript chunk produces a misleading import error.
+
+        API namespaces never use the history fallback either: an unmatched
+        /v1, /admin (outside the /admin/ui SPA alias prefix), /auth, /public,
+        /health or metrics path (or a path+method combination that fell
+        through the routers) is a JSON 404, not a 200 text/html page that
+        breaks API clients and scrapers.
         """
 
+        def _api_404(self, req_path: str, scope):
+            norm = req_path.rstrip("/") or "/"
+            if norm == "/admin/ui" or norm.startswith("/admin/ui/"):
+                return None
+            is_v1 = norm == "/v1" or norm.startswith("/v1/")
+            extra = ["/admin", "/auth", "/public",
+                     metrics_path.rstrip("/") or "/__none__"]
+            in_api = (is_v1 or norm == "/health" or norm.startswith("/health/")
+                      or any(norm == p or norm.startswith(p + "/")
+                             for p in extra))
+            if not in_api:
+                return None
+            rid = (scope.get("state") or {}).get("request_id", "")
+            headers = {"Cache-Control": "no-store"}
+            if rid:
+                headers["x-wiwi-request-id"] = rid
+            if is_v1:
+                surface = _surface_for_path(norm)
+                if surface == "messages":
+                    payload = am.error_body(404, "not_found_error", "Not Found",
+                                            request_id=rid)
+                elif surface == "responses":
+                    payload = orp.error_body(404, "not_found_error", "Not Found")
+                else:
+                    payload = oc.error_body(404, "not_found_error", "Not Found")
+            else:
+                payload = {"detail": "Not Found"}
+            return ORJSONResponse(payload, status_code=404, headers=headers)
+
         async def get_response(self, path: str, scope):
+            req_path = "/" + path.lstrip("/")
             try:
                 resp = await super().get_response(path, scope)
             except HTTPException as exc:
@@ -3507,12 +3681,18 @@ def create_app(config: WiwiConfig) -> FastAPI:
                     return PlainTextResponse(
                         "Static asset not found", status_code=404,
                         headers={"Cache-Control": "no-store"})
+                api_404 = self._api_404(req_path, scope)
+                if api_404 is not None:
+                    return api_404
                 return await self._spa_fallback(scope)
             if resp.status_code == 404:
                 if path.startswith("assets/"):
                     return PlainTextResponse(
                         "Static asset not found", status_code=404,
                         headers={"Cache-Control": "no-store"})
+                api_404 = self._api_404(req_path, scope)
+                if api_404 is not None:
+                    return api_404
                 return await self._spa_fallback(scope)
             if path in ("", ".", "index.html") or path.endswith(".html"):
                 resp.headers["Cache-Control"] = "no-cache"

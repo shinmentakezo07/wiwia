@@ -77,6 +77,7 @@ import structlog
 from wiwi.auth.service import _coerce_limit, _coerce_models
 from wiwi.config import (
     PROVIDER_TYPES,
+    ModelAliasEntry,
     _interpolate,
     alias_value_eq,
     alias_value_to_json,
@@ -84,7 +85,7 @@ from wiwi.config import (
 )
 from wiwi.router.router import _default_base_url
 from wiwi.server.config_store import DEPLOYMENT_LIMIT_FIELDS
-from wiwi.server.validation import finite_float, integer
+from wiwi.server.validation import MAX_INT64, finite_float, integer
 
 #: Bumped when a section changes shape incompatibly. ``validate_backup``
 #: refuses a document whose version it does not recognise rather than importing
@@ -296,16 +297,20 @@ def truthy(raw: str | None) -> bool:
     return (raw or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _as_int(value: Any, field: str) -> int:
+def _as_int(value: Any, field: str, *, minimum: int | None = None,
+            maximum: int | None = MAX_INT64) -> int:
     try:
-        return integer(value, field, allow_string=True)
+        return integer(value, field, minimum=minimum, maximum=maximum,
+                       allow_string=True)
     except ValueError as exc:
         raise BackupError(str(exc)) from None
 
 
-def _as_float(value: Any, field: str) -> float:
+def _as_float(value: Any, field: str, *, minimum: float | None = None,
+              strict_minimum: bool = False) -> float:
     try:
-        return finite_float(value, field, allow_string=True)
+        return finite_float(value, field, minimum=minimum,
+                            strict_minimum=strict_minimum, allow_string=True)
     except ValueError as exc:
         raise BackupError(str(exc)) from None
 
@@ -356,8 +361,10 @@ async def build_backup(state, *, include_secrets: bool = False,
                        log_limit: int = 0) -> dict:
     """Build the backup document.
 
-    *include_secrets* adds each provider key's plaintext ``secret`` and the
-    ``cline_oauth:*`` refresh tokens — the only live credentials in the format.
+    *include_secrets* adds each provider key's plaintext ``secret``, the
+    credential-bearing ``extra_headers`` entries omitted otherwise, and the
+    ``cline_oauth:*``/``hermes_oauth:*`` tokens — the live credentials in the
+    format.
     *include_bodies* adds ``request_body``/``response_body`` to log rows. Both
     default off. *log_days* bounds the log window (0 = all time) and
     *log_limit* caps raw log rows (0 = no cap); a cap that bites is recorded in
@@ -422,23 +429,43 @@ def _counts(doc: dict) -> dict[str, Any]:
     return counts
 
 
+#: ``extra_headers`` header names (lower-cased) that carry credentials and are
+#: omitted when ``include_secrets=False`` — omitted, never placeholder-filled,
+#: so a merge cannot write a placeholder into live headers.
+_SECRET_HEADER_NAMES: frozenset[str] = frozenset({
+    "authorization", "proxy-authorization", "x-api-key", "api-key",
+    "x-auth-token", "x-access-token", "private-token", "cookie", "set-cookie",
+})
+
+
 async def _export_providers(state, include_secrets: bool) -> list[dict]:
     """Provider accounts, from live router state so YAML entries are included.
 
-    Secrets live in the ``keys`` section, not here, so a provider export never
-    carries credentials and ``include_secrets`` does not change its shape.
+    Pool key secrets live in the ``keys`` section. ``extra_headers`` can ALSO
+    carry credentials (``Authorization``, ``x-api-key``, ``Cookie``, …): when
+    ``include_secrets=False`` those headers are omitted (matched
+    case-insensitively) while non-sensitive headers are kept. Import merges
+    ``extra_headers`` over the target's existing headers, so omitted secret
+    headers on the target are preserved rather than replaced.
     """
-    return [{
-        "name": acct.name,
-        "provider_type": acct.provider_type,
-        "base_url": acct.base_url,
-        "timeout_s": acct.timeout_s,
-        "extra_headers": dict(acct.extra_headers),
-        "round_robin": acct.round_robin,
-        "enabled": acct.enabled,
-        "alias_id": acct.alias_id,
-    } for acct in (state.router.providers[name]
-                   for name in sorted(state.router.providers))]
+    out = []
+    for name in sorted(state.router.providers):
+        acct = state.router.providers[name]
+        headers = dict(acct.extra_headers)
+        if not include_secrets:
+            headers = {k: v for k, v in headers.items()
+                       if k.lower() not in _SECRET_HEADER_NAMES}
+        out.append({
+            "name": acct.name,
+            "provider_type": acct.provider_type,
+            "base_url": acct.base_url,
+            "timeout_s": acct.timeout_s,
+            "extra_headers": headers,
+            "round_robin": acct.round_robin,
+            "enabled": acct.enabled,
+            "alias_id": acct.alias_id,
+        })
+    return out
 
 
 async def _export_keys(state, include_secrets: bool) -> list[dict]:
@@ -481,6 +508,10 @@ async def _export_deployments(state) -> list[dict]:
     The limits were withheld while the table had no column for them, because a
     restore could only set them in memory and the next restart rebuilt them at
     their defaults (AUDIT #461 added the columns, so they round-trip now).
+
+    ``prompt_cache`` is emitted only when ``True``: it defaults to ``False`` on
+    every deployment, so exporting the default ``False`` as an explicit value
+    would silently turn off caching a target gateway had explicitly enabled.
     """
     out = []
     for gname in sorted(state.router.groups):
@@ -493,7 +524,10 @@ async def _export_deployments(state) -> list[dict]:
             }
             for field in DEPLOYMENT_LIMIT_FIELDS:
                 value = getattr(d, field, None)
-                if value is not None:
+                if field == "prompt_cache":
+                    if value is True:
+                        entry[field] = True
+                elif value is not None:
                     entry[field] = value
             out.append(entry)
     return out
@@ -606,12 +640,19 @@ async def _export_prices(state) -> list[dict]:
     for s in await store.load_price_scopes():
         scopes_by_model.setdefault(s["model_id"], {})[s["scope"]] = {
             k: v for k, v in s.items() if k not in ("model_id", "scope")}
+    base_by_model = {p["model_id"]: {k: v for k, v in p.items()
+                                     if k != "model_id"}
+                     for p in await store.load_prices()}
     out = []
-    for p in await store.load_prices():
-        entry = dict(p)
-        if entry["model_id"] in scopes_by_model:
-            entry["providers"] = scopes_by_model[entry["model_id"]]
-        out.append(entry)
+    # A model priced ONLY per provider has no model_prices row; iterate the
+    # union or its scoped rates would be silently dropped from the backup.
+    for mid in sorted(set(base_by_model) | set(scopes_by_model)):
+        entry: dict[str, Any] = {"model_id": mid, **base_by_model.get(mid, {})}
+        scopes = scopes_by_model.get(mid) or {}
+        if scopes:
+            entry["providers"] = scopes
+        if len(entry) > 1:
+            out.append(entry)
     return out
 
 
@@ -900,7 +941,10 @@ async def validate_backup(state, doc: Any, *,
     Reads live state only to resolve cross-references (does the named provider
     exist, is this alias already claimed). Writes nothing, so a rejected
     document leaves the gateway exactly as it was — and ``?dry_run=1`` gets
-    the same validation for free.
+    the same validation for free. Only sections named in *sections* are
+    validated or counted; cross-references in ``keys``/``deployments``/``prices``
+    resolve against live state plus ``providers`` only when ``providers`` is
+    itself selected.
     """
     if not isinstance(doc, dict):
         msg = "backup document must be a JSON object"
@@ -921,28 +965,47 @@ async def validate_backup(state, doc: Any, *,
             f"unrecognized backup field(s): {', '.join(unknown)}")
         raise BackupError(msg)
 
-    plan: dict[str, Any] = {"_validated": True, "sections": sections,
-                            "counts": {}}
-    _validate_providers(state, doc, plan)
-    _validate_keys(state, doc, plan)
-    _validate_deployments(state, doc, plan)
-    _validate_aliases(doc, plan)
-    _validate_settings(doc, plan)
-    _validate_prices(state, doc, plan)
-    _validate_users(doc, plan)
-    _validate_vkeys(state, doc, plan)
-    _validate_logs(doc, plan)
-    _validate_rollups(doc, plan)
-    _validate_audit(doc, plan)
-    _validate_responses(doc, plan)
+    selected = frozenset(sections)
+    # Every section key is pre-populated with an empty shape so apply/summarize
+    # never KeyError, but ONLY selected sections are validated and counted. An
+    # unselected section's invalid rows must not reject a partial import, and
+    # ``plan["providers"]`` staying ``[]`` when providers is unselected also
+    # keeps keys/deployments/prices cross-references from resolving against
+    # providers that will never be applied.
+    plan: dict[str, Any] = {
+        "_validated": True, "sections": sections, "counts": {},
+        "providers": [], "keys": [], "deployments": [], "aliases": {},
+        "settings": {}, "cline_default_models": None, "prices": [],
+        "users": [], "vkeys": [],
+        "logs": {"request_logs": []}, "rollups": {"request_rollups": []},
+        "audit": {"audit_logs": []}, "responses": {"stored_responses": []},
+    }
+    validators = {
+        "providers": lambda: _validate_providers(state, doc, plan),
+        "keys": lambda: _validate_keys(state, doc, plan),
+        "deployments": lambda: _validate_deployments(state, doc, plan),
+        "aliases": lambda: _validate_aliases(state, doc, plan),
+        "settings": lambda: _validate_settings(doc, plan),
+        "prices": lambda: _validate_prices(state, doc, plan),
+        "users": lambda: _validate_users(doc, plan),
+        "vkeys": lambda: _validate_vkeys(state, doc, plan),
+        "logs": lambda: _validate_logs(doc, plan),
+        "rollups": lambda: _validate_rollups(doc, plan),
+        "audit": lambda: _validate_audit(doc, plan),
+        "responses": lambda: _validate_responses(doc, plan),
+    }
+    for section in SECTIONS:
+        if section in selected:
+            validators[section]()
     plan["counts"] = _plan_counts(plan)
     return plan
 
 
 def _plan_counts(plan: dict) -> dict[str, Any]:
     out: dict[str, Any] = {}
+    selected = frozenset(plan.get("sections") or SECTIONS)
     for section in SECTIONS:
-        if section not in plan:
+        if section not in plan or section not in selected:
             continue
         value = plan[section]
         out[section] = ({k: len(v) for k, v in value.items()}
@@ -1032,6 +1095,11 @@ def _validate_providers(state, doc: dict, plan: dict) -> None:
                 msg = (
                     f"providers[{i}].alias_id must not contain whitespace")
                 raise BackupError(msg)
+            if alias != name and alias in state.router.providers:
+                msg = (
+                    f"alias_id {alias!r} is the name of an existing provider"
+                    " — pick a different alias")
+                raise BackupError(msg)
         out.append({"name": name, "provider_type": ptype,
                     "base_url": base_url, "timeout_s": timeout_s,
                     "extra_headers": headers, "round_robin": rr,
@@ -1039,13 +1107,19 @@ def _validate_providers(state, doc: dict, plan: dict) -> None:
                     "alias_id": alias, "alias_id_set": "alias_id" in entry})
 
     # Alias claims are checked against the registry as it will look *after*
-    # the import: mappings owned by imported providers are released first, so
-    # an alias can legitimately move between two accounts in the same file.
+    # the import: mappings owned by imported providers that restate their
+    # alias are released first, so an alias can move between accounts here.
+    released = {p["name"] for p in out if p["alias_id_set"]}
     future = {a: n for a, n in state.router.alias_to_provider.items()
-              if n not in seen}
+              if n not in released}
     claimed: dict[str, str] = {}
     for p in out:
         alias = p["alias_id"]
+        if alias is not None and alias != p["name"] and alias in seen:
+            msg = (
+                f"alias_id {alias!r} is the name of another provider in"
+                " this backup — pick a different alias")
+            raise BackupError(msg)
         if not p["alias_id_set"] or alias is None:
             continue
         if alias in claimed:
@@ -1151,17 +1225,21 @@ def _validate_deployments(state, doc: dict, plan: dict) -> None:
                 continue
             value = entry[field]
             parsed[field] = (None if value is None
-                             else _as_int(value, f"deployments[{i}].{field}"))
+                             else _as_int(value, f"deployments[{i}].{field}",
+                                          minimum=1))
         if "timeout" in entry:
             timeout = entry["timeout"]
-            parsed["timeout"] = (None if timeout is None
-                                 else _as_float(timeout,
-                                                f"deployments[{i}].timeout"))
+            parsed["timeout"] = (
+                None if timeout is None
+                else _as_float(timeout, f"deployments[{i}].timeout",
+                               minimum=0.0, strict_minimum=True))
         if "prompt_cache" in entry:
             cache = entry["prompt_cache"]
-            parsed["prompt_cache"] = _as_bool(
-                False if cache is None else cache,
-                f"deployments[{i}].prompt_cache")
+            # Absent or null means unknown, never reset to False: leave the
+            # target's prompt_cache alone unless a real boolean was supplied.
+            if cache is not None:
+                parsed["prompt_cache"] = _as_bool(
+                    cache, f"deployments[{i}].prompt_cache")
         detached = entry.get("detached", False)
         if detached is None:
             detached = False
@@ -1171,7 +1249,15 @@ def _validate_deployments(state, doc: dict, plan: dict) -> None:
     plan["deployments"] = out
 
 
-def _validate_aliases(doc: dict, plan: dict) -> None:
+def _validate_aliases(state, doc: dict, plan: dict) -> None:
+    """Validate the alias overlay against the same rules as POST /admin/aliases.
+
+    Mirrors ``_validate_alias_batch`` locally so this module never has to
+    import ``server/app.py``: a ``None`` value is a tombstone (removing an
+    alias), and every non-``None`` entry is checked against group shadowing,
+    provider-alias collision, self-loops, ``fork=true`` (unimplemented), and
+    cycles in the merged live map.
+    """
     raw = doc.get("aliases")
     if raw is None:
         plan["aliases"] = {}
@@ -1179,19 +1265,81 @@ def _validate_aliases(doc: dict, plan: dict) -> None:
     if not isinstance(raw, dict):
         msg = "'aliases' must be a JSON object"
         raise BackupError(msg)
+    groups = state.router.groups
+    provider_aliases = state.router.alias_to_provider
     out: dict[str, Any] = {}
+    merged: dict = dict(state.router.settings.model_group_alias)
     for name, value in raw.items():
         if not isinstance(name, str) or not name.strip():
             msg = "alias names must be non-empty strings"
             raise BackupError(msg)
         if value is None:
             out[name] = None          # tombstone: admin removed a YAML alias
+            merged.pop(name, None)
+    for name, value in raw.items():
+        if value is None:
             continue
+        if name in groups:
+            msg = (f"alias '{name}' shadows model group '{name}' — "
+                   "pick a different alias name")
+            raise BackupError(msg)
+        if name in provider_aliases:
+            msg = (f"alias '{name}' collides with provider alias_id "
+                   f"'{provider_aliases[name]}' — provider aliases win "
+                   "in resolve_group, so this entry would be dead")
+            raise BackupError(msg)
+        if isinstance(value, dict):
+            if "target" not in value:
+                msg = f"alias '{name}' is missing required 'target'"
+                raise BackupError(msg)
+            if "force_mapping" in value and not isinstance(
+                    value["force_mapping"], bool):
+                msg = f"alias '{name}'.force_mapping must be a boolean"
+                raise BackupError(msg)
+            if value.get("display_name") is not None and not isinstance(
+                    value["display_name"], str):
+                msg = f"alias '{name}'.display_name must be a string or null"
+                raise BackupError(msg)
+            if "fork" in value and not isinstance(value["fork"], bool):
+                msg = f"alias '{name}'.fork must be a boolean"
+                raise BackupError(msg)
         coerced = coerce_alias_value(value)
         if coerced is None:
             msg = f"aliases[{name!r}] is not a valid alias entry"
             raise BackupError(msg)
+        target = coerced.target if isinstance(coerced, ModelAliasEntry) else coerced
+        if not isinstance(target, str) or not target.strip():
+            msg = f"alias '{name}' has an empty target"
+            raise BackupError(msg)
+        if target == name or (isinstance(coerced, str) and coerced == name):
+            msg = f"alias '{name}' points to itself"
+            raise BackupError(msg)
+        if isinstance(coerced, ModelAliasEntry) and coerced.fork:
+            msg = (f"alias '{name}' uses fork=true, which is not"
+                   " implemented yet")
+            raise BackupError(msg)
         out[name] = alias_value_to_json(coerced)
+        merged[name] = coerced
+    # Cycle check only, with no hop budget: matches ``_validate_alias_batch``
+    # and ``Router.resolve_group``, which walk acyclic chains of any length
+    # using a ``seen`` set (AUDIT #304).
+    for name, value in out.items():
+        if value is None:
+            continue
+        seen: set[str] = set()
+        current = name
+        while True:
+            if current in seen:
+                msg = f"alias cycle detected starting at '{name}'"
+                raise BackupError(msg)
+            seen.add(current)
+            entry = merged.get(current)
+            if entry is None:
+                break
+            nxt = entry.target if isinstance(entry, ModelAliasEntry) else entry
+            if not isinstance(nxt, str) or nxt == current:
+                break
+            current = nxt
     plan["aliases"] = out
 
 
@@ -1273,9 +1421,15 @@ def _validate_prices(state, doc: dict, plan: dict) -> None:
                 # for the same reason; a restore must match that convention.
                 continue
             if field in ("max_input_tokens", "max_output_tokens"):
-                parsed[field] = _as_int(value, f"prices[{i}].{field}")
+                parsed[field] = _as_int(value, f"prices[{i}].{field}", minimum=1)
                 continue
-            parsed[field] = _as_float(value, f"prices[{i}].{field}")
+            if field == "mode":
+                if not isinstance(value, str):
+                    msg = f"prices[{i}].mode must be a string"
+                    raise BackupError(msg)
+                parsed[field] = value
+                continue
+            parsed[field] = _as_float(value, f"prices[{i}].{field}", minimum=0.0)
         scopes = entry.get("providers")
         if scopes is not None:
             if not isinstance(scopes, dict):
@@ -1294,7 +1448,8 @@ def _validate_prices(state, doc: dict, plan: dict) -> None:
                     raise BackupError(msg)
                 clean[scope] = {
                     f: _as_float(rates[f],
-                                 f"prices[{i}].providers[{scope!r}].{f}")
+                                 f"prices[{i}].providers[{scope!r}].{f}",
+                                 minimum=0.0)
                     for f in ("input_cost_per_token", "output_cost_per_token",
                               "cache_read_input_cost_per_token",
                               "cache_creation_input_cost_per_token")
@@ -1445,6 +1600,10 @@ def _validate_logs(doc: dict, plan: dict) -> None:
             raise BackupError(msg)
         seen.add(request_id)
         entry = dict(row)
+        # Never insert a source ``id``: on a hand-edited document it can
+        # collide with an existing PK, and explicit ids desync Postgres SERIAL
+        # sequences. Let the target assign fresh ids.
+        entry.pop("id", None)
         entry["request_id"] = request_id
         for field in _LOG_NUMERIC:
             if entry.get(field) is not None:
@@ -1635,16 +1794,10 @@ async def apply_backup(state, plan: dict) -> dict:
         result["prices"] = await _apply_prices(state, plan["prices"])
     # ``_apply_users`` returns the source→target user-id mapping, not a
     # count: the vkeys section needs it to re-point ``owner_id`` at the rows
-    # that exist here. The response still reports a plain count.
-    #
-    # The users section is applied when it was selected, and also when only
-    # ``vkeys`` was: a vkey's ``owner_id`` references a user, and a key whose
-    # owner does not exist is rejected by the auth check, which fails CLOSED.
-    # Creating the referenced user is therefore part of restoring the key,
-    # not a separate scope the operator has to know about. It is *not*
-    # applied for an unrelated selection — merging a providers-only backup
-    # must not create accounts.
-    if "users" in selected or "vkeys" in selected:
+    # that exist here. The response still reports a plain count. It runs only
+    # when ``users`` was selected — vkeys-only imports remap against users
+    # already on this gateway via ``_user_exists``.
+    if "users" in selected:
         user_id_map = await _apply_users(state, plan["users"])
     else:
         user_id_map = {}
@@ -1655,9 +1808,10 @@ async def apply_backup(state, plan: dict) -> dict:
                                              user_id_map=user_id_map)
     if "audit" in selected:
         result["audit_skipped"] = len(plan["audit"]["audit_logs"])
-    if plan.get("cline_default_models") is not None:
+    if "settings" in selected and plan.get("cline_default_models") is not None:
         # Reconciling the Cline default models touches the router in a way that
-        # belongs to app.py's helper, not here — the route calls it.
+        # belongs to app.py's helper, not here — the route calls it. Only when
+        # the settings section itself was selected.
         result["cline_default_models"] = plan["cline_default_models"]
     return result
 
@@ -1716,7 +1870,7 @@ async def _apply_providers(state, entries: list[dict]) -> int:
     from wiwi.router.router import ProviderAccount  # local: avoids a cycle
 
     store = state.config_store
-    applied = 0
+    pairs: list[tuple[dict, Any]] = []
     for p in entries:
         acct = state.router.providers.get(p["name"])
         if acct is None:
@@ -1736,24 +1890,37 @@ async def _apply_providers(state, entries: list[dict]) -> int:
             if p["timeout_s"] is not None:
                 acct.timeout_s = p["timeout_s"]
             if p["extra_headers"] is not None:
-                acct.extra_headers = dict(p["extra_headers"])
+                # Merge rather than replace: a secret-less export omits
+                # credential-bearing headers, and importing it must not wipe
+                # the secret headers this gateway already holds.
+                acct.extra_headers = {**acct.extra_headers,
+                                      **p["extra_headers"]}
             if p["round_robin"] is not None:
                 acct.round_robin = p["round_robin"]
             if p["enabled"] is not None:
                 acct.enabled = p["enabled"]
+        pairs.append((p, acct))
+
+    # Release old claims before applying new ones so an alias can move from
+    # one imported provider to another regardless of document order.
+    for p, _acct in pairs:
         if p["alias_id_set"]:
+            state.router.set_provider_alias(p["name"], None)
+    for p, _acct in pairs:
+        if p["alias_id_set"] and p["alias_id"] is not None:
             try:
                 state.router.set_provider_alias(p["name"], p["alias_id"])
             except ValueError as exc:
-                # Validation already rejected cross-file and foreign claims, so
-                # this is a live-state race, not a bad document.
-                log.warning("backup_alias_rejected", provider=p["name"],
-                            alias=p["alias_id"], exc_info=exc)
+                msg = str(exc)
+                raise BackupError(msg, status=409) from exc
+
+    applied = 0
+    for p, acct in pairs:
         if store is not None:
             # add_provider is a full upsert on both dialects, so it covers the
             # create and the update case — and, unlike update_provider, cannot
             # raise ConfigStoreNotFound on a YAML-defined account that has no
-            # DB row (the AUDIT #319 trap).
+            # DB row (the AUDIT #319 trap). Persist the *resulting* acct.alias_id.
             await store.add_provider(
                 p["name"], p["provider_type"], acct.base_url,
                 timeout_s=acct.timeout_s,
@@ -1803,8 +1970,9 @@ async def _apply_keys(state, entries: list[dict]) -> tuple[int, list[str]]:
     for k in entries:
         acct = state.router.providers.get(k["provider_name"])
         if acct is None:
-            # A provider whose section was filtered out of this import.
-            continue
+            msg = (f"key {k['label']!r} references provider"
+                   f" {k['provider_name']!r}, which does not exist here")
+            raise BackupError(msg)
         live = acct.get_key(k["label"])
         if live is None:
             secret = (k["secret"] or "").strip()
@@ -1876,7 +2044,10 @@ async def _apply_deployments(state, entries: list[dict]) -> int:
     for d in entries:
         acct = state.router.providers.get(d["provider_name"])
         if acct is None:
-            continue
+            msg = (f"deployment {d['group_name']}/{d['model_id']} references"
+                   f" provider {d['provider_name']!r}, which does not exist"
+                   " here")
+            raise BackupError(msg)
         bucket = state.router.groups.get(d["group_name"], [])
         existing = next((dep for dep in bucket
                          if dep.provider is acct
@@ -2048,6 +2219,12 @@ def _is_redacted_setting(value: Any) -> bool:
 
 async def _apply_prices(state, entries: list[dict]) -> int:
     store = state.config_store
+    # ``upsert_price`` 0-defaults any base rate missing from its dict, so the
+    # partial ``base`` from the document must never be handed to it raw: merge
+    # over the stored base row (and live base) first, and skip writing a base
+    # row entirely when a pure scoped entry has no base rates to write.
+    existing_db = ({r["model_id"]: r for r in await store.load_prices()}
+                   if store is not None else {})
     applied = 0
     for p in entries:
         mid = p["model_id"]
@@ -2060,8 +2237,11 @@ async def _apply_prices(state, entries: list[dict]) -> int:
         # silently dropped every scoped override.
         merged = dict(state.cost.prices.get(mid, {}))
         merged.update(base)
-        if store is not None:
-            await store.upsert_price(mid, base)
+        write_base = {k: v for k, v in merged.items() if k != "providers"}
+        has_base = ("input_cost_per_token" in write_base
+                    or "output_cost_per_token" in write_base)
+        if store is not None and (mid in existing_db or has_base):
+            await store.upsert_price(mid, write_base)
         scoped_all = merged.setdefault("providers", {})
         for scope, rates in (p.get("providers") or {}).items():
             if store is not None:
@@ -2091,27 +2271,46 @@ async def _apply_users(state, entries: list[dict]) -> dict[str, str]:
     engine = state.users.engine
     now = time.time()
     id_map: dict[str, str] = {}
-    for u in entries:
+    # One transaction for the whole section: a mid-section failure must not
+    # leave half the accounts updated. And a source ``id`` that belongs to a
+    # DIFFERENT username on this gateway is re-keyed (like ``_apply_vkeys``)
+    # rather than raising IntegrityError or clobbering the existing user.
+    try:
         async with engine.begin() as conn:
-            existing = (await conn.execute(sa.text(
-                "SELECT id FROM users WHERE username = :u"),
-                {"u": u["username"]})).first()
-            if existing is not None:
-                sets = ["role = :r", "disabled = :d", "updated_at = :t"]
-                params: dict[str, Any] = {
-                    "u": u["username"], "r": u["role"],
-                    "d": int(u["disabled"]), "t": now}
-                if u["password_hash"]:
-                    sets.append("password_hash = :h")
-                    params["h"] = u["password_hash"]
-                await conn.execute(sa.text(
-                    f"UPDATE users SET {', '.join(sets)}"
-                    " WHERE username = :u"), params)
-                id_map[u["id"]] = existing[0]
-            else:
-                # A new account keeps the source id so any vkeys.owner_id in
-                # the same document resolves to a row that exists.
+            for u in entries:
+                existing = (await conn.execute(sa.text(
+                    "SELECT id FROM users WHERE username = :u"),
+                    {"u": u["username"]})).first()
+                if existing is not None:
+                    sets = ["role = :r", "disabled = :d", "updated_at = :t"]
+                    params: dict[str, Any] = {
+                        "u": u["username"], "r": u["role"],
+                        "d": int(u["disabled"]), "t": now}
+                    if u["password_hash"]:
+                        sets.append("password_hash = :h")
+                        params["h"] = u["password_hash"]
+                    await conn.execute(sa.text(
+                        f"UPDATE users SET {', '.join(sets)}"
+                        " WHERE username = :u"), params)
+                    id_map[u["id"]] = existing[0]
+                    continue
+                # A new account keeps the source id so vkeys.owner_id resolves,
+                # unless that id is already taken by a different user here.
                 uid = u["id"] or f"bk{u['username']}"
+                clash = (await conn.execute(sa.text(
+                    "SELECT id FROM users WHERE id = :i"), {"i": uid})).first()
+                if clash is not None:
+                    base = f"bk{u['username']}"
+                    uid = base
+                    n = 0
+                    while (await conn.execute(sa.text(
+                            "SELECT id FROM users WHERE id = :i"),
+                            {"i": uid})).first() is not None:
+                        n += 1
+                        uid = f"{base}-{n}"
+                    log.warning("backup_user_id_collision_rekeyed",
+                                source_id=u["id"], new_id=uid,
+                                username=u["username"])
                 await conn.execute(sa.text(
                     "INSERT INTO users (id, username, password_hash, role,"
                     " disabled, created_at, updated_at)"
@@ -2120,6 +2319,9 @@ async def _apply_users(state, entries: list[dict]) -> dict[str, str]:
                      "h": u["password_hash"] or "", "r": u["role"],
                      "d": int(u["disabled"]), "c": now, "t": now})
                 id_map[u["id"]] = uid
+    except sa.exc.IntegrityError as exc:
+        msg = f"import failed while writing the users section: {exc}"
+        raise BackupError(msg, status=500, etype="api_error") from exc
     return id_map
 
 

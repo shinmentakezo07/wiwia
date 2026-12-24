@@ -484,7 +484,10 @@ def thinking_budget_to_effort(budget: int) -> str:
     an arbitrary budget. A ``bool`` is rejected even though
     ``isinstance(True, int)`` is True — ``thinking_budget=true`` is a client
     bug, not "1", the same rule ``coerce_int`` documents. A float is accepted:
-    the ladder only compares, so ``8000.0`` was always well-typed here.
+    the ladder only compares, so ``8000.0`` was always well-typed here. Only
+    floats are checked with ``math.isfinite``: converting an arbitrarily large
+    ``int`` to float raises ``OverflowError``, whereas the ``<=`` ladder compares
+    Python ints directly.
 
     Note: "minimal" and "max" are intentionally NOT reachable from here. They
     alias "low" (1024) and "xhigh" (64000) in the forward map, so the inverse
@@ -492,7 +495,7 @@ def thinking_budget_to_effort(budget: int) -> str:
     """
     if isinstance(budget, bool) or not isinstance(budget, (int, float)):
         return "none"
-    if not math.isfinite(budget):
+    if isinstance(budget, float) and not math.isfinite(budget):
         return "none"
     if budget <= 0:
         return "none"

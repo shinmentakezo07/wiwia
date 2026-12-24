@@ -193,22 +193,28 @@ async def test_self_loop_rejected(client):
     assert "self" in r.json()["error"]["message"].lower()
 
 
-async def test_chain_depth_bound_8_allowed_9_rejected(client):
-    c, _app = client
-    # 8 hops: h1 -> h2 -> ... -> h8 -> group-a. All within the runtime bound.
+async def test_long_acyclic_chain_allowed_and_cycle_still_rejected(client):
+    # Router.resolve_group has walked with seen-based cycle detection (no 8-hop
+    # cutoff) since AUDIT #304 (round 104); admin validation now matches it.
+    c, app = client
     r = await c.post("/admin/aliases", headers=H, json={"set": {
         "h1": "h2", "h2": "h3", "h3": "h4", "h4": "h5",
         "h5": "h6", "h6": "h7", "h7": "h8", "h8": "group-a",
     }, "unset": []})
     assert r.status_code == 200, r.text
-    # 9 hops: extend with k9 -> group-b forming a 9-edge chain.
+    # 9-edge chain must resolve all the way to group-b rather than 400.
     r = await c.post("/admin/aliases", headers=H, json={"set": {
         "k1": "k2", "k2": "k3", "k3": "k4", "k4": "k5",
         "k5": "k6", "k6": "k7", "k7": "k8", "k8": "k9",
         "k9": "group-b",
     }, "unset": []})
+    assert r.status_code == 200, r.text
+    assert app.state.wiwi.router.resolve_group("k1")[0] == "group-b"
+    # Cycles remain rejected.
+    r = await c.post("/admin/aliases", headers=H, json={"set": {
+        "cyc-a": "cyc-b", "cyc-b": "cyc-a",
+    }, "unset": []})
     assert r.status_code == 400
-    assert "hops" in r.json()["error"]["message"].lower()
 
 
 async def test_auth_required(client):

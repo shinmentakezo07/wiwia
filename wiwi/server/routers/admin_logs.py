@@ -24,6 +24,31 @@ from fastapi.responses import StreamingResponse
 from wiwi.logging_core.events import LogEvent
 from wiwi.logging_core.subsystem import encode_sse, public_dict
 from wiwi.server.dependencies import AdminUser, CurrentUser, ORJSONResponse
+from wiwi.server.validation import MAX_INT64
+
+
+async def _drain_tasks(tasks) -> None:
+    """Cancel and await *tasks* to completion despite outer cancellation.
+
+    Runs the gather inside its own task and shields it in a loop so repeated
+    (or anyio level-triggered) ``CancelledError`` interruptions cannot cut
+    cleanup short and leave tasks or subscriber queues behind.
+    """
+    task_list = list(tasks)
+    if not task_list:
+        return
+    for t in task_list:
+        if not t.done():
+            t.cancel()
+    drain = asyncio.ensure_future(
+        asyncio.gather(*task_list, return_exceptions=True))
+    while not drain.done():
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError:
+            continue
+        except Exception:  # noqa: BLE001 — cleanup must not mask CancelledError
+            break
 
 
 def make_router(state, *, _err):
@@ -41,7 +66,7 @@ def make_router(state, *, _err):
         # negative window would push the cutoff into the future and hide every
         # row; a negative OFFSET is invalid SQL. Clamp both to their no-op.
         minutes = max(0, minutes)
-        offset = max(0, offset)
+        offset = max(0, min(offset, MAX_INT64))
         kids: list[str] | None = None
         if actor.role != "admin":
             kids = [k["id"] for k in await state.auth.list_keys_for_owner(actor.id)]
@@ -141,28 +166,33 @@ def make_router(state, *, _err):
             last_id = 0
 
         async def gen():
-            q = await state.logs.sse.subscribe("request")
-            pq = await state.logs.sse.subscribe("proxy")
-            combined: asyncio.Queue = asyncio.Queue()
-            # Breaks the keepalive loop during app shutdown so this SSE
-            # generator returns instead of blocking uvicorn's graceful
-            # shutdown drain (which otherwise hangs at "Waiting for
-            # connections to close", forcing a manual ^C on every reload).
-            shutdown = state.shutdown_event
-
-            async def forward(src):
-                # merger tasks are only ever cancelled while awaiting get(),
-                # so no dequeued event can be lost by cancellation
-                while True:
-                    combined.put_nowait(await src.get())
-
-            fwd_tasks = [asyncio.create_task(forward(q)),
-                         asyncio.create_task(forward(pq))]
-            # First byte must flow immediately: some ASGI stacks gate header
-            # forwarding on the first body chunk, so an idle-tailed SSE stream
-            # would otherwise hang its own response start.
-            yield b": connected\n\n"
+            q = None
+            pq = None
+            fwd_tasks: list[asyncio.Task] = []
             try:
+                q = await state.logs.sse.subscribe("request")
+                pq = await state.logs.sse.subscribe("proxy")
+                # Bounded merge queue: a stalled reader applies backpressure
+                # to the forwarders (which block on put) and the source
+                # queues drop excess per SSEBroadcastSink.publish, instead of
+                # buffering an unbounded number of frames in RAM.
+                combined: asyncio.Queue = asyncio.Queue(maxsize=1000)
+                # Breaks the keepalive loop during app shutdown so this SSE
+                # generator returns instead of blocking uvicorn's graceful
+                # shutdown drain (which otherwise hangs at "Waiting for
+                # connections to close", forcing a manual ^C on every reload).
+                shutdown = state.shutdown_event
+
+                async def forward(src):
+                    while True:
+                        await combined.put(await src.get())
+
+                fwd_tasks = [asyncio.create_task(forward(q)),
+                             asyncio.create_task(forward(pq))]
+                # First byte must flow immediately: some ASGI stacks gate header
+                # forwarding on the first body chunk, so an idle-tailed SSE stream
+                # would otherwise hang its own response start.
+                yield b": connected\n\n"
                 last_sent, replay_items = await state.logs.sse.replay_cursor(
                     "request", last_id)
                 for seq, evt in replay_items:
@@ -170,34 +200,54 @@ def make_router(state, *, _err):
                     last_sent = max(last_sent, seq)
                 while True:
                     get_task = asyncio.create_task(combined.get())
-                    wait_set: set[asyncio.Future] = {get_task}
+                    wait_set: set[asyncio.Task] = {get_task}
                     if shutdown is not None:
                         wait_set.add(asyncio.create_task(shutdown.wait()))
-                    done, _pending = await asyncio.wait(
-                        wait_set, timeout=15.0, return_when=asyncio.FIRST_COMPLETED)
-                    for t in _pending:
-                        t.cancel()
-                    if not done:
-                        # timed out — keepalive; also bail if the client is gone
-                        if await request.is_disconnected():
+                    try:
+                        done, _pending = await asyncio.wait(
+                            wait_set, timeout=15.0,
+                            return_when=asyncio.FIRST_COMPLETED)
+                        for t in _pending:
+                            t.cancel()
+                        if not done:
+                            # timed out — keepalive; also bail if client gone
+                            if await request.is_disconnected():
+                                break
+                            yield b": ping\n\n"  # EventSource ignores comments
+                            continue
+                        if shutdown is not None and shutdown.is_set():
                             break
-                        yield b": ping\n\n"  # EventSource ignores comments
-                        continue
-                    if shutdown is not None and shutdown.is_set():
-                        break
-                    seq, stream, frame = get_task.result()
-                    if stream == "request" and seq <= last_sent:
-                        continue  # already replayed above
-                    if stream == "request":
-                        last_sent = seq
-                    # Frames arrive pre-encoded (publish() encodes once per
-                    # event); only the ring-replay path encodes here.
-                    yield frame
+                        seq, stream, frame = get_task.result()
+                        if stream == "request" and seq <= last_sent:
+                            continue  # already replayed above
+                        if stream == "request":
+                            last_sent = seq
+                        # Frames arrive pre-encoded (publish() encodes once per
+                        # event); only the ring-replay path encodes here.
+                        yield frame
+                    finally:
+                        # Runs on every continue/break/close/cancellation so
+                        # per-iteration Queue.get / Event.wait tasks never leak.
+                        await _drain_tasks(wait_set)
             finally:
-                for t in fwd_tasks:
-                    t.cancel()
-                await state.logs.sse.unsubscribe("request", q)
-                await state.logs.sse.unsubscribe("proxy", pq)
+                # Unsubscribe inside the same shielded task as the drain and
+                # FIRST: level-triggered cancellation must never cut cleanup
+                # off before queues leave ``SSEBroadcastSink._subs``.
+                async def _cleanup_stream() -> None:
+                    if q is not None:
+                        await state.logs.sse.unsubscribe("request", q)
+                    if pq is not None:
+                        await state.logs.sse.unsubscribe("proxy", pq)
+                    await _drain_tasks(fwd_tasks)
+
+                clean = asyncio.ensure_future(_cleanup_stream())
+                while not clean.done():
+                    try:
+                        await asyncio.shield(clean)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:  # noqa: BLE001 — cleanup must not mask CancelledError
+                        break
 
         # Plain StreamingResponse: sse-starlette's EventSourceResponse stalls
         # behind BaseHTTPMiddleware on this stack (headers never flush); chat

@@ -17,6 +17,9 @@ material never travels to the client.
 
 from __future__ import annotations
 
+import asyncio
+import weakref
+
 from wiwi.auth.users import UserInfo
 from wiwi.server.dependencies import key_owner_id
 
@@ -24,6 +27,20 @@ from wiwi.server.dependencies import key_owner_id
 # repeated use can never accumulate live credentials in the owner's key list.
 PLAYGROUND_KEY_TTL_S = 24 * 3600.0
 MAX_PLAYGROUND_KEYS_PER_USER = 1
+
+# Per-actor serialization for cold-cache resolution. Weak-valued so an actor
+# id is only retained while a caller holds (or waits on) its lock — the same
+# pattern as ``AuthService._owner_lock``.
+_pg_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _pg_lock(actor_id: str) -> asyncio.Lock:
+    lock = _pg_locks.get(actor_id)
+    if lock is None:
+        lock = _pg_locks[actor_id] = asyncio.Lock()
+    return lock
 
 
 def playground_key_usable(info) -> bool:
@@ -105,9 +122,13 @@ async def playground_bearer(state, actor: UserInfo) -> str:
     if service is None:  # guarded by the caller, kept for type-checking
         msg = "gateway not initialized"
         raise RuntimeError(msg)
-    plaintext = state.pg_bearers.get(actor.id)
-    if plaintext and playground_key_usable(
-            await service.authenticate(plaintext)):
-        return plaintext
-    state.pg_bearers.drop(actor.id)
-    return await mint_playground_key(state, actor)
+    # Serialize cold-cache re-check + mint per actor: without this, concurrent
+    # first-touch requests all miss the cache and mint rival live keys despite
+    # ``MAX_PLAYGROUND_KEYS_PER_USER == 1``.
+    async with _pg_lock(actor.id):
+        plaintext = state.pg_bearers.get(actor.id)
+        if plaintext and playground_key_usable(
+                await service.authenticate(plaintext)):
+            return plaintext
+        state.pg_bearers.drop(actor.id)
+        return await mint_playground_key(state, actor)

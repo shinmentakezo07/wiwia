@@ -105,6 +105,14 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
             conflict = _alias_name_conflict(gname)
             if conflict is not None:
                 return _err(400, "invalid_request_error", conflict, request)
+            # model_group_alias is an alias-first namespace in resolve_group:
+            # a group created under an alias key would be unreachable.
+            if gname in state.router.settings.model_group_alias:
+                return _err(
+                    400, "invalid_request_error",
+                    f"'{gname}' is a model_group_alias, not a model group —"
+                    " pick a different group name",
+                    request)
         # Model ids are typed by hand in the provider-detail UI now, so guard
         # the one mistake upstreams never forgive: embedded whitespace.
         if any(ch.isspace() for ch in model_id):
@@ -243,9 +251,9 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
             # restart will restore.
             if state.config_store:
                 for ident, w in parsed.items():
-                    pname, mid = ident.split("/", 1)
+                    dep = idents[ident]
                     await state.config_store.update_deployment_weight(
-                        gname, pname, mid, w)
+                        gname, dep.provider.name, dep.model_id, w)
             for ident, w in parsed.items():
                 idents[ident].weight = w
                 applied[ident] = w
