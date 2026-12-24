@@ -524,8 +524,10 @@ class RealtimeSettings(BaseModel):
 
     Off by default: a gateway that has never been asked to carry a
     bidirectional session should not be holding one open. Turning it on grants
-    nothing by itself — a provider must also declare ``realtime_url``, so a
-    chat-only deployment is unaffected either way.
+    nothing by itself — the upstream target comes from the adapter contract's
+    ``realtime_url(base_url)`` method (``providers/base.py``), and a provider
+    whose adapter derives no URL is refused with a 501, so a chat-only
+    deployment is unaffected either way.
     """
 
     enabled: bool = False

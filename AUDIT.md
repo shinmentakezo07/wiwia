@@ -50,6 +50,18 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — docs drift sweep: CLAUDE.md refresh + realtime docstring (2026-12-24)
+
+**Section status:** fixed — #727 (documentation-only, no regression test needed).
+
+### 727. `RealtimeSettings` docstring names a provider config field that does not exist
+
+**Severity:** ⚪ Low · **Status:** fixed — 2026-12-24 (docstring rewritten in the same change)
+**Files:** `wiwi/config.py:527` (`RealtimeSettings` docstring); actual mechanism at `wiwi/providers/base.py:554` (`ProviderAdapter.realtime_url`) and `wiwi/server/routers/realtime.py:173-178`.
+**Trigger & fix:** The docstring claimed a provider must also declare ``realtime_url`` — no such field exists on `ProviderDef`/`DeploymentParams`, so an operator following it adds a YAML key Pydantic silently drops. The real gate is the adapter-contract method `realtime_url(base_url)`; ``None`` → the route refuses with a 501. Fix: docstring rewritten to name the method and the 501 refusal. Documentation-only, no runtime defect; found during the 2026-12-24 CLAUDE.md accuracy pass (the CLAUDE.md inbound-surface sentence and config-key list carried the same false claim and were corrected in the same sweep).
+
+---
+
 ## ✅ Fixed — round 235: deep audit of `wiwi/ir/` and `wiwi/server/` (39 defects) (2026-12-24)
 
 **Section status:** fixed — #688–#726 (round 235). Tests: `tests/test_fix_round235.py` (and updated `tests/test_fix_round18.py` alias-chain bound).
