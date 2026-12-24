@@ -1310,8 +1310,8 @@ select.admin-input option {
 /* ─── Docs page: the wire reference ─────────────────────────────────────────
    The public /docs page in the /guides vocabulary: a mono eyebrow, a display
    line that fades toward white/24, white pill actions, framed #050607
-   terminals, oversized ghost numerals on section heads, and hairline
-   ledgers over real tables. It stays a reference manual — the one live
+   terminals, standfirst section heads — the title leads, its deck runs on
+   from it on a shared baseline — and hairline ledgers over real tables. It stays a reference manual — the one live
    moment is the masthead's wire terminal, where the inbound rows light in
    sequence and packets cross the arrows, so the thesis (dialect → IR →
    provider) is the page's own motion. Every animation is transform/opacity/
@@ -1712,7 +1712,6 @@ select.admin-input option {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
-  gap: 7px;
   min-height: 44px;
   padding: 0 0.95rem;
   border: 1px solid transparent;
@@ -1723,21 +1722,11 @@ select.admin-input option {
   white-space: nowrap;
   transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
 }
-.docs-chip-num {
-  font-family: var(--docs-mono);
-  font-size: 9.5px;
-  letter-spacing: 0.06em;
-  opacity: 0.7;
-}
 .docs-chip[data-active="true"] {
   color: #0a0a0c;
   border-color: #ffffff;
   background: #ffffff;
   font-weight: 600;
-}
-.docs-chip[data-active="true"] .docs-chip-num {
-  color: rgba(10, 10, 12, 0.55);
-  opacity: 1;
 }
 .docs-chip:focus-visible {
   outline: none;
@@ -1788,10 +1777,6 @@ select.admin-input option {
 }
 
 .docs-rail-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem;
   padding: 0 8px 0.7rem;
 }
 .docs-rail-title {
@@ -1802,21 +1787,6 @@ select.admin-input option {
   text-transform: uppercase;
   color: var(--admin-text-dim);
 }
-.docs-rail-count {
-  font-family: var(--docs-mono);
-  font-size: 9.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--admin-text-dim);
-}
-.docs-rail-count b {
-  font-weight: 600;
-  color: var(--admin-text-muted);
-}
-.docs-rail-count-sep {
-  opacity: 0.45;
-  padding: 0 1px;
-}
-
 .docs-rail-body {
   position: relative;
   padding-left: 14px;
@@ -1851,7 +1821,6 @@ select.admin-input option {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
   min-height: 44px;
   padding: 5px 10px;
   border-radius: 10px;
@@ -1888,18 +1857,6 @@ select.admin-input option {
   border-radius: 999px;
   background: var(--docs-sky);
   box-shadow: 0 0 0 3px var(--admin-bg);
-}
-.docs-rail-num {
-  flex: none;
-  width: 14px;
-  font-family: var(--docs-mono);
-  font-size: 9.5px;
-  font-variant-numeric: tabular-nums;
-  opacity: 0.8;
-}
-.docs-rail-item[data-active="true"] .docs-rail-num {
-  color: #bfdbfe;
-  opacity: 1;
 }
 .docs-rail-label {
   flex: 1;
@@ -1991,34 +1948,23 @@ select.admin-input option {
   }
 }
 
-/* The guides category-head treatment: an oversized ghost numeral sharing a
-   baseline with the title, so the section number is furniture you read
-   past, not a label you parse. */
+/* An editorial standfirst: the title leads and its deck runs on from it
+   on a shared baseline — the sections are parallel reference content, not
+   a sequence, so nothing numbers them. Under 640px the deck drops below
+   the title, keeping the one-column rhythm the prose already uses. */
 .docs-head {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  column-gap: clamp(0.85rem, 2vw, 1.25rem);
-  align-items: baseline;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 0.6rem;
 }
-.docs-head-meta {
-  grid-column: 1;
-  grid-row: 1;
-  display: flex;
-  align-items: baseline;
-}
-.docs-head-num {
-  font-family: var(--docs-mono);
-  font-size: clamp(2rem, 4.5vw, 2.9rem);
-  font-weight: 600;
-  line-height: 0.95;
-  letter-spacing: -0.03em;
-  font-variant-numeric: tabular-nums;
-  color: rgba(255, 255, 255, 0.13);
-  user-select: none;
+@media (min-width: 640px) {
+  .docs-head {
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: clamp(1.25rem, 3vw, 2rem);
+    align-items: baseline;
+  }
 }
 .docs-head-title {
-  grid-column: 2;
-  grid-row: 1;
   display: flex;
   align-items: baseline;
   gap: 0.4rem;
@@ -2056,10 +2002,7 @@ select.admin-input option {
   }
 }
 .docs-head-lede {
-  grid-column: 2;
-  grid-row: 2;
   max-width: 62ch;
-  margin-top: 0.6rem;
   font-size: 13.5px;
   line-height: 1.65;
   color: var(--admin-text-dim);

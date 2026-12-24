@@ -5,8 +5,11 @@
 // wire terminal (five inbound surfaces → one canonical IR → the provider
 // types, counted off the tables below so the number can never drift), a nav
 // that is a sticky vertical rail on desktop and a sticky pill bar on narrow
-// viewports, and eight numbered sections built from ghost numerals, hairlines,
-// mono labels and real tables.
+// viewports, and eight sections opened by an editorial standfirst — title
+// leading, its deck on a shared baseline beside it — carried by hairlines,
+// mono labels and real tables. The sections are parallel reference content,
+// not a sequence, so nothing numbers them; numerals only appear where they
+// count something real (the quickstart steps, the request path).
 //
 // Everything asserted here is read off the code — the endpoint list from
 // server/routers/, the retryable set from providers/base.py:RETRYABLE_STATUS, the
@@ -29,17 +32,17 @@ import { highlight, langFromLabel, LANG_DOT, type Lang } from "@/lib/code-highli
 
 // ── navigation ─────────────────────────────────────────────────────────────
 
-type Section = { id: string; num: string; label: string };
+type Section = { id: string; label: string };
 
 const SECTIONS: Section[] = [
-  { id: "overview", num: "01", label: "Overview" },
-  { id: "quickstart", num: "02", label: "Quickstart" },
-  { id: "auth", num: "03", label: "Authentication" },
-  { id: "endpoints", num: "04", label: "Endpoints" },
-  { id: "translation", num: "05", label: "Cross-provider" },
-  { id: "streaming", num: "06", label: "Streaming" },
-  { id: "config", num: "07", label: "Configuration" },
-  { id: "errors", num: "08", label: "Errors & limits" },
+  { id: "overview", label: "Overview" },
+  { id: "quickstart", label: "Quickstart" },
+  { id: "auth", label: "Authentication" },
+  { id: "endpoints", label: "Endpoints" },
+  { id: "translation", label: "Cross-provider" },
+  { id: "streaming", label: "Streaming" },
+  { id: "config", label: "Configuration" },
+  { id: "errors", label: "Errors & limits" },
 ];
 
 // Hoisted so the scroll listener does not rebuild its list on every render.
@@ -204,12 +207,9 @@ function TabbedCode(props: { tabs: { label: string; code: string }[] }) {
 
 // ── page furniture ─────────────────────────────────────────────────────────
 
-function SectionHead(props: { id: string; num: string; title: string; lede: string }) {
+function SectionHead(props: { id: string; title: string; lede: string }) {
   return (
     <header className="docs-head">
-      <div className="docs-head-meta">
-        <span className="docs-head-num">{props.num}</span>
-      </div>
       <h2 className="docs-head-title">
         {props.title}
         <a className="docs-head-anchor" href={"#" + props.id} aria-label={"Permalink to " + props.title}>
@@ -830,7 +830,6 @@ export function DocsPage() {
             data-active={s.id === active}
             aria-current={s.id === active ? "true" : undefined}
           >
-            <span className="docs-chip-num">{s.num}</span>
             {s.label}
           </a>
         ))}
@@ -843,11 +842,6 @@ export function DocsPage() {
             <div className="docs-rail-inner">
               <div className="docs-rail-head">
                 <span className="docs-rail-title">Contents</span>
-                <span className="docs-rail-count">
-                  <b>{String(activeIndex + 1).padStart(2, "0")}</b>
-                  <span className="docs-rail-count-sep">/</span>
-                  {String(SECTIONS.length).padStart(2, "0")}
-                </span>
               </div>
 
               <nav className="docs-rail-body">
@@ -867,7 +861,6 @@ export function DocsPage() {
                         data-active={s.id === active}
                         aria-current={s.id === active ? "true" : undefined}
                       >
-                        <span className="docs-rail-num">{s.num}</span>
                         <span className="docs-rail-label">{s.label}</span>
                       </a>
                     </li>
@@ -895,11 +888,10 @@ export function DocsPage() {
 
           {/* Document */}
           <div className="docs-doc">
-            {/* 01 ───────────────────────────────────────────────────────── */}
+            {/* Overview ───────────────────────────────────────────────────────── */}
             <section id="overview" className="docs-section">
               <SectionHead
                 id="overview"
-                num="01"
                 title="Overview"
                 lede="One request shape in the middle, and nothing else branching on a dialect or a provider name."
               />
@@ -934,11 +926,10 @@ export function DocsPage() {
               </div>
             </section>
 
-            {/* 02 ───────────────────────────────────────────────────────── */}
+            {/* Quickstart ───────────────────────────────────────────────────────── */}
             <section id="quickstart" className="docs-section">
               <SectionHead
                 id="quickstart"
-                num="02"
                 title="Quickstart"
                 lede="Four steps from an empty config to a reply from a real model."
               />
@@ -1028,11 +1019,10 @@ print(resp.choices[0].message.content)`,
               </Note>
             </section>
 
-            {/* 03 ───────────────────────────────────────────────────────── */}
+            {/* Authentication ───────────────────────────────────────────────────────── */}
             <section id="auth" className="docs-section">
               <SectionHead
                 id="auth"
-                num="03"
                 title="Authentication"
                 lede="Three credentials, three scopes. Every route in the next section names the one it accepts."
               />
@@ -1114,22 +1104,20 @@ claude`}
               </Note>
             </section>
 
-            {/* 04 ───────────────────────────────────────────────────────── */}
+            {/* Endpoints ───────────────────────────────────────────────────────── */}
             <section id="endpoints" className="docs-section">
               <SectionHead
                 id="endpoints"
-                num="04"
                 title="Endpoints"
                 lede="Every route the gateway serves, grouped by the dialect it speaks."
               />
               <EndpointList />
             </section>
 
-            {/* 05 ───────────────────────────────────────────────────────── */}
+            {/* Cross-provider ───────────────────────────────────────────────────────── */}
             <section id="translation" className="docs-section">
               <SectionHead
                 id="translation"
-                num="05"
                 title="Cross-provider"
                 lede="Any inbound dialect against any outbound type, re-encoded on the way back."
               />
@@ -1162,11 +1150,10 @@ claude`}
               </Note>
             </section>
 
-            {/* 06 ───────────────────────────────────────────────────────── */}
+            {/* Streaming ───────────────────────────────────────────────────────── */}
             <section id="streaming" className="docs-section">
               <SectionHead
                 id="streaming"
-                num="06"
                 title="Streaming"
                 lede="One delta taxonomy between the adapters and the encoders, so neither side defends against the other."
               />
@@ -1210,11 +1197,10 @@ curl -N http://localhost:4000/v1/chat/completions \\
               />
             </section>
 
-            {/* 07 ───────────────────────────────────────────────────────── */}
+            {/* Configuration ───────────────────────────────────────────────────────── */}
             <section id="config" className="docs-section">
               <SectionHead
                 id="config"
-                num="07"
                 title="Configuration"
                 lede="One YAML file, layered over by whatever the console writes to the database."
               />
@@ -1280,11 +1266,10 @@ router_settings:
               </div>
             </section>
 
-            {/* 08 ───────────────────────────────────────────────────────── */}
+            {/* Errors & limits ───────────────────────────────────────────────────────── */}
             <section id="errors" className="docs-section">
               <SectionHead
                 id="errors"
-                num="08"
                 title="Errors & limits"
                 lede="Every refusal carries the caller's dialect shape, and says whether retrying could ever help."
               />
