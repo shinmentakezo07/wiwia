@@ -7,6 +7,7 @@ from collections import deque
 from typing import Any
 
 import orjson
+import structlog
 
 from wiwi.core.context import RequestContext
 from wiwi.ir import translation as tr
@@ -20,6 +21,8 @@ from wiwi.streaming.sse import sse_frame
 # call must not grow this without limit, and the newest content is the one
 # worth keeping.
 MAX_DEFERRED_CHARS = 256 * 1024
+
+log = structlog.get_logger("wiwi.wire.openai_chat")
 
 
 class DialectError(ValueError):
@@ -107,6 +110,7 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         raise DialectError(msg)
     for m in raw_messages or []:
         if not isinstance(m, dict):
+            log.debug("openai_chat_malformed_message_skipped")
             continue  # malformed entry: skip rather than 500 on .get
         role = m.get("role", "user")
         if role == "developer":
@@ -155,18 +159,23 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         elif isinstance(content, list):
             for c in content:
                 if not isinstance(c, dict):
+                    log.debug("openai_chat_unsupported_content_block",
+                              block_type=None, reason="malformed")
                     continue  # malformed item: skip rather than 500 on .get
-                if c.get("type") == "text":
+                ctype = c.get("type")
+                if ctype == "text":
                     raw_text = c.get("text", "")
                     parts.append(ir.TextPart(
                         raw_text if isinstance(raw_text, str) else ""))
-                elif c.get("type") == "image_url":
+                elif ctype == "image_url":
                     ia_img = c.get("image_url")
                     url = (ia_img.get("url", "") if isinstance(ia_img, dict) else "")
                     if not isinstance(url, str):
                         # A non-string url (7, null, a nested dict) has no
                         # .startswith: skip the block like the malformed-item
                         # guard above, rather than 500 the whole request.
+                        log.debug("openai_chat_unsupported_content_block",
+                                  block_type="image_url", reason="malformed")
                         continue
                     if url.startswith("data:"):
                         header, _, b64 = url.partition(",")
@@ -174,12 +183,18 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                             # Empty data URL payload is not an image: it used
                             # to reach the upstream as ``"data": ""`` (the
                             # AUDIT #168 class, fixed on the other codecs).
+                            log.debug("openai_chat_unsupported_content_block",
+                                      block_type="image_url",
+                                      reason="empty_data_url")
                             continue
                         mime = header[5:].split(";")[0] or "image/png"
                         parts.append(ir.ImagePart(b64=b64, mime=mime))
                     elif url:
                         parts.append(ir.ImagePart(url=url))
-                elif c.get("type") == "input_audio":
+                    else:
+                        log.debug("openai_chat_unsupported_content_block",
+                                  block_type="image_url", reason="empty_url")
+                elif ctype == "input_audio":
                     ia = c.get("input_audio")
                     # The payload must be a non-empty STRING. A truthy
                     # non-string (5, a dict, a list) used to be forwarded
@@ -193,14 +208,17 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         parts.append(ir.AudioPart(
                             b64=data,
                             mime=f"audio/{fmt if isinstance(fmt, str) and fmt else 'wav'}"))
-                elif c.get("type") == "refusal":
+                    else:
+                        log.debug("openai_chat_unsupported_content_block",
+                                  block_type="input_audio", reason="malformed")
+                elif ctype == "refusal":
                     # A content-filter refusal item: the text the model
                     # actually returned. Dropping it emptied the turn on
                     # replay (round 213).
                     rtxt = c.get("refusal")
                     if isinstance(rtxt, str) and rtxt:
                         parts.append(ir.TextPart(rtxt))
-                elif c.get("type") == "file":
+                elif ctype == "file":
                     # The Chat surface's own outbound document form (the
                     # OpenAI adapter emits ``{"type": "file", "file": {...}}``
                     # for DocumentPart) was unreadable inbound: a client
@@ -209,6 +227,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                     # URL, a remote URL, or (files API) a bare file_id.
                     cf = c.get("file")
                     if not isinstance(cf, dict):
+                        log.debug("openai_chat_unsupported_content_block",
+                                  block_type="file", reason="malformed")
                         continue
                     fid = cf.get("file_id")
                     if isinstance(fid, str) and fid:
@@ -222,6 +242,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         continue
                     fraw = cf.get("file_data")
                     if not isinstance(fraw, str) or not fraw:
+                        log.debug("openai_chat_unsupported_content_block",
+                                  block_type="file", reason="no_payload")
                         continue
                     if fraw.startswith("data:"):
                         header, _, b64 = fraw.partition(",")
@@ -230,8 +252,19 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                                 b64=b64,
                                 mime=header[5:].split(";")[0]
                                 or "application/pdf"))
+                        else:
+                            log.debug("openai_chat_unsupported_content_block",
+                                      block_type="file",
+                                      reason="empty_data_url")
                     else:
                         parts.append(ir.DocumentPart(url=fraw))
+                else:
+                    # Unknown content block type: dropped before, with no
+                    # trace. Log it (debug, like the Responses codec's
+                    # ``responses_unsupported_content_block``) so a future
+                    # wire addition is visible instead of silently missing.
+                    log.debug("openai_chat_unsupported_content_block",
+                              block_type=ctype)
         if role == "assistant":
             # ``message.refusal`` is the message-level spelling of the same
             # content-filter text (arrives with ``content: null``). It is
@@ -262,6 +295,7 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         for tc in tool_calls:
             fn = tc.get("function")
             if not isinstance(fn, dict):
+                log.debug("openai_chat_malformed_tool_call_skipped")
                 continue  # malformed tool_call: skip rather than 500 on .get
             raw_args = fn.get("arguments")
             if isinstance(raw_args, dict):
@@ -325,7 +359,11 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                 # URLs or remote URLs) so providers with native image support
                 # can re-emit them.
                 for b in content:
-                    if not isinstance(b, dict) or b.get("type") != "image_url":
+                    if not isinstance(b, dict):
+                        log.debug("openai_chat_unsupported_content_block",
+                                  block_type=None, reason="malformed")
+                        continue
+                    if b.get("type") != "image_url":
                         continue
                     ia_img = b.get("image_url")
                     url = (ia_img.get("url", "") if isinstance(ia_img, dict) else "")
@@ -333,15 +371,23 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         # `or {}` does not help a truthy string: a bare-string
                         # image_url reached .get and 500'd. Skip the block like
                         # the malformed-item guard above.
+                        log.debug("openai_chat_unsupported_content_block",
+                                  block_type="image_url", reason="malformed")
                         continue
                     if url.startswith("data:"):
                         header, _, b64 = url.partition(",")
                         if not b64:
+                            log.debug("openai_chat_unsupported_content_block",
+                                      block_type="image_url",
+                                      reason="empty_data_url")
                             continue
                         mime = header[5:].split(";")[0] or "image/png"
                         tool_images.append(ir.ImagePart(b64=b64, mime=mime))
                     elif url:
                         tool_images.append(ir.ImagePart(url=url))
+                    else:
+                        log.debug("openai_chat_unsupported_content_block",
+                                  block_type="image_url", reason="empty_url")
             elif isinstance(content, dict):
                 # A dict payload is JSON, not Python repr: ``str({...})``
                 # produced ``{'a': 1}`` (single quotes) which is not valid JSON
@@ -398,12 +444,15 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
             # the function object inline, and that used to be skipped whole.
             ttype = "function"
         if ttype != "function":
+            log.debug("openai_chat_unsupported_tool_skipped",
+                      tool_type=ttype if isinstance(ttype, str) else None)
             continue  # non-function (or malformed) entry: skip, don't crash
         fn = t.get("function")
         if not isinstance(fn, dict):
             # Typeless entry with the function object at the top level.
             fn = t if isinstance(t.get("name"), str) else None
         if not isinstance(fn, dict):
+            log.debug("openai_chat_malformed_tool_skipped")
             continue
         raw_params = fn.get("parameters")
         raw_name = fn.get("name")

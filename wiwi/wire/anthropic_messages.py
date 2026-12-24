@@ -40,10 +40,19 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
     if isinstance(system_text, str) and system_text:
         messages.append(ir.Message(role="system", parts=[ir.TextPart(system_text)]))
     elif isinstance(system_text, list):
-        parts = [ir.TextPart(b.get("text", "") if isinstance(b.get("text"), str) else "",
-                             cache_control=b.get("cache_control"))
-                 for b in system_text
-                 if isinstance(b, dict) and b.get("type") == "text"]
+        parts = []
+        for b in system_text:
+            if isinstance(b, dict) and b.get("type") == "text":
+                parts.append(ir.TextPart(
+                    b.get("text", "") if isinstance(b.get("text"), str) else "",
+                    cache_control=b.get("cache_control")))
+            else:
+                # A non-text system block has no IR part and was filtered out
+                # silently before; log the drop so it is visible in a proxy
+                # log (the Responses codec's unsupported-content-block class).
+                log.debug("anthropic_unsupported_system_block",
+                          block_type=(b.get("type") if isinstance(b, dict)
+                                      else None))
         if parts:
             messages.append(ir.Message(role="system", parts=parts))
     raw_messages = body.get("messages")
@@ -54,6 +63,7 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         raise DialectError(msg)
     for m in raw_messages or []:
         if not isinstance(m, dict):
+            log.debug("anthropic_malformed_message_skipped")
             continue  # malformed entry: skip rather than 500 on .get
         role = m.get("role", "user")
         content = m.get("content")
@@ -63,6 +73,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         elif isinstance(content, list):
             for b in content:
                 if not isinstance(b, dict):
+                    log.debug("anthropic_malformed_content_block",
+                              reason="malformed")
                     continue  # malformed block: skip rather than 500 on .get
                 btype = b.get("type")
                 if not isinstance(btype, str):
@@ -71,6 +83,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                     # raised AttributeError and turned one junk block into a
                     # gateway 500, since run_chat_like only catches
                     # DialectError/ValueError. Skip like the dict guard above.
+                    log.debug("anthropic_malformed_content_block",
+                              reason="malformed_type")
                     continue
                 if btype == "text":
                     raw_text = b.get("text", "")
@@ -82,6 +96,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         # `or {}` does not help a truthy string/number: the
                         # block has no source to read, so skip it like the
                         # non-string btype guard above rather than 500.
+                        log.debug("anthropic_unsupported_content_block",
+                                  block_type="image", reason="malformed_source")
                         continue
                     if src.get("type") == "base64":
                         raw_b64 = src.get("data")
@@ -104,6 +120,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                     elif src.get("type") == "url":
                         raw_url = src.get("url")
                         if not isinstance(raw_url, str) or not raw_url:
+                            log.debug("anthropic_unsupported_content_block",
+                                      block_type="image", reason="no_url")
                             continue  # no URL to fetch: same junk as above
                         parts.append(ir.ImagePart(
                             url=raw_url,
@@ -119,6 +137,10 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         parts.append(ir.ImagePart(
                             file_id=raw_fid,
                             cache_control=b.get("cache_control")))
+                    else:
+                        log.debug("anthropic_unsupported_content_block",
+                                  block_type="image",
+                                  reason="unknown_source_type")
                 elif btype == "document":
                     src = b.get("source") or {}
                     if not isinstance(src, dict):
@@ -139,6 +161,9 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                     if src.get("type") == "base64":
                         raw_b64 = src.get("data")
                         if not isinstance(raw_b64, str) or not raw_b64:
+                            log.debug("anthropic_unsupported_content_block",
+                                      block_type="document",
+                                      reason="no_payload")
                             continue  # no payload: same junk as the image arm
                         raw_mime = src.get("media_type")
                         parts.append(ir.DocumentPart(
@@ -150,6 +175,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                     elif src.get("type") == "url":
                         raw_url = src.get("url")
                         if not isinstance(raw_url, str) or not raw_url:
+                            log.debug("anthropic_unsupported_content_block",
+                                      block_type="document", reason="no_url")
                             continue
                         parts.append(ir.DocumentPart(
                             url=raw_url, name=name, context=context,
@@ -173,6 +200,10 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                         parts.append(ir.DocumentPart(
                             file_id=raw_fid, name=name, context=context,
                             cache_control=b.get("cache_control")))
+                    else:
+                        log.debug("anthropic_unsupported_content_block",
+                                  block_type="document",
+                                  reason="unknown_source_type")
                 elif btype == "tool_use":
                     raw_name = b.get("name")
                     raw_id = b.get("id")
@@ -269,6 +300,9 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                             text = json.dumps(others) if others else ""
                         for blk in c:
                             if not isinstance(blk, dict):
+                                log.debug(
+                                    "anthropic_unsupported_content_block",
+                                    block_type="tool_result", reason="malformed")
                                 continue
                             # Multimodal tool results: collect image blocks
                             # (base64/url/file sources) so providers with
@@ -276,6 +310,10 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                             if blk.get("type") == "image":
                                 src = blk.get("source") or {}
                                 if not isinstance(src, dict):
+                                    log.debug(
+                                        "anthropic_unsupported_content_block",
+                                        block_type="tool_result",
+                                        reason="malformed_source")
                                     continue  # non-dict source: skip, don't 500
                                 if src.get("type") == "base64":
                                     raw_b64 = src.get("data")
@@ -292,6 +330,10 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                                 elif src.get("type") == "url":
                                     raw_url = src.get("url")
                                     if not isinstance(raw_url, str) or not raw_url:
+                                        log.debug(
+                                            "anthropic_unsupported_content_block",
+                                            block_type="tool_result",
+                                            reason="no_url")
                                         continue  # no URL: same junk as above
                                     images.append(ir.ImagePart(
                                         url=raw_url,
@@ -299,6 +341,10 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                                 elif src.get("type") == "file":
                                     raw_fid = src.get("file_id")
                                     if not isinstance(raw_fid, str) or not raw_fid:
+                                        log.debug(
+                                            "anthropic_unsupported_content_block",
+                                            block_type="tool_result",
+                                            reason="no_file_id")
                                         continue  # no file_id: no source at all
                                     images.append(ir.ImagePart(
                                         file_id=raw_fid,
@@ -360,6 +406,12 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
                     parts.append(ir.ThinkingPart(
                         text="", block_type="redacted_thinking",
                         data=raw_data if isinstance(raw_data, str) else ""))
+                else:
+                    # Unknown content block type: the chain above has no
+                    # catch-all, so a future beta block was dropped with no
+                    # trace. Mirror the Responses codec's debug log.
+                    log.debug("anthropic_unsupported_content_block",
+                              block_type=btype)
         if parts:
             # ``role`` is one of user/assistant/system. A ``system`` entry
             # appended MID-conversation (the mid-conversation-system beta) is a
@@ -378,6 +430,12 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
             # on replayed history (AUDIT #167). Append an empty-parts assistant
             # message, exactly as the Chat codec does.
             messages.append(ir.Message(role="assistant", parts=[]))
+        else:
+            # Nothing decoded from this entry and it is not the legal empty
+            # assistant turn: the whole message is dropped, so leave a trace
+            # rather than losing the turn invisibly.
+            log.debug("anthropic_empty_message_dropped",
+                      role=role if isinstance(role, str) else None)
 
     tools: list[ir.Tool] = []
     raw_tools = body.get("tools")
@@ -386,6 +444,7 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
         raise DialectError(msg)  # non-iterable -> 500
     for t in raw_tools or []:
         if not isinstance(t, dict):
+            log.debug("anthropic_malformed_tool_skipped", reason="malformed")
             continue  # junk entry: skip rather than crash the whole request
         ttype = t.get("type")
         if not isinstance(ttype, str) and ttype is not None:
@@ -393,6 +452,8 @@ def decode_request(body: dict[str, Any]) -> ir.Request:
             # and bt.canonical_for's dict lookups raise TypeError -> 500. Only
             # None means "function tool with the type omitted"; anything else
             # non-string is junk, so skip it like the dict guard above.
+            log.debug("anthropic_malformed_tool_skipped",
+                      reason="malformed_type")
             continue
         if ttype in (None, "custom", "function"):
             # Plain function tool (Anthropic function tools may omit "type").

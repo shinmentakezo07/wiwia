@@ -1406,3 +1406,26 @@ sync and streaming paths.
 list for deferred content (no more `pop(0)` quadratic eviction), and Anthropic
 and Responses charge signatures / encrypted blobs against the deferred cap,
 trimming opaque payloads on eviction.
+
+## Round 238 — inbound codec logging coverage (2026-12-24)
+
+Every wire codec now names its own structlog logger (`wiwi.wire.openai_chat`,
+`wiwi.wire.openai_completions`, `wiwi.wire.openai_responses`,
+`wiwi.wire.anthropic_messages`); the Responses codec previously used an unnamed
+logger. Chat and Anthropic decode now log an unknown content block at debug
+(`openai_chat_unsupported_content_block`, `anthropic_unsupported_content_block`)
+instead of dropping it with no trace — matching the Responses codec's existing
+`responses_unsupported_content_block`.
+
+The remaining silent drop paths are logged too, all at debug (they fire only
+on malformed or unsupported input, never on a well-formed request):
+`*_malformed_message_skipped` / `*_malformed_input_item` /
+`*_malformed_content_block` for non-dict entries the codecs skip rather than
+500 on; `*_malformed_tool_skipped` for junk tool entries; block-payload drops
+(`reason=malformed_source|no_payload|no_url|no_file_id|empty_data_url|
+empty_url|unknown_source_type`) on the Chat/Anthropic/Responses image, file
+and tool_result arms; Anthropic non-text system blocks
+(`anthropic_unsupported_system_block`) and the dropped empty non-assistant
+turn (`anthropic_empty_message_dropped`); and the Responses decode-helper
+None-returns (`responses_unsupported_response_format`,
+`responses_unknown_tool_choice`). Tests: `tests/test_fix_round238.py`.

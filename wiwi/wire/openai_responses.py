@@ -26,7 +26,7 @@ from wiwi.streaming.partial_json import repair_to_object
 from wiwi.streaming.sse import sse_frame
 from wiwi.wire.openai_chat import DialectError, _stop_list, _str_or_empty
 
-log = structlog.get_logger()
+log = structlog.get_logger("wiwi.wire.openai_responses")
 
 
 def _load_args(raw_args: Any) -> dict[str, Any]:
@@ -56,6 +56,8 @@ def _decode_image(url: Any) -> ir.ImagePart | None:
     every other malformed block already follows (skip, don't crash).
     """
     if not isinstance(url, str):
+        log.debug("responses_unsupported_content_block",
+                  block_type="image", reason="malformed_url")
         return None
     if not url:
         # An absent or empty `image_url` (the callers pass `c.get(...) or ""`)
@@ -63,10 +65,14 @@ def _decode_image(url: Any) -> ir.ImagePart | None:
         # 4-byte "image" (`data:image/png;base64,None`) upstream, which the
         # provider rejects with no indication of which block was junk
         # (AUDIT #168). Drop the block instead.
+        log.debug("responses_unsupported_content_block",
+                  block_type="image", reason="empty_url")
         return None
     if url.startswith("data:"):
         header, _, b64 = url.partition(",")
         if not b64:
+            log.debug("responses_unsupported_content_block",
+                      block_type="image", reason="empty_data_url")
             return None  # empty data URL payload: not an image (AUDIT #168)
         mime = header[5:].split(";")[0] or "image/png"
         return ir.ImagePart(b64=b64, mime=mime)
@@ -82,6 +88,8 @@ def _decode_document(c: dict[str, Any]) -> ir.DocumentPart | None:
         return ir.DocumentPart(file_id=file_id, name=name)
     raw = c.get("file_data") or c.get("file_url") or ""
     if not isinstance(raw, str) or not raw:
+        log.debug("responses_unsupported_content_block",
+                  block_type="input_file", reason="no_payload")
         return None  # non-string file ref: skip rather than 500
     # `name` is typed `str | None` and the fallback estimator appends it to a
     # " ".join: a non-string filename (5, a list) was a 500 there (AUDIT
@@ -89,6 +97,8 @@ def _decode_document(c: dict[str, Any]) -> ir.DocumentPart | None:
     if raw.startswith("data:"):
         header, _, b64 = raw.partition(",")
         if not b64:
+            log.debug("responses_unsupported_content_block",
+                      block_type="input_file", reason="empty_data_url")
             return None  # empty data URL payload: not a document
         return ir.DocumentPart(b64=b64,
                                mime=header[5:].split(";")[0] or "application/pdf",
@@ -130,6 +140,7 @@ def _item_images(item: dict[str, Any]) -> list[ir.ImagePart]:
     images: list[ir.ImagePart] = []
     for c in output:
         if not isinstance(c, dict):
+            log.debug("responses_malformed_content_block")
             continue
         if c.get("type") not in ("input_image", "image", "computer_screenshot"):
             continue
@@ -228,6 +239,10 @@ def _decode_tool_choice(tc_raw: Any) -> ir.ToolChoice | None:
             # allows pinning a provider-hosted tool, and every adapter renders
             # ToolChoiceNamed, so preserve it instead of dropping to None.
             return ir.ToolChoiceNamed(ttype)
+    if tc_raw is not None:
+        # Nothing matched: the choice decodes to None, i.e. unconstrained,
+        # which is not what the caller asked for. Leave a trace.
+        log.debug("responses_unknown_tool_choice")
     return None
 
 
@@ -267,6 +282,10 @@ def _decode_response_format(text_field: Any) -> ir.ResponseFormat | None:
             strict=tr.wire_bool_opt(fmt.get("strict")))
     if fmt.get("type") == "json_object":
         return ir.ResponseFormat(type="json_object")
+    # A structured-output format this codec cannot model is dropped: log it
+    # so the loss is visible rather than silent.
+    log.debug("responses_unsupported_response_format",
+              format_type=fmt.get("type"))
     return None
 
 
@@ -359,6 +378,7 @@ def decode_request(body: dict[str, Any],
         if not isinstance(item, dict):
             # Malformed item: skip rather than 500 on .get (same policy as the
             # chat and anthropic codecs).
+            log.debug("responses_malformed_input_item")
             continue
         itype = item.get("type", "message")
         if itype == "message":
@@ -370,6 +390,7 @@ def decode_request(body: dict[str, Any],
             elif isinstance(content, list):
                 for c in content:
                     if not isinstance(c, dict):
+                        log.debug("responses_malformed_content_block")
                         continue  # malformed block: skip rather than 500 on .get
                     ctype = c.get("type", "output_text" if role == "assistant" else "input_text")
                     if ctype in ("input_text", "output_text", "text"):
@@ -516,7 +537,12 @@ def decode_request(body: dict[str, Any],
     if raw_tools is not None and not isinstance(raw_tools, list):
         msg = "'tools' must be a list"
         raise DialectError(msg)  # non-iterable -> 500
-    tools = [_decode_tool(t) for t in raw_tools or [] if isinstance(t, dict)]
+    tools = []
+    for t in raw_tools or []:
+        if isinstance(t, dict):
+            tools.append(_decode_tool(t))
+        else:
+            log.debug("responses_malformed_tool_skipped")
     tool_choice = _decode_tool_choice(body.get("tool_choice"))
 
     stop_raw = body.get("stop")

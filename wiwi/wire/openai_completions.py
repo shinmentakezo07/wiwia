@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 import orjson
+import structlog
 
 from wiwi.core.context import RequestContext
 from wiwi.ir import translation as tr
@@ -24,6 +25,8 @@ from wiwi.streaming import deltas as dl
 from wiwi.streaming.machine import explain_encoder
 from wiwi.streaming.sse import sse_frame
 from wiwi.wire.openai_chat import DialectError, _stop_list
+
+log = structlog.get_logger("wiwi.wire.openai_completions")
 
 _KNOWN_KEYS = {"model", "prompt", "suffix", "max_tokens", "max_completion_tokens",
                "temperature", "top_p", "stop", "seed", "n", "stream", "stream_options"}
