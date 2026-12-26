@@ -2,7 +2,7 @@
 //! playground-key.
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -53,7 +53,13 @@ fn clear_session_cookie(mut resp: Response) -> Response {
     resp
 }
 
-async fn signup(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn signup(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    body: Bytes,
+) -> Response {
+    let peer_addr = peer.as_ref().map(|e| e.0 .0);
     let body = match json_body(&state, &headers, "/auth/signup", body, None).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
@@ -89,7 +95,7 @@ async fn signup(State(state): State<SharedState>, headers: HeaderMap, body: Byte
         .general_settings
         .trusted_proxies
         .clone();
-    let scope = client_ip(&headers, None, &trusted);
+    let scope = client_ip(&headers, peer_addr, &trusted);
     let (allowed, retry_after) = state.signup_throttle.try_consume(&scope);
     if !allowed {
         let mut resp = APIError::new(
@@ -126,14 +132,20 @@ async fn signup(State(state): State<SharedState>, headers: HeaderMap, body: Byte
     let body = json!({"user": {"id": user.id, "username": user.username, "role": user.role}});
     let resp = json_response(201, body, &[]);
     if anon {
-        let secure = request_is_https(&headers, &trusted);
+        let secure = request_is_https(&headers, peer_addr, &trusted);
         let secret = users.session_secret().to_string();
         return set_session_cookie(resp, &secret, &user.id, &user.role, secure);
     }
     resp
 }
 
-async fn login(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn login(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    body: Bytes,
+) -> Response {
+    let peer_addr = peer.as_ref().map(|e| e.0 .0);
     let body = match json_body(&state, &headers, "/auth/login", body, None).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
@@ -159,7 +171,7 @@ async fn login(State(state): State<SharedState>, headers: HeaderMap, body: Bytes
         .general_settings
         .trusted_proxies
         .clone();
-    let ip = client_ip(&headers, None, &trusted);
+    let ip = client_ip(&headers, peer_addr, &trusted);
     let mk = body.get("master_key").and_then(Value::as_str).unwrap_or("");
     let scope = if !mk.is_empty() {
         format!("{ip}:master")
@@ -197,7 +209,7 @@ async fn login(State(state): State<SharedState>, headers: HeaderMap, body: Bytes
                 json!({"user": {"id": SYNTHETIC_MASTER_ID, "username": SYNTHETIC_MASTER_ID, "role": "admin"}}),
                 &[],
             );
-            let secure = request_is_https(&headers, &trusted);
+            let secure = request_is_https(&headers, peer_addr, &trusted);
             return set_session_cookie(resp, &secret, SYNTHETIC_MASTER_ID, "admin", secure);
         }
         return APIError::new(
@@ -235,7 +247,7 @@ async fn login(State(state): State<SharedState>, headers: HeaderMap, body: Bytes
     let secret = users.session_secret().to_string();
     let body = json!({"user": {"id": user.id, "username": user.username, "role": user.role}});
     let resp = json_response(200, body, &[]);
-    let secure = request_is_https(&headers, &trusted);
+    let secure = request_is_https(&headers, peer_addr, &trusted);
     set_session_cookie(resp, &secret, &user.id, &user.role, secure)
 }
 

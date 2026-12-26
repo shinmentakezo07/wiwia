@@ -2,6 +2,7 @@
 //! recovery primitives (in the `wiwi-recovery` crate), and telemetry seams.
 
 pub mod gateway;
+pub mod state_machines;
 
 pub use gateway::{
     accumulated_stream_usage, allow_unframed_for, build_log_event, estimate_request_tokens, flag,

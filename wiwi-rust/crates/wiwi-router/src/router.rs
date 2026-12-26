@@ -14,7 +14,6 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use rand::Rng;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use wiwi_auth::{AuthInfo, KeyType};
 use wiwi_config::models::{
@@ -367,8 +366,10 @@ pub struct Router {
     strategy_override: Mutex<Option<wiwi_config::models::RoutingStrategy>>,
     /// session id -> (deployment id, expiry). Per-process by design.
     affinity: Mutex<HashMap<String, (u64, f64)>>,
-    /// prefix hash -> (deployment id, expiry). Prompt-prefix affinity.
-    prefix_affinity: Mutex<IndexMap<String, (u64, f64)>>,
+    /// Longest-prefix prompt-cache affinity index (wiwi/cache/prefix_index.py):
+    /// maps cumulative prefix hashes (system+tools, then each body message) to
+    /// up to 4 serving deployments, looked up longest prefix first.
+    prefix_affinity: wiwi_cache::PrefixAffinityIndex,
     /// Consecutive-success counters for `cycle_every_n` (AUDIT #78).
     provider_consec: Mutex<HashMap<String, i64>>,
     key_consec: Mutex<HashMap<(String, String), i64>>,
@@ -396,7 +397,7 @@ impl Router {
             alias_override: Mutex::new(None),
             strategy_override: Mutex::new(None),
             affinity: Mutex::new(HashMap::new()),
-            prefix_affinity: Mutex::new(IndexMap::new()),
+            prefix_affinity: wiwi_cache::PrefixAffinityIndex::new(4096),
             provider_consec: Mutex::new(HashMap::new()),
             key_consec: Mutex::new(HashMap::new()),
         };
@@ -775,53 +776,22 @@ impl Router {
         );
     }
 
-    /// Stable hash of the leading system messages + tool definitions. Cached on
-    /// the context: `pick_deployment` runs once per attempt and the prefix does
-    /// not change across retries.
-    fn prefix_key(&self, ctx: &mut RequestContext) -> String {
-        if let Some(cached) = ctx.metadata.get("_prefix_key").and_then(Value::as_str) {
-            return cached.to_string();
+    /// Cumulative prefix hashes (base system+tools, then each successive body
+    /// message). Cached on the context: `pick_deployment` runs once per attempt
+    /// and the prefix chain does not change across retries.
+    fn prefix_hashes_for(&self, ctx: &mut RequestContext) -> Vec<String> {
+        if let Some(cached) = ctx.metadata.get("_prefix_hashes").and_then(Value::as_array) {
+            return cached
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
         }
-        let req = &ctx.ir_req;
-        let mut system: Vec<String> = Vec::new();
-        for m in &req.messages {
-            if m.role != wiwi_ir::Role::System {
-                break;
-            }
-            for p in &m.parts {
-                if let wiwi_ir::Part::Text(t) = p {
-                    system.push(t.text.clone());
-                }
-            }
-        }
-        if system.is_empty() && req.tools.is_empty() {
-            return String::new();
-        }
-        // Sorted-key JSON, matching `orjson.OPT_SORT_KEYS`: model, system,
-        // tools; and inside each tool: builtin, description, name, parameters.
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "builtin": t.builtin,
-                    "description": t.description,
-                    "name": t.name,
-                    "parameters": t.parameters_json_schema,
-                })
-            })
-            .collect();
-        let payload = json!({"model": req.model, "system": system, "tools": tools});
-        let mut hasher = Sha256::new();
-        hasher.update(serde_json::to_vec(&payload).unwrap_or_default());
-        let key = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        ctx.metadata
-            .insert("_prefix_key".to_string(), Value::String(key.clone()));
-        key
+        let hashes = wiwi_cache::prefix_hashes(&ctx.ir_req, 64);
+        ctx.metadata.insert(
+            "_prefix_hashes".to_string(),
+            Value::Array(hashes.iter().cloned().map(Value::String).collect()),
+        );
+        hashes
     }
 
     fn prefix_pin(
@@ -834,54 +804,43 @@ impl Router {
         if !self.settings.prefix_affinity {
             return None;
         }
-        let key = self.prefix_key(ctx);
-        if key.is_empty() {
+        let hashes = self.prefix_hashes_for(ctx);
+        if hashes.is_empty() {
             return None;
         }
-        let entry = self.prefix_affinity.lock().get(&key).copied();
-        let (dep_id, expiry) = entry?;
-        if expiry <= monotonic() {
-            self.prefix_affinity.lock().shift_remove(&key);
-            return None;
-        }
-        for d in avail {
-            if d.id == dep_id && !exclude.contains(&d.id) && d.available() {
-                match lane_ceiling(d, &self.settings, auth) {
-                    None => return Some(d.clone()),
-                    Some(ceiling) if d.inflight() < ceiling => return Some(d.clone()),
-                    _ => {}
+        // Walk longest shared prefix first so a multi-turn conversation pins
+        // to the deployment serving its closest earlier turn, not just its
+        // system prompt; fall back to shorter shared prefixes when the
+        // closest deployment is cooling down, excluded or lane-saturated.
+        for dep_id in self.prefix_affinity.iter_candidates(&hashes) {
+            for d in avail {
+                if d.id == dep_id && !exclude.contains(&d.id) && d.available() {
+                    match lane_ceiling(d, &self.settings, auth) {
+                        None => return Some(d.clone()),
+                        Some(ceiling) if d.inflight() < ceiling => return Some(d.clone()),
+                        _ => {}
+                    }
                 }
             }
         }
         None
     }
 
-    fn pin_prefix(&self, _request_id: &str, ctx: &mut RequestContext, chosen: &Arc<Deployment>) {
+    fn pin_prefix(&self, ctx: &mut RequestContext, chosen: &Arc<Deployment>) {
         if !self.settings.prefix_affinity {
             return;
         }
-        let key = self.prefix_key(ctx);
-        if key.is_empty() {
-            return;
+        let hashes = self.prefix_hashes_for(ctx);
+        if !hashes.is_empty() {
+            self.prefix_affinity
+                .record(&hashes, chosen.id, self.settings.prefix_affinity_ttl_s);
         }
-        let mut pins = self.prefix_affinity.lock();
-        if pins.len() >= 4096 {
-            // Bounded: insertion-ordered map, drop the oldest pin.
-            if let Some(oldest) = pins.keys().next().cloned() {
-                pins.shift_remove(&oldest);
-            }
-        }
-        pins.insert(
-            key,
-            (chosen.id, monotonic() + self.settings.prefix_affinity_ttl_s),
-        );
     }
 
     /// Public pin used by the retry loop after a successful attempt: only a
     /// SUCCESSFUL attempt pins the prompt prefix.
     pub fn pin_prefix_after_success(&self, ctx: &mut RequestContext, chosen: &Arc<Deployment>) {
-        let request_id = ctx.request_id.clone();
-        self.pin_prefix(&request_id, ctx, chosen);
+        self.pin_prefix(ctx, chosen);
     }
 
     /// Port of `_choose` — apply the routing strategy to a filtered candidate
@@ -1326,6 +1285,176 @@ mod tests {
             assert_eq!(again.id, first.id);
             again.decrement_inflight();
         }
+    }
+
+    #[test]
+    fn prefix_affinity_pins_the_shared_conversation_prefix() {
+        let mut cfg = config(
+            vec![provider("p1", "openai", "", vec![key_def("k", 1)])],
+            vec![("g", "p1", "m1"), ("g", "p1", "m2")],
+        );
+        cfg.router_settings.prefix_affinity = true;
+        let router = Router::new(&cfg).unwrap();
+        let (_, deps) = router.resolve_group("g");
+
+        let mk_ctx = |extra_turn: bool| {
+            use wiwi_ir::{Message, Part, Role, TextPart};
+            let mut msgs = vec![
+                Message {
+                    role: Role::System,
+                    parts: vec![Part::Text(TextPart {
+                        text: "you are a helpful assistant".into(),
+                        cache_control: Default::default(),
+                    })],
+                },
+                Message {
+                    role: Role::User,
+                    parts: vec![Part::Text(TextPart {
+                        text: "first user message".into(),
+                        cache_control: Default::default(),
+                    })],
+                },
+                Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::Text(TextPart {
+                        text: "assistant answer".into(),
+                        cache_control: Default::default(),
+                    })],
+                },
+            ];
+            if extra_turn {
+                msgs.push(Message {
+                    role: Role::User,
+                    parts: vec![Part::Text(TextPart {
+                        text: "follow-up question".into(),
+                        cache_control: Default::default(),
+                    })],
+                });
+            }
+            let mut c = ctx("g");
+            c.ir_req.messages = msgs;
+            c
+        };
+
+        let mut c1 = mk_ctx(false);
+        let first = router
+            .pick_deployment(&deps, &mut c1, &HashSet::new())
+            .expect("first turn picks");
+        router.pin_prefix_after_success(&mut c1, &first);
+        first.release_slot(&c1.request_id);
+
+        // The next turn extends the conversation by one message; its longest
+        // shared prefix is still pinned to `first`.
+        for _ in 0..12 {
+            let mut c2 = mk_ctx(true);
+            let pinned = router
+                .pick_deployment(&deps, &mut c2, &HashSet::new())
+                .expect("second turn picks");
+            assert_eq!(pinned.id, first.id, "prefix affinity must pin turn 2");
+            pinned.release_slot(&c2.request_id);
+        }
+
+        // A request with a different system prompt shares NO prefix (not even
+        // the base hash) and is not pinned.
+        use wiwi_ir::{Message, Part, Role, TextPart};
+        let mut other = ctx("g");
+        other.ir_req.messages = vec![
+            Message {
+                role: Role::System,
+                parts: vec![Part::Text(TextPart {
+                    text: "you are a pirate".into(),
+                    cache_control: Default::default(),
+                })],
+            },
+            Message {
+                role: Role::User,
+                parts: vec![Part::Text(TextPart {
+                    text: "completely unrelated opening".into(),
+                    cache_control: Default::default(),
+                })],
+            },
+        ];
+        let other_dep = router
+            .pick_deployment(&deps, &mut other, &HashSet::new())
+            .expect("unrelated request picks");
+        other_dep.release_slot(&other.request_id);
+        // With round-robin strategy the unrelated request alternates away from
+        // `first` rather than always sticking to the prefix pin.
+        let mut hits_first = 0;
+        for _ in 0..4 {
+            let mut o2 = ctx("g");
+            o2.ir_req.messages = other.ir_req.messages.clone();
+            let d = router
+                .pick_deployment(&deps, &mut o2, &HashSet::new())
+                .unwrap();
+            if d.id == first.id {
+                hits_first += 1;
+            }
+            d.release_slot(&o2.request_id);
+        }
+        assert!(hits_first < 4, "unrelated prompts must not share the pin");
+    }
+
+    #[test]
+    fn prefix_affinity_falls_back_to_a_shorter_shared_prefix_when_closest_is_excluded() {
+        fn tmsg(role: wiwi_ir::Role, text: &str) -> wiwi_ir::Message {
+            wiwi_ir::Message {
+                role,
+                parts: vec![wiwi_ir::Part::Text(wiwi_ir::TextPart {
+                    text: text.to_string(),
+                    cache_control: Default::default(),
+                })],
+            }
+        }
+        let mut cfg = config(
+            vec![provider("p1", "openai", "", vec![key_def("k", 1)])],
+            vec![("g", "p1", "m1"), ("g", "p1", "m2"), ("g", "p1", "m3")],
+        );
+        cfg.router_settings.prefix_affinity = true;
+        let router = Router::new(&cfg).unwrap();
+        let (_, deps) = router.resolve_group("g");
+
+        // turn 1 = [user "u1"], turn 2 = [user "u1", assistant "a1", user "u2"].
+        let turn1_req = wiwi_ir::Request {
+            model: "g".into(),
+            messages: vec![tmsg(wiwi_ir::Role::User, "u1")],
+            ..Default::default()
+        };
+        let turn2_req = wiwi_ir::Request {
+            model: "g".into(),
+            messages: vec![
+                tmsg(wiwi_ir::Role::User, "u1"),
+                tmsg(wiwi_ir::Role::Assistant, "a1"),
+                tmsg(wiwi_ir::Role::User, "u2"),
+            ],
+            ..Default::default()
+        };
+        let h1 = wiwi_cache::prefix_hashes(&turn1_req, 64);
+        let h2 = wiwi_cache::prefix_hashes(&turn2_req, 64);
+        assert_eq!(h1.len(), 2);
+        assert_eq!(&h2[..2], &h1[..], "turn 1 prefixes are a prefix of turn 2");
+
+        router.prefix_affinity.record(&h1, deps[1].id, 600.0);
+        router.prefix_affinity.record(&h2, deps[0].id, 600.0);
+
+        // Closest-prefix deployment is available: longest prefix wins.
+        let mut c = ctx("g");
+        c.ir_req = turn2_req.clone();
+        let closest = router
+            .pick_deployment(&deps, &mut c, &HashSet::new())
+            .expect("closest picks");
+        assert_eq!(closest.id, deps[0].id);
+        closest.release_slot(&c.request_id);
+
+        // Closest-prefix deployment excluded: falls back to the shorter
+        // prefix's deployment rather than a deployment with no shared prefix.
+        let mut exclude = HashSet::new();
+        exclude.insert(deps[0].id);
+        let fallback = router
+            .pick_deployment(&deps, &mut c, &exclude)
+            .expect("fallback picks");
+        assert_eq!(fallback.id, deps[1].id);
+        fallback.release_slot(&c.request_id);
     }
 
     #[test]

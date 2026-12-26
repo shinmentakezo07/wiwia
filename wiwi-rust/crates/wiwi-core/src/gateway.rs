@@ -1287,10 +1287,8 @@ impl Gateway {
                     content_flowed = true;
                     ctx.last_token_at = Some(std::time::Instant::now());
                 }
-                dl::IRStreamDelta::ToolCallArgsDelta(a) => {
-                    if !a.args_fragment.is_empty() {
-                        ctx.last_token_at = Some(std::time::Instant::now());
-                    }
+                dl::IRStreamDelta::ToolCallArgsDelta(a) if !a.args_fragment.is_empty() => {
+                    ctx.last_token_at = Some(std::time::Instant::now());
                 }
                 _ => {}
             }
@@ -2970,7 +2968,9 @@ mod tests {
     #[test]
     fn empty_deltas_are_not_model_output_for_idle_budget() {
         assert!(!delta_has_content(&dl::IRStreamDelta::TextDelta(
-            dl::TextDelta { text: String::new() }
+            dl::TextDelta {
+                text: String::new()
+            }
         )));
         assert!(!delta_has_content(&dl::IRStreamDelta::ThinkingDelta(
             dl::ThinkingDelta {

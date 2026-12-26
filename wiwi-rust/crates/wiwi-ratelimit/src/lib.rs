@@ -13,6 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::clock::monotonic;
 
 pub mod clock;
+pub mod redis;
 
 /// Minimum seconds between full sweep passes of the window map.
 const SWEEP_INTERVAL_S: f64 = 5.0;
@@ -297,56 +298,27 @@ impl RateLimiter {
 /// kept for API parity).
 pub fn compute_retry_after_seconds(oldest_ts: Option<f64>, now: f64) -> i64 {
     match oldest_ts {
-        Some(ts) => ((60.0 - (now - ts)).max(1.0) as i64 + 1).min(60),
+        // Python: max(1, min(window_s, int(seconds_until_free) + 1)).
+        Some(ts) => ((60.0 - (now - ts)) as i64 + 1).clamp(1, 60),
         None => 60,
     }
 }
 
-/// Port of `RedisRateLimiter`'s degraded mode: when Redis is configured but
-/// unreachable the Python falls back to in-memory caps rather than refusing
-/// traffic. This port has no Redis client wired yet, so it always takes the
-/// local path (documented in the crate README).
-pub struct RedisRateLimiter {
-    local: RateLimiter,
-}
+/// Port of `RedisRateLimiter` (`wiwi/ratelimit/redis.py`): sorted-set
+/// sliding windows with per-scope reservation hashes, degrading to the
+/// in-memory backend whenever Redis is unusable.
+pub use crate::redis::RedisRateLimiter;
 
-impl RedisRateLimiter {
-    pub fn new(_redis_url: &str, global_rpm: Option<i64>, global_tpm: Option<i64>) -> Self {
-        tracing::warn!("redis rate limiting is not wired in this build; using per-process windows");
-        RedisRateLimiter {
-            local: RateLimiter::new(global_rpm, global_tpm),
-        }
-    }
-
-    pub fn check(
-        &self,
-        key_id: &str,
-        key_rpm: Option<i64>,
-        key_tpm: Option<i64>,
-        est_tokens: i64,
-        request_id: &str,
-    ) -> (bool, i64) {
-        self.local
-            .check(key_id, key_rpm, key_tpm, est_tokens, request_id)
-    }
-
-    pub fn record_tokens(&self, key_id: &str, tokens: i64, request_id: &str) {
-        self.local.record_tokens(key_id, tokens, request_id);
-    }
-
-    pub fn release(&self, key_id: &str, request_id: &str) {
-        self.local.release(key_id, request_id);
-    }
-}
-
-/// Either backend, as the app holds it.
+/// Either backend, as the app holds it. The methods are async because the
+/// Redis backend talks to the network; the memory backend completes without
+/// ever yielding.
 pub enum Limiter {
     Memory(RateLimiter),
-    Redis(RedisRateLimiter),
+    Redis(Box<RedisRateLimiter>),
 }
 
 impl Limiter {
-    pub fn check(
+    pub async fn check(
         &self,
         key_id: &str,
         key_rpm: Option<i64>,
@@ -356,21 +328,24 @@ impl Limiter {
     ) -> (bool, i64) {
         match self {
             Limiter::Memory(l) => l.check(key_id, key_rpm, key_tpm, est_tokens, request_id),
-            Limiter::Redis(l) => l.check(key_id, key_rpm, key_tpm, est_tokens, request_id),
+            Limiter::Redis(l) => {
+                l.check(key_id, key_rpm, key_tpm, est_tokens, request_id)
+                    .await
+            }
         }
     }
 
-    pub fn record_tokens(&self, key_id: &str, tokens: i64, request_id: &str) {
+    pub async fn record_tokens(&self, key_id: &str, tokens: i64, request_id: &str) {
         match self {
             Limiter::Memory(l) => l.record_tokens(key_id, tokens, request_id),
-            Limiter::Redis(l) => l.record_tokens(key_id, tokens, request_id),
+            Limiter::Redis(l) => l.record_tokens(key_id, tokens, request_id).await,
         }
     }
 
-    pub fn release(&self, key_id: &str, request_id: &str) {
+    pub async fn release(&self, key_id: &str, request_id: &str) {
         match self {
             Limiter::Memory(l) => l.release(key_id, request_id),
-            Limiter::Redis(l) => l.release(key_id, request_id),
+            Limiter::Redis(l) => l.release(key_id, request_id).await,
         }
     }
 }
@@ -440,5 +415,16 @@ mod tests {
         assert!(l.check("b", None, None, 0, "r2").0);
         assert!(!l.check("c", None, None, 0, "r3").0);
         assert_eq!(l.scope_total("global:rpm"), 2);
+    }
+
+    #[test]
+    fn redis_retry_after_matches_python_truncation() {
+        // Remaining < 1 s truncates to 0 then adds 1 (not the memory
+        // backend's max(1.0)-before-cast schedule).
+        assert_eq!(compute_retry_after_seconds(Some(100.5), 160.0), 1);
+        assert_eq!(compute_retry_after_seconds(Some(100.0), 160.0), 1);
+        assert_eq!(compute_retry_after_seconds(Some(100.0), 130.0), 31);
+        assert_eq!(compute_retry_after_seconds(Some(100.0), 200.0), 1);
+        assert_eq!(compute_retry_after_seconds(None, 160.0), 60);
     }
 }

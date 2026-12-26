@@ -306,6 +306,54 @@ Multi-pass audit over `wiwi/ir/` and `wiwi/server/` (cross-checked against `wiwi
 
 ---
 
+## 🟠 Open — Rust-port parity sweep: cache wiring, config knobs, prefix affinity, realtime, state machines (2026-12-25)
+
+Module-by-module comparison of the Python backend against `wiwi-rust/` (baseline:
+cargo test --workspace 807 passed / 0 failed / 1 ignored on the WIP tree). Five gaps
+where the port accepts the same config but diverges in behaviour. Entries #728–#732.
+
+---
+
+### 728. Rust port: response cache subsystem is built but never wired into the request path
+
+**Severity:** 🟠 High · **Status:** fixed**
+**Files:** `wiwi-rust/crates/wiwi-cache/src/lib.rs` (crate exists, zero callers); `wiwi-rust/crates/wiwi-server/src/routers/admin.rs:2224` (honest stub: "The exact-match response cache subsystem (wiwi/cache/) is not yet wired into this port"); `wiwi-rust/crates/wiwi-server/src/app.rs` (no cache in state or `run_chat_like` equivalent path).
+**Trigger:** a `wiwi.yaml` with `cache_settings.enabled: true` under `WIWI_BACKEND=rust` serves zero cache hits; `/admin/cache/stats` reports `enabled: false` regardless of config — the Python backend hits and reports as configured. Same config, divergent behaviour, silently.
+**Fix sketch:** wire `build_response_cache` into Rust server state; consult the cache in the non-streaming request path after decode/auth, honor `bypass_header`, set `response_cache_hit` in the log context (never `cache_hit`), and give the admin stats/invalidate endpoints real counters — route shapes unchanged.
+**Fix (2026-12-25):** `wiwi-cache` gained `stats.rs` and `policy.rs` (ports of `CacheStats` and SWR/XFetch `classify_entry_age` / `should_xfetch_recompute`), a widened `CacheBackend` trait (`get_for_freshness`, `delete_by_tag`, `clear`, `stats_snapshot`, `record_fill`), full memory and Redis implementations (LRU + monotonic TTL + `max_bytes` + tag index for memory; zlib compression, stale grace, tag sets, bounded connect timeout and failure cooldown for Redis), `build_response_cache`, and `SingleFlight::run_owned` (carries the caller's `RequestContext` so the leader's spend/tokens are booked on its own context and a joiner's context is refunded). `AppState` builds `response_cache` and `singleflight` from `cache_settings` / `wiwi_settings` and closes the cache in `shutdown()`. `run_chat_like` (`crates/wiwi-server/src/app.rs`) consults the cache on non-streaming deterministic requests, honours the bypass header, rebases hit/joiner ids (`rebase_cached_body`), refunds the reservation, sets `response_cache_hit` (never `cache_hit`), persists cached bodies on Responses, serves stale entries once per key with a single background refresh (`schedule_stale_refresh`), coalesces concurrent identical requests via singleflight, and stores only after the budget check passes (AUDIT #116). `/admin/cache/stats` and `/admin/cache/invalidate` read real counters and purge by tag/model/all with audit logging; scope validation returns 400. The semantic cache (`cache_settings.semantic_enabled`) is still not ported and logs a startup warning if enabled. **Verification:** `wiwi-server/tests/cache_wiring.rs` (6 tests against a real HTTP upstream counting calls), plus unit tests in `wiwi-cache`.
+
+### 729. Rust port: `CacheSettings` silently drops 12 cache config fields (semantic, SWR, XFetch, byte caps)
+
+**Severity:** 🟠 High · **Status:** open**
+**Files:** `wiwi-rust/crates/wiwi-config/src/models.rs:815` (`CacheSettings` — 4 fields; `#[serde(default)]` with no `deny_unknown_fields`); Python `wiwi/config.py` (`CacheSettings` — 16 fields).
+**Trigger:** any `wiwi.yaml` carrying `stale_grace_s`, `xfetch_enabled`, `xfetch_beta`, `max_bytes`, `compress_min_bytes`, `semantic_enabled`, `semantic_threshold`, `semantic_max_entries`, `semantic_base_url`, `semantic_api_key`, `semantic_embedding_model`, or `semantic_timeout_s` parses cleanly in Rust and the knobs silently do nothing. An operator switching backends gets different cache behaviour with no warning. (`redis_cache.rs` correspondingly has no zlib-compression path.)
+**Fix sketch:** extend the struct with the missing fields (defaults from the Python twin), add `deny_unknown_fields` so future divergence fails loudly, port `compress_min_bytes` zlib compression into `redis_cache.rs`, and port `wiwi/cache/policy.py` (45 lines: `classify_entry_age`, `should_xfetch_recompute`) as the freshness authority for both backends.
+
+### 730. Rust port: prefix affinity is the legacy single-key pin, not the longest-prefix index
+
+**Severity:** 🟡 Medium · **Status:** fixed**
+**Files:** `wiwi-rust/crates/wiwi-router/src/router.rs:369-371` (`prefix_affinity: IndexMap<String,(u64,f64)>` — one key, one pin); `wiwi-rust/crates/wiwi-router/src/router.rs:781` (`prefix_key` hashes only leading system text + tools).
+**Trigger:** with `router_settings.prefix_affinity: true`, a conversation with no system prompt and no tools pins nothing in Rust; two turns sharing a long message history but differing in the last message do not pin. The Python twin (`wiwi/cache/prefix_index.py`, 103 lines) builds cumulative prefix-hash chains and pins longest-first with fallback to shorter prefixes — same config, materially different routing.
+**Fix sketch:** port `PrefixAffinityIndex` (cumulative prefix hashes, longest-first candidate iteration, `record` on dispatch) into `wiwi-router` (it may not import `wiwi-cache` — layering: router must not depend on cache; Python keeps the index in `wiwi/cache/prefix_index.py` but Rust router crate has no cache dep, so the index lives beside the router's own affinity map).
+**Fix (2026-12-25):** ported `wiwi/cache/prefix_index.py` into `wiwi-rust/crates/wiwi-cache/src/prefix_index.rs` (`prefix_hashes` — SHA-256 chain over sorted JSON of base `model + system + tools` and then each body message up to `max_chain`, reusing keygen's dataclass projection — plus `PrefixAffinityIndex` with 4096-entry LRU floor 64, 4 deployments per prefix, 32-hash record fan-out, longest-prefix-first deduplicated lookup and lazy TTL pruning). `wiwi-router/src/router.rs` replaces the legacy single-hash `prefix_key` map with `PrefixAffinityIndex` (`prefix_pin` walks `iter_candidates` longest-first against the already-filtered `avail`/`exclude`/lane candidates; `prefix_hashes_for` caches the chain on `ctx.metadata["_prefix_hashes"]`). Pinning still happens only on successful attempts (`pin_prefix_after_success` in `retries.rs`), never on choice. **Verification:** 8 unit tests in `prefix_index.rs` + 2 router tests (`prefix_affinity_pins_the_shared_conversation_prefix`, `prefix_affinity_falls_back_to_a_shorter_shared_prefix_when_closest_is_excluded`).
+
+### 731. Rust port: `WS /v1/realtime` relay is absent — config parses, route never registered
+
+**Severity:** 🟡 Medium · **Status:** fixed**
+**Files:** `wiwi-rust/crates/wiwi-config/src/models.rs:764` (`RealtimeSettings` ported); `wiwi-rust/crates/wiwi-server/src/route_inventory.rs` (no realtime route); `wiwi-rust/crates/wiwi-server/src/routers/mod.rs` (no realtime module); `wiwi-rust/crates/wiwi-server/src/routers/system.rs:46` (stubbed `"realtime_usage_missing": 0` counter).
+**Trigger:** a client connects to `ws://…/v1/realtime` on the Rust backend and gets a 404; on Python the same URL upgrades and relays to the provider's realtime endpoint (spec E). `realtime.enabled` is accepted by Rust config and ignored.
+**Fix sketch:** port `wiwi/server/routers/realtime.py` (259 lines) + `wiwi/server/services/realtime.py` (243 lines) into a `routers/realtime.rs` — admission (auth, model, rate/TPM) before the 101 upgrade, bidirectional relay via the adapter's `realtime_url()`, session billing tail, wire to `route_inventory.rs`. axum's `ws` feature is already enabled in the workspace.
+**Fix (2026-12-25):** `wiwi-rust/crates/wiwi-server/src/routers/realtime.rs` (new) ports the route, the relay and the billing tail: the full admission sequence (enabled → key → auth → disabled/expired → budget → unpriced gate → model allowlist → resolve_group → pick_deployment → pick_key → realtime_url → key rpm/tpm) runs before `on_upgrade`, so refusals are real HTTP statuses (axum answers before the 101; Python hand-writes the `websocket.http.response` pair for the same property); refusals render through the OpenAI Chat dialect's error body. The relay is two spawned pumps (Python's `ensure_future` pair) over tokio-tungstenite 0.29 (rustls TLS, added to `[workspace.dependencies]`), byte-faithful both ways, binary frames untouched, peak usage (not the sum of restated windows) billed once at close, `max_session_s` enforced with a 0.75 s usage-grace window, the key reservation released or confirmed (never both/neither) after `settle_tokens`, and the deployment slot released only after billing (AUDIT #655 ordering). `REALTIME_USAGE_MISSING` replaces the `/health` and `/metrics` stub counter; `route_inventory.rs` carries `GET /v1/realtime` (v1 count 9 → 10). **Verification:** `wiwi-rust/crates/wiwi-server/tests/realtime.rs` (16 tests — off-by-default 404, bad key 401, unknown model 404, provider without a realtime surface, query-key gating, refusal body shape, end-to-end relay against an in-process upstream, unreachable-upstream prompt close, URL derivation, usage extraction incl. malformed frames), plus `route_parity.rs`.
+
+### 732. Rust port: observational state machines have no twin
+
+**Severity:** ⚪ Low · **Status:** fixed**
+**Files:** `wiwi/state_machines.py` (319 lines, no Rust counterpart); inventory doc `docs/STATE_MACHINES.md`.
+**Trigger:** purely observational gap — illegal lifecycle transitions in the Rust backend are not recorded anywhere, so parity bugs between the backends ship silently. No serving behaviour depends on it.
+**Fix sketch:** port as a `wiwi-server` module (or `wiwi-logging` extension) — `Transition`, `StateMachine::fire` (record + log illegal, never raise), `explain`, `snapshot`; declare the same machines Python declares and wire the response-store one to the existing `ResponseStore`.
+
+---
+
 ## ✅ Fixed — round 234: SSE decoding, admin-stream cursor, pre-content idle budget (2026-12-23)
 
 **Section status:** fixed — #685–#687 (round 234). Tests: `tests/test_fix_round234.py` plus Rust `wiwi-logging` / `wiwi-core` tests.
@@ -2645,3 +2693,5 @@ expired cache entries alive past their TTL.
 (preserving backdated-`stored_at` insertion semantics); deadlines are removed
 on every eviction/delete/clear path. Regression:
 `tests/test_fix_round236.py::test_memory_cache_ttl_survives_backward_wall_clock_jump`.
+**Fix (2026-12-25):** ported `wiwi/state_machines.py` into `wiwi-rust/crates/wiwi-core/src/state_machines.rs`: `StateMachine` (`state`, `fire`, `fire_with`, `explain`, `snapshot`, `illegal_count`, 8-entry per-instance history, `max_instances` eviction), all nine declarations (`DEPLOYMENT`, `KEY`, `BUDGET`, `OAUTH`, `RESPONSE`, `JOURNAL`, `HEALER`, `SESSION`, `CONFIG_OVERLAY`), `MACHINES`, `snapshot_all`, and the four derived state helpers (`deployment_state`, `budget_state`, `oauth_state`, `response_state`). Wired `RESPONSE` into `ResponseStore` (`state.rs`): `put` fires `put`, read-time expiry uses `response_state` and fires `expire`, a successful `delete` fires `delete`. Aligned `ResponseStore` with Python at the same time: `init_db` builds it only when `wiwi_settings.store_responses` is true with `response_store_ttl_s` (was hardcoded 3600s regardless of config); non-positive TTL never expires; `get`/`delete` let the master key (`key_id == "master"`) read/delete any key's response while other keys get `None` (404); corrupt non-array/non-object JSON is logged and treated as a miss. **Verification:** 4 unit tests in `state_machines.rs` + `wiwi-server/tests/response_store_sm.rs` (4 tests).
+

@@ -6,7 +6,7 @@
 //! guards, error rendering, JSON-body admission and the chat pipeline, and
 //! `routers/` owns the HTTP shapes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -19,6 +19,10 @@ use serde_json::{json, Map, Value};
 
 use wiwi_auth::verify_session;
 use wiwi_auth::{AuthInfo, AuthService, UserInfo, UserService};
+use wiwi_cache::{
+    hit_rebase::rebase_cached_body, is_cacheable_request, response_cache_key,
+    should_xfetch_recompute,
+};
 use wiwi_context::{RequestContext, Surface};
 use wiwi_core::gateway::{build_log_event, Gateway, StreamItem};
 use wiwi_ir as ir;
@@ -88,14 +92,37 @@ pub fn session_cookie(headers: &HeaderMap) -> String {
     String::new()
 }
 
+/// Port of `peer_is_trusted` — true when the direct peer falls inside any
+/// trusted-proxy CIDR / address.
+pub fn peer_is_trusted(peer: Option<std::net::SocketAddr>, trusted: &[String]) -> bool {
+    let Some(peer) = peer else {
+        return false;
+    };
+    let ip = peer.ip();
+    trusted.iter().any(|entry| {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return false;
+        }
+        if let Ok(net) = entry.parse::<ipnet::IpNet>() {
+            net.contains(&ip)
+        } else if let Ok(addr) = entry.parse::<std::net::IpAddr>() {
+            addr == ip
+        } else {
+            false
+        }
+    })
+}
+
 /// Port of `client_ip` — the peer address, honouring `X-Forwarded-For` only
-/// when the trusted-proxy list is non-empty (a deployment behind a proxy).
+/// when the direct peer is in *trusted* (AUDIT #73): an unconditional trust
+/// lets any client mint a fresh throttle bucket by rotating the header.
 pub fn client_ip(
     headers: &HeaderMap,
     peer: Option<std::net::SocketAddr>,
     trusted: &[String],
 ) -> String {
-    if !trusted.is_empty() {
+    if peer_is_trusted(peer, trusted) {
         if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = fwd.split(',').next() {
                 let first = first.trim();
@@ -108,17 +135,22 @@ pub fn client_ip(
     peer.map(|p| p.ip().to_string()).unwrap_or_default()
 }
 
-/// Port of `request_is_https`.
-pub fn request_is_https(headers: &HeaderMap, trusted: &[String]) -> bool {
-    if !trusted.is_empty() {
-        if let Some(proto) = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-        {
-            return proto.eq_ignore_ascii_case("https");
-        }
+/// Port of `request_is_https` — `X-Forwarded-Proto` is believed only when
+/// the direct peer is in *trusted*, matching Python's peer gate (AUDIT #73).
+pub fn request_is_https(
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    trusted: &[String],
+) -> bool {
+    if !peer_is_trusted(peer, trusted) {
+        return false;
     }
-    false
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|fwd| fwd.split(',').next())
+        .map(str::trim)
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
 }
 
 /// Port of `resolve_current_user` — master bearer first, then the signed
@@ -555,10 +587,10 @@ pub async fn run_chat_like(
     };
     let request_id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
     // Admission: rate limit, then budget reservation.
-    let (allowed, retry_after) =
-        state
-            .limiter
-            .check(&info.key_id, info.rpm, info.tpm, est, &request_id);
+    let (allowed, retry_after) = state
+        .limiter
+        .check(&info.key_id, info.rpm, info.tpm, est, &request_id)
+        .await;
     if !allowed {
         let mut resp = APIError::new(
             429,
@@ -584,7 +616,7 @@ pub async fn run_chat_like(
             None => false,
         };
         if !ok {
-            state.limiter.release(&info.key_id, &request_id);
+            state.limiter.release(&info.key_id, &request_id).await;
             let mut refused = RequestContext::new(surf, ir_req.clone());
             refused.started = request_started;
             refused.request_id = request_id.clone();
@@ -631,10 +663,258 @@ pub async fn run_chat_like(
         return start_stream(state, gateway, ctx, surf, resp_model, info, codec, body).await;
     }
 
-    let result = gateway.complete(&mut ctx).await;
-    match result {
-        Ok(turn) => {
+    // ---- response cache lookup (exact-match, non-streaming) ----------------
+    // Admission is gated on determinism and the bypass header, exactly as on
+    // the Python path: cached answers are only served for requests that would
+    // reproduce the same response, scoped to key + surface + group + model.
+    let cs = state.config.read().await.cache_settings.clone();
+    let cache = state.response_cache.clone();
+    let cache_bypass = cache.is_some()
+        && headers
+            .get(cs.bypass_header.as_str())
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !matches!(v, "" | "0" | "false"));
+    let anthropic_beta = headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let has_builtin_tools = ir_req.tools.iter().any(|t| t.builtin.is_some());
+    let cacheable = !ir_req.stream && !has_builtin_tools && is_cacheable_request(&ir_req);
+    let mut cache_key = String::new();
+    let mut cache_tags: Vec<String> = Vec::new();
+    let mut cached_body: Option<Value> = None;
+    let mut cached_kind = "HIT";
+    if let Some(c) = cache.as_ref() {
+        if !cache_bypass && cacheable {
+            cache_key = response_cache_key(
+                &ir_req,
+                &group,
+                surf.as_str(),
+                &info.key_id,
+                &anthropic_beta,
+            );
+            let mut tags = BTreeSet::new();
+            tags.insert(format!("model:{}", ir_req.model));
+            tags.insert(format!("model:{resp_model}"));
+            if !group.is_empty() {
+                tags.insert(format!("group:{group}"));
+            }
+            cache_tags = tags.into_iter().collect();
+            let grace = if cs.stale_grace_s > 0.0 {
+                cs.stale_grace_s
+            } else {
+                0.0
+            };
+            let (mut entry, freshness) = if grace > 0.0 {
+                c.get_for_freshness(&cache_key, Some(grace)).await
+            } else {
+                match c.get(&cache_key).await {
+                    Some(e) => (Some(e), "fresh"),
+                    None => (None, "miss"),
+                }
+            };
+            // XFetch probabilistic early refresh: on a hot key, occasionally
+            // treat a still-fresh entry as a miss so the refresh happens
+            // before every caller hits expiry at once.
+            let recompute = match entry.as_ref() {
+                Some(e) if freshness == "fresh" && cs.xfetch_enabled && cs.xfetch_beta > 0.0 => {
+                    let remaining = if e.stored_at > 0.0 {
+                        e.stored_at + cs.ttl_s - wiwi_cache::now_epoch_s()
+                    } else {
+                        cs.ttl_s
+                    };
+                    let avg_fill = c
+                        .stats_snapshot()
+                        .get("avg_fill_s")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0);
+                    should_xfetch_recompute(remaining, avg_fill, cs.xfetch_beta, None)
+                }
+                _ => false,
+            };
+            if recompute {
+                entry = None;
+                ctx.metadata
+                    .insert("xfetch_revalidate".to_string(), Value::Bool(true));
+            }
+            if let Some(entry) = entry {
+                // A cache is advisory: a backend that stored something that is
+                // not a JSON object must degrade to a miss, never a 500.
+                match serde_json::from_slice::<Value>(&entry.payload) {
+                    Ok(Value::Object(parsed)) => {
+                        cached_kind = if freshness == "stale" { "STALE" } else { "HIT" };
+                        cached_body = Some(Value::Object(parsed));
+                    }
+                    _ => {
+                        tracing::warn!(
+                            request_id = %ctx.request_id,
+                            "response_cache_corrupt_entry"
+                        );
+                        c.delete(&cache_key).await;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(mut served) = cached_body {
+        // Served locally: the upstream consumed zero tokens, so the estimated
+        // reservation taken at admission is refunded.
+        rebase_cached_body(&mut served, &ctx.request_id);
+        ctx.status = 200;
+        // `cache_hit` stays false: that field means a provider prompt-cache
+        // hit; a gateway response-cache hit is `response_cache_hit` and must
+        // not inflate the prompt-cache counter.
+        ctx.metadata
+            .insert("response_cache_hit".to_string(), Value::Bool(true));
+        if cached_kind == "STALE" {
+            ctx.metadata
+                .insert("response_cache_stale".to_string(), Value::Bool(true));
+        }
+        state.logs.log_proxy(
+            wiwi_logging::events::ProxyLevel::Info,
+            format!("response cache {} served", cached_kind.to_ascii_lowercase()),
+            ctx.request_id.clone(),
+        );
+        if codec.store_response && body.get("store") != Some(&Value::Bool(false)) {
+            if let Some(store) = state.response_store().await {
+                let _ = store
+                    .put(
+                        &format!("resp_{}", ctx.request_id),
+                        &info.key_id,
+                        &group,
+                        &stored_input_items(&body),
+                        &served,
+                    )
+                    .await;
+            }
+        }
+        state.logs.log_request(build_log_event(&ctx));
+        release_reservation(state, &info, &mut ctx).await;
+        if cached_kind == "STALE" && !cache_key.is_empty() {
+            schedule_stale_refresh(
+                state,
+                &gateway,
+                &info,
+                &ctx,
+                &cache_key,
+                &cache_tags,
+                codec,
+                &resp_model,
+            );
+        }
+        return Ok(json_response(
+            200,
+            served,
+            &[
+                ("x-wiwi-request-id", request_id.clone()),
+                ("x-wiwi-cache", cached_kind.to_string()),
+            ],
+        ));
+    }
+
+    // ---- singleflight identity ---------------------------------------------
+    // Reuse the cache key when the cache computed one; otherwise derive the
+    // same digest, which is exactly the request-equivalence relation (and
+    // includes key_id, so different virtual keys never share a result).
+    let mut flight_key = String::new();
+    if state.singleflight.is_some() && !cache_bypass && cacheable {
+        flight_key = if !cache_key.is_empty() {
+            cache_key.clone()
+        } else {
+            response_cache_key(
+                &ir_req,
+                &group,
+                surf.as_str(),
+                &info.key_id,
+                &anthropic_beta,
+            )
+        };
+    }
+    let dispatch_t0 = std::time::Instant::now();
+    let mut ctx = ctx;
+    let (result, joined, mut ctx) = if !flight_key.is_empty() {
+        let sf = state
+            .singleflight
+            .as_ref()
+            .expect("flight_key is set only when singleflight is on");
+        let gw = gateway.clone();
+        let rm = resp_model.clone();
+        sf.run_owned(&flight_key, ctx, move |mut ctx| {
+            let gw = gw.clone();
+            let rm = rm.clone();
+            async move {
+                let outcome = gw.complete(&mut ctx).await;
+                let result = outcome.map(|turn| {
+                    let payload = (codec.encode)(&turn, &rm, &ctx.request_id);
+                    wiwi_cache::FlightResult {
+                        payload: Value::Object(payload),
+                        usage: ctx.usage.clone(),
+                        cost: ctx.cost,
+                        turn: Some(turn),
+                    }
+                });
+                (result, ctx)
+            }
+        })
+        .await
+    } else {
+        let outcome = gateway.complete(&mut ctx).await;
+        let result = outcome.map(|turn| {
             let payload = (codec.encode)(&turn, &resp_model, &ctx.request_id);
+            wiwi_cache::FlightResult {
+                payload: Value::Object(payload),
+                usage: ctx.usage.clone(),
+                cost: ctx.cost,
+                turn: Some(turn),
+            }
+        });
+        (result, false, ctx)
+    };
+
+    match (result, joined) {
+        (Ok(flight), true) => {
+            // Served from the leader's upstream call: charge nothing, refund
+            // the admission reservation, and log the request with the shared
+            // usage — the same accounting as a response-cache hit.
+            release_reservation(state, &info, &mut ctx).await;
+            ctx.usage = flight.usage;
+            ctx.cost = 0.0;
+            ctx.status = 200;
+            ctx.metadata
+                .insert("singleflight_joined".to_string(), Value::Bool(true));
+            let mut served = flight.payload;
+            rebase_cached_body(&mut served, &ctx.request_id);
+            if codec.store_response && body.get("store") != Some(&Value::Bool(false)) {
+                if let Some(store) = state.response_store().await {
+                    let _ = store
+                        .put(
+                            &format!("resp_{}", ctx.request_id),
+                            &info.key_id,
+                            &group,
+                            &stored_input_items(&body),
+                            &served,
+                        )
+                        .await;
+                }
+            }
+            state.logs.log_request(build_log_event(&ctx));
+            Ok(json_response(
+                200,
+                served,
+                &[
+                    ("x-wiwi-request-id", request_id.clone()),
+                    ("x-wiwi-singleflight", "JOINED".to_string()),
+                ],
+            ))
+        }
+        (Ok(flight), false) => {
+            let payload = match flight.payload {
+                Value::Object(m) => m,
+                // `codec.encode` always returns an object; an unexpected shape
+                // is still served as an empty object rather than a 500.
+                _ => Map::new(),
+            };
             ctx.status = 200;
             record_tpm_usage(state, &info, &ctx).await;
             if info.key_type != wiwi_auth::KeyType::Master
@@ -648,6 +928,32 @@ pub async fn run_chat_like(
                     "virtual key budget exhausted",
                     surf,
                 ));
+            }
+            // Cache only AFTER the budget decision (AUDIT #116): caching above
+            // this point stored the payload of a request that is about to be
+            // refused with 402, and the hit path serves it as a free 200 with
+            // zero spend recorded for the whole TTL.
+            if let Some(c) = cache.as_ref() {
+                if !cache_key.is_empty() && ctx.status == 200 && ctx.error.is_none() {
+                    let bytes =
+                        serde_json::to_vec(&Value::Object(payload.clone())).unwrap_or_default();
+                    c.set(
+                        &cache_key,
+                        wiwi_cache::CacheEntry {
+                            payload: bytes,
+                            media_headers: HashMap::from([(
+                                "content-type".to_string(),
+                                "application/json".to_string(),
+                            )]),
+                            stored_at: wiwi_cache::now_epoch_s(),
+                            request_id: ctx.request_id.clone(),
+                            model: resp_model.clone(),
+                            tags: cache_tags,
+                        },
+                    )
+                    .await;
+                    c.record_fill(dispatch_t0.elapsed().as_secs_f64());
+                }
             }
             if codec.store_response && body.get("store") != Some(&Value::Bool(false)) {
                 if let Some(store) = state.response_store().await {
@@ -665,7 +971,7 @@ pub async fn run_chat_like(
             state.logs.log_request(build_log_event(&ctx));
             Ok(json_response(200, Value::Object(payload), &success_headers))
         }
-        Err(e) => {
+        (Err(e), _) => {
             let (status, etype, message, retry_after) =
                 (e.status, e.etype.clone(), e.message.clone(), e.retry_after);
             ctx.status = status;
@@ -690,6 +996,86 @@ pub async fn run_chat_like(
             Ok(resp)
         }
     }
+}
+
+/// Recompute an expired-but-served stale cache entry once in the background.
+/// One refresh per key: `state.cache_refreshing` holds the in-flight keys.
+#[allow(clippy::too_many_arguments)]
+fn schedule_stale_refresh(
+    state: &SharedState,
+    gateway: &Arc<Gateway>,
+    info: &AuthInfo,
+    source_ctx: &RequestContext,
+    cache_key: &str,
+    cache_tags: &[String],
+    codec: Codec,
+    resp_model: &str,
+) {
+    if !state.cache_refreshing.lock().insert(cache_key.to_string()) {
+        return;
+    }
+    let Some(cache) = state.response_cache.clone() else {
+        state.cache_refreshing.lock().remove(cache_key);
+        return;
+    };
+    let state = state.clone();
+    let gateway = gateway.clone();
+    let info = info.clone();
+    let cache_key = cache_key.to_string();
+    let key_for_task = cache_key.clone();
+    let cache_tags = cache_tags.to_vec();
+    let resp_model = resp_model.to_string();
+    let mut refresh_ctx = RequestContext::new(source_ctx.surface, source_ctx.ir_req.clone());
+    refresh_ctx.auth = Some(Arc::new(info.clone()));
+    refresh_ctx.group = source_ctx.group.clone();
+    refresh_ctx.forward_headers = source_ctx.forward_headers.clone();
+    refresh_ctx.session_id = source_ctx.session_id.clone();
+    refresh_ctx
+        .metadata
+        .insert("cache_background_refresh".to_string(), Value::Bool(true));
+    tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        let mut refresh_ctx = refresh_ctx;
+        let outcome = gateway.complete(&mut refresh_ctx).await;
+        match outcome {
+            Ok(turn) => {
+                let payload = (codec.encode)(&turn, &resp_model, &refresh_ctx.request_id);
+                refresh_ctx.status = 200;
+                if info.key_type != wiwi_auth::KeyType::Master {
+                    let _ = record_spend(&state, &info, &mut refresh_ctx).await;
+                }
+                record_tpm_usage(&state, &info, &refresh_ctx).await;
+                let bytes = serde_json::to_vec(&Value::Object(payload.clone())).unwrap_or_default();
+                cache
+                    .set(
+                        &cache_key,
+                        wiwi_cache::CacheEntry {
+                            payload: bytes,
+                            media_headers: HashMap::from([(
+                                "content-type".to_string(),
+                                "application/json".to_string(),
+                            )]),
+                            stored_at: wiwi_cache::now_epoch_s(),
+                            request_id: refresh_ctx.request_id.clone(),
+                            model: resp_model,
+                            tags: cache_tags,
+                        },
+                    )
+                    .await;
+                cache.record_fill(t0.elapsed().as_secs_f64());
+                state.logs.log_request(build_log_event(&refresh_ctx));
+            }
+            Err(e) => {
+                // Keep serving the old entry next TTL; the failure is logged.
+                tracing::warn!(
+                    request_id = %refresh_ctx.request_id,
+                    detail = %e,
+                    "cache_background_refresh_failed"
+                );
+            }
+        }
+        state.cache_refreshing.lock().remove(&key_for_task);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1001,17 +1387,20 @@ fn inject_id(chunk: &[u8], last_id: i64) -> Vec<u8> {
 
 async fn record_tpm_usage(state: &AppState, info: &AuthInfo, ctx: &RequestContext) {
     if let Some(u) = &ctx.usage {
-        state.limiter.record_tokens(
-            &info.key_id,
-            u.prompt_tokens + u.completion_tokens,
-            &ctx.request_id,
-        );
+        state
+            .limiter
+            .record_tokens(
+                &info.key_id,
+                u.prompt_tokens + u.completion_tokens,
+                &ctx.request_id,
+            )
+            .await;
     }
 }
 
 /// Port of `_release_tpm_reservation`.
 async fn release_reservation(state: &AppState, info: &AuthInfo, ctx: &mut RequestContext) {
-    state.limiter.release(&info.key_id, &ctx.request_id);
+    state.limiter.release(&info.key_id, &ctx.request_id).await;
     if ctx.budget_reserved > 0.0 {
         if let Some(auth) = state.auth.read().await.clone() {
             let _ = auth
@@ -1091,7 +1480,8 @@ pub fn create_app(state: SharedState) -> Router {
         .merge(crate::routers::public::router())
         .merge(crate::routers::auth::router())
         .merge(crate::routers::admin::router())
-        .merge(crate::routers::oauth::router());
+        .merge(crate::routers::oauth::router())
+        .merge(crate::routers::realtime::router());
 
     if let Some(dir) = crate::spa_static::resolve_static_dir() {
         let spa = Arc::new(crate::spa_static::SpaStatic::new(dir));
@@ -1139,4 +1529,47 @@ pub async fn peer_of(req: &Request) -> Option<std::net::SocketAddr> {
     req.extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0)
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::{client_ip, peer_is_trusted, request_is_https};
+    use axum::http::{HeaderMap, HeaderValue};
+    use std::net::SocketAddr;
+
+    fn peer(addr: &str) -> Option<SocketAddr> {
+        Some(addr.parse().unwrap())
+    }
+
+    fn headers(name: &'static str, value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(name, HeaderValue::from_str(value).unwrap());
+        h
+    }
+
+    #[test]
+    fn trusted_peer_parses_cidrs_and_exact_ips() {
+        let trusted = vec!["127.0.0.1/32".to_string(), "10.0.0.0/8".to_string()];
+        assert!(peer_is_trusted(peer("10.1.2.3:1234"), &trusted));
+        assert!(peer_is_trusted(peer("127.0.0.1:1234"), &trusted));
+        assert!(!peer_is_trusted(peer("192.168.0.1:1234"), &trusted));
+        assert!(!peer_is_trusted(None, &trusted));
+        assert!(!peer_is_trusted(peer("10.0.0.1:1"), &[]));
+    }
+
+    #[test]
+    fn forwarded_headers_are_ignored_from_untrusted_peers() {
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let h = headers("x-forwarded-for", "203.0.113.9, 10.0.0.2");
+        assert_eq!(
+            client_ip(&h, peer("198.51.100.4:1"), &trusted),
+            "198.51.100.4"
+        );
+        assert_eq!(client_ip(&h, peer("10.0.0.2:1"), &trusted), "203.0.113.9");
+
+        let proto = headers("x-forwarded-proto", "https, http");
+        assert!(!request_is_https(&proto, peer("198.51.100.4:1"), &trusted));
+        assert!(request_is_https(&proto, peer("10.0.0.2:1"), &trusted));
+        assert!(!request_is_https(&proto, peer("10.0.0.2:1"), &[]));
+    }
 }

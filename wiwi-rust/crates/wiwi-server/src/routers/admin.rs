@@ -103,6 +103,9 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/stats/overview", get(stats_overview))
         .route("/admin/stats/timeseries", get(stats_timeseries))
         .route("/admin/stats/keys-usage", get(stats_keys_usage))
+        // -- response cache (admin_cache.py) ---------------------------------
+        .route("/admin/cache/stats", get(cache_stats))
+        .route("/admin/cache/invalidate", post(cache_invalidate))
         // -- pricing ---------------------------------------------------------
         .route("/admin/pricing", get(list_pricing))
         .route(
@@ -149,7 +152,7 @@ pub fn router() -> Router<SharedState> {
         )
         .route(
             "/admin/cline/oauth/disconnect",
-            post(crate::routers::oauth::cline_disconnect),
+            delete(crate::routers::oauth::cline_disconnect),
         )
         .route(
             "/admin/cline/oauth/refresh",
@@ -173,7 +176,7 @@ pub fn router() -> Router<SharedState> {
         )
         .route(
             "/admin/hermes/oauth/disconnect",
-            post(crate::routers::oauth::hermes_disconnect),
+            delete(crate::routers::oauth::hermes_disconnect),
         )
 }
 
@@ -2212,6 +2215,97 @@ async fn stats_timeseries(
         Ok(v) => json_response(200, v, &[]),
         Err(e) => err(400, "invalid_request_error", e),
     }
+}
+
+// -- response cache (admin_cache.py) -----------------------------------------
+//
+// Stats come from the backend's lifetime counters, never the request-log ring
+// buffer. Invalidate validates its scope BEFORE consulting the cache, so a
+// scope-less request is a 400 even when caching is off (same as Python).
+
+async fn cache_stats(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_admin(&state, &headers).await {
+        return e.into_response();
+    }
+    let cache = state.response_cache.as_ref();
+    let stats = cache.map(|c| c.stats_snapshot()).unwrap_or(Value::Null);
+    let singleflight = match state.singleflight.as_ref() {
+        Some(sf) => json!({
+            "enabled": true,
+            "leaders": sf.leaders.load(std::sync::atomic::Ordering::Relaxed),
+            "joined": sf.joined.load(std::sync::atomic::Ordering::Relaxed),
+            "bypassed": sf.bypassed.load(std::sync::atomic::Ordering::Relaxed),
+            "active_flights": sf.active_flights(),
+        }),
+        None => json!({"enabled": false}),
+    };
+    json_response(
+        200,
+        json!({
+            "enabled": cache.is_some(),
+            "backend": cache.map(|c| c.kind()).unwrap_or("none"),
+            "stats": stats,
+            // The semantic cache is not ported (see state.rs startup warning).
+            "semantic": {"enabled": false},
+            "singleflight": singleflight,
+        }),
+        &[],
+    )
+}
+
+async fn cache_invalidate(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let actor = match require_admin(&state, &headers).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let tag = q.get("tag").filter(|s| !s.is_empty()).cloned();
+    let model = q.get("model").filter(|s| !s.is_empty()).cloned();
+    let all = q
+        .get("all")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"));
+    if !all && tag.is_none() && model.is_none() {
+        return err(
+            400,
+            "invalid_request_error",
+            "specify tag=<label>, model=<model_name>, or all=true",
+        );
+    }
+    let Some(cache) = state.response_cache.as_ref() else {
+        return json_response(
+            200,
+            json!({"enabled": false, "invalidated": 0, "backend": "none"}),
+            &[],
+        );
+    };
+    let (scope, removed) = if all || tag.as_deref() == Some("*") {
+        ("all".to_string(), cache.clear().await)
+    } else {
+        let effective = tag.unwrap_or_else(|| format!("model:{}", model.unwrap_or_default()));
+        let removed = cache.delete_by_tag(&effective).await;
+        (effective, removed)
+    };
+    audit(
+        &state,
+        &actor.username,
+        "cache.invalidate",
+        &scope,
+        json!({"removed": removed}),
+    )
+    .await;
+    json_response(
+        200,
+        json!({
+            "enabled": true,
+            "backend": cache.kind(),
+            "scope": scope,
+            "invalidated": removed,
+        }),
+        &[],
+    )
 }
 
 // -- pricing -----------------------------------------------------------------

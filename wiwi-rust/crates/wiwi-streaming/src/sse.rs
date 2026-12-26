@@ -392,7 +392,11 @@ pub fn sse_frame(event: &str, payload: &[u8], event_id: Option<&str>) -> Vec<u8>
         while i < payload.len() {
             if payload[i] == b'\r' {
                 normalized.push(b'\n');
-                i += if i + 1 < payload.len() && payload[i + 1] == b'\n' { 2 } else { 1 };
+                i += if i + 1 < payload.len() && payload[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
             } else {
                 normalized.push(payload[i]);
                 i += 1;

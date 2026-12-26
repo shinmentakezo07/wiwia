@@ -10,20 +10,48 @@
 //! - capacity is bounded by Redis, not by `cache_settings.max_entries`
 //!
 //! The payload is binary, so it is base64-armored inside an otherwise
-//! ordinary JSON document. Every Redis call is wrapped: a cache must never
-//! fail a request, so an unreachable Redis degrades to "always miss" rather
-//! than raising into the request path.
+//! ordinary JSON document. Payloads >= `compress_min_bytes` are zlib-compressed
+//! before base64 and marked `"comp": "zlib"`; plain uncompressed docs (and
+//! entries written by older versions) decode unchanged. Every Redis call is
+//! wrapped: a cache must never fail a request, so an unreachable Redis degrades
+//! to "always miss" rather than raising into the request path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use parking_lot::Mutex;
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 use crate::interface::{now_epoch_s, CacheBackend, CacheEntry};
+use crate::policy::classify_entry_age;
+use crate::stats::CacheStats;
 
 const DEFAULT_PREFIX: &str = "wiwi:rsp";
+/// Bound the first-connect attempt so a configured-but-down Redis degrades to
+/// "always miss" promptly instead of holding a request behind the connection
+/// manager's default retry schedule. Same policy as the rate limiter.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// After a connect failure, skip Redis attempts for this long.
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(2);
+
+fn zlib_compress(data: &[u8]) -> Option<Vec<u8>> {
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+    enc.write_all(data).ok()?;
+    enc.finish().ok()
+}
+
+fn zlib_decompress(data: &[u8]) -> Option<Vec<u8>> {
+    let mut dec = flate2::read::ZlibDecoder::new(data);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).ok()?;
+    Some(out)
+}
 
 pub struct RedisResponseCache {
     url: String,
@@ -33,6 +61,8 @@ pub struct RedisResponseCache {
     /// `MemoryResponseCache` (a disabled-by-TTL cache). Short-circuits below
     /// keep the meaning explicit instead of relying on SETEX's clamp.
     disabled: bool,
+    stale_grace_s: f64,
+    compress_min_bytes: usize,
     client: tokio::sync::Mutex<Option<redis::aio::ConnectionManager>>,
     /// Observability for the swallow-everything policy. A backend that is
     /// *configured* but never reachable makes every request a miss while the
@@ -42,18 +72,36 @@ pub struct RedisResponseCache {
     /// the hot path. `errors` is the lifetime count.
     degraded: AtomicBool,
     errors: AtomicU64,
+    stats: CacheStats,
+    /// Best-effort record of tag names written so `clear` can also drop
+    /// their set keys even if SCAN is unavailable.
+    known_tags: Mutex<HashSet<String>>,
+    /// Time of the last failed connect attempt, for a short circuit-breaker
+    /// that keeps the degraded path fast when Redis is down.
+    last_failure: std::sync::Mutex<Option<Instant>>,
 }
 
 impl RedisResponseCache {
-    pub fn new(url: &str, ttl_s: f64, prefix: Option<&str>) -> Self {
+    pub fn new(
+        url: &str,
+        ttl_s: f64,
+        prefix: Option<&str>,
+        stale_grace_s: f64,
+        compress_min_bytes: i64,
+    ) -> Self {
         RedisResponseCache {
             url: url.to_string(),
             ttl_s,
             prefix: prefix.unwrap_or(DEFAULT_PREFIX).to_string(),
             disabled: ttl_s <= 0.0,
+            stale_grace_s: stale_grace_s.max(0.0),
+            compress_min_bytes: compress_min_bytes.max(0) as usize,
             client: tokio::sync::Mutex::new(None),
             degraded: AtomicBool::new(false),
             errors: AtomicU64::new(0),
+            stats: CacheStats::new(),
+            known_tags: Mutex::new(HashSet::new()),
+            last_failure: std::sync::Mutex::new(None),
         }
     }
 
@@ -65,6 +113,14 @@ impl RedisResponseCache {
         self.disabled
     }
 
+    pub fn stale_grace_s(&self) -> f64 {
+        self.stale_grace_s
+    }
+
+    pub fn compress_min_bytes(&self) -> usize {
+        self.compress_min_bytes
+    }
+
     /// Lazily create the client so construction never touches the network —
     /// and a disabled-by-TTL cache never connects at all.
     async fn redis(&self) -> Result<redis::aio::ConnectionManager, redis::RedisError> {
@@ -72,14 +128,44 @@ impl RedisResponseCache {
         if let Some(c) = guard.as_ref() {
             return Ok(c.clone());
         }
+        if let Ok(f) = self.last_failure.lock() {
+            if f.is_some_and(|t| t.elapsed() < FAILURE_COOLDOWN) {
+                return Err(redis::RedisError::from((
+                    redis::ErrorKind::IoError,
+                    "redis connect cooldown",
+                )));
+            }
+        }
         let client = redis::Client::open(self.url.as_str())?;
-        let mgr = client.get_connection_manager().await?;
-        *guard = Some(mgr.clone());
-        Ok(mgr)
+        let config = redis::aio::ConnectionManagerConfig::new()
+            .set_connection_timeout(CONNECT_TIMEOUT)
+            .set_response_timeout(RESPONSE_TIMEOUT)
+            .set_number_of_retries(1)
+            .set_factor(50)
+            .set_max_delay(100);
+        match client.get_connection_manager_with_config(config).await {
+            Ok(mgr) => {
+                if let Ok(mut f) = self.last_failure.lock() {
+                    *f = None;
+                }
+                *guard = Some(mgr.clone());
+                Ok(mgr)
+            }
+            Err(e) => {
+                if let Ok(mut f) = self.last_failure.lock() {
+                    *f = Some(Instant::now());
+                }
+                Err(e)
+            }
+        }
     }
 
     fn key(&self, key: &str) -> String {
         format!("{}:{}", self.prefix, key)
+    }
+
+    fn tag_key(&self, tag: &str) -> String {
+        format!("{}:tag:{}", self.prefix, tag)
     }
 
     /// Record a swallowed Redis failure; warn once per outage.
@@ -104,16 +190,35 @@ impl RedisResponseCache {
     // -- serialization ------------------------------------------------------
     // The payload is bytes and JSON refuses to serialize bytes, so the
     // payload is base64-armored inside an otherwise-ordinary JSON document.
+    // Payloads >= compress_min_bytes are zlib-compressed before base64 and
+    // marked "comp": "zlib" (below the threshold, or when compression fails,
+    // the raw payload is stored and `comp` is absent).
 
-    fn encode(entry: &CacheEntry) -> Vec<u8> {
-        let doc = serde_json::json!({
-            "payload": base64::engine::general_purpose::STANDARD.encode(&entry.payload),
-            "media_headers": entry.media_headers,
-            "stored_at": entry.stored_at,
-            "request_id": entry.request_id,
-            "model": entry.model,
-        });
-        serde_json::to_vec(&doc).unwrap_or_default()
+    fn encode(entry: &CacheEntry, compress_min_bytes: usize) -> Vec<u8> {
+        let mut raw = entry.payload.clone();
+        let mut comp = "";
+        if compress_min_bytes > 0 && raw.len() >= compress_min_bytes {
+            if let Some(c) = zlib_compress(&raw) {
+                raw = c;
+                comp = "zlib";
+            }
+        }
+        let mut doc = serde_json::Map::new();
+        doc.insert(
+            "payload".into(),
+            Value::String(base64::engine::general_purpose::STANDARD.encode(&raw)),
+        );
+        doc.insert("media_headers".into(), json!(entry.media_headers));
+        doc.insert("stored_at".into(), json!(entry.stored_at));
+        doc.insert("request_id".into(), json!(entry.request_id));
+        doc.insert("model".into(), json!(entry.model));
+        if !comp.is_empty() {
+            doc.insert("comp".into(), Value::String(comp.to_string()));
+        }
+        if !entry.tags.is_empty() {
+            doc.insert("tags".into(), json!(entry.tags));
+        }
+        serde_json::to_vec(&Value::Object(doc)).unwrap_or_default()
     }
 
     fn decode(raw: &[u8]) -> Option<CacheEntry> {
@@ -128,18 +233,26 @@ impl RedisResponseCache {
             request_id: String,
             #[serde(default)]
             model: String,
+            #[serde(default)]
+            comp: Option<String>,
+            #[serde(default)]
+            tags: Vec<String>,
         }
         // A corrupt entry is just a miss.
         let doc: Doc = serde_json::from_slice(raw).ok()?;
-        let payload = base64::engine::general_purpose::STANDARD
+        let mut payload = base64::engine::general_purpose::STANDARD
             .decode(doc.payload.as_bytes())
             .ok()?;
+        if doc.comp.as_deref() == Some("zlib") {
+            payload = zlib_decompress(&payload)?;
+        }
         Some(CacheEntry {
             payload,
             media_headers: doc.media_headers,
             stored_at: doc.stored_at,
             request_id: doc.request_id,
             model: doc.model,
+            tags: doc.tags,
         })
     }
 }
@@ -147,14 +260,24 @@ impl RedisResponseCache {
 #[async_trait]
 impl CacheBackend for RedisResponseCache {
     async fn get(&self, key: &str) -> Option<CacheEntry> {
+        self.get_for_freshness(key, Some(0.0)).await.0
+    }
+
+    async fn get_for_freshness(
+        &self,
+        key: &str,
+        stale_grace_s: Option<f64>,
+    ) -> (Option<CacheEntry>, &'static str) {
         if self.disabled {
-            return None;
+            self.stats.record_miss();
+            return (None, "miss");
         }
         let conn = match self.redis().await {
             Ok(c) => c,
             Err(e) => {
                 self.failed("get", &e);
-                return None;
+                self.stats.record_miss();
+                return (None, "miss");
             }
         };
         let mut conn = conn;
@@ -162,12 +285,47 @@ impl CacheBackend for RedisResponseCache {
             Ok(v) => v,
             Err(e) => {
                 self.failed("get", &e);
-                return None;
+                self.stats.record_miss();
+                return (None, "miss");
             }
         };
         self.succeeded();
-        let raw = raw?;
-        Self::decode(&raw)
+        let Some(raw) = raw else {
+            self.stats.record_miss();
+            return (None, "miss");
+        };
+        let Some(entry) = Self::decode(&raw) else {
+            self.stats.record_miss();
+            return (None, "miss");
+        };
+        let grace = stale_grace_s.unwrap_or(self.stale_grace_s);
+        if grace <= 0.0 || entry.stored_at <= 0.0 {
+            // Fresh-only lookup: Redis SETEX TTL is authoritative (and a key
+            // stored under stale_grace_s>0 with age > ttl_s must not leak
+            // through plain get()). Verify logical TTL when stored_at exists
+            // and Redis keys were given a stale-extended expiry.
+            if grace <= 0.0
+                && self.stale_grace_s > 0.0
+                && entry.stored_at > 0.0
+                && classify_entry_age(now_epoch_s() - entry.stored_at, self.ttl_s, 0.0) != "fresh"
+            {
+                self.stats.record_miss();
+                return (None, "miss");
+            }
+            self.stats.record_hit();
+            return (Some(entry), "fresh");
+        }
+        let state = classify_entry_age(now_epoch_s() - entry.stored_at, self.ttl_s, grace);
+        if state == "miss" {
+            self.stats.record_miss();
+            return (None, "miss");
+        }
+        if state == "stale" {
+            self.stats.record_stale_hit();
+        } else {
+            self.stats.record_hit();
+        }
+        (Some(entry), state)
     }
 
     async fn set(&self, key: &str, entry: CacheEntry) {
@@ -178,17 +336,18 @@ impl CacheBackend for RedisResponseCache {
             return;
         }
         // SETEX rejects a non-positive expiry, and int(0.9) == 0 would raise
-        // mid-request for a sub-second TTL. Clamp instead.
-        let ttl = std::cmp::max(1i64, self.ttl_s as i64) as u64;
-        let entry = if entry.stored_at == 0.0 {
-            CacheEntry {
-                stored_at: now_epoch_s(),
-                ..entry
-            }
+        // mid-request for a sub-second TTL. Clamp instead. Fold the stale
+        // grace into the Redis expiry so get_for_freshness can classify it.
+        let expiry_s = self.ttl_s + self.stale_grace_s;
+        let ttl = std::cmp::max(1i64, expiry_s as i64) as u64;
+        let stored_at = if entry.stored_at == 0.0 {
+            now_epoch_s()
         } else {
-            entry
+            entry.stored_at
         };
-        let payload = Self::encode(&entry);
+        let entry = CacheEntry { stored_at, ..entry };
+        let tags = entry.tags.clone();
+        let payload = Self::encode(&entry, self.compress_min_bytes);
         let conn = match self.redis().await {
             Ok(c) => c,
             Err(e) => {
@@ -200,8 +359,34 @@ impl CacheBackend for RedisResponseCache {
         let res: redis::RedisResult<()> =
             redis::AsyncCommands::set_ex(&mut conn, self.key(key), payload, ttl).await;
         match res {
-            Ok(()) => self.succeeded(),
-            Err(e) => self.failed("set", &e),
+            Ok(()) => {
+                self.succeeded();
+                self.stats.record_store();
+            }
+            Err(e) => {
+                self.failed("set", &e);
+                return;
+            }
+        }
+        if !tags.is_empty() {
+            // Tag index bookkeeping is strictly best-effort: a failed tag
+            // write must never fail the cache write itself.
+            for tag in tags {
+                let tkey = self.tag_key(&tag);
+                let sadd: redis::RedisResult<i64> = redis::cmd("SADD")
+                    .arg(&tkey)
+                    .arg(key)
+                    .query_async(&mut conn)
+                    .await;
+                let expire: redis::RedisResult<i64> = redis::cmd("EXPIRE")
+                    .arg(&tkey)
+                    .arg(ttl)
+                    .query_async(&mut conn)
+                    .await;
+                if sadd.is_ok() && expire.is_ok() {
+                    self.known_tags.lock().insert(tag);
+                }
+            }
         }
     }
 
@@ -216,9 +401,122 @@ impl CacheBackend for RedisResponseCache {
         let mut conn = conn;
         let res: redis::RedisResult<i64> =
             redis::AsyncCommands::del(&mut conn, self.key(key)).await;
-        if let Err(e) = res {
-            self.failed("delete", &e);
+        match res {
+            Ok(_) => self.stats.record_delete(),
+            Err(e) => self.failed("delete", &e),
         }
+    }
+
+    async fn delete_by_tag(&self, tag: &str) -> usize {
+        if self.disabled {
+            return 0;
+        }
+        let conn = match self.redis().await {
+            Ok(c) => c,
+            Err(e) => {
+                self.failed("delete_by_tag", &e);
+                return 0;
+            }
+        };
+        let mut conn = conn;
+        let res: redis::RedisResult<Vec<String>> = redis::cmd("SMEMBERS")
+            .arg(self.tag_key(tag))
+            .query_async(&mut conn)
+            .await;
+        let members = match res {
+            Ok(m) => m,
+            Err(e) => {
+                self.failed("delete_by_tag", &e);
+                return 0;
+            }
+        };
+        let mut removed = 0usize;
+        for m in members {
+            let r: redis::RedisResult<i64> =
+                redis::AsyncCommands::del(&mut conn, self.key(&m)).await;
+            match r {
+                Ok(n) => removed += n.max(0) as usize,
+                Err(e) => {
+                    self.failed("delete_by_tag", &e);
+                    return removed;
+                }
+            }
+        }
+        let _: redis::RedisResult<i64> =
+            redis::AsyncCommands::del(&mut conn, self.tag_key(tag)).await;
+        self.stats.record_invalidations(removed as u64);
+        removed
+    }
+
+    async fn clear(&self) -> usize {
+        if self.disabled {
+            return 0;
+        }
+        let conn = match self.redis().await {
+            Ok(c) => c,
+            Err(e) => {
+                self.failed("clear", &e);
+                return 0;
+            }
+        };
+        let mut conn = conn;
+        let mut removed = 0usize;
+        let pattern = format!("{}:*", self.prefix);
+        let mut cursor: u64 = 0;
+        loop {
+            let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(200)
+                .query_async(&mut conn)
+                .await;
+            let (next, keys) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    self.failed("clear", &e);
+                    return removed;
+                }
+            };
+            for k in keys {
+                let r: redis::RedisResult<i64> = redis::AsyncCommands::del(&mut conn, &k).await;
+                match r {
+                    Ok(n) => removed += n.max(0) as usize,
+                    Err(e) => {
+                        self.failed("clear", &e);
+                        return removed;
+                    }
+                }
+            }
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+        }
+        self.known_tags.lock().clear();
+        self.stats.record_invalidations(removed as u64);
+        removed
+    }
+
+    fn stats_snapshot(&self) -> Value {
+        let mut snap = self.stats.snapshot();
+        snap.insert("backend".into(), Value::from("redis"));
+        snap.insert(
+            "degraded".into(),
+            Value::from(self.degraded.load(Ordering::Relaxed)),
+        );
+        snap.insert("errors".into(), Value::from(self.errors()));
+        snap.insert(
+            "compress_min_bytes".into(),
+            Value::from(self.compress_min_bytes as i64),
+        );
+        snap.insert("stale_grace_s".into(), Value::from(self.stale_grace_s));
+        Value::Object(snap)
+    }
+
+    fn record_fill(&self, seconds: f64) {
+        self.stats.record_fill(seconds);
     }
 
     async fn aclose(&self) {
@@ -237,16 +535,21 @@ impl CacheBackend for RedisResponseCache {
 mod tests {
     use super::*;
 
-    #[test]
-    fn encode_decode_roundtrip() {
-        let entry = CacheEntry {
+    fn sample_entry() -> CacheEntry {
+        CacheEntry {
             payload: vec![0, 159, 146, 150],
             media_headers: HashMap::from([("content-type".to_string(), "image/png".to_string())]),
             stored_at: 12.5,
             request_id: "req-1".into(),
             model: "m".into(),
-        };
-        let raw = RedisResponseCache::encode(&entry);
+            tags: vec!["model:m".into()],
+        }
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let entry = sample_entry();
+        let raw = RedisResponseCache::encode(&entry, 1024);
         let back = RedisResponseCache::decode(&raw).expect("decodes");
         assert_eq!(back, entry);
     }
@@ -256,20 +559,103 @@ mod tests {
         assert!(RedisResponseCache::decode(b"not json").is_none());
         assert!(RedisResponseCache::decode(br#"{"payload": "!!!"}"#).is_none());
         assert!(RedisResponseCache::decode(br#"{"payload": "aGk="}"#).is_some());
+        // A payload marked zlib that is not zlib is a miss, not garbage bytes.
+        assert!(
+            RedisResponseCache::decode(br#"{"payload": "aGk=", "comp": "zlib"}"#).is_none(),
+            "corrupt compressed payload must decode as a miss"
+        );
+    }
+
+    #[test]
+    fn large_payloads_are_zlib_compressed_and_plain_ones_are_not() {
+        let big = CacheEntry {
+            payload: vec![b'a'; 4096],
+            ..sample_entry()
+        };
+        let raw = RedisResponseCache::encode(&big, 1024);
+        let doc: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(doc["comp"], "zlib");
+        assert!(
+            raw.len() < 4096,
+            "compressed encoding ({} bytes) must be smaller than the payload",
+            raw.len()
+        );
+        assert_eq!(RedisResponseCache::decode(&raw).unwrap(), big);
+
+        // Below the threshold: no comp marker, raw payload.
+        let small = CacheEntry {
+            payload: vec![b'a'; 16],
+            ..sample_entry()
+        };
+        let raw = RedisResponseCache::encode(&small, 1024);
+        let doc: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(doc.get("comp").is_none());
+        assert_eq!(RedisResponseCache::decode(&raw).unwrap(), small);
+
+        // compress_min_bytes = 0 disables compression entirely.
+        let raw = RedisResponseCache::encode(&big, 0);
+        let doc: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(doc.get("comp").is_none());
+        assert_eq!(RedisResponseCache::decode(&raw).unwrap(), big);
+    }
+
+    #[test]
+    fn tags_roundtrip_and_empty_tags_are_omitted() {
+        let with_tags = sample_entry();
+        let raw = RedisResponseCache::encode(&with_tags, 1024);
+        let doc: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(doc["tags"], json!(["model:m"]));
+        assert_eq!(RedisResponseCache::decode(&raw).unwrap().tags, ["model:m"]);
+
+        let untagged = CacheEntry {
+            tags: Vec::new(),
+            ..sample_entry()
+        };
+        let raw = RedisResponseCache::encode(&untagged, 1024);
+        let doc: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(doc.get("tags").is_none());
+        assert!(RedisResponseCache::decode(&raw).unwrap().tags.is_empty());
     }
 
     #[test]
     fn keys_are_prefixed() {
-        let c = RedisResponseCache::new("redis://x", 30.0, None);
+        let c = RedisResponseCache::new("redis://x", 30.0, None, 0.0, 1024);
         assert_eq!(c.key("abc"), "wiwi:rsp:abc");
-        let c = RedisResponseCache::new("redis://x", 30.0, Some("p"));
+        assert_eq!(c.tag_key("t"), "wiwi:rsp:tag:t");
+        let c = RedisResponseCache::new("redis://x", 30.0, Some("p"), 0.0, 1024);
         assert_eq!(c.key("abc"), "p:abc");
     }
 
     #[test]
     fn non_positive_ttl_disables_without_raising() {
-        assert!(RedisResponseCache::new("", 0.0, None).is_disabled());
-        assert!(RedisResponseCache::new("", -1.0, None).is_disabled());
-        assert!(!RedisResponseCache::new("", 1.0, None).is_disabled());
+        assert!(RedisResponseCache::new("", 0.0, None, 0.0, 1024).is_disabled());
+        assert!(RedisResponseCache::new("", -1.0, None, 0.0, 1024).is_disabled());
+        assert!(!RedisResponseCache::new("", 1.0, None, 0.0, 1024).is_disabled());
+    }
+
+    #[tokio::test]
+    async fn disabled_backend_is_a_permanent_miss_without_connecting() {
+        let c = RedisResponseCache::new("redis://127.0.0.1:1", 0.0, None, 0.0, 1024);
+        let (entry, state) = c.get_for_freshness("k", Some(0.0)).await;
+        assert!(entry.is_none());
+        assert_eq!(state, "miss");
+        c.set("k", sample_entry()).await;
+        assert_eq!(c.stats_snapshot()["misses"], 1);
+        assert_eq!(c.stats_snapshot()["stores"], 0);
+        assert_eq!(c.errors(), 0);
+        assert_eq!(c.delete_by_tag("t").await, 0);
+        assert_eq!(c.clear().await, 0);
+    }
+
+    #[tokio::test]
+    async fn unreachable_redis_degrades_to_miss_and_counts_errors() {
+        let c = RedisResponseCache::new("redis://127.0.0.1:1", 30.0, None, 0.0, 1024);
+        let (entry, state) = c.get_for_freshness("k", Some(0.0)).await;
+        assert!(entry.is_none());
+        assert_eq!(state, "miss");
+        let snap = c.stats_snapshot();
+        assert!(c.errors() >= 1);
+        assert_eq!(snap["degraded"], true);
+        assert_eq!(snap["backend"], "redis");
     }
 }

@@ -5,7 +5,7 @@
 //! tables and the same "YAML first, DB rows layered over it" merge, with the
 //! admin mutation surface the dashboard actually calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::Arc;
@@ -623,6 +623,17 @@ impl ConfigStore {
         Ok(row.and_then(|r| serde_json::from_str(&r.text(0).unwrap_or_default()).ok()))
     }
 
+    /// Port of `delete_setting`.
+    pub async fn delete_setting(&self, key: &str) -> Result<(), sqlx::Error> {
+        self.db
+            .execute(
+                "DELETE FROM settings WHERE key = :k",
+                &[("k", SqlVal::text(key))],
+            )
+            .await?;
+        Ok(())
+    }
+
     // -- startup loading ---------------------------------------------------
 
     /// Provider rows, ordered so YAML entries keep their file position and the
@@ -728,10 +739,9 @@ pub struct ResponseStore {
 
 impl ResponseStore {
     pub fn new(db: Db, ttl_s: f64) -> Self {
-        ResponseStore {
-            db,
-            ttl_s: ttl_s.max(1.0),
-        }
+        // Keep the configured TTL verbatim: non-positive disables expiry
+        // (`response_state` and `sweep` both honour `ttl_s <= 0` -> never expire).
+        ResponseStore { db, ttl_s }
     }
 
     pub async fn startup(&self) -> Result<(), sqlx::Error> {
@@ -768,6 +778,7 @@ impl ResponseStore {
                 ],
             )
             .await?;
+        wiwi_core::state_machines::RESPONSE.fire("put", id);
         Ok(())
     }
 
@@ -776,42 +787,77 @@ impl ResponseStore {
             .db
             .fetch_optional(
                 "SELECT id, created_at, key_id, model_group, input_json, output_json \
-                 FROM stored_responses WHERE id = :id AND key_id = :key",
-                &[("id", SqlVal::text(id)), ("key", SqlVal::text(key_id))],
+                 FROM stored_responses WHERE id = :id",
+                &[("id", SqlVal::text(id))],
             )
             .await?;
         let Some(row) = row else { return Ok(None) };
         let created_at = row.opt_real(1).unwrap_or(None).unwrap_or(0.0);
-        if wiwi_recovery::wall_clock() - created_at > self.ttl_s {
-            // Expiry is enforced on read (the Python's contract).
+        if wiwi_core::state_machines::response_state(
+            created_at,
+            self.ttl_s,
+            wiwi_recovery::wall_clock(),
+        ) == "expired"
+        {
+            // Expiry on read, not only in the sweeper: a row past its TTL must
+            // never be served just because the sweeper has not run yet.
+            wiwi_core::state_machines::RESPONSE.fire("expire", id);
             return Ok(None);
         }
-        let input: Vec<Value> =
-            serde_json::from_str(&row.text(4).unwrap_or_default()).unwrap_or_default();
+        let row_key = row.text(2).unwrap_or_default();
+        // Another key's transcript is indistinguishable from absent (the master
+        // key may read any key's response, as in Python).
+        if key_id != "master" && row_key != key_id {
+            return Ok(None);
+        }
+        let input: Value =
+            serde_json::from_str(&row.text(4).unwrap_or_default()).unwrap_or(Value::Null);
         let output: Value =
             serde_json::from_str(&row.text(5).unwrap_or_default()).unwrap_or(Value::Null);
+        let Some(input_arr) = input.as_array() else {
+            tracing::warn!(response_id = %id, "stored_response_corrupt");
+            return Ok(None);
+        };
+        if !output.is_object() {
+            tracing::warn!(response_id = %id, "stored_response_corrupt");
+            return Ok(None);
+        }
         Ok(Some(StoredResponse {
             id: row.text(0).unwrap_or_default(),
             created_at,
-            key_id: row.text(2).unwrap_or_default(),
+            key_id: row_key,
             model_group: row.text(3).unwrap_or_default(),
-            input,
+            input: input_arr.clone(),
             output,
         }))
     }
 
     pub async fn delete(&self, id: &str, key_id: &str) -> Result<bool, sqlx::Error> {
-        Ok(self
-            .db
-            .execute(
-                "DELETE FROM stored_responses WHERE id = :id AND key_id = :key",
-                &[("id", SqlVal::text(id)), ("key", SqlVal::text(key_id))],
-            )
-            .await?
-            > 0)
+        let removed = if key_id == "master" {
+            self.db
+                .execute(
+                    "DELETE FROM stored_responses WHERE id = :id",
+                    &[("id", SqlVal::text(id))],
+                )
+                .await?
+        } else {
+            self.db
+                .execute(
+                    "DELETE FROM stored_responses WHERE id = :id AND key_id = :key",
+                    &[("id", SqlVal::text(id)), ("key", SqlVal::text(key_id))],
+                )
+                .await?
+        };
+        if removed > 0 {
+            wiwi_core::state_machines::RESPONSE.fire("delete", id);
+        }
+        Ok(removed > 0)
     }
 
     pub async fn sweep(&self) -> Result<u64, sqlx::Error> {
+        if self.ttl_s <= 0.0 {
+            return Ok(0);
+        }
         let cutoff = wiwi_recovery::wall_clock() - self.ttl_s;
         self.db
             .execute(
@@ -893,6 +939,16 @@ pub struct AppState {
     pub response_store: RwLock<Option<Arc<ResponseStore>>>,
     pub limiter: Limiter,
     pub journals: Arc<wiwi_streaming::tape_store::JournalStore>,
+    /// Exact-match response cache (docs/CORE.md §6), built when
+    /// `cache_settings.enabled`; backend is Redis when `redis_url` is set,
+    /// memory otherwise. `None` = caching off.
+    pub response_cache: Option<Arc<dyn wiwi_cache::CacheBackend>>,
+    /// Concurrent identical-request dedupe (`wiwi_settings.singleflight_enabled`).
+    /// Off by default: it changes billing (one charge for N served requests).
+    pub singleflight: Option<Arc<wiwi_cache::SingleFlight<wiwi_providers::base::WiwiError>>>,
+    /// Cache keys with a stale-while-revalidate refresh in flight, so a hot
+    /// stale key schedules one background recompute, not one per request.
+    pub cache_refreshing: parking_lot::Mutex<HashSet<String>>,
     pub alert_rules: RwLock<Vec<Value>>,
     /// Cached Cline model list (5-minute TTL, `GET /admin/cline/models`).
     pub cline_models_cache: RwLock<Option<crate::routers::admin::ClineModelsCache>>,
@@ -910,6 +966,15 @@ pub struct AppState {
     /// `start_oauth_refreshers` is called from startup (mirrors Python's
     /// `state.hermes_refresh`).
     pub hermes_refresh: RwLock<Option<Arc<wiwi_providers::hermes_auto_refresh::HermesAutoRefresh>>>,
+    /// Lazily-built workers for pre-lifespan callers (tests, minimal
+    /// states) — Python's `_worker_for` fallback, cached on the state so
+    /// it dies with it. Never started: only their lock/circuit/ownership
+    /// logic is used, and a second sweeper would double-rotate
+    /// single-use grants.
+    cline_refresh_fallback:
+        RwLock<Option<Arc<wiwi_providers::cline_auto_refresh::ClineAutoRefresh>>>,
+    hermes_refresh_fallback:
+        RwLock<Option<Arc<wiwi_providers::hermes_auto_refresh::HermesAutoRefresh>>>,
 }
 
 impl AppState {
@@ -939,10 +1004,65 @@ impl AppState {
             }));
         }
         let rs = &config.router_settings;
-        let limiter = Limiter::Memory(wiwi_ratelimit::RateLimiter::new(
-            rs.global_rpm,
-            rs.global_tpm,
-        ));
+        // Redis-backed limiting when a URL is configured (REDIS_URL env
+        // overrides config, mirroring DATABASE_URL): the in-memory limiter
+        // is per-process, so N workers multiply every rpm/tpm cap by N.
+        // RedisRateLimiter falls back to memory on a connection failure, so
+        // a configured-but-unavailable Redis degrades rather than refusing
+        // traffic.
+        let limiter_redis = std::env::var("REDIS_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let url = config.general_settings.redis_url.trim();
+                if url.is_empty() {
+                    None
+                } else {
+                    Some(url.to_string())
+                }
+            });
+        let limiter = match limiter_redis.as_deref() {
+            Some(url) => Limiter::Redis(Box::new(wiwi_ratelimit::RedisRateLimiter::new(
+                url,
+                rs.global_rpm,
+                rs.global_tpm,
+            ))),
+            None => Limiter::Memory(wiwi_ratelimit::RateLimiter::new(
+                rs.global_rpm,
+                rs.global_tpm,
+            )),
+        };
+        // Response cache (off by default). Redis backend when redis_url is
+        // set (same env-overrides-config resolution as the limiter above);
+        // memory otherwise. The semantic cache is not ported — say so once
+        // at startup rather than accepting the config and silently ignoring it.
+        let cs = &config.cache_settings;
+        if cs.semantic_enabled {
+            tracing::warn!(
+                note = "cache_settings.semantic_enabled is not implemented in the Rust backend; \
+                        only the exact-match response cache serves",
+                "semantic_cache_unsupported"
+            );
+        }
+        let response_cache = if cs.enabled {
+            Some(wiwi_cache::build_response_cache(
+                cs,
+                limiter_redis.as_deref().unwrap_or(""),
+            ))
+        } else {
+            None
+        };
+        let ws = &config.wiwi_settings;
+        let singleflight = if ws.singleflight_enabled {
+            Some(Arc::new(wiwi_cache::SingleFlight::<
+                wiwi_providers::base::WiwiError,
+            >::new(
+                ws.singleflight_max_flights.max(1) as usize,
+                ws.singleflight_max_waiters.max(0) as usize,
+            )))
+        } else {
+            None
+        };
         let journal_dir = std::env::var("WIWI_STREAM_JOURNAL_DIR")
             .ok()
             .filter(|s| !s.is_empty())
@@ -965,6 +1085,9 @@ impl AppState {
             response_store: RwLock::new(None),
             limiter,
             journals,
+            response_cache,
+            singleflight,
+            cache_refreshing: parking_lot::Mutex::new(HashSet::new()),
             alert_rules: RwLock::new(Vec::new()),
             cline_models_cache: RwLock::new(None),
             oauth_pending: RwLock::new(HashMap::new()),
@@ -976,6 +1099,8 @@ impl AppState {
             started: Instant::now(),
             cline_refresh: RwLock::new(None),
             hermes_refresh: RwLock::new(None),
+            cline_refresh_fallback: RwLock::new(None),
+            hermes_refresh_fallback: RwLock::new(None),
         }))
     }
 
@@ -985,6 +1110,22 @@ impl AppState {
 
     pub async fn config_store(&self) -> Option<Arc<ConfigStore>> {
         self.config_store.read().await.clone()
+    }
+
+    /// Port of `evict_expired_pending` — drop every expired pending OAuth
+    /// session, whatever flow owns it. The browser flows share
+    /// `oauth_pending` but not a TTL, so the rule lives on the session
+    /// (`ttl_s`, stamped at creation) rather than in the sweep (AUDIT #424).
+    pub async fn evict_expired_pending(&self) {
+        let now = wiwi_recovery::wall_clock();
+        self.oauth_pending.write().await.retain(|_, sess| {
+            let created_at = sess
+                .get("created_at")
+                .and_then(Value::as_f64)
+                .unwrap_or(now);
+            let ttl_s = sess.get("ttl_s").and_then(Value::as_f64).unwrap_or(600.0);
+            now - created_at <= ttl_s
+        });
     }
 
     pub async fn response_store(&self) -> Option<Arc<ResponseStore>> {
@@ -1010,7 +1151,15 @@ impl AppState {
         users.startup().await.map_err(|e| e.to_string())?;
         let store = Arc::new(ConfigStore::new(db.clone()));
         store.startup().await.map_err(|e| e.to_string())?;
-        let response_store = Arc::new(ResponseStore::new(db.clone(), 3600.0));
+        let ws = self.config.read().await.wiwi_settings.clone();
+        let response_store = if ws.store_responses {
+            Some(Arc::new(ResponseStore::new(
+                db.clone(),
+                ws.response_store_ttl_s,
+            )))
+        } else {
+            None
+        };
 
         // The durable log sink shares the same pool.
         let log_db = match &db {
@@ -1051,7 +1200,7 @@ impl AppState {
         *self.auth.write().await = Some(auth);
         *self.users.write().await = Some(users);
         *self.config_store.write().await = Some(store);
-        *self.response_store.write().await = Some(response_store);
+        *self.response_store.write().await = response_store;
         *self.db.write().await = Some(db);
         Ok(())
     }
@@ -1192,6 +1341,11 @@ impl AppState {
         if let Some(w) = self.cline_refresh.write().await.take() {
             w.stop().await;
         }
+        *self.hermes_refresh_fallback.write().await = None;
+        *self.cline_refresh_fallback.write().await = None;
+        if let Some(cache) = &self.response_cache {
+            cache.aclose().await;
+        }
         self.logs.stop().await;
     }
 
@@ -1204,14 +1358,42 @@ impl AppState {
         self.start_hermes_refresher().await;
     }
 
-    async fn start_cline_refresher(self: &Arc<Self>) {
-        let this1 = self.clone();
-        let this2 = self.clone();
-        let this3 = self.clone();
-        let deps = wiwi_providers::cline_auto_refresh::ClineRefreshDeps {
+    /// Port of `_worker_for` (Cline) -- the live refresher when startup has
+    /// run, else a lazily-built fallback cached on the state. Its deps hold
+    /// only a `Weak` reference to the state, so the cache cannot keep the
+    /// state alive (Python caches the fallback on `id(state)`). The fallback is never
+    /// started: only its lock/circuit/ownership logic is used, and a second
+    /// sweeper would double-rotate single-use grants.
+    pub async fn cline_worker(
+        self: &Arc<Self>,
+    ) -> Arc<wiwi_providers::cline_auto_refresh::ClineAutoRefresh> {
+        if let Some(w) = self.cline_refresh.read().await.clone() {
+            return w;
+        }
+        let mut slot = self.cline_refresh_fallback.write().await;
+        if let Some(w) = slot.clone() {
+            return w;
+        }
+        let worker =
+            wiwi_providers::cline_auto_refresh::ClineAutoRefresh::new(self.cline_refresh_deps());
+        *slot = Some(worker.clone());
+        worker
+    }
+
+    /// The closure wiring shared by the startup refresher and the lazily
+    /// built fallback above: settings records via the config store, pool
+    /// snapshots via the live router, credential writes in-memory first.
+    fn cline_refresh_deps(
+        self: &Arc<Self>,
+    ) -> wiwi_providers::cline_auto_refresh::ClineRefreshDeps {
+        let weak1 = Arc::downgrade(self);
+        let weak2 = Arc::downgrade(self);
+        let weak3 = Arc::downgrade(self);
+        wiwi_providers::cline_auto_refresh::ClineRefreshDeps {
             get_setting: std::sync::Arc::new(move |key: String| {
-                let this = this1.clone();
+                let this = weak1.clone();
                 Box::pin(async move {
+                    let this = this.upgrade()?;
                     match this.config_store().await {
                         Some(store) => store.get_setting(&key).await.ok().flatten(),
                         None => None,
@@ -1220,28 +1402,40 @@ impl AppState {
                     as std::pin::Pin<Box<dyn Future<Output = Option<serde_json::Value>> + Send>>
             }),
             set_setting: std::sync::Arc::new(move |key: String, value: serde_json::Value| {
-                let this = this2.clone();
+                let this = weak2.clone();
                 Box::pin(async move {
+                    let Some(this) = this.upgrade() else {
+                        return;
+                    };
                     if let Some(store) = this.config_store().await {
                         let _ = store.set_setting(&key, &value).await;
                     }
                 }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
             }),
             provider_types: {
-                let this = self.clone();
+                let this = Arc::downgrade(self);
                 std::sync::Arc::new(move || {
-                    let this = this.clone();
+                    let Some(this) = this.upgrade() else {
+                        return Vec::new();
+                    };
                     futures::executor::block_on(this.provider_types_snapshot())
                 })
             },
             provider_keys: {
-                let this = self.clone();
-                std::sync::Arc::new(move |provider: String| this.provider_keys_snapshot(&provider))
+                let this = Arc::downgrade(self);
+                std::sync::Arc::new(move |provider: String| {
+                    this.upgrade()
+                        .map(|this| this.provider_keys_snapshot(&provider))
+                        .unwrap_or_default()
+                })
             },
             store_key_credential: std::sync::Arc::new(
                 move |provider: String, label: String, access_token_value: String| {
-                    let this = this3.clone();
+                    let this = weak3.clone();
                     Box::pin(async move {
+                        let Some(this) = this.upgrade() else {
+                            return;
+                        };
                         // In-memory pool first: a rotated single-use token must land
                         // on the live key before the DB write below, and the key's
                         // health resets (mirrors k.recover(force=True)).
@@ -1266,8 +1460,12 @@ impl AppState {
                     }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
                 },
             ),
-        };
-        let worker = wiwi_providers::cline_auto_refresh::ClineAutoRefresh::new(deps);
+        }
+    }
+
+    async fn start_cline_refresher(self: &Arc<Self>) {
+        let worker =
+            wiwi_providers::cline_auto_refresh::ClineAutoRefresh::new(self.cline_refresh_deps());
         worker.start();
         let gw = self.gateway.read().await.clone();
         gw.set_cline_refresh(wiwi_providers::cline_auto_refresh::refresh_for_provider(
@@ -1275,29 +1473,59 @@ impl AppState {
         ));
         *self.cline_refresh.write().await = Some(worker);
     }
-    /// Hermes mirrors the Cline wiring above, with two deltas: there is no
-    /// settings record (each account lives on its pool key as a
-    /// `hermes:<json>` credential blob, so the refresh result is written back
-    /// to that key), and the on-demand 401 hook is keyed by provider type on
-    /// the gateway's refresh_hooks map instead of the legacy cline slot.
-    async fn start_hermes_refresher(self: &Arc<Self>) {
-        let this1 = self.clone();
-        let deps = wiwi_providers::hermes_auto_refresh::HermesRefreshDeps {
+    /// Port of `_worker_for` (Hermes) -- the live refresher when startup
+    /// has run, else a lazily-built fallback cached on the state. Like the
+    /// Cline fallback it is never started: only its lock/circuit logic is
+    /// used, and a second sweeper would double-rotate single-use grants.
+    pub async fn hermes_worker(
+        self: &Arc<Self>,
+    ) -> Arc<wiwi_providers::hermes_auto_refresh::HermesAutoRefresh> {
+        if let Some(w) = self.hermes_refresh.read().await.clone() {
+            return w;
+        }
+        let mut slot = self.hermes_refresh_fallback.write().await;
+        if let Some(w) = slot.clone() {
+            return w;
+        }
+        let worker =
+            wiwi_providers::hermes_auto_refresh::HermesAutoRefresh::new(self.hermes_refresh_deps());
+        *slot = Some(worker.clone());
+        worker
+    }
+
+    /// Hermes mirrors the Cline deps wiring above, with one delta: there is
+    /// no settings record (each account lives on its pool key as a
+    /// `hermes:<json>` credential blob, so the refresh result is written
+    /// back to that key).
+    fn hermes_refresh_deps(
+        self: &Arc<Self>,
+    ) -> wiwi_providers::hermes_auto_refresh::HermesRefreshDeps {
+        let weak1 = Arc::downgrade(self);
+        wiwi_providers::hermes_auto_refresh::HermesRefreshDeps {
             provider_types: {
-                let this = self.clone();
+                let this = Arc::downgrade(self);
                 std::sync::Arc::new(move || {
-                    let this = this.clone();
+                    let Some(this) = this.upgrade() else {
+                        return Vec::new();
+                    };
                     futures::executor::block_on(this.provider_types_snapshot())
                 })
             },
             provider_keys: {
-                let this = self.clone();
-                std::sync::Arc::new(move |provider: String| this.provider_keys_snapshot(&provider))
+                let this = Arc::downgrade(self);
+                std::sync::Arc::new(move |provider: String| {
+                    this.upgrade()
+                        .map(|this| this.provider_keys_snapshot(&provider))
+                        .unwrap_or_default()
+                })
             },
             update_key_credential: std::sync::Arc::new(
                 move |provider: String, label: String, credential_value: String| {
-                    let this = this1.clone();
+                    let this = weak1.clone();
                     Box::pin(async move {
+                        let Some(this) = this.upgrade() else {
+                            return;
+                        };
                         // Only the named account's key is touched — a rotation must
                         // never clobber a sibling account's credential (AUDIT
                         // #427). In-memory pool first; the DB write is the durable
@@ -1317,8 +1545,12 @@ impl AppState {
                     }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
                 },
             ),
-        };
-        let worker = wiwi_providers::hermes_auto_refresh::HermesAutoRefresh::new(deps);
+        }
+    }
+
+    async fn start_hermes_refresher(self: &Arc<Self>) {
+        let worker =
+            wiwi_providers::hermes_auto_refresh::HermesAutoRefresh::new(self.hermes_refresh_deps());
         worker.start();
         let gw = self.gateway.read().await.clone();
         gw.set_refresh_hook(

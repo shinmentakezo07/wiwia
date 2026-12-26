@@ -23,5 +23,6 @@ license.workspace = true
   bytes = { workspace = true }
   chrono = { workspace = true }
   parking_lot = { workspace = true }
+  indexmap = { workspace = true }
   uuid = { workspace = true }
   futures = { workspace = true }

@@ -2,17 +2,18 @@
 //! types (docs/CORE.md §6 interface seam).
 //!
 //! A Redis (or semantic) backend plugs in here without touching the request
-//! path: implement `get`/`set` and register an instance where the response
+//! path: implement the trait and register an instance where the response
 //! cache is constructed in the app factory.
 
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+use serde_json::Value;
 
 /// Port of `CacheEntry`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CacheEntry {
-    /// orjson-serialized response body (raw bytes, not yet base64-armored).
+    /// orjson/serde-serialized response body (raw bytes, not yet base64-armored).
     pub payload: Vec<u8>,
     /// Response headers to replay for media payloads (e.g. `Content-Type`).
     pub media_headers: HashMap<String, String>,
@@ -22,6 +23,8 @@ pub struct CacheEntry {
     pub request_id: String,
     /// Model label for admin cache introspection.
     pub model: String,
+    /// Optional labels used by admin tag invalidation (e.g. `model:gpt-4o`).
+    pub tags: Vec<String>,
 }
 
 /// Port of the `CacheBackend` protocol.
@@ -32,6 +35,28 @@ pub trait CacheBackend: Send + Sync {
     async fn set(&self, key: &str, entry: CacheEntry);
 
     async fn delete(&self, key: &str);
+
+    /// Freshness-aware lookup: returns `(entry, "fresh" | "stale" | "miss")`.
+    /// `stale_grace_s: None` uses the backend's configured grace (the memory
+    /// backend has none, so it is 0 there — matching Python).
+    async fn get_for_freshness(
+        &self,
+        key: &str,
+        stale_grace_s: Option<f64>,
+    ) -> (Option<CacheEntry>, &'static str);
+
+    /// Drop every entry carrying *tag*; returns the number removed.
+    async fn delete_by_tag(&self, tag: &str) -> usize;
+
+    /// Drop every cached entry; returns the number removed.
+    async fn clear(&self) -> usize;
+
+    /// `/admin/cache/stats` backend snapshot (`CacheStats.snapshot()` plus
+    /// backend-specific fields).
+    fn stats_snapshot(&self) -> Value;
+
+    /// Record one upstream fill latency (seconds) for XFetch.
+    fn record_fill(&self, seconds: f64);
 
     async fn aclose(&self);
 

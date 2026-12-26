@@ -1904,7 +1904,10 @@ impl DBSink {
         // per-window count, not the size of the capped sample.
         m.insert(
             "tps_sample_ratio".into(),
-            num(sample_ratio(tps_samples_raw + roll.tps_count, requests_total)),
+            num(sample_ratio(
+                tps_samples_raw + roll.tps_count,
+                requests_total,
+            )),
         );
         m.insert(
             "ttft_p95_ms".into(),

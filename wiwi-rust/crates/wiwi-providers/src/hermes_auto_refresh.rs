@@ -187,6 +187,39 @@ impl HermesAutoRefresh {
         self.refresh_locked(name, label, false, true).await
     }
 
+    /// Port of `refresh_key_now` -- the admin refresh endpoint's entry
+    /// point. The handler must not call `refresh_access_token` itself: a
+    /// sweeper tick and an operator clicking "Refresh" inside the same
+    /// lead window would both present the same single-use refresh token,
+    /// and the loser's `invalid_grant` would retire the account (AUDIT
+    /// #169, #427). A dead circuit means the account's grant was
+    /// permanently rejected, so the handler can map it to 401; anything
+    /// else is transient and maps to 502.
+    pub async fn refresh_key_now(
+        &self,
+        name: &str,
+        label: &str,
+    ) -> crate::cline_auto_refresh::RefreshNowOutcome {
+        use crate::cline_auto_refresh::RefreshNowOutcome;
+        if self.refresh_locked(name, label, false, true).await {
+            return RefreshNowOutcome {
+                ok: true,
+                relogin_required: false,
+                error: String::new(),
+            };
+        }
+        let relogin = self.circuit.lock().await.dead(&ident_key(name, label));
+        RefreshNowOutcome {
+            ok: false,
+            relogin_required: relogin,
+            error: if relogin {
+                "refresh token rejected; a fresh device-code login is required".to_string()
+            } else {
+                "refresh failed; the account's circuit may be tripped".to_string()
+            },
+        }
+    }
+
     async fn refresh_locked(
         &self,
         name: &str,

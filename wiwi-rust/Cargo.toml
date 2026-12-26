@@ -56,11 +56,21 @@ base64 = "0.22"
 percent-encoding = "2"
 dotenvy = "0.15"
 indexmap = { version = "2", features = ["serde"] }
+flate2 = "1"
 parking_lot = "0.12"
 hex = "0.4"
 async-stream = "0.3"
 url = "2"
+ipnet = "2"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+# Realtime upstream client (WS /v1/relay). rustls TLS to match reqwest's
+# rustls-tls story; 0.29 is the version axum 0.8's own ws support builds
+# against, so this adds no second tungstenite to the tree.
+tokio-tungstenite = { version = "0.29", features = [
+  "connect",
+  "handshake",
+  "rustls-tls-webpki-roots",
+] }
 
 wiwi-ir = { path = "crates/wiwi-ir" }
 wiwi-recovery = { path = "crates/wiwi-recovery" }
@@ -75,6 +85,7 @@ wiwi-providers = { path = "crates/wiwi-providers" }
 wiwi-router = { path = "crates/wiwi-router" }
 wiwi-core = { path = "crates/wiwi-core" }
 wiwi-wire = { path = "crates/wiwi-wire" }
+wiwi-cache = { path = "crates/wiwi-cache" }
 
 [profile.release]
 lto = "thin"

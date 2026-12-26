@@ -67,7 +67,7 @@ fn tagged(name: &str, v: Value) -> Value {
 
 /// Sort every object's keys recursively (`orjson.OPT_SORT_KEYS` sorts ALL
 /// dict levels, not just the top one).
-fn canonicalize(v: &Value) -> Value {
+pub(crate) fn canonicalize(v: &Value) -> Value {
     match v {
         Value::Object(m) => {
             let mut keys: Vec<&String> = m.keys().collect();
@@ -83,7 +83,7 @@ fn canonicalize(v: &Value) -> Value {
     }
 }
 
-fn encode_part(p: &Part) -> Value {
+pub(crate) fn encode_part(p: &Part) -> Value {
     match p {
         Part::Text(x) => tagged("TextPart", to_value(x)),
         Part::Image(x) => tagged("ImagePart", to_value(x)),

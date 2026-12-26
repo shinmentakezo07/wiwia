@@ -22,6 +22,7 @@ path = "src/main.rs"
   wiwi-providers = { workspace = true }
   wiwi-router = { workspace = true }
   wiwi-core = { workspace = true }
+  wiwi-cache = { workspace = true }
   axum = { workspace = true }
   tokio = { workspace = true }
   tokio-stream = { workspace = true }
@@ -44,6 +45,8 @@ path = "src/main.rs"
   base64 = { workspace = true }
   percent-encoding = { workspace = true }
   url = { workspace = true }
+  ipnet = { workspace = true }
   clap = { workspace = true }
   dotenvy = { workspace = true }
   tracing-subscriber = { workspace = true }
+  tokio-tungstenite = { workspace = true }

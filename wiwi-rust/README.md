@@ -25,8 +25,9 @@ from `wiwi/server/static` with SPA history fallback, exactly as the Python does.
 | `wiwi-config` | `wiwi/config.py` |
 | `wiwi-server` | `wiwi/server/` + `wiwi/main.py` (binary `wiwi`) |
 
-`crates/wiwi-server/src/route_inventory.rs` is the binding route truth: 9 `/v1`,
-55 `/admin`, 5 `/auth`, `/public/models`, `/health` = 71 routes. The
+`crates/wiwi-server/src/route_inventory.rs` is the binding route truth: 10 `/v1`
+(9 HTTP + the realtime WebSocket endpoint), 57 `/admin`, 5 `/auth`,
+`/public/models`, `/health` and `/cline/oauth/callback` = 75 routes. The
 `tests/route_parity.rs` integration test drives every one of them through the
 real axum app.
 
@@ -62,25 +63,45 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast
 ```
 
-CI runs the same three gates on every push (`rust` job in `.github/workflows/ci.yml`).
+The `rust` CI job is not on `main` yet; run these three gates locally before shipping.
 
-## Known gaps versus the Python
+## Port status and known gaps versus the Python
 
-* **Cline OAuth** — the Rust side has no `cline_oauth` module yet, so
-  `/admin/cline/oauth/connect` accepts the access/refresh tokens the operator
-  obtained from Cline's hosted sign-in instead of running the browser
-  code-exchange. `/admin/cline/oauth/login-url` returns the configured
-  (`WIWI_CLINE_LOGIN_URL`) or default sign-in URL. Hermes OAuth is complete
-  (device code → poll → refresh → disconnect) on top of
+* **Cline OAuth** — complete: paste-code `connect` runs the offline code
+  exchange, `auto-connect` mints a single-use redirect session and returns
+  Cline's `auth_url`, the browser returns to `/cline/oauth/callback`, and
+  `refresh`/`disconnect` share the auto-refresh worker. Hermes OAuth is
+  complete (device code → poll → refresh → disconnect) on top of
   `wiwi_providers::hermes_oauth`.
-* **`/v1/realtime`** WebSocket is not registered (it is not part of the
-  dashboard's route inventory).
+* **`/v1/realtime`** WebSocket relay is complete: full admission before the
+  101 upgrade, bidirectional byte-faithful relay via the adapter's
+  `realtime_url()`, peak-usage session billing, and `realtime_usage_missing`
+  surfaced on `/health` and `/metrics`.
+* **Response cache and singleflight** are wired for non-streaming requests
+  (`cache_settings.enabled`, `wiwi_settings.singleflight_enabled`): exact-match
+  lookup with key/surface/group scoping and the bypass header, id rebasing,
+  `response_cache_hit` accounting, reservation refund on hits, storage only
+  after the budget decision, SWR stale-while-revalidate with single background
+  refresh, XFetch early revalidation, tag/model/all invalidation with audit
+  logging, and lifetime counters in `/admin/cache/stats`. The **semantic cache**
+  (`cache_settings.semantic_enabled`) is parsed but not ported: startup logs a
+  warning and it stays off.
+* **Prompt-prefix affinity** (`router_settings.prefix_affinity`) pins the
+  cumulative longest-prefix chain (base system+tools, then each message) via
+  `PrefixAffinityIndex`, looked up longest-prefix first after health/cap/lane
+  filters and pinned only on successful attempts.
+* **Observational state machines** (`wiwi-core/src/state_machines.rs`)
+  mirror `wiwi/state_machines.py`: all nine declarations, `explain`/`snapshot_all`
+  and the derived state helpers. `ResponseStore` fires `RESPONSE` on put,
+  read-expiry and delete, honours `store_responses` / `response_store_ttl_s`,
+  and lets the master key read/delete any key's stored response.
 * **Backup** exports/imports providers, keys, deployments, aliases, settings,
   prices, users, vkeys, logs and audit. `rollups` and `responses` sections are
   not yet carried.
-* **Redis** rate limiting degrades to the in-memory windows (the configured
-  Redis is not dialled yet); the Python behaviour on an unreachable Redis is
-  the same fallback.
+* **Redis** rate limiting uses the configured `redis_url` / `REDIS_URL`
+  (caps shared across workers) and degrades to the in-memory windows
+  with a bounded connect timeout and short failure cooldown when Redis is
+  unreachable — the Python fallback behaviour.
 * The stub crate `wiwi/` at the repo root is unused: the workspace manifest is
   fixed and does not include it. The real binary lives in `wiwi-server`
   (`src/main.rs`).

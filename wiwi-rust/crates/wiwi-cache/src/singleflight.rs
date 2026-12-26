@@ -168,6 +168,103 @@ impl<E: Clone> SingleFlight<E> {
         self.bypassed.fetch_add(1, Ordering::Relaxed);
         Ok((factory().await?, false))
     }
+
+    /// Like [`run`], but the caller's owned state (the request pipeline's
+    /// `RequestContext`) is handed to the leader's work and returned alongside
+    /// the result — the pipeline keeps using it for billing and logging on
+    /// both the success and the error path. A joiner gets its own state back
+    /// unchanged with `joined = true`; a joiner whose leader died retries
+    /// (possibly becoming the leader), matching [`run`].
+    ///
+    /// `factory` consumes the state and returns `(outcome, state)`.
+    pub async fn run_owned<T, F, Fut>(
+        &self,
+        key: &str,
+        state: T,
+        mut factory: F,
+    ) -> (Result<FlightResult, E>, bool, T)
+    where
+        F: FnMut(T) -> Fut,
+        Fut: Future<Output = (Result<FlightResult, E>, T)>,
+    {
+        let mut state = Some(state);
+        for _attempt in 0..2 {
+            // ---- waiter path
+            let slot = {
+                let mut flights = self.flights.lock();
+                match flights.get_mut(key) {
+                    Some(f) => {
+                        if f.waiters >= self.max_waiters {
+                            Slot::Bypass
+                        } else {
+                            f.waiters += 1;
+                            let (tx, rx) = oneshot::channel();
+                            f.senders.push(tx);
+                            Slot::Wait(rx)
+                        }
+                    }
+                    None => Slot::NoFlight,
+                }
+            };
+            match slot {
+                Slot::Bypass => {
+                    self.bypassed.fetch_add(1, Ordering::Relaxed);
+                    let (result, st) = factory(state.take().unwrap()).await;
+                    return (result, false, st);
+                }
+                Slot::Wait(rx) => {
+                    let _guard = WaiterGuard { sf: self, key };
+                    match rx.await {
+                        Ok(result) => return (result, true, state.take().unwrap()),
+                        // The leader died; state is untouched — retry.
+                        Err(_) => continue,
+                    }
+                }
+                Slot::NoFlight => {}
+            }
+
+            // ---- leader path
+            let guard = {
+                let mut flights = self.flights.lock();
+                if flights.len() >= self.max_flights {
+                    None
+                } else if flights.contains_key(key) {
+                    continue;
+                } else {
+                    flights.insert(
+                        key.to_string(),
+                        Flight {
+                            waiters: 0,
+                            senders: Vec::new(),
+                        },
+                    );
+                    Some(LeaderGuard {
+                        sf: self,
+                        key: key.to_string(),
+                        armed: true,
+                    })
+                }
+            };
+            let Some(mut guard) = guard else {
+                self.bypassed.fetch_add(1, Ordering::Relaxed);
+                let (result, st) = factory(state.take().unwrap()).await;
+                return (result, false, st);
+            };
+            self.leaders.fetch_add(1, Ordering::Relaxed);
+            let (outcome, st) = factory(state.take().unwrap()).await;
+            guard.publish(&outcome);
+            return (outcome, false, st);
+        }
+
+        self.bypassed.fetch_add(1, Ordering::Relaxed);
+        let (result, st) = factory(state.take().unwrap()).await;
+        (result, false, st)
+    }
+
+    /// Number of flights currently in progress (`/admin/cache/stats`).
+    pub fn active_flights(&self) -> usize {
+        self.flights.lock().len()
+    }
 }
 
 /// Decrements the per-flight waiter count whenever a waiter leaves the wait
@@ -389,6 +486,45 @@ mod tests {
 
         gate.notify_one();
         leader.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_owned_returns_the_callers_state_on_both_sides() {
+        let sf = Arc::new(SingleFlight::<String>::new(64, 64));
+        let gate = Arc::new(Notify::new());
+        let sf_l = sf.clone();
+        let gate_l = gate.clone();
+        let leader = tokio::spawn(async move {
+            sf_l.run_owned("k", "leader-ctx".to_string(), move |ctx| {
+                let gate = gate_l.clone();
+                async move {
+                    gate.notified().await;
+                    (Ok(fr(1)), ctx)
+                }
+            })
+            .await
+        });
+        until(&sf, "k", Some(0)).await;
+
+        let sf_j = sf.clone();
+        let joiner = tokio::spawn(async move {
+            sf_j.run_owned("k", "joiner-ctx".to_string(), |ctx| async move {
+                (Ok(fr(9)), ctx)
+            })
+            .await
+        });
+        until(&sf, "k", Some(1)).await;
+        gate.notify_one();
+
+        let (lres, ljoined, lctx) = leader.await.unwrap();
+        assert_eq!(lres.unwrap().payload, fr(1).payload);
+        assert!(!ljoined);
+        assert_eq!(lctx, "leader-ctx");
+        let (jres, jjoined, jctx) = joiner.await.unwrap();
+        assert_eq!(jres.unwrap().payload, fr(1).payload);
+        assert!(jjoined);
+        assert_eq!(jctx, "joiner-ctx", "a joiner keeps its own state");
+        assert_eq!(sf.active_flights(), 0);
     }
 
     #[tokio::test]

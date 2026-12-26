@@ -97,6 +97,16 @@ pub struct ClineAutoRefresh {
     task: AsyncMutex<Option<JoinHandle<()>>>,
 }
 
+/// Outcome of an operator-triggered rotation (`refresh_key_now`) — the admin
+/// refresh endpoint maps `relogin_required` to 401 (a human re-login is
+/// needed) and a transient failure to 502.
+#[derive(Debug, Clone)]
+pub struct RefreshNowOutcome {
+    pub ok: bool,
+    pub relogin_required: bool,
+    pub error: String,
+}
+
 impl ClineAutoRefresh {
     pub fn new(deps: ClineRefreshDeps) -> Arc<Self> {
         Arc::new(ClineAutoRefresh {
@@ -236,6 +246,67 @@ impl ClineAutoRefresh {
     /// of a tripped/dead provider), but still honors the generation check.
     pub async fn refresh_force(&self, name: &str) -> bool {
         self.refresh_locked(name, false, true).await
+    }
+
+    /// Port of `refresh_key_now` -- operator-triggered rotation, the admin
+    /// refresh endpoint's entry point. The handler must not call
+    /// `cline_oauth::refresh_token` itself: a sweeper tick and an operator
+    /// clicking "Refresh" inside the same lead window would both present
+    /// the same single-use refresh token, and the loser's `invalid_grant`
+    /// would mark the provider permanently dead (AUDIT #169).
+    ///
+    /// `relogin_required` is true only when the grant is permanently
+    /// rejected, so the handler can map it to 401 and a transient failure
+    /// to 502.
+    pub async fn refresh_key_now(&self, name: &str) -> RefreshNowOutcome {
+        if self.circuit.lock().await.dead(name) {
+            return RefreshNowOutcome {
+                ok: false,
+                relogin_required: true,
+                error: self.dead_message(name).await,
+            };
+        }
+        let record = (self.deps.get_setting)(cline_setting_key(name)).await;
+        let has_refresh = record
+            .as_ref()
+            .and_then(|r| r.get("refresh_token"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_refresh {
+            return RefreshNowOutcome {
+                ok: false,
+                relogin_required: false,
+                error: format!("provider '{name}' has no stored Cline tokens; connect first"),
+            };
+        }
+        if self.refresh_locked(name, false, true).await {
+            return RefreshNowOutcome {
+                ok: true,
+                relogin_required: false,
+                error: String::new(),
+            };
+        }
+        if self.circuit.lock().await.dead(name) {
+            return RefreshNowOutcome {
+                ok: false,
+                relogin_required: true,
+                error: self.dead_message(name).await,
+            };
+        }
+        RefreshNowOutcome {
+            ok: false,
+            relogin_required: false,
+            error: "Cline token refresh failed (transient); retry later".to_string(),
+        }
+    }
+
+    /// Port of `_dead_message` -- say *why* a re-login is needed.
+    async fn dead_message(&self, name: &str) -> String {
+        let code = self.dead_code(name).await;
+        format!(
+            "Cline refresh token rejected (code: {}) — re-login required",
+            code.as_deref().unwrap_or("invalid_grant")
+        )
     }
 
     async fn refresh_locked(&self, name: &str, require_due: bool, force: bool) -> bool {

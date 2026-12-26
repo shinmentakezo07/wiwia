@@ -9,10 +9,11 @@
 //! route missing from this table but present in the app (or vice versa) is a
 //! wire-parity bug.
 //!
-//! Sources (measured 2026-11-28):
+//! Sources (measured 2026-12-25):
 //! * `grep -E '@(api|router)\.(get|post|patch|put|delete)\(' wiwi/server/routers/admin_*.py`
-//!   → 54 admin routes.
-//! * The v1 surface per AGENTS.md: 9 routes under /v1.
+//!   → 57 admin routes.
+//! * The v1 surface per AGENTS.md: 9 routes under /v1, plus the realtime
+//!   WebSocket endpoint (`WS /v1/realtime`, served on GET).
 //! * The SPA's calls (web/src): every /admin, /auth, /public path listed in
 //!   web/src/api/*, including the cline/hermes OAuth flows and
 //!   /admin/stream (live SSE log tail).
@@ -43,6 +44,10 @@ pub fn expected_routes() -> Vec<ExpectedRoute> {
         route("POST", "/v1/completions"),            // legacy
         route("POST", "/v1/playground/completions"), // wiwi_session cookie
         route("GET", "/v1/models"),
+        // The realtime WebSocket relay (spec E). Always registered; answers
+        // a readable 404 before the upgrade when `realtime.enabled` is off,
+        // matching the Python route's pre-accept refusal.
+        route("GET", "/v1/realtime"),
         // ---- system ----------------------------------------------------------
         route("GET", "/health"),
         // ---- auth (SPA login/session) ----------------------------------------
@@ -85,6 +90,9 @@ pub fn expected_routes() -> Vec<ExpectedRoute> {
         route("GET", "/admin/stream"),
         route("GET", "/admin/logs/proxy"),
         route("GET", "/admin/logs/audit"),
+        // ---- admin: response cache (admin_cache.py) ---------------------------
+        route("GET", "/admin/cache/stats"),
+        route("POST", "/admin/cache/invalidate"),
         // ---- admin: stats (admin_stats.py) ------------------------------------
         route("GET", "/admin/stats/overview"),
         route("GET", "/admin/stats/timeseries"),
@@ -114,14 +122,14 @@ pub fn expected_routes() -> Vec<ExpectedRoute> {
         route("POST", "/admin/cline/oauth/connect"),
         route("POST", "/admin/cline/oauth/auto-connect"),
         route("POST", "/admin/cline/oauth/login-url"),
-        route("POST", "/admin/cline/oauth/disconnect"),
+        route("DELETE", "/admin/cline/oauth/disconnect"),
         route("POST", "/admin/cline/oauth/refresh"),
         // ---- admin: hermes oauth (hermes_oauth.py, SPA: /admin/hermes/oauth/*)
         route("GET", "/admin/hermes/oauth/status"),
         route("POST", "/admin/hermes/oauth/device-code"),
         route("POST", "/admin/hermes/oauth/poll"),
         route("POST", "/admin/hermes/oauth/refresh"),
-        route("POST", "/admin/hermes/oauth/disconnect"),
+        route("DELETE", "/admin/hermes/oauth/disconnect"),
         // ---- public: cline oauth browser redirect (cline_oauth.py) ------------
         // Not admin-gated: the single-use `state` token in the query string is
         // itself the secret. Registered by `routers::oauth::router`, merged
@@ -133,7 +141,7 @@ pub fn expected_routes() -> Vec<ExpectedRoute> {
 }
 
 /// The count the Python parity script reports (measured baseline: v1=9,
-/// admin=55). Used by the inventory test as a cheap tripwire; the full
+/// admin=57). Used by the inventory test as a cheap tripwire; the full
 /// set-equality check below is the real gate.
 pub fn expected_counts() -> (usize, usize) {
     let routes = expected_routes();
@@ -150,20 +158,21 @@ mod tests {
     use super::*;
 
     /// Tripwire: the inventory must carry exactly the measured route counts
-    /// (9 v1, 55 admin, per the Python parity script baseline). If a port
-    /// adds or removes a route, this fails first — then update BOTH the
-    /// Python inventory and this one in the same change.
+    /// (10 v1 — 9 HTTP plus the realtime WebSocket endpoint — and 57 admin,
+    /// per the Python parity script baseline). If a port adds or removes a
+    /// route, this fails first — then update BOTH the Python inventory and
+    /// this one in the same change.
     #[test]
     fn inventory_counts_match_python_baseline() {
         let (v1, admin) = expected_counts();
-        assert_eq!(v1, 9, "v1 route count drifted from the Python baseline");
+        assert_eq!(v1, 10, "v1 route count drifted from the Python baseline");
         assert_eq!(
-            admin, 55,
+            admin, 57,
             "admin route count drifted from the Python baseline"
         );
         // Plus auth (5) + public (1) + health (1) + the public Cline OAuth
         // browser-redirect callback (1, not admin-gated — see its push above).
-        assert_eq!(expected_routes().len(), 9 + 55 + 8);
+        assert_eq!(expected_routes().len(), 10 + 57 + 8);
     }
 
     /// No duplicate (method, path) pairs.

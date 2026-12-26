@@ -5,5 +5,6 @@ pub mod admin;
 pub mod auth;
 pub mod oauth;
 pub mod public;
+pub mod realtime;
 pub mod system;
 pub mod v1;

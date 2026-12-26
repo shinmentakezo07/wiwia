@@ -43,7 +43,8 @@ async fn health(State(state): State<SharedState>) -> Response {
             "dropped_log_events": logs.dropped_log_events(),
             "spend_charge_failures": state.spend_charge_failures.load(Ordering::Relaxed),
             "spend_flush_failures": 0,
-            "realtime_usage_missing": 0,
+            "realtime_usage_missing": crate::routers::realtime::REALTIME_USAGE_MISSING
+                .load(Ordering::Relaxed),
         }),
         &[],
     )
@@ -79,7 +80,7 @@ async fn metrics(State(state): State<SharedState>, headers: HeaderMap) -> Respon
         state.logs.dropped_proxy_logs.load(Ordering::Relaxed),
         state.logs.failed_audit_log_writes.load(Ordering::Relaxed),
         state.spend_charge_failures.load(Ordering::Relaxed),
-        0,
+        crate::routers::realtime::REALTIME_USAGE_MISSING.load(Ordering::Relaxed),
     );
     Response::builder()
         .status(200)

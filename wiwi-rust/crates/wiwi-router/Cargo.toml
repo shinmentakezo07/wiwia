@@ -10,6 +10,7 @@ license.workspace = true
   wiwi-config = { workspace = true }
   wiwi-context = { workspace = true }
   wiwi-auth = { workspace = true }
+  wiwi-cache = { workspace = true }
   indexmap = { workspace = true }
   sha2 = { workspace = true }
   wiwi-streaming = { workspace = true }

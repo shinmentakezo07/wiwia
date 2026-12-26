@@ -810,14 +810,55 @@ impl Default for RealtimeSettings {
 /// multi-tenant deployment a usable hit rate; operators with a tighter
 /// memory budget can lower it, and a Redis backend ignores the cap
 /// entirely.
+///
+/// `deny_unknown_fields` — deliberately stricter than Python's Pydantic
+/// default (`extra="ignore"`; `CacheSettings` sets no `ConfigDict`) — makes
+/// a typo'd knob fail loudly at startup instead of silently doing nothing.
+/// This is a divergence in the error channel only: every config Python
+/// accepts that carries known fields loads identically here, and the
+/// stricter surface is exactly the case where the silent drop bit
+/// (AUDIT #729) — 12 real knobs parsed fine and did nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CacheSettings {
     pub enabled: bool,
     pub ttl_s: f64,
     pub max_entries: i64,
-    /// Request header that forces a cache bypass for one call.
+    /// Request header that forces a cache bypass for one call (and skips
+    /// singleflight and the semantic cache for that call too).
     pub bypass_header: String,
+    /// Byte budget for the in-memory backend (0 = only max_entries
+    /// applies). Bounds RAM when cached completions are long. Oversized
+    /// single entries above max_bytes are not stored.
+    pub max_bytes: i64,
+    /// Stale-while-revalidate grace window in seconds (0 = off). Entries
+    /// older than ttl_s but within ttl_s + stale_grace_s are served
+    /// immediately as `x-wiwi-cache: STALE` and refreshed once in the
+    /// background.
+    pub stale_grace_s: f64,
+    /// XFetch probabilistic early refresh (off by default). Recomputes a
+    /// fresh entry shortly before TTL expiry instead of letting a hot key
+    /// expire synchronously for everyone; uses the observed average fill
+    /// latency.
+    pub xfetch_enabled: bool,
+    pub xfetch_beta: f64,
+    /// Compress Redis payload bodies >= this many bytes with zlib (0
+    /// disables). Pure stdlib — no new dependency; uncompressed entries
+    /// still decode.
+    pub compress_min_bytes: i64,
+    /// Semantic cache (off by default): serves a cached answer when an
+    /// incoming prompt's embedding is at least semantic_threshold
+    /// cosine-similar to a previous prompt's, scoped to the same virtual
+    /// key + surface + group and admitted by is_cacheable_request. Requires
+    /// an OpenAI-compatible /embeddings endpoint and response caching
+    /// enabled.
+    pub semantic_enabled: bool,
+    pub semantic_threshold: f64,
+    pub semantic_max_entries: i64,
+    pub semantic_base_url: String,
+    pub semantic_api_key: String,
+    pub semantic_embedding_model: String,
+    pub semantic_timeout_s: f64,
 }
 
 impl Default for CacheSettings {
@@ -827,6 +868,18 @@ impl Default for CacheSettings {
             ttl_s: 3600.0,
             max_entries: 1024,
             bypass_header: "x-wiwi-no-cache".to_string(),
+            max_bytes: 0,
+            stale_grace_s: 0.0,
+            xfetch_enabled: false,
+            xfetch_beta: 1.0,
+            compress_min_bytes: 1024,
+            semantic_enabled: false,
+            semantic_threshold: 0.96,
+            semantic_max_entries: 256,
+            semantic_base_url: String::new(),
+            semantic_api_key: String::new(),
+            semantic_embedding_model: String::new(),
+            semantic_timeout_s: 10.0,
         }
     }
 }
@@ -1897,6 +1950,18 @@ mod tests {
         assert_eq!(cs.ttl_s, 3600.0);
         assert_eq!(cs.max_entries, 1024);
         assert_eq!(cs.bypass_header, "x-wiwi-no-cache");
+        assert_eq!(cs.max_bytes, 0);
+        assert_eq!(cs.stale_grace_s, 0.0);
+        assert!(!cs.xfetch_enabled);
+        assert_eq!(cs.xfetch_beta, 1.0);
+        assert_eq!(cs.compress_min_bytes, 1024);
+        assert!(!cs.semantic_enabled);
+        assert_eq!(cs.semantic_threshold, 0.96);
+        assert_eq!(cs.semantic_max_entries, 256);
+        assert_eq!(cs.semantic_base_url, "");
+        assert_eq!(cs.semantic_api_key, "");
+        assert_eq!(cs.semantic_embedding_model, "");
+        assert_eq!(cs.semantic_timeout_s, 10.0);
 
         let ts = TelemetrySettings::default();
         assert!(!ts.enabled);
@@ -1936,5 +2001,105 @@ mod tests {
             cfg.general_settings.unpriced_model_policy,
             UnpricedModelPolicy::Reject
         );
+    }
+
+    // -- CacheSettings (AUDIT #729) -------------------------------------------
+
+    #[test]
+    fn cache_settings_all_sixteen_fields_parse() {
+        // Every field Python's CacheSettings accepts must bind to the same
+        // value here — a config that works on one backend must work on the
+        // other (AUDIT #729: 12 of these 16 used to be silently dropped).
+        let cfg = load(
+            "cache_settings:\n  enabled: true\n  ttl_s: 120.0\n  max_entries: 64\n  \
+             bypass_header: x-other-bypass\n  max_bytes: 4096\n  stale_grace_s: 30.0\n  \
+             xfetch_enabled: true\n  xfetch_beta: 2.5\n  compress_min_bytes: 512\n  \
+             semantic_enabled: true\n  semantic_threshold: 0.9\n  semantic_max_entries: 128\n  \
+             semantic_base_url: https://emb.test/v1\n  semantic_api_key: sk-emb\n  \
+             semantic_embedding_model: text-embed-3\n  semantic_timeout_s: 4.5\n",
+        )
+        .unwrap();
+        let cs = cfg.cache_settings;
+        assert!(cs.enabled);
+        assert_eq!(cs.ttl_s, 120.0);
+        assert_eq!(cs.max_entries, 64);
+        assert_eq!(cs.bypass_header, "x-other-bypass");
+        assert_eq!(cs.max_bytes, 4096);
+        assert_eq!(cs.stale_grace_s, 30.0);
+        assert!(cs.xfetch_enabled);
+        assert_eq!(cs.xfetch_beta, 2.5);
+        assert_eq!(cs.compress_min_bytes, 512);
+        assert!(cs.semantic_enabled);
+        assert_eq!(cs.semantic_threshold, 0.9);
+        assert_eq!(cs.semantic_max_entries, 128);
+        assert_eq!(cs.semantic_base_url, "https://emb.test/v1");
+        assert_eq!(cs.semantic_api_key, "sk-emb");
+        assert_eq!(cs.semantic_embedding_model, "text-embed-3");
+        assert_eq!(cs.semantic_timeout_s, 4.5);
+    }
+
+    #[test]
+    fn cache_settings_unknown_field_is_rejected_naming_the_field() {
+        // deny_unknown_fields: a typo'd knob must fail loudly at startup
+        // instead of silently doing nothing (the exact trap of AUDIT #729).
+        let msg = err_of("cache_settings:\n  enabled: true\n  semantic_threshhold: 0.9\n");
+        assert!(msg.contains("invalid config"), "{msg}");
+        assert!(msg.contains("semantic_threshhold"), "{msg}");
+        assert!(
+            msg.contains("unknown field"),
+            "error should name the field as unknown: {msg}"
+        );
+    }
+
+    #[test]
+    fn cache_settings_empty_section_loads_python_defaults() {
+        // An empty/partial cache_settings block is exactly Python's default
+        // surface — deny_unknown_fields must not change that.
+        let cfg = load("cache_settings:\n  enabled: true\n").unwrap();
+        let cs = cfg.cache_settings;
+        assert!(cs.enabled);
+        assert_eq!(cs.ttl_s, 3600.0);
+        assert_eq!(cs.max_entries, 1024);
+        assert_eq!(cs.bypass_header, "x-wiwi-no-cache");
+        assert_eq!(cs.max_bytes, 0);
+        assert_eq!(cs.stale_grace_s, 0.0);
+        assert!(!cs.xfetch_enabled);
+        assert_eq!(cs.xfetch_beta, 1.0);
+        assert_eq!(cs.compress_min_bytes, 1024);
+        assert!(!cs.semantic_enabled);
+        assert_eq!(cs.semantic_threshold, 0.96);
+        assert_eq!(cs.semantic_max_entries, 256);
+        assert_eq!(cs.semantic_base_url, "");
+        assert_eq!(cs.semantic_api_key, "");
+        assert_eq!(cs.semantic_embedding_model, "");
+        assert_eq!(cs.semantic_timeout_s, 10.0);
+    }
+
+    #[test]
+    fn cache_settings_serde_roundtrip_preserves_all_fields() {
+        // Guard for the deny_unknown_fields addition: nothing internal
+        // serializes CacheSettings and re-reads it today, but if one ever
+        // does (config export/backup), the round-trip must stay lossless.
+        let cs = CacheSettings {
+            enabled: true,
+            ttl_s: 90.0,
+            max_entries: 7,
+            bypass_header: "x-b".to_string(),
+            max_bytes: 999,
+            stale_grace_s: 12.0,
+            xfetch_enabled: true,
+            xfetch_beta: 0.5,
+            compress_min_bytes: 32,
+            semantic_enabled: true,
+            semantic_threshold: 0.7,
+            semantic_max_entries: 3,
+            semantic_base_url: "https://e.test/v1".to_string(),
+            semantic_api_key: "sk".to_string(),
+            semantic_embedding_model: "m".to_string(),
+            semantic_timeout_s: 2.0,
+        };
+        let v = serde_yaml::to_value(&cs).unwrap();
+        let back: CacheSettings = serde_yaml::from_value(v).unwrap();
+        assert_eq!(back, cs);
     }
 }

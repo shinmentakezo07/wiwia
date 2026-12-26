@@ -4,16 +4,22 @@
 //! (the same module the adapter refreshes through): request a code, poll the
 //! portal, and store the resulting credential as a `hermes:` pool key.
 //!
-//! Cline's browser OAuth login runs on the vendor's hosted page and the port
-//! keeps the dashboard's contract — status / connect / login-url /
-//! disconnect / refresh — while accepting the token material the connect step
-//! is handed. The stored record lives under the same
-//! `cline_oauth:<provider>` settings key the Python uses.
+//! Cline's OAuth surfaces port `wiwi/server/routers/cline_oauth.py`
+//! contract-for-contract: paste-code `connect` (offline `exchange_code`
+//! with the record-merge semantics for truncated codes), redirect-based
+//! `auto-connect` (mints a single-use pending session and returns Cline's
+//! `auth_url`), `login-url`, `status` (with the AUDIT #411 credential
+//! fallback), `refresh` (delegating to the shared auto-refresh worker) and
+//! `disconnect` (clearing the record and the refresh worker's per-provider
+//! state). The stored record lives under the same
+//! `cline_oauth:<provider>` settings key the Python uses, with the same
+//! fingerprint-based pool-key ownership on rotation.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Router;
@@ -23,7 +29,7 @@ use wiwi_auth::mask_key;
 use wiwi_providers::{cline_oauth, hermes_oauth};
 use wiwi_router::{Deployment, ProviderAccount, ProviderKey};
 
-use crate::app::{json_body, json_response, require_admin, SharedState};
+use crate::app::{json_body, json_response, request_is_https, require_admin, SharedState};
 use crate::errors::APIError;
 
 fn err(status: u16, etype: &str, msg: impl Into<String>) -> Response {
@@ -96,6 +102,7 @@ pub async fn cline_status(
         return e.into_response();
     }
     let provider = q.get("provider").cloned().unwrap_or_default();
+    let provider = provider.trim().to_string();
     let Some(acct) = state.router.provider(&provider) else {
         return err(
             404,
@@ -103,30 +110,121 @@ pub async fn cline_status(
             format!("unknown provider '{provider}'"),
         );
     };
-    let record = cline_record(&state, &provider).await;
-    let connected = record
-        .as_ref()
-        .and_then(|r| r.get("access_token"))
+    let record = cline_record(&state, &provider).await.unwrap_or_default();
+    if record.is_empty() {
+        // AUDIT #411: an account provisioned by pasting a credential file
+        // never creates the `cline_oauth:<name>` settings row, but its JWT
+        // lives on the pool key. Fall back to decoding that so the console
+        // says "expired credential, still deployed" instead of reporting a
+        // serving account as disconnected.
+        let mut claims = Map::new();
+        for k in acct.keys() {
+            claims = cline_oauth::jwt_credential_claims(&k.secret);
+            if !claims.is_empty() {
+                break;
+            }
+        }
+        if claims.is_empty() {
+            return json_response(200, json!({"connected": false}), &[]);
+        }
+        let exp_epoch = claims.get("exp").and_then(Value::as_f64);
+        let exp_iso = exp_epoch.map(|e| {
+            chrono::DateTime::from_timestamp(e as i64, 0)
+                .unwrap_or_default()
+                .to_rfc3339()
+        });
+        let needs_refresh = exp_epoch
+            .is_some_and(|e| e - wiwi_recovery::wall_clock() <= cline_oauth::REFRESH_LEAD_S as f64);
+        return json_response(
+            200,
+            json!({
+                "connected": true,
+                "email": claims.get("email").cloned().unwrap_or(Value::Null),
+                "expires_at": exp_iso,
+                "needs_refresh": needs_refresh,
+                "source": "credential",
+            }),
+            &[],
+        );
+    }
+    let expires_epoch = record
+        .get("expires_at")
         .and_then(Value::as_str)
-        .is_some_and(|t| !t.is_empty());
-    let masked = record
-        .as_ref()
-        .and_then(|r| r.get("access_token"))
-        .and_then(Value::as_str)
-        .map(mask_key)
-        .unwrap_or_default();
+        .and_then(|s| cline_oauth::parse_expires_at(Some(s)));
     json_response(
         200,
         json!({
-            "connected": connected,
-            "provider": provider,
-            "provider_type": acct.provider_type,
-            "access_token_masked": masked,
-            "expires_at": record.as_ref().and_then(|r| r.get("expires_at")).cloned().unwrap_or(Value::Null),
-            "key_labels": acct.keys().iter().map(|k| k.label.clone()).collect::<Vec<_>>(),
+            "connected": true,
+            "email": record.get("email").cloned().unwrap_or(Value::Null),
+            "expires_at": record.get("expires_at").cloned().unwrap_or(Value::Null),
+            "needs_refresh": expires_epoch
+                .is_some_and(|e| cline_oauth::expires_within_lead(e, None)),
         }),
         &[],
     )
+}
+
+/// Port of `_cline_connect_record`: the OAuth record to persist for a
+/// freshly exchanged auth code. `exchange_code` returns `None` for fields
+/// a truncated Google-OAuth code has swallowed, so every field the exchange
+/// omits falls back to what is already stored — writing `None` over a
+/// working record silently disarmed auto-refresh (the sweep skips any
+/// record with no refresh_token). A missing `expires_at` is resolved to a
+/// fresh forward window rather than preserved: keeping the stale one would
+/// leave the record permanently due and re-present the single-use grant on
+/// every tick. The fingerprint of the token this record issues is stamped
+/// so a later rotation knows which pool keys it owns.
+async fn cline_connect_record(
+    state: &SharedState,
+    provider: &str,
+    tokens: &cline_oauth::ClineTokens,
+) -> Map<String, Value> {
+    let existing = cline_record(state, provider).await.unwrap_or_default();
+    let pick = |fresh: Option<String>, old: Option<&Value>| -> Value {
+        fresh
+            .filter(|s| !s.is_empty())
+            .map(Value::String)
+            .or_else(|| old.filter(|v| !v.is_null()).cloned())
+            .unwrap_or(Value::Null)
+    };
+    let mut record = Map::new();
+    record.insert(
+        "refresh_token".to_string(),
+        pick(tokens.refresh_token.clone(), existing.get("refresh_token")),
+    );
+    record.insert(
+        "email".to_string(),
+        pick(tokens.email.clone(), existing.get("email")),
+    );
+    record.insert(
+        "expires_at".to_string(),
+        Value::String(resolve_record_expires_at(tokens.expires_at.as_deref())),
+    );
+    record.insert(
+        "access_fingerprint".to_string(),
+        Value::String(cline_oauth::access_fingerprint(&tokens.access_token)),
+    );
+    record
+}
+
+/// Non-empty fresh `expires_at` wins; missing or empty falls forward to a
+/// fresh window (Python: `tokens.get("expires_at") or resolve_expires_at(None)`).
+fn resolve_record_expires_at(fresh: Option<&str>) -> String {
+    fresh
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| cline_oauth::resolve_expires_at(&Value::Null, None))
+}
+
+/// The `access_fingerprint` the record carried *before* a new token
+/// replaced it — what tells `store_access_token` which pool keys the new
+/// token may overwrite.
+async fn cline_owned_fingerprint(state: &SharedState, provider: &str) -> Option<String> {
+    cline_record(state, provider).await.and_then(|r| {
+        r.get("access_fingerprint")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
 }
 
 pub async fn cline_connect(
@@ -148,58 +246,25 @@ pub async fn cline_connect(
         .unwrap_or("")
         .trim()
         .to_string();
-    if provider.is_empty() {
-        return err(400, "invalid_request_error", "provider is required");
-    }
-    let access = body
-        .get("access_token")
+    let code = body
+        .get("code")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_string();
-    if access.trim().is_empty() {
+    if provider.is_empty() || code.is_empty() {
         return err(
             400,
             "invalid_request_error",
-            "access_token is required (complete the Cline sign-in and paste the token)",
+            "provider and code are required",
         );
     }
-    let refresh = body
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let expires_at = body.get("expires_at").and_then(Value::as_f64);
-    // Bootstrap the provider account when this is the first connect.
-    let acct = match state.router.provider(&provider) {
-        Some(a) => a,
-        None => {
-            let acct = Arc::new(ProviderAccount::new(
-                &provider,
-                "cline",
-                wiwi_router::default_base_url("cline"),
-                state.router.settings.timeout,
-                Default::default(),
-                true,
-                true,
-                vec![ProviderKey::new("default", "", 1, true)],
-                None,
-            ));
-            state.router.upsert_provider(acct.clone());
-            if let Some(store) = state.config_store().await {
-                let _ = store
-                    .add_provider(
-                        &provider,
-                        "cline",
-                        &acct.base_url,
-                        acct.timeout_s,
-                        &Map::new(),
-                        true,
-                        true,
-                        None,
-                    )
-                    .await;
-            }
-            acct
-        }
+    let Some(acct) = state.router.provider(&provider) else {
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
     };
     if acct.provider_type != "cline" {
         return err(
@@ -208,91 +273,115 @@ pub async fn cline_connect(
             format!("provider '{provider}' is not a Cline account"),
         );
     }
-    let label = cline_store_token(
-        &state,
-        &acct,
-        &provider,
-        &access,
-        refresh.as_deref(),
-        expires_at,
-    )
-    .await;
+    let tokens = match cline_oauth::exchange_code(&code) {
+        Ok(t) => t,
+        Err(e) => {
+            return err(
+                400,
+                "invalid_request_error",
+                format!("invalid Cline code: {e}"),
+            );
+        }
+    };
+    // Reject an empty pool BEFORE persisting anything: the OAuth state must
+    // not survive a connect that had nowhere to land the token.
+    if acct.keys().is_empty() {
+        return err(
+            400,
+            "invalid_request_error",
+            format!("provider '{provider}' has no keys — add a pool key first, then connect"),
+        );
+    }
+    let owned = cline_owned_fingerprint(&state, &provider).await;
+    let record = cline_connect_record(&state, &provider, &tokens).await;
+    let email = record.get("email").cloned().unwrap_or(Value::Null);
+    // The record (the only copy of the replacement single-use grant) is
+    // persisted first, the pool keys second — the same ordering the refresh
+    // worker uses.
+    if let Some(store) = state.config_store().await {
+        let _ = store
+            .set_setting(&cline_setting_key(&provider), &Value::Object(record))
+            .await;
+    }
+    let written = state
+        .cline_worker()
+        .await
+        .store_access_token(&provider, &tokens.access_token, owned.as_deref())
+        .await;
+    if written == 0 {
+        return err(
+            400,
+            "invalid_request_error",
+            format!("provider '{provider}' has no keys — add a pool key first, then connect"),
+        );
+    }
     audit(
         &state,
         &actor.username,
         "cline_oauth.connect",
         &provider,
-        Value::Null,
+        json!({"email": email}),
     )
     .await;
     json_response(
         200,
         json!({
             "provider": provider,
-            "connected": true,
-            "key_label": label,
-            "access_token_masked": mask_key(&access),
-            "expires_at": expires_at,
+            "email": email,
+            "access_token_masked": mask_key(&tokens.access_token),
         }),
         &[],
     )
 }
 
-/// Shared persist path for a freshly obtained Cline access token: writes it
-/// onto the account's `default` pool key (creating the key if absent,
-/// re-enabling and recovering it if present) and, when a config store is
-/// attached, mirrors it onto the `cline_oauth:<provider>` settings record.
-/// Both `cline_connect` (paste-code) and the browser-redirect callback land
-/// their token through this one path so the two flows cannot drift apart.
-/// Returns the pool-key label the token was written to.
-async fn cline_store_token(
+/// Port of `_request_base`: absolute base URL (scheme + host) for building
+/// callback URLs. `wiwi_settings.public_url` wins when configured — it is
+/// trusted operator config. Otherwise the request's own `Host` header is
+/// used, with the scheme from `request_is_https`: behind an external TLS
+/// terminator the scheme is http, so a callback URL built from it would send
+/// the authorization code back over plaintext. `X-Forwarded-Host` is
+/// deliberately NOT honoured: it is client controlled, and trusting it
+/// would let an attacker point the OAuth callback (and thus the
+/// authorization code) at their own origin.
+async fn cline_request_base(
     state: &SharedState,
-    acct: &Arc<ProviderAccount>,
-    provider: &str,
-    access: &str,
-    refresh: Option<&str>,
-    expires_at: Option<f64>,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
 ) -> String {
-    let label = "default".to_string();
-    let mut keys = acct.keys();
-    match keys.iter_mut().find(|k| k.label == label) {
-        Some(k) => {
-            k.secret = access.to_string();
-            k.enabled = true;
-            k.recover(true);
-        }
-        None => keys.push(ProviderKey::new(&label, access, 1, true)),
+    let cfg = state.config.read().await;
+    let cfg_url = cfg.wiwi_settings.public_url.trim().trim_end_matches('/');
+    if !cfg_url.is_empty() {
+        return cfg_url.to_string();
     }
-    acct.set_keys(keys);
-    if let Some(store) = state.config_store().await {
-        let _ = store
-            .update_key(provider, &label, Some(access), None, Some(true))
-            .await;
-        let record = json!({
-            "access_token": access,
-            "refresh_token": refresh,
-            "expires_at": expires_at,
-            "connected_at": wiwi_recovery::wall_clock(),
-            "label": label,
-        });
-        let _ = store
-            .set_setting(&cline_setting_key(provider), &record)
-            .await;
-    }
-    label
+    let trusted = cfg.general_settings.trusted_proxies.clone();
+    drop(cfg);
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost")
+        .to_string();
+    let scheme = if request_is_https(headers, peer, &trusted) {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}://{host}")
 }
 
+/// Port of `cline_oauth_auto_connect`: initiate the redirect-based flow.
+/// Unlike paste-code connect, this returns a Cline auth URL whose callback
+/// points back to wiwi's own `/cline/oauth/callback`; after the admin logs
+/// in at Cline, the browser is redirected there with `?code=...`, and the
+/// callback decodes the tokens and persists them.
 pub async fn cline_auto_connect(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Response {
-    // Auto-connect is the connect path driven by the record the console
-    // already holds — re-inject the stored credential into the pool.
-    let actor = match require_admin(&state, &headers).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    if let Err(e) = require_admin(&state, &headers).await {
+        return e.into_response();
+    }
     let body = match json_body(&state, &headers, "/admin/cline/oauth", body, None).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
@@ -303,26 +392,17 @@ pub async fn cline_auto_connect(
         .unwrap_or("")
         .trim()
         .to_string();
+    let mut return_path = body
+        .get("return_path")
+        .and_then(Value::as_str)
+        .unwrap_or("/console/oauth")
+        .trim()
+        .to_string();
+    if return_path.is_empty() {
+        return_path = "/console/oauth".to_string();
+    }
     if provider.is_empty() {
         return err(400, "invalid_request_error", "provider is required");
-    }
-    let Some(record) = cline_record(&state, &provider).await else {
-        return err(
-            400,
-            "invalid_request_error",
-            format!("provider '{provider}' has no stored Cline tokens; connect first"),
-        );
-    };
-    let access = record
-        .get("access_token")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if access.is_empty() {
-        return err(
-            400,
-            "invalid_request_error",
-            "stored Cline record has no access token",
-        );
     }
     let Some(acct) = state.router.provider(&provider) else {
         return err(
@@ -331,49 +411,71 @@ pub async fn cline_auto_connect(
             format!("unknown provider '{provider}'"),
         );
     };
-    let label = record
-        .get("label")
-        .and_then(Value::as_str)
-        .unwrap_or("default")
-        .to_string();
-    let mut keys = acct.keys();
-    match keys.iter_mut().find(|k| k.label == label) {
-        Some(k) => {
-            k.secret = access.to_string();
-            k.recover(true);
-        }
-        None => keys.push(ProviderKey::new(&label, access, 1, true)),
+    if acct.provider_type != "cline" {
+        return err(
+            400,
+            "invalid_request_error",
+            format!("provider '{provider}' is not a Cline account"),
+        );
     }
-    acct.set_keys(keys);
-    audit(
-        &state,
-        &actor.username,
-        "cline_oauth.auto_connect",
-        &provider,
-        Value::Null,
-    )
-    .await;
+    // Guard against open redirect: only allow relative /console paths.
+    if !return_path.starts_with("/console/") && return_path != "/console" {
+        return_path = "/console/oauth".to_string();
+    }
+    // Evict every expired pending session, whichever flow owns it.
+    state.evict_expired_pending().await;
+    let state_token = uuid::Uuid::new_v4().simple().to_string();
+    state.oauth_pending.write().await.insert(
+        state_token.clone(),
+        json!({
+            "kind": "cline_redirect",
+            "provider": provider,
+            "return_path": return_path,
+            "created_at": wiwi_recovery::wall_clock(),
+            "ttl_s": 600.0,
+        }),
+    );
+    // The callback Cline redirects to after login. It carries the state
+    // token so the callback can match the pending session on return.
+    let cb = format!(
+        "{}/cline/oauth/callback?state={state_token}",
+        cline_request_base(&state, &headers, peer.as_ref().map(|e| e.0 .0)).await
+    );
     json_response(
         200,
-        json!({"provider": provider, "connected": true, "key_label": label}),
+        json!({
+            "auth_url": cline_oauth::build_auth_url(&cb),
+            "state": state_token,
+            "provider": provider,
+        }),
         &[],
     )
 }
 
-pub async fn cline_login_url(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+pub async fn cline_login_url(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
-    let url = std::env::var("WIWI_CLINE_LOGIN_URL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://app.cline.bot/".to_string());
+    let body = match json_body(&state, &headers, "/admin/cline/oauth", body, None).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    let callback = body
+        .get("callback_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if callback.is_empty() {
+        return err(400, "invalid_request_error", "callback_url is required");
+    }
     json_response(
         200,
-        json!({
-            "url": url,
-            "note": "complete the sign-in in the browser and paste the resulting access token into /admin/cline/oauth/connect",
-        }),
+        json!({"auth_url": cline_oauth::build_auth_url(&callback)}),
         &[],
     )
 }
@@ -442,6 +544,14 @@ pub async fn cline_oauth_callback(
             Some("provider no longer exists"),
         );
     };
+    if acct.provider_type != "cline" {
+        return cline_callback_redirect(
+            &return_path,
+            &provider,
+            None,
+            Some("provider is not a Cline account"),
+        );
+    }
     let tokens = match cline_oauth::exchange_code(&code) {
         Ok(t) => t,
         Err(e) => {
@@ -461,24 +571,39 @@ pub async fn cline_oauth_callback(
             Some("provider has no pool keys"),
         );
     }
-    cline_store_token(
-        &state,
-        &acct,
-        &provider,
-        &tokens.access_token,
-        tokens.refresh_token.as_deref(),
-        cline_oauth::parse_expires_at(tokens.expires_at.as_deref()),
-    )
-    .await;
+    let owned = cline_owned_fingerprint(&state, &provider).await;
+    let record = cline_connect_record(&state, &provider, &tokens).await;
+    let email = record
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(store) = state.config_store().await {
+        let _ = store
+            .set_setting(&cline_setting_key(&provider), &Value::Object(record))
+            .await;
+    }
+    let written = state
+        .cline_worker()
+        .await
+        .store_access_token(&provider, &tokens.access_token, owned.as_deref())
+        .await;
+    if written == 0 {
+        return cline_callback_redirect(
+            &return_path,
+            &provider,
+            None,
+            Some("provider has no pool keys"),
+        );
+    }
     audit(
         &state,
         "master",
         "cline_oauth.connect",
         &provider,
-        json!({"email": tokens.email, "flow": "auto"}),
+        json!({"email": email, "flow": "auto"}),
     )
     .await;
-    cline_callback_redirect(&return_path, &provider, tokens.email.as_deref(), None)
+    cline_callback_redirect(&return_path, &provider, email.as_deref(), None)
 }
 
 pub async fn cline_disconnect(
@@ -500,37 +625,23 @@ pub async fn cline_disconnect(
         .unwrap_or("")
         .trim()
         .to_string();
-    let Some(acct) = state.router.provider(&provider) else {
+    if state.router.provider(&provider).is_none() {
         return err(
             404,
             "not_found_error",
             format!("unknown provider '{provider}'"),
         );
-    };
-    let target = body.get("key_label").and_then(Value::as_str);
-    let mut removed = Vec::new();
-    let keys: Vec<ProviderKey> = acct
-        .keys()
-        .into_iter()
-        .filter(|k| {
-            let matches = target.is_none_or(|t| t == k.label);
-            if matches {
-                removed.push(k.label.clone());
-                false
-            } else {
-                true
-            }
-        })
-        .collect();
-    acct.set_keys(keys);
-    if let Some(store) = state.config_store().await {
-        for label in &removed {
-            let _ = store.delete_key(&provider, label).await;
-        }
-        let _ = store
-            .set_setting(&cline_setting_key(&provider), &Value::Null)
-            .await;
     }
+    if let Some(store) = state.config_store().await {
+        let _ = store.delete_setting(&cline_setting_key(&provider)).await;
+    }
+    // Reclaim the per-provider lock / generation counter / dead-code entry
+    // and — the point of this call — clear the refresh circuit. Nothing
+    // else ever pops them, so the circuit would otherwise survive forever:
+    // the operator disconnects, re-pastes a valid code, and the sweeper
+    // still reports "blocked by the refresh circuit breaker" because the
+    // new credential inherited the *old* grant's death.
+    state.cline_worker().await.forget(&provider).await;
     audit(
         &state,
         &actor.username,
@@ -541,7 +652,7 @@ pub async fn cline_disconnect(
     .await;
     json_response(
         200,
-        json!({"provider": provider, "disconnected": removed.len()}),
+        json!({"provider": provider, "disconnected": true}),
         &[],
     )
 }
@@ -565,23 +676,41 @@ pub async fn cline_refresh(
         .unwrap_or("")
         .trim()
         .to_string();
-    let Some(record) = cline_record(&state, &provider).await else {
+    if state.router.provider(&provider).is_none() {
+        return err(
+            404,
+            "not_found_error",
+            format!("unknown provider '{provider}'"),
+        );
+    }
+    let record = cline_record(&state, &provider).await;
+    let has_refresh = record
+        .as_ref()
+        .and_then(|r| r.get("refresh_token"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if record.is_none() || !has_refresh {
         return err(
             400,
             "invalid_request_error",
             format!("provider '{provider}' has no stored Cline tokens; connect first"),
         );
-    };
-    let access = record
-        .get("access_token")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if access.is_empty() {
-        return err(
-            400,
-            "invalid_request_error",
-            "stored Cline record has no access token",
-        );
+    }
+    // Delegate to the shared auto-refresh worker so this admin path and the
+    // 60s sweeper / gateway 401 hook share one per-provider lock and one
+    // circuit breaker — the same convention as the Hermes admin refresh.
+    // Calling cline_oauth::refresh_token itself was a fourth rotation path
+    // with no lock and no circuit: an operator clicking "Refresh" while the
+    // sweeper held the wire made both present the same single-use grant, and
+    // the loser's invalid_grant marked the provider permanently dead.
+    let result = state.cline_worker().await.refresh_key_now(&provider).await;
+    if !result.ok {
+        // A permanently rejected grant needs a human re-login — surface it
+        // as 401, not a generic 502.
+        if result.relogin_required {
+            return err(401, "authentication_error", result.error);
+        }
+        return err(502, "upstream_error", result.error);
     }
     audit(
         &state,
@@ -591,12 +720,19 @@ pub async fn cline_refresh(
         Value::Null,
     )
     .await;
+    let first_secret = state
+        .router
+        .provider(&provider)
+        .and_then(|acct| acct.keys().into_iter().next())
+        .map(|k| k.secret)
+        .unwrap_or_default();
+    let fresh = cline_record(&state, &provider).await.unwrap_or_default();
     json_response(
         200,
         json!({
             "provider": provider,
-            "access_token_masked": mask_key(access),
-            "expires_at": record.get("expires_at").cloned().unwrap_or(Value::Null),
+            "access_token_masked": mask_key(&first_secret),
+            "expires_at": fresh.get("expires_at").cloned().unwrap_or(Value::Null),
         }),
         &[],
     )
@@ -769,6 +905,8 @@ pub async fn hermes_device_code(
             )
         }
     };
+    // Evict every expired pending session, whichever flow owns it.
+    state.evict_expired_pending().await;
     let token = uuid::Uuid::new_v4().simple().to_string();
     state.oauth_pending.write().await.insert(
         token.clone(),
@@ -998,58 +1136,36 @@ pub async fn hermes_refresh(
             }
         }
     }
-    let Some((label, cred)) = chosen else {
+    let Some((label, _cred)) = chosen else {
         return err(
             400,
             "invalid_request_error",
             format!("provider '{provider}' has no stored Hermes tokens; connect first"),
         );
     };
-    let refresh_token = cred
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let tokens = match hermes_oauth::refresh_access_token(&refresh_token, None).await {
-        Ok(t) => t,
-        Err(e) => {
-            if e.relogin_required {
-                return err(
-                    401,
-                    "authentication_error",
-                    "Nous refresh token rejected — re-login required",
-                );
-            }
-            return err(502, "upstream_error", e.message);
+    // Delegate to the shared auto-refresh worker so this admin path and the
+    // gateway 401 hook share one per-account lock and one circuit — the
+    // same convention as the Cline admin refresh. Calling
+    // refresh_access_token here was a second rotation path with no lock and
+    // no circuit: an operator clicking "Refresh" while the sweeper held the
+    // wire made both present the same single-use grant, and the loser's
+    // rejection retired the account.
+    let result = state
+        .hermes_worker()
+        .await
+        .refresh_key_now(&provider, &label)
+        .await;
+    if !result.ok {
+        // A dead grant (revoked / reused / invalid_grant) needs a human
+        // re-login — surface that as 401, not a generic 502.
+        if result.relogin_required {
+            return err(
+                401,
+                "authentication_error",
+                "Nous refresh token rejected — re-login required",
+            );
         }
-    };
-    let access = tokens
-        .get("access_token")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let expires_at = hermes_oauth::compute_expires_at(
-        tokens.get("expires_in").unwrap_or(&Value::Null),
-        Some(wiwi_recovery::wall_clock()),
-    );
-    let account_label = cred
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let new_secret = hermes_oauth::encode_credential(
-        &access,
-        Some(&refresh_token),
-        Some(expires_at),
-        account_label.as_deref(),
-    );
-    acct.update_key(&label, |k| {
-        k.secret = new_secret.clone();
-        k.recover(true);
-    });
-    if let Some(store) = state.config_store().await {
-        let _ = store
-            .update_key(&provider, &label, Some(&new_secret), None, None)
-            .await;
+        return err(502, "upstream_error", result.error);
     }
     audit(
         &state,
@@ -1059,13 +1175,21 @@ pub async fn hermes_refresh(
         Value::Null,
     )
     .await;
+    let new_cred = state
+        .router
+        .provider(&provider)
+        .and_then(|acct| acct.keys().into_iter().find(|k| k.label == label))
+        .and_then(|k| hermes_oauth::decode_credential(&k.secret))
+        .unwrap_or_default();
     json_response(
         200,
         json!({
             "provider": provider,
             "key_label": label,
-            "access_token_masked": mask_key(&access),
-            "expires_at": expires_at,
+            "access_token_masked": mask_key(
+                new_cred.get("access_token").and_then(Value::as_str).unwrap_or("")
+            ),
+            "expires_at": new_cred.get("expires_at").cloned().unwrap_or(Value::Null),
         }),
         &[],
     )
@@ -1120,8 +1244,27 @@ pub async fn hermes_disconnect(
         .collect();
     acct.set_keys(keys);
     if let Some(store) = state.config_store().await {
+        // Every label actually removed must be deleted from the DB, not just
+        // the requested one: the router is rebuilt from provider_keys at
+        // startup, so a whole-pool disconnect that only filtered the
+        // in-memory list would bring every account straight back after a
+        // restart.
         for label in &removed {
             let _ = store.delete_key(&provider, label).await;
+        }
+        // Clear the legacy single-account settings record too (best-effort,
+        // same as Python's contextlib.suppress).
+        let _ = store
+            .delete_setting(&format!("hermes_oauth:{provider}"))
+            .await;
+    }
+    // Reclaim the per-account lock / generation counter / circuit entry, or
+    // they accumulate for every account ever connected (nothing else ever
+    // pops them).
+    if !removed.is_empty() {
+        let worker = state.hermes_worker().await;
+        for label in &removed {
+            worker.forget(&provider, label).await;
         }
     }
     audit(
@@ -1129,7 +1272,7 @@ pub async fn hermes_disconnect(
         &actor.username,
         "hermes_oauth.disconnect",
         &provider,
-        Value::Null,
+        json!({"key_label": body.get("key_label").cloned().unwrap_or(Value::Null), "disconnected": removed.len()}),
     )
     .await;
     json_response(
@@ -1155,4 +1298,26 @@ pub fn router() -> Router<SharedState> {
         "/cline/oauth/callback",
         axum::routing::get(cline_oauth_callback),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_record_expires_at;
+    use wiwi_providers::cline_oauth;
+
+    #[test]
+    fn empty_fresh_expires_at_falls_forward() {
+        assert_eq!(
+            resolve_record_expires_at(Some("2030-01-01T00:00:00Z")),
+            "2030-01-01T00:00:00Z"
+        );
+        for fresh in [None, Some("")] {
+            let resolved = resolve_record_expires_at(fresh);
+            assert!(!resolved.is_empty());
+            assert!(
+                cline_oauth::parse_expires_at(Some(&resolved)).is_some(),
+                "{resolved}"
+            );
+        }
+    }
 }
