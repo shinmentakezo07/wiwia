@@ -1748,6 +1748,19 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: WiwiConfig) -> Result<Arc<AppState>, String> {
+        // Python `create_app` (`app.py:1703`): fail closed on a config that would
+        // allow forged admin sessions (checked here and in `init_db`).
+        if config.general_settings.master_key.is_empty()
+            && std::env::var("WIWI_SESSION_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(
+                "no session secret configured: set WIWI_MASTER_KEY (or WIWI_SESSION_SECRET). Refusing to start with a default secret, which would allow forged admin sessions."
+                    .to_string(),
+            );
+        }
         let router = Arc::new(Router::new(&config)?);
         let mut cost = wiwi_cost::CostEngine::new(None);
         for entry in &config.model_list {
@@ -1989,6 +2002,11 @@ impl AppState {
 
     /// Port of `init_db` — open the pool and build the services.
     pub async fn init_db(self: &Arc<Self>) -> Result<(), String> {
+        // Python `lifespan` (`app.py:1564`): `tracer.configure(state.config.telemetry)`.
+        {
+            let telemetry = self.config.read().await.telemetry.clone();
+            wiwi_core::telemetry::Tracer::global().configure(&telemetry);
+        }
         let gs = self.config.read().await.general_settings.clone();
         let url = std::env::var("DATABASE_URL")
             .ok()
@@ -2002,6 +2020,12 @@ impl AppState {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| gs.master_key.clone());
+        if session_secret.is_empty() {
+            return Err(
+                "no session secret configured: set WIWI_MASTER_KEY (or WIWI_SESSION_SECRET). Refusing to start with a default secret, which would allow forged admin sessions."
+                    .to_string(),
+            );
+        }
         let users = Arc::new(UserService::new(db.clone(), session_secret));
         users.startup().await.map_err(|e| e.to_string())?;
         let store = Arc::new(ConfigStore::new(db.clone()));
@@ -2366,6 +2390,8 @@ impl AppState {
     pub async fn shutdown(&self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::Release);
+        // Python `lifespan` teardown (`app.py:1625`): bounded `tracer.shutdown()`.
+        wiwi_core::telemetry::Tracer::global().shutdown(5.0);
         if let Some(buf) = self.spend.write().await.take() {
             buf.stop().await;
         }
@@ -2918,5 +2944,30 @@ mod tests {
             normalize_db_url("sqlite+aiosqlite:///wiwi.db"),
             "sqlite:wiwi.db"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_secret_guard_tests {
+    use super::AppState;
+
+    #[test]
+    fn refuses_empty_master_key_without_session_secret() {
+        let no_env = std::env::var("WIWI_SESSION_SECRET").map_or(true, |s| s.is_empty());
+        if no_env {
+            let cfg = wiwi_config::WiwiConfig::default();
+            assert!(cfg.general_settings.master_key.is_empty());
+            let err = AppState::new(cfg)
+                .err()
+                .expect("empty master_key must fail closed");
+            assert!(err.contains("no session secret configured"), "{err}");
+        }
+    }
+
+    #[test]
+    fn master_key_present_builds_state() {
+        let mut cfg = wiwi_config::WiwiConfig::default();
+        cfg.general_settings.master_key = "sk-test-session-guard".to_string();
+        assert!(AppState::new(cfg).is_ok());
     }
 }

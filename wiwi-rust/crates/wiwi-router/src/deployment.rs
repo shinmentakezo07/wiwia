@@ -472,6 +472,56 @@ impl Deployment {
         now >= cooldown
     }
 
+    /// Would admission accept a request for `est_tokens` at `now`?
+    ///
+    /// Non-mutating counterpart of `rate_limited` / `available_at` (port of
+    /// `Deployment.admissible_at`): asks the windows as they would be at
+    /// `now` (events older than the 60s window drop out of the sum) WITHOUT
+    /// pruning them or creating windows, so a negative answer leaves the
+    /// live state untouched.
+    pub fn admissible_at(&self, now: f64, est_tokens: i64) -> bool {
+        if !self.available_at(now) {
+            return false;
+        }
+        if self.limited() {
+            let cutoff = now - WINDOW_S;
+            let st = self.state.lock();
+            if let Some(rpm) = self.rpm.filter(|r| *r != 0) {
+                let lived: i64 = st
+                    .rpm_window
+                    .as_ref()
+                    .map(|w| {
+                        w.events
+                            .iter()
+                            .filter(|e| e.ts >= cutoff)
+                            .map(|e| e.tokens)
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                if lived + 1 > rpm {
+                    return false;
+                }
+            }
+            if let Some(tpm) = self.tpm.filter(|t| *t != 0) {
+                let lived: i64 = st
+                    .tpm_window
+                    .as_ref()
+                    .map(|w| {
+                        w.events
+                            .iter()
+                            .filter(|e| e.ts >= cutoff)
+                            .map(|e| e.tokens)
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                if lived + est_tokens.max(0) > tpm {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Port of `record_fail`.
     pub fn record_fail(&self, allowed_fails: i64, cooldown_time: f64) {
         let now = monotonic();
@@ -652,6 +702,45 @@ mod tests {
         assert!((1..=60).contains(&ra), "{ra}");
         // An uncapped deployment never gates admission.
         assert_eq!(dep(None, None).retry_after_s(None), 1);
+    }
+
+    #[test]
+    fn admissible_at_is_non_mutating_and_checks_future_windows() {
+        let d = dep(Some(2), Some(100));
+        let now = monotonic();
+        d.reserve_slot("a", 40);
+        d.reserve_slot("b", 40);
+        // Saturated rpm: not admissible now, admissible once the window ages.
+        assert!(!d.admissible_at(now, 0));
+        assert!(d.admissible_at(now + WINDOW_S + 0.5, 0));
+        // Non-mutating: live events and totals were NOT pruned by the future probe.
+        {
+            let st = d.state.lock();
+            let rw = st.rpm_window.as_ref().unwrap();
+            assert_eq!(rw.events.len(), 2);
+            assert_eq!(rw.total, 2);
+            let tw = st.tpm_window.as_ref().unwrap();
+            assert_eq!(tw.events.len(), 2);
+            assert_eq!(tw.total, 80);
+        }
+        assert!(d.rate_limited(Some(now), 0));
+        // Drop one slot so rpm has room; tpm lived drops to 40 (limit 100).
+        d.release_slot("b");
+        assert!(d.admissible_at(now, 60));
+        assert!(!d.admissible_at(now, 61));
+        // Negative est_tokens clamp to 0, and an uncapped dep is always admissible.
+        assert!(d.admissible_at(now, -50));
+        let uncapped = dep(None, None);
+        assert!(uncapped.admissible_at(now, i64::MAX));
+        // A future probe never creates missing windows on an uncapped dep.
+        assert!(uncapped.state.lock().rpm_window.is_none());
+
+        // Cooldown gating also uses the probed `now`, without clearing it.
+        let cd = dep(None, None);
+        cd.record_fail(1, 30.0);
+        assert!(!cd.admissible_at(monotonic(), 0));
+        assert!(cd.admissible_at(monotonic() + 31.0, 0));
+        assert!(!cd.available());
     }
 
     #[test]

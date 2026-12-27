@@ -43,6 +43,8 @@ use wiwi_streaming::resume::{build_continuation_messages, fold_thinking_parts, S
 use wiwi_streaming::sse::LineSSEParser;
 use wiwi_streaming::validation::validate_tool_args;
 
+use crate::telemetry::{context_of, span_to_any, Span, Tracer};
+
 /// Shared, admin-mutable price table.
 pub type SharedCostEngine = Arc<RwLock<CostEngine>>;
 
@@ -142,6 +144,137 @@ type PumpFailure = (String, String, Option<i64>, Option<String>, bool, bool);
 /// Port of `pump_cancel_grace`.
 pub fn pump_cancel_grace(grace_drain_s: f64) -> f64 {
     grace_drain_s.max(1.0)
+}
+
+/// Port of `_attempt_span`: open the client span for one upstream attempt,
+/// publish it on `ctx.attempt_span` so `_headers` can propagate its
+/// `traceparent`, and return the `Span` handle for closing.
+/// `attempt_offset` accounts for prior attempts recorded outside `ctx.attempts`
+/// (pump tasks run on forked contexts whose local `attempts` vec starts empty).
+fn attempt_span(dep: &Deployment, ctx: &mut RequestContext, attempt_offset: usize) -> Span {
+    let tracer = Tracer::global();
+    let span = tracer.open(
+        "wiwi.upstream",
+        Some("client"),
+        context_of(&ctx.span).as_ref(),
+        &[
+            (
+                "wiwi.deployment",
+                json!(format!("{}/{}", dep.group, dep.model_id)),
+            ),
+            ("wiwi.provider", json!(dep.provider.provider_type)),
+            (
+                "wiwi.attempt",
+                json!(ctx.attempts.len() + attempt_offset + 1),
+            ),
+        ],
+    );
+    ctx.attempt_span = if tracer.is_active() {
+        Some(span_to_any(&span))
+    } else {
+        None
+    };
+    span
+}
+
+/// Port of `_end_attempt_span`: clear `ctx.attempt_span` and close the span
+/// with the LAST attempt record appended since `before` (a 401-refresh retry
+/// appends two records; the second is the attempt's final outcome).
+fn end_attempt_span(span: Option<Span>, ctx: &mut RequestContext, before: usize) {
+    ctx.attempt_span = None;
+    let Some(span) = span else { return };
+    let record = ctx.attempts.get(before..).and_then(<[_]>::last);
+    let ok = record
+        .map(|r| r.status == "ok" || r.status == "ok_after_refresh")
+        .unwrap_or(true);
+    Tracer::global().close(
+        &span,
+        if ok { None } else { Some(500) },
+        &[
+            (
+                "wiwi.attempt_status",
+                record.map(|r| json!(r.status)).unwrap_or(Value::Null),
+            ),
+            (
+                "wiwi.latency_ms",
+                record.map(|r| json!(r.latency_ms)).unwrap_or(Value::Null),
+            ),
+        ],
+    );
+}
+
+/// Owns the per-attempt `inflight` slot, attempt span, and (for pumps) the
+/// admission slot release so normal, error, and cancelled/abort exits all
+/// run the Python `finally` bookkeeping synchronously.
+struct AttemptSpanGuard {
+    dep: Arc<Deployment>,
+    request_id: Option<String>,
+    span: Option<Span>,
+    active: bool,
+}
+
+impl AttemptSpanGuard {
+    fn finish(mut self, ctx: &mut RequestContext, before: usize) {
+        self.active = false;
+        self.dep.decrement_inflight();
+        if self.span.is_some() {
+            end_attempt_span(self.span.take(), ctx, before);
+        }
+        if let Some(rid) = self.request_id.as_deref() {
+            self.dep.release_slot(rid);
+        }
+    }
+}
+
+impl Drop for AttemptSpanGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.dep.decrement_inflight();
+        if let Some(span) = self.span.take() {
+            // Unwind/cancellation fallback without access to `ctx.attempts`:
+            // close without outcome attributes (record-less close).
+            Tracer::global().close(&span, None, &[]);
+        }
+        if let Some(rid) = self.request_id.as_deref() {
+            self.dep.release_slot(rid);
+        }
+    }
+}
+
+/// Guarantees the pump's `ready` one-shot always receives a value, even on an
+/// early return or panic that missed an explicit notification (Python
+/// `_pump_once`'s `finally` ready safety net).
+struct ReadyGuard(Option<oneshot::Sender<Option<WiwiError>>>);
+
+impl ReadyGuard {
+    fn send(&mut self, err: Option<WiwiError>) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(err);
+        }
+    }
+}
+
+impl Drop for ReadyGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(Some(WiwiError::retryable(
+                502,
+                "api_connection_error",
+                "upstream produced no output",
+            )));
+        }
+    }
+}
+
+/// How a pump task relates to the `wiwi.upstream` attempt span: stream pumps
+/// open and close their own span (`Own`); a force-stream reassembly pump runs
+/// INSIDE the outer `_call` attempt and inherits its span (`Inherit`).
+#[derive(Clone, Copy)]
+enum PumpSpan {
+    Own { attempt_offset: usize },
+    Inherit,
 }
 
 /// Merge a (pump / resumed) context back into the originating request.
@@ -562,9 +695,9 @@ pub struct StreamOutput {
 pub type RefreshHook =
     Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
-/// A running stream pump.
+/// A running stream pump (resolves to the pump's final context).
 struct PumpHandle {
-    task: JoinHandle<()>,
+    task: JoinHandle<RequestContext>,
 }
 
 /// Port of `Gateway`.
@@ -660,6 +793,10 @@ impl Gateway {
             if !ctx.forward_headers.is_empty() && speaks_messages(dep) {
                 headers.extend(ctx.forward_headers.clone());
             }
+            // W3C propagation last (including the 401-refresh header rebuild).
+            for (k, v) in Tracer::global().propagation_headers(&ctx.attempt_span) {
+                headers.insert(k, v);
+            }
         }
         headers
     }
@@ -737,8 +874,16 @@ impl Gateway {
         // Inflight covers the full upstream round-trip here; for streams the
         // pump owns it until the last delta.
         dep.increment_inflight();
+        let before = ctx.attempts.len();
+        let span = attempt_span(&dep, ctx, 0);
+        let guard = AttemptSpanGuard {
+            dep: dep.clone(),
+            request_id: None,
+            span: Some(span),
+            active: true,
+        };
         let result = self.call_once(dep.clone(), key, ctx).await;
-        dep.decrement_inflight();
+        guard.finish(ctx, before);
         result
     }
 
@@ -795,11 +940,7 @@ impl Gateway {
             Ok(r) => r,
             Err(e) => {
                 let latency = t0.elapsed().as_millis() as i64;
-                let name = if e.is_timeout() {
-                    "TimeoutException"
-                } else {
-                    "ConnectError"
-                };
+                let name = transport_exc_name(&e, false);
                 Self::note_attempt(ctx, &dep, &key, name, latency);
                 self.log_attempt(ctx, &dep, &key, name, latency);
                 return Err(transport_error(&e));
@@ -808,7 +949,19 @@ impl Gateway {
         let status = resp.status().as_u16();
         if status != 200 {
             let header_retry_after = resp_retry_after(&resp);
-            let body_text = resp.text().await.unwrap_or_default();
+            // httpx's `client.post` reads the full body inside its transport
+            // `try`; a body read failure is a TransportError, not `http_<status>`
+            // with an empty body.
+            let body_text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    let latency = t0.elapsed().as_millis() as i64;
+                    let name = transport_exc_name(&e, true);
+                    Self::note_attempt(ctx, &dep, &key, name, latency);
+                    self.log_attempt(ctx, &dep, &key, name, latency);
+                    return Err(transport_error(&e));
+                }
+            };
             let latency = t0.elapsed().as_millis() as i64;
             Self::note_attempt(ctx, &dep, &key, &format!("http_{status}"), latency);
             self.log_attempt(ctx, &dep, &key, &format!("http_{status}"), latency);
@@ -842,11 +995,7 @@ impl Gateway {
                                     Ok(b) => b,
                                     Err(e) => {
                                         let retry_latency = t0.elapsed().as_millis() as i64;
-                                        let name = if e.is_timeout() {
-                                            "ReadTimeout"
-                                        } else {
-                                            "ReadError"
-                                        };
+                                        let name = transport_exc_name(&e, true);
                                         Self::note_attempt(ctx, &dep, &key, name, retry_latency);
                                         self.log_attempt(ctx, &dep, &key, name, retry_latency);
                                         return Err(WiwiError::retryable(
@@ -869,7 +1018,20 @@ impl Gateway {
                                 );
                             }
                             let retry_retry_after = resp_retry_after(&retry);
-                            let body_text = retry.text().await.unwrap_or_default();
+                            let body_text = match retry.text().await {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    let retry_latency = t0.elapsed().as_millis() as i64;
+                                    let name = transport_exc_name(&e, true);
+                                    Self::note_attempt(ctx, &dep, &key, name, retry_latency);
+                                    self.log_attempt(ctx, &dep, &key, name, retry_latency);
+                                    return Err(WiwiError::retryable(
+                                        502,
+                                        "api_connection_error",
+                                        transport_message(&e),
+                                    ));
+                                }
+                            };
                             let retry_latency = t0.elapsed().as_millis() as i64;
                             Self::note_attempt(
                                 ctx,
@@ -898,11 +1060,7 @@ impl Gateway {
                         }
                         Err(e) => {
                             let retry_latency = t0.elapsed().as_millis() as i64;
-                            let name = if e.is_timeout() {
-                                "TimeoutException"
-                            } else {
-                                "ConnectError"
-                            };
+                            let name = transport_exc_name(&e, false);
                             Self::note_attempt(ctx, &dep, &key, name, retry_latency);
                             self.log_attempt(ctx, &dep, &key, name, retry_latency);
                             // Python wraps refresh-retry transport failures in
@@ -925,11 +1083,7 @@ impl Gateway {
             Ok(b) => b,
             Err(e) => {
                 let latency = t0.elapsed().as_millis() as i64;
-                let name = if e.is_timeout() {
-                    "ReadTimeout"
-                } else {
-                    "ReadError"
-                };
+                let name = transport_exc_name(&e, true);
                 Self::note_attempt(ctx, &dep, &key, name, latency);
                 self.log_attempt(ctx, &dep, &key, name, latency);
                 return Err(transport_error(&e));
@@ -988,9 +1142,20 @@ impl Gateway {
     ) -> Result<ir::AssistantTurn, WiwiError> {
         let (q_tx, mut q_rx) = mpsc::channel::<dl::IRStreamDelta>(4096);
         let pending: Arc<StdMutex<Vec<RequestContext>>> = Arc::new(StdMutex::new(Vec::new()));
-        let pump_ctx = ctx.fork();
+        let mut pump_ctx = ctx.fork();
+        // `_complete_via_stream` is called inside `_call`'s attempt span and
+        // Python does NOT open a second span there: inherit the outer attempt
+        // span so headers carry its traceparent and only one span is emitted.
+        pump_ctx.attempt_span = ctx.attempt_span.clone();
         let handle = Arc::clone(self)
-            .spawn_pump(dep.clone(), key.clone(), pump_ctx, q_tx, pending.clone())
+            .spawn_pump(
+                dep.clone(),
+                key.clone(),
+                pump_ctx,
+                q_tx,
+                pending.clone(),
+                PumpSpan::Inherit,
+            )
             .await?;
         // Drain `q_rx` concurrently with the pump task: the pump awaits queue
         // puts for terminal frames, so awaiting `handle.task` first deadlocks
@@ -1297,7 +1462,14 @@ impl Gateway {
                 && max_resumes > 0
             {
                 if let Some(failed) = pump.take() {
-                    let _ = tokio::time::timeout(Duration::from_secs_f64(1.0), failed.task).await;
+                    let mut ft = failed.task;
+                    if tokio::time::timeout(Duration::from_secs_f64(1.0), &mut ft)
+                        .await
+                        .is_err()
+                    {
+                        ft.abort();
+                        let _ = ft.await;
+                    }
                 }
                 if let Some(new_pump) = self
                     .attempt_resume(ctx, &tape, q_tx.clone(), pending.clone())
@@ -1412,18 +1584,35 @@ impl Gateway {
         ctx: RequestContext,
         q: mpsc::Sender<dl::IRStreamDelta>,
         pending: Arc<StdMutex<Vec<RequestContext>>>,
+        span_mode: PumpSpan,
     ) -> Result<PumpHandle, WiwiError> {
         let (ready_tx, ready_rx) = oneshot::channel::<Option<WiwiError>>();
         let gateway = self.clone();
+        let pump_pending = pending.clone();
         let task = tokio::spawn(async move {
-            gateway.pump(dep, key, ctx, q, ready_tx, pending).await;
+            gateway
+                .pump(dep, key, ctx, q, ready_tx, pump_pending, span_mode)
+                .await
         });
         match ready_rx.await {
             Ok(Some(err)) => {
-                let _ = task.await;
+                // Pre-ready failure: fold the pump's recorded attempts into a
+                // zero-usage snapshot so the originating context's
+                // `attempts[]` (and attempt numbering) sees failed pre-connect
+                // attempts too, just like Python's shared `ctx.attempts`.
+                if let Ok(pump_ctx) = task.await {
+                    if !pump_ctx.attempts.is_empty() || !pump_ctx.metadata.is_empty() {
+                        pending.lock().unwrap().push(snapshot_ctx(&pump_ctx));
+                    }
+                }
                 Err(err)
             }
-            _ => Ok(PumpHandle { task }),
+            Ok(None) => Ok(PumpHandle { task }),
+            Err(_) => Err(WiwiError::retryable(
+                502,
+                "api_connection_error",
+                "upstream produced no output",
+            )),
         }
     }
 
@@ -1547,11 +1736,14 @@ impl Gateway {
                     resume_ctx,
                     q.clone(),
                     pending.clone(),
+                    PumpSpan::Own { attempt_offset: 0 },
                 )
                 .await;
             match ready_result {
                 Ok(handle) => return Some(handle),
                 Err(err) => {
+                    // spawn_pump already pushed this failed attempt's snapshot
+                    // into `pending`, which drive_stream merges into ctx.
                     // Feed the key pool and deployment cooldown so a provider
                     // that keeps failing on resume cools off. Record the
                     // credential first: a later resume of this stream must not
@@ -1580,6 +1772,7 @@ impl Gateway {
     // -- the pump ------------------------------------------------------------
 
     /// Port of `_pump`.
+    #[allow(clippy::too_many_arguments)]
     async fn pump(
         self: Arc<Self>,
         dep: Arc<Deployment>,
@@ -1588,14 +1781,24 @@ impl Gateway {
         q: mpsc::Sender<dl::IRStreamDelta>,
         ready: oneshot::Sender<Option<WiwiError>>,
         pending: Arc<StdMutex<Vec<RequestContext>>>,
-    ) {
+        span_mode: PumpSpan,
+    ) -> RequestContext {
         dep.increment_inflight();
+        let before = ctx.attempts.len();
+        let span = match span_mode {
+            PumpSpan::Own { attempt_offset } => Some(attempt_span(&dep, &mut ctx, attempt_offset)),
+            PumpSpan::Inherit => None,
+        };
+        let guard = AttemptSpanGuard {
+            dep: dep.clone(),
+            request_id: Some(ctx.request_id.clone()),
+            span,
+            active: true,
+        };
         self.pump_once(dep.clone(), key, &mut ctx, &q, ready, &pending)
             .await;
-        dep.decrement_inflight();
-        // A pump torn down before pricing ran would hold the deployment's
-        // rpm/tpm slot until it aged out (AUDIT #101).
-        dep.release_slot(&ctx.request_id);
+        guard.finish(&mut ctx, before);
+        ctx
     }
 
     /// Port of `_pump_once`.
@@ -1608,28 +1811,19 @@ impl Gateway {
         ready: oneshot::Sender<Option<WiwiError>>,
         pending: &StdMutex<Vec<RequestContext>>,
     ) {
-        let mut ready = Some(ready);
-        let notify = |ready: &mut Option<oneshot::Sender<Option<WiwiError>>>,
-                      err: Option<WiwiError>| {
-            if let Some(tx) = ready.take() {
-                let _ = tx.send(err);
-            }
-        };
+        let mut ready = ReadyGuard(Some(ready));
 
         let mut adapter = match fresh_adapter(&dep.provider.provider_type) {
             Some(a) => a,
             None => {
-                notify(
-                    &mut ready,
-                    Some(WiwiError::new(
-                        400,
-                        "invalid_request_error",
-                        format!(
-                            "no adapter for provider type '{}'",
-                            dep.provider.provider_type
-                        ),
-                    )),
-                );
+                ready.send(Some(WiwiError::new(
+                    400,
+                    "invalid_request_error",
+                    format!(
+                        "no adapter for provider type '{}'",
+                        dep.provider.provider_type
+                    ),
+                )));
                 return;
             }
         };
@@ -1649,14 +1843,13 @@ impl Gateway {
         })) {
             Ok(b) => b,
             Err(_) => {
-                notify(
-                    &mut ready,
-                    Some(WiwiError::new(
-                        400,
-                        "invalid_request_error",
-                        "failed to encode request",
-                    )),
-                );
+                Self::note_attempt(ctx, &dep, &key, "encode_error", 0);
+                self.log_attempt(ctx, &dep, &key, "encode_error", 0);
+                ready.send(Some(WiwiError::new(
+                    400,
+                    "invalid_request_error",
+                    "failed to encode request",
+                )));
                 return;
             }
         };
@@ -1664,46 +1857,135 @@ impl Gateway {
         record_translation_warnings(ctx, adapter.as_mut());
         let headers = self.headers(adapter.as_ref(), &key, &dep, Some(ctx));
         let t0 = std::time::Instant::now();
-        let resp = match self
+        let mut success_status = "ok";
+        let mut resp = match self
             .client
             .post(&url)
             .headers(to_header_map(&headers))
-            .json(&Value::Object(body))
+            .json(&Value::Object(body.clone()))
             .send()
             .await
         {
             Ok(r) => r,
             Err(e) => {
                 let latency = t0.elapsed().as_millis() as i64;
-                let name = if e.is_timeout() {
-                    "ConnectTimeout"
-                } else {
-                    "ConnectError"
-                };
+                let name = transport_exc_name(&e, false);
                 Self::note_attempt(ctx, &dep, &key, name, latency);
                 self.log_attempt(ctx, &dep, &key, name, latency);
-                notify(&mut ready, Some(transport_error(&e)));
+                ready.send(Some(transport_error(&e)));
                 return;
             }
         };
         if resp.status().as_u16() != 200 {
             let status = resp.status().as_u16();
             let header_retry_after = resp_retry_after(&resp);
-            let raw = resp.text().await.unwrap_or_default();
+            let raw = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    let latency = t0.elapsed().as_millis() as i64;
+                    let name = format!("error:{}", transport_exc_name(&e, true));
+                    Self::note_attempt(ctx, &dep, &key, &name, latency);
+                    self.log_attempt(ctx, &dep, &key, &name, latency);
+                    ready.send(Some(transport_error(&e)));
+                    return;
+                }
+            };
             let mut err = error_from_provider_status(status, &raw, &dep.provider.name);
             Self::log_upstream_refusal(&err, &dep);
             if header_retry_after.is_some() {
                 err.retry_after = header_retry_after;
             }
-            Self::note_attempt(
-                ctx,
-                &dep,
-                &key,
-                &format!("http_{status}"),
-                t0.elapsed().as_millis() as i64,
-            );
-            notify(&mut ready, Some(err));
-            return;
+            let initial_latency = t0.elapsed().as_millis() as i64;
+            Self::note_attempt(ctx, &dep, &key, &format!("http_{status}"), initial_latency);
+            self.log_attempt(ctx, &dep, &key, &format!("http_{status}"), initial_latency);
+
+            // On-demand token refresh (AUDIT #91): `_pump_once` refreshes once
+            // on 401 and re-issues the connect with rebuilt headers.
+            let mut retry_ok: Option<reqwest::Response> = None;
+            if status == 401 {
+                if let Some(hook) = self.resolve_refresh_hook(&dep) {
+                    if hook(dep.provider.name.clone(), key.label.clone()).await {
+                        let live = dep.provider.get_key(&key.label);
+                        let retry_key = live
+                            .as_ref()
+                            .map(|k| ProviderKeyRef::new(key.label.clone(), k.secret.clone()))
+                            .unwrap_or_else(|| key.clone());
+                        let retry_headers =
+                            self.headers(adapter.as_ref(), &retry_key, &dep, Some(ctx));
+                        match self
+                            .client
+                            .post(&url)
+                            .headers(to_header_map(&retry_headers))
+                            .json(&Value::Object(body))
+                            .send()
+                            .await
+                        {
+                            Ok(retry) => {
+                                if retry.status().as_u16() == 200 {
+                                    retry_ok = Some(retry);
+                                    success_status = "ok_after_refresh";
+                                } else {
+                                    let r_status = retry.status().as_u16();
+                                    let r_ra = resp_retry_after(&retry);
+                                    let r_raw = match retry.text().await {
+                                        Ok(t) => t,
+                                        Err(e) => {
+                                            let latency = t0.elapsed().as_millis() as i64;
+                                            let name =
+                                                format!("error:{}", transport_exc_name(&e, true));
+                                            Self::note_attempt(ctx, &dep, &key, &name, latency);
+                                            self.log_attempt(ctx, &dep, &key, &name, latency);
+                                            ready.send(Some(transport_error(&e)));
+                                            return;
+                                        }
+                                    };
+                                    let r_latency = t0.elapsed().as_millis() as i64;
+                                    Self::note_attempt(
+                                        ctx,
+                                        &dep,
+                                        &key,
+                                        &format!("http_{r_status}"),
+                                        r_latency,
+                                    );
+                                    self.log_attempt(
+                                        ctx,
+                                        &dep,
+                                        &key,
+                                        &format!("http_{r_status}"),
+                                        r_latency,
+                                    );
+                                    err = error_from_provider_status(
+                                        r_status,
+                                        &r_raw,
+                                        &dep.provider.name,
+                                    );
+                                    Self::log_upstream_refusal(&err, &dep);
+                                    if r_ra.is_some() {
+                                        err.retry_after = r_ra;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let retry_latency = t0.elapsed().as_millis() as i64;
+                                let name = transport_exc_name(&e, false);
+                                Self::note_attempt(ctx, &dep, &key, name, retry_latency);
+                                self.log_attempt(ctx, &dep, &key, name, retry_latency);
+                                ready.send(Some(WiwiError::retryable(
+                                    502,
+                                    "api_connection_error",
+                                    transport_message(&e),
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(retry_resp) = retry_ok else {
+                ready.send(Some(err));
+                return;
+            };
+            resp = retry_resp;
         }
 
         let mut usage_final: Option<dl::UsageFinal> = None;
@@ -1757,35 +2039,41 @@ impl Gateway {
                             "idle_timeout",
                             t0.elapsed().as_millis() as i64,
                         );
-                        notify(&mut ready, Some(err));
+                        self.log_attempt(
+                            ctx,
+                            &dep,
+                            &key,
+                            "idle_timeout",
+                            t0.elapsed().as_millis() as i64,
+                        );
+                        ready.send(Some(err));
                         return;
                     }
-                    failure = Some((
-                        format!("upstream idle >{}s between chunks", fmt_secs(budget)),
-                        "timeout".to_string(),
-                        None,
-                        None,
-                        true,
-                        true,
-                    ));
+                    let message = if !saw_content {
+                        format!("upstream produced no output within {}s", fmt_secs(budget))
+                    } else {
+                        format!("upstream idle >{}s between chunks", fmt_secs(budget))
+                    };
+                    failure = Some((message, "timeout".to_string(), None, None, true, true));
                     break;
                 }
                 Ok(None) => break,
-                Ok(Some(Err(_))) => {
+                Ok(Some(Err(e))) => {
                     if !started {
-                        notify(
-                            &mut ready,
-                            Some(WiwiError::retryable(
-                                502,
-                                "api_connection_error",
-                                "upstream connection failed before output",
-                            )),
-                        );
+                        let latency = t0.elapsed().as_millis() as i64;
+                        let name = format!("error:{}", transport_exc_name(&e, true));
+                        Self::note_attempt(ctx, &dep, &key, &name, latency);
+                        self.log_attempt(ctx, &dep, &key, &name, latency);
+                        ready.send(Some(transport_error(&e)));
                         return;
                     }
                     failure = Some((
-                        "upstream connection failed mid-stream".to_string(),
-                        "connection".to_string(),
+                        transport_message(&e),
+                        if e.is_timeout() {
+                            "timeout".to_string()
+                        } else {
+                            "connection".to_string()
+                        },
                         None,
                         None,
                         true,
@@ -1799,30 +2087,30 @@ impl Gateway {
                 // First body line: the upstream is alive and responding. Only
                 // now is the attempt committed (AUDIT #356).
                 started = true;
-                notify(&mut ready, None);
+                ready.send(None);
             }
             if ctx.is_cancelled() {
                 if !client_gone {
                     client_gone = true;
                     if grace_drain_s > 0.0 {
+                        // Keep parsing/draining this and subsequent lines for
+                        // billing accuracy, but skip queueing (Python).
                         grace_deadline = Some(
                             std::time::Instant::now() + Duration::from_secs_f64(grace_drain_s),
                         );
-                        continue;
+                    } else {
+                        let _ = q
+                            .send(dl::IRStreamDelta::StreamError(dl::StreamError {
+                                message: "client disconnected".to_string(),
+                                kind: "cancelled".to_string(),
+                                ..Default::default()
+                            }))
+                            .await;
+                        break;
                     }
-                    let _ = q
-                        .send(dl::IRStreamDelta::StreamError(dl::StreamError {
-                            message: "client disconnected".to_string(),
-                            kind: "cancelled".to_string(),
-                            ..Default::default()
-                        }))
-                        .await;
+                } else if grace_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
-                if grace_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                    break;
-                }
-                continue;
             }
             let Some(evt) = parser.feed_line(&line) else {
                 continue;
@@ -1840,11 +2128,10 @@ impl Gateway {
                         saw_terminal = true;
                     }
                     dl::IRStreamDelta::StreamError(e) => {
-                        failure = Some((
-                            e.message, e.kind, e.status, e.etype,
-                            false, // the adapter already classified this failure
-                            true,
-                        ));
+                        // Python `_fail_stream` defaults `note=True`: feed key
+                        // health, cooldown, and `stream_failed_keys` even for
+                        // adapter-classified StreamError frames.
+                        failure = Some((e.message, e.kind, e.status, e.etype, true, true));
                         aborted = true;
                         break;
                     }
@@ -1910,7 +2197,7 @@ impl Gateway {
                             _ => {}
                         }
                         if !client_gone {
-                            let _ = q.try_send(other);
+                            put_content_frame(q, other).await;
                         }
                         if content {
                             saw_content = true;
@@ -1957,14 +2244,14 @@ impl Gateway {
                     dl::IRStreamDelta::Finish(f) => finish = Some(f),
                     dl::IRStreamDelta::StreamEnd => saw_terminal = true,
                     dl::IRStreamDelta::StreamError(e) => {
-                        failure = Some((e.message, e.kind, e.status, e.etype, false, true));
+                        failure = Some((e.message, e.kind, e.status, e.etype, true, true));
                     }
                     dl::IRStreamDelta::StreamStart(s) => {
                         ctx.stream_start_usage = Some(usage_final_from_start(&s));
                     }
                     other => {
                         if !client_gone {
-                            let _ = q.try_send(other);
+                            put_content_frame(q, other).await;
                         }
                     }
                 }
@@ -2000,22 +2287,22 @@ impl Gateway {
         if !started {
             // A 200 whose body carried nothing at all: this belongs to the
             // retry loop, not the queue (AUDIT #356).
-            notify(
-                &mut ready,
-                Some(WiwiError::retryable(
-                    502,
-                    "api_connection_error",
-                    "upstream closed before sending any output",
-                )),
-            );
+            let latency = t0.elapsed().as_millis() as i64;
+            Self::note_attempt(ctx, &dep, &key, "no_output", latency);
+            self.log_attempt(ctx, &dep, &key, "no_output", latency);
+            ready.send(Some(WiwiError::retryable(
+                502,
+                "api_connection_error",
+                "upstream closed before sending any output",
+            )));
             return;
         }
 
         // upstream closed cleanly
         if !client_gone {
             let latency = t0.elapsed().as_millis() as i64;
-            Self::note_attempt(ctx, &dep, &key, "ok", latency);
-            self.log_attempt(ctx, &dep, &key, "ok", latency);
+            Self::note_attempt(ctx, &dep, &key, success_status, latency);
+            self.log_attempt(ctx, &dep, &key, success_status, latency);
             dep.record_latency(latency as f64);
         }
         let real_usage = usage_final.clone().unwrap_or_default();
@@ -2335,8 +2622,25 @@ impl CallOne<PumpHandle> for StreamCallOne {
     ) -> BoxCallFut<'a, PumpHandle> {
         Box::pin(async move {
             let pump_ctx = ctx.fork();
+            // Prior pre-connect attempts live in `pending` snapshots (merged
+            // into the outer ctx at the end), so their count offsets the
+            // `wiwi.attempt` number on this attempt's span.
+            let attempt_offset: usize = self
+                .pending
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.attempts.len())
+                .sum();
             Arc::clone(&self.gw)
-                .spawn_pump(dep, key, pump_ctx, self.q.clone(), self.pending.clone())
+                .spawn_pump(
+                    dep,
+                    key,
+                    pump_ctx,
+                    self.q.clone(),
+                    self.pending.clone(),
+                    PumpSpan::Own { attempt_offset },
+                )
                 .await
         })
     }
@@ -2535,6 +2839,23 @@ fn failover_mode_of(router: &Router) -> FailoverMode {
     }
 }
 
+/// httpx exception class name approximation for a `reqwest::Error`, so
+/// `AttemptRecord.status` matches Python's `type(e).__name__` (`ConnectTimeout`,
+/// `ReadTimeout`, `ConnectError`, `ReadError`).
+fn transport_exc_name(e: &reqwest::Error, during_body: bool) -> &'static str {
+    if e.is_timeout() {
+        if !during_body && e.is_connect() {
+            "ConnectTimeout"
+        } else {
+            "ReadTimeout"
+        }
+    } else if e.is_connect() && !during_body {
+        "ConnectError"
+    } else {
+        "ReadError"
+    }
+}
+
 fn transport_error(e: &reqwest::Error) -> WiwiError {
     if e.is_timeout() {
         WiwiError::retryable(504, "timeout", transport_message(e))
@@ -2590,6 +2911,14 @@ fn decode_guarded(
         return Err(undecodable("AttributeError"));
     }
     Ok(adapter.decode_response(status, body))
+}
+
+/// Python `_put_frame` for non-terminal deltas: `put_nowait`, falling back to
+/// a bounded 5s put before dropping content (never dropping on transient full).
+async fn put_content_frame(q: &mpsc::Sender<dl::IRStreamDelta>, d: dl::IRStreamDelta) {
+    if let Err(mpsc::error::TrySendError::Full(d)) = q.try_send(d) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), q.send(d)).await;
+    }
 }
 
 async fn sleep_opt(seconds: Option<f64>) {
@@ -3567,5 +3896,873 @@ mod tests {
         // Partial usage/cost from the pump's _bill_partial was folded into ctx.
         let usage = c.usage.expect("partial usage billed on error");
         assert!(usage.prompt_tokens > 0 || usage.completion_tokens > 0);
+    }
+
+    // -- attempt-span telemetry and pump parity tests ------------------------
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Read one HTTP/1.1 request (headers + Content-Length body) from `sock`.
+    async fn read_http_head_and_body(
+        sock: &mut tokio::net::TcpStream,
+        pending: &mut Vec<u8>,
+    ) -> Option<(String, Vec<u8>)> {
+        loop {
+            if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head_end = end + 4;
+                let head = String::from_utf8_lossy(&pending[..end]).into_owned();
+                let mut content_len = 0usize;
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if pending.len() >= head_end + content_len {
+                    let rest = pending.split_off(head_end + content_len);
+                    let body = pending[head_end..].to_vec();
+                    *pending = rest;
+                    return Some((head, body));
+                }
+            }
+            let mut tmp = [0u8; 4096];
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            pending.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    fn header_in(head: &str, name: &str) -> Option<String> {
+        head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case(name) {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn raw_http_response(
+        status: u16,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status} Status\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        )
+        .into_bytes();
+        for (k, v) in extra_headers {
+            out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Serve `responses` on consecutive connections, recording each request's
+    /// header block in arrival order.
+    async fn serve_sequence(
+        responses: Vec<Vec<u8>>,
+    ) -> (String, Arc<StdMutex<Vec<String>>>, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let heads = Arc::new(StdMutex::new(Vec::new()));
+        let out_heads = heads.clone();
+        let handle = tokio::spawn(async move {
+            for resp in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut pending = Vec::new();
+                if let Some((head, _)) = read_http_head_and_body(&mut sock, &mut pending).await {
+                    out_heads.lock().unwrap().push(head);
+                }
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), heads, handle)
+    }
+
+    fn router_with_rs(
+        base_url: &str,
+        tweak: impl FnOnce(&mut wiwi_config::models::RouterSettings),
+    ) -> Arc<Router> {
+        let mut providers = Vec::new();
+        let mut model_list = Vec::new();
+        for i in 0..2 {
+            let name = format!("p{i}");
+            providers.push(wiwi_config::models::ProviderDef {
+                name: name.clone(),
+                provider: wiwi_config::models::ProviderType::Openai,
+                base_url: Some(base_url.to_string()),
+                timeout_s: Some(5.0),
+                extra_headers: Default::default(),
+                round_robin: true,
+                enabled: true,
+                keys: vec![key_def(&format!("k{i}"))],
+                alias_id: None,
+            });
+            let params: wiwi_config::models::DeploymentParams =
+                serde_json::from_value(json!({"provider": name, "model": "gpt-test"})).unwrap();
+            model_list.push(wiwi_config::models::ModelEntry {
+                model_name: "g".into(),
+                wiwi_params: params,
+            });
+        }
+        let cfg = wiwi_config::models::WiwiConfig {
+            providers,
+            model_list,
+            router_settings: {
+                let mut rs = wiwi_config::models::RouterSettings::default();
+                tweak(&mut rs);
+                rs
+            },
+            general_settings: GeneralSettings::default(),
+            wiwi_settings: WiwiSettings::default(),
+            cache_settings: CacheSettings::default(),
+            healer: HealerSettings::default(),
+            telemetry: TelemetrySettings::default(),
+            realtime: RealtimeSettings::default(),
+        };
+        Arc::new(Router::new(&cfg).unwrap())
+    }
+
+    async fn run_one_pump(
+        gw: &Arc<Gateway>,
+        dep: Arc<Deployment>,
+        c: RequestContext,
+    ) -> (RequestContext, Option<WiwiError>, Vec<dl::IRStreamDelta>) {
+        let (q_tx, mut q_rx) = mpsc::channel::<dl::IRStreamDelta>(4096);
+        let (ready_tx, ready_rx) = oneshot::channel::<Option<WiwiError>>();
+        let pending = Arc::new(StdMutex::new(Vec::new()));
+        let task = tokio::spawn({
+            let gw = gw.clone();
+            async move {
+                gw.pump(
+                    dep,
+                    key_ref("k0"),
+                    c,
+                    q_tx,
+                    ready_tx,
+                    pending,
+                    PumpSpan::Own { attempt_offset: 0 },
+                )
+                .await
+            }
+        });
+        let ready_result = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("pump always signals ready")
+            .expect("ready sender not dropped");
+        let ret = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("pump exits")
+            .expect("pump task did not panic");
+        let mut deltas = Vec::new();
+        while let Ok(d) = q_rx.try_recv() {
+            deltas.push(d);
+        }
+        (ret, ready_result, deltas)
+    }
+
+    #[tokio::test]
+    async fn truncated_non_200_body_records_transport_read_error() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut pending = Vec::new();
+            let _ = read_http_head_and_body(&mut sock, &mut pending).await;
+            let resp = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n{\"error\":";
+            sock.write_all(resp).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+        let gw = gateway_for(&format!("http://{addr}"), 1);
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+        let mut c = ctx(false);
+        let err = gw
+            .call_once(dep.clone(), key_ref("k0"), &mut c)
+            .await
+            .expect_err("truncated 500 body fails as transport error");
+        assert_eq!(
+            (err.status, err.etype.as_str()),
+            (502, "api_connection_error")
+        );
+        assert!(err.retryable);
+        assert_eq!(c.attempts.len(), 1);
+        assert_eq!(c.attempts[0].status, "ReadError");
+        assert_eq!(dep.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn pump_empty_200_records_no_output_attempt_and_releases_inflight() {
+        let resp = raw_http_response(200, "text/event-stream", &[], Vec::new());
+        let (base, _, server) = serve_sequence(vec![resp]).await;
+        let gw = gateway_for(&base, 1);
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+        assert_eq!(dep.inflight(), 0);
+        let (ret, ready, _deltas) = run_one_pump(&gw, dep.clone(), ctx(true)).await;
+        assert_eq!(ready.unwrap().status, 502);
+        assert_eq!(ret.attempts.len(), 1);
+        assert_eq!(ret.attempts[0].status, "no_output");
+        assert!(ret.attempt_span.is_none());
+        assert_eq!(dep.inflight(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pump_401_refresh_records_both_attempts_and_ok_after_refresh() {
+        let r401 = raw_http_response(
+            401,
+            "application/json",
+            &[],
+            br#"{"error":{"message":"token expired"}}"#.to_vec(),
+        );
+        let r200 = raw_http_response(200, "text/event-stream", &[], sse_body());
+        let (base, heads, server) = serve_sequence(vec![r401, r200]).await;
+        let gw = gateway_for(&base, 1);
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+        let dep_for_hook = dep.clone();
+        gw.set_refresh_hook(
+            "openai",
+            Arc::new(move |_, label| {
+                let dep = dep_for_hook.clone();
+                Box::pin(async move {
+                    dep.provider
+                        .update_key(&label, |k| k.secret = "sk-rotated".to_string());
+                    true
+                })
+            }),
+        );
+        let (ret, ready, _deltas) = run_one_pump(&gw, dep.clone(), ctx(true)).await;
+        assert!(ready.is_none(), "pump became ready: {ready:?}");
+        assert_eq!(
+            ret.attempts
+                .iter()
+                .map(|a| a.status.as_str())
+                .collect::<Vec<_>>(),
+            vec!["http_401", "ok_after_refresh"]
+        );
+        assert!(ret.attempt_span.is_none());
+        assert_eq!(dep.inflight(), 0);
+        let u = ret.usage.as_ref().expect("stream priced");
+        assert_eq!((u.prompt_tokens, u.completion_tokens), (3, 2));
+        {
+            let heads = heads.lock().unwrap();
+            assert_eq!(heads.len(), 2);
+            assert!(header_in(&heads[1], "authorization")
+                .unwrap_or_default()
+                .contains("sk-rotated"));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_failover_merges_failed_preconnect_attempt_records() {
+        let r429 = raw_http_response(
+            429,
+            "application/json",
+            &[("retry-after", "0")],
+            br#"{"error":{"message":"rate limited"}}"#.to_vec(),
+        );
+        let r200 = raw_http_response(200, "text/event-stream", &[], sse_body());
+        let (base, _, _server) = serve_sequence(vec![r429, r200]).await;
+        let gw = Gateway::new(
+            router_with_rs(&base, |rs| rs.num_retries = 0),
+            cost_engine(),
+            true,
+        );
+        let out = gw.stream(ctx(true));
+        let mut rx = out.rx;
+        let mut saw_end = false;
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("stream terminates")
+        {
+            if let StreamItem::Delta(dl::IRStreamDelta::StreamEnd) = item {
+                saw_end = true;
+            }
+        }
+        assert!(saw_end);
+        let merged = out.handle.await.unwrap();
+        assert_eq!(
+            merged
+                .attempts
+                .iter()
+                .map(|a| a.status.as_str())
+                .collect::<Vec<_>>(),
+            vec!["http_429", "ok"],
+            "pre-connect failed pump attempt must reach ctx.attempts"
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_grace_drain_parses_post_cancel_usage_for_billing() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut pending = Vec::new();
+            let _ = read_http_head_and_body(&mut sock, &mut pending).await;
+            let head =
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let part1 = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n";
+            sock.write_all(head).await.unwrap();
+            sock.write_all(part1).await.unwrap();
+            sock.flush().await.unwrap();
+            let _ = sent_tx.send(());
+            let _ = release_rx.await;
+            let part2 = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+            sock.write_all(part2).await.unwrap();
+            sock.flush().await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+        let gw = Gateway::new(
+            router_with_rs(&format!("http://{addr}"), |rs| {
+                rs.stream_grace_drain_s = 2.0
+            }),
+            cost_engine(),
+            true,
+        );
+
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+        let mut c = ctx(true);
+        let cancel = c.cancel_handle();
+        c.set_cancel_handle(cancel.clone());
+        let (q_tx, mut q_rx) = mpsc::channel::<dl::IRStreamDelta>(64);
+        let (ready_tx, ready_rx) = oneshot::channel::<Option<WiwiError>>();
+        let pending = Arc::new(StdMutex::new(Vec::new()));
+        let pump_task = tokio::spawn({
+            let gw = gw.clone();
+            async move {
+                gw.pump(
+                    dep,
+                    key_ref("k0"),
+                    c,
+                    q_tx,
+                    ready_tx,
+                    pending,
+                    PumpSpan::Own { attempt_offset: 0 },
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), sent_rx)
+            .await
+            .expect("server sent first chunk")
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), q_rx.recv())
+            .await
+            .expect("first content delta arrives")
+            .expect("channel open");
+        assert!(matches!(first, dl::IRStreamDelta::TextDelta(_)));
+        assert!(ready_rx.await.unwrap().is_none());
+        // Cancel with grace drain armed, then let upstream deliver usage tail.
+        cancel.cancel();
+        let _ = release_tx.send(());
+        let ret = tokio::time::timeout(Duration::from_secs(5), pump_task)
+            .await
+            .expect("pump drains and exits")
+            .unwrap();
+        let u = ret.usage.expect("grace-drained usage priced");
+        assert!(
+            !u.estimated,
+            "provider usage parsed during grace drain, got {u:?}"
+        );
+        assert_eq!((u.prompt_tokens, u.completion_tokens), (5, 7));
+    }
+
+    #[tokio::test]
+    async fn pump_adapter_stream_error_notes_stream_failure_and_failed_key() {
+        let body = b"data: {\"error\":{\"message\":\"model exploded\",\"type\":\"api_error\"}}\n\n"
+            .to_vec();
+        let r200 = raw_http_response(200, "text/event-stream", &[], body);
+        let (base, _, _server) = serve_sequence(vec![r200]).await;
+        let gw = gateway_for(&base, 1);
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+        let pname = dep.provider.name.clone();
+        let (ret, ready, deltas) = run_one_pump(&gw, dep, ctx(true)).await;
+        assert!(ready.is_none());
+        assert!(ret.stream_failed_labels_for(&pname).contains("k0"));
+        assert!(ret.usage.is_some(), "partial delivery priced");
+        assert!(deltas.iter().any(|d| matches!(
+            d,
+            dl::IRStreamDelta::StreamError(e) if e.message == "model exploded"
+        )));
+    }
+
+    // -- minimal OTLP protobuf reader for telemetry assertions ---------------
+
+    enum PbVal {
+        Varint(u64),
+        Bytes(Vec<u8>),
+    }
+
+    fn pb_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut out = 0u64;
+        let mut shift = 0;
+        while *pos < buf.len() && shift < 64 {
+            let b = buf[*pos];
+            *pos += 1;
+            out |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        out
+    }
+
+    fn pb_fields(buf: &[u8]) -> Vec<(u32, PbVal)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let tag = pb_varint(buf, &mut pos);
+            let field = (tag >> 3) as u32;
+            match tag & 7 {
+                0 => out.push((field, PbVal::Varint(pb_varint(buf, &mut pos)))),
+                2 => {
+                    let len = pb_varint(buf, &mut pos) as usize;
+                    if pos + len > buf.len() {
+                        break;
+                    }
+                    out.push((field, PbVal::Bytes(buf[pos..pos + len].to_vec())));
+                    pos += len;
+                }
+                1 => {
+                    if pos + 8 > buf.len() {
+                        break;
+                    }
+                    pos += 8;
+                }
+                5 => {
+                    if pos + 4 > buf.len() {
+                        break;
+                    }
+                    pos += 4;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    #[derive(Default, Debug)]
+    struct DecodedSpan {
+        trace_id: Vec<u8>,
+        span_id: Vec<u8>,
+        parent_id: Option<Vec<u8>>,
+        name: String,
+        attrs: std::collections::HashMap<String, Value>,
+        status_code: Option<u64>,
+        status_message: Option<String>,
+    }
+
+    fn hex_str(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn pb_bytes(fields: Vec<(u32, PbVal)>, field: u32) -> Vec<Vec<u8>> {
+        fields
+            .into_iter()
+            .filter_map(|(f, v)| match v {
+                PbVal::Bytes(b) if f == field => Some(b),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn decode_otlp_bodies(bodies: &[Vec<u8>]) -> Vec<DecodedSpan> {
+        let mut spans = Vec::new();
+        for body in bodies {
+            for rs in pb_bytes(pb_fields(body), 1) {
+                for ss in pb_bytes(pb_fields(&rs), 2) {
+                    for sp in pb_bytes(pb_fields(&ss), 2) {
+                        let mut s = DecodedSpan::default();
+                        for (sf, sv) in pb_fields(&sp) {
+                            match (sf, sv) {
+                                (1, PbVal::Bytes(b)) => s.trace_id = b,
+                                (2, PbVal::Bytes(b)) => s.span_id = b,
+                                (4, PbVal::Bytes(b)) => s.parent_id = Some(b),
+                                (5, PbVal::Bytes(b)) => {
+                                    s.name = String::from_utf8_lossy(&b).into_owned();
+                                }
+                                (9, PbVal::Bytes(kv)) => {
+                                    let mut key = String::new();
+                                    let mut val = Value::Null;
+                                    for (kf, kval) in pb_fields(&kv) {
+                                        match (kf, kval) {
+                                            (1, PbVal::Bytes(kb)) => {
+                                                key = String::from_utf8_lossy(&kb).into_owned();
+                                            }
+                                            (2, PbVal::Bytes(av)) => {
+                                                for (af, aval) in pb_fields(&av) {
+                                                    match (af, aval) {
+                                                        (1, PbVal::Bytes(sb)) => {
+                                                            val = Value::String(
+                                                                String::from_utf8_lossy(&sb)
+                                                                    .into_owned(),
+                                                            );
+                                                        }
+                                                        (3, PbVal::Varint(n)) => {
+                                                            val = json!(n as i64);
+                                                        }
+                                                        (2, PbVal::Varint(b)) => {
+                                                            val = json!(b != 0);
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    s.attrs.insert(key, val);
+                                }
+                                (15, PbVal::Bytes(st)) => {
+                                    for (tf, tval) in pb_fields(&st) {
+                                        match (tf, tval) {
+                                            (2, PbVal::Bytes(mb)) => {
+                                                s.status_message =
+                                                    Some(String::from_utf8_lossy(&mb).into_owned());
+                                            }
+                                            (3, PbVal::Varint(c)) => s.status_code = Some(c),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        spans.push(s);
+                    }
+                }
+            }
+        }
+        spans
+    }
+
+    async fn spawn_otlp_collector() -> (String, Arc<StdMutex<Vec<Vec<u8>>>>, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies = Arc::new(StdMutex::new(Vec::new()));
+        let sink = bodies.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    while let Some((_head, body)) =
+                        read_http_head_and_body(&mut sock, &mut pending).await
+                    {
+                        sink.lock().unwrap().push(body);
+                        if sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/v1/traces"), bodies, handle)
+    }
+
+    static TRACER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ResetGlobalTracer;
+    impl Drop for ResetGlobalTracer {
+        fn drop(&mut self) {
+            crate::telemetry::Tracer::global()
+                .configure(&wiwi_config::models::TelemetrySettings::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn telemetry_nonstream_attempt_spans_propagate_and_report_outcomes() {
+        use crate::telemetry::{span_to_any, Tracer};
+        let _lock = TRACER_TEST_LOCK.lock().await;
+        let _reset = ResetGlobalTracer;
+        let (otlp_url, bodies, otlp_task) = spawn_otlp_collector().await;
+        Tracer::global().configure(&wiwi_config::models::TelemetrySettings {
+            enabled: true,
+            endpoint: otlp_url,
+            sample_ratio: 1.0,
+            export_timeout_s: 2.0,
+            ..Default::default()
+        });
+        assert!(Tracer::global().is_active());
+
+        let r400 = raw_http_response(
+            400,
+            "application/json",
+            &[],
+            br#"{"error":{"message":"bad request"}}"#.to_vec(),
+        );
+        let r200 = raw_http_response(200, "application/json", &[], completion_body());
+        let (base, heads, server) = serve_sequence(vec![r400, r200]).await;
+        let gw = gateway_for(&base, 1);
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+
+        let root = Tracer::global().open("wiwi.request", Some("server"), None, &[]);
+        let root_ctx = root.context();
+        let mut c = ctx(false);
+        c.span = Some(span_to_any(&root));
+
+        let first = gw.call(dep.clone(), key_ref("k0"), &mut c).await;
+        assert!(first.is_err());
+        assert!(c.attempt_span.is_none());
+        let second = gw.call(dep.clone(), key_ref("k0"), &mut c).await;
+        assert!(second.is_ok());
+        assert!(c.attempt_span.is_none());
+        Tracer::global().close(&root, None, &[]);
+        assert!(Tracer::global().force_flush(5000).await);
+        Tracer::global().configure(&wiwi_config::models::TelemetrySettings::default());
+        server.await.unwrap();
+        otlp_task.abort();
+
+        // Propagation on the wire: traceparent points at the root trace and
+        // each request's own attempt span (distinct span ids, shared trace).
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 2);
+        let tp1 = header_in(&heads[0], "traceparent").expect("traceparent on request 1");
+        let tp2 = header_in(&heads[1], "traceparent").expect("traceparent on request 2");
+        let p1: Vec<&str> = tp1.split('-').collect();
+        let p2: Vec<&str> = tp2.split('-').collect();
+        assert_eq!(p1[1], root_ctx.trace_id_hex());
+        assert_eq!(p2[1], root_ctx.trace_id_hex());
+        assert_ne!(p1[2], p2[2], "each attempt has its own span");
+
+        // The global tracer is process-wide: concurrently running non-tracing
+        // gateway tests also emit spans to the currently configured exporter.
+        // Only spans in THIS request's trace belong to this assertion.
+        let root_trace = root_ctx.trace_id_hex();
+        let spans = decode_otlp_bodies(&bodies.lock().unwrap());
+        let up: Vec<&DecodedSpan> = spans
+            .iter()
+            .filter(|s| s.name == "wiwi.upstream" && hex_str(&s.trace_id) == root_trace)
+            .collect();
+        assert_eq!(
+            up.len(),
+            2,
+            "exactly two attempt spans in request trace exported"
+        );
+        let span_id_hex = |s: &DecodedSpan| hex_str(&s.span_id);
+        let a1 = up
+            .iter()
+            .find(|s| p1[2] == span_id_hex(s))
+            .copied()
+            .expect("span 1 matches wire traceparent");
+        let a2 = up
+            .iter()
+            .find(|s| p2[2] == span_id_hex(s))
+            .copied()
+            .expect("span 2 matches wire traceparent");
+        assert_eq!(
+            a1.parent_id.as_ref().map(|b| hex_str(b)),
+            Some(root_ctx.span_id_hex())
+        );
+        assert_eq!(
+            a2.parent_id.as_ref().map(|b| hex_str(b)),
+            Some(root_ctx.span_id_hex())
+        );
+        assert_eq!(hex_str(&a1.trace_id), root_ctx.trace_id_hex());
+        assert_eq!(a1.attrs.get("wiwi.attempt"), Some(&json!(1)));
+        assert_eq!(a2.attrs.get("wiwi.attempt"), Some(&json!(2)));
+        assert_eq!(
+            a1.attrs.get("wiwi.deployment"),
+            Some(&json!(format!("{}/{}", dep.group, dep.model_id)))
+        );
+        assert_eq!(a1.attrs.get("wiwi.provider"), Some(&json!("openai")));
+        assert_eq!(
+            a1.attrs.get("wiwi.attempt_status"),
+            Some(&json!("http_400"))
+        );
+        assert_eq!(a1.status_code, Some(2));
+        assert_eq!(a1.status_message.as_deref(), Some("http_500"));
+        assert!(a1
+            .attrs
+            .get("wiwi.latency_ms")
+            .and_then(Value::as_i64)
+            .is_some());
+        assert_eq!(a2.attrs.get("wiwi.attempt_status"), Some(&json!("ok")));
+        assert_ne!(a2.status_code, Some(2), "ok attempt span is not ERROR");
+    }
+
+    #[tokio::test]
+    async fn telemetry_stream_401_refresh_reuses_one_attempt_span_with_ok_after_refresh() {
+        use crate::telemetry::{span_to_any, Tracer};
+        let _lock = TRACER_TEST_LOCK.lock().await;
+        let _reset = ResetGlobalTracer;
+        let (otlp_url, bodies, otlp_task) = spawn_otlp_collector().await;
+        Tracer::global().configure(&wiwi_config::models::TelemetrySettings {
+            enabled: true,
+            endpoint: otlp_url,
+            sample_ratio: 1.0,
+            export_timeout_s: 2.0,
+            ..Default::default()
+        });
+
+        let r401 = raw_http_response(
+            401,
+            "application/json",
+            &[],
+            br#"{"error":{"message":"token expired"}}"#.to_vec(),
+        );
+        let r200 = raw_http_response(200, "text/event-stream", &[], sse_body());
+        let (base, heads, server) = serve_sequence(vec![r401, r200]).await;
+        let gw = gateway_for(&base, 1);
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+        gw.set_refresh_hook("openai", Arc::new(|_, _| Box::pin(async { true })));
+
+        let root = Tracer::global().open("wiwi.request", Some("server"), None, &[]);
+        let mut c = ctx(true);
+        c.span = Some(span_to_any(&root));
+        let ret = gw
+            .pump(
+                dep,
+                key_ref("k0"),
+                c,
+                mpsc::channel(4096).0,
+                oneshot::channel().0,
+                Arc::new(StdMutex::new(Vec::new())),
+                PumpSpan::Own { attempt_offset: 0 },
+            )
+            .await;
+        assert!(ret.attempt_span.is_none());
+        Tracer::global().close(&root, None, &[]);
+        assert!(Tracer::global().force_flush(5000).await);
+        Tracer::global().configure(&wiwi_config::models::TelemetrySettings::default());
+        server.await.unwrap();
+        otlp_task.abort();
+
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 2);
+        let tp1 = header_in(&heads[0], "traceparent").expect("traceparent on 401 request");
+        let tp2 = header_in(&heads[1], "traceparent").expect("traceparent on refresh request");
+        assert_eq!(
+            tp1, tp2,
+            "401-refresh retry rebuilds headers with the SAME attempt span"
+        );
+        let p1: Vec<&str> = tp1.split('-').collect();
+
+        let root_trace = root.context().trace_id_hex();
+        let spans = decode_otlp_bodies(&bodies.lock().unwrap());
+        let up: Vec<&DecodedSpan> = spans
+            .iter()
+            .filter(|s| s.name == "wiwi.upstream" && hex_str(&s.trace_id) == root_trace)
+            .collect();
+        assert_eq!(
+            up.len(),
+            1,
+            "one upstream attempt => one wiwi.upstream span in trace"
+        );
+        let s = up[0];
+        assert_eq!(hex_str(&s.span_id), p1[2]);
+        assert_eq!(hex_str(&s.trace_id), root.context().trace_id_hex());
+        assert_eq!(
+            s.parent_id.as_ref().map(|b| hex_str(b)),
+            Some(root.context().span_id_hex())
+        );
+        assert_eq!(
+            s.attrs.get("wiwi.attempt_status"),
+            Some(&json!("ok_after_refresh"))
+        );
+        assert_ne!(s.status_code, Some(2));
+    }
+
+    #[tokio::test]
+    async fn telemetry_inherit_pump_uses_outer_span_without_opening_or_closing_it() {
+        use crate::telemetry::{span_to_any, Tracer};
+        let _lock = TRACER_TEST_LOCK.lock().await;
+        let _reset = ResetGlobalTracer;
+        let (otlp_url, bodies, otlp_task) = spawn_otlp_collector().await;
+        Tracer::global().configure(&wiwi_config::models::TelemetrySettings {
+            enabled: true,
+            endpoint: otlp_url,
+            sample_ratio: 1.0,
+            export_timeout_s: 2.0,
+            ..Default::default()
+        });
+
+        let r200 = raw_http_response(200, "text/event-stream", &[], sse_body());
+        let (base, heads, server) = serve_sequence(vec![r200]).await;
+        let gw = gateway_for(&base, 1);
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+
+        let mut outer = ctx(true);
+        let root = Tracer::global().open("wiwi.request", Some("server"), None, &[]);
+        outer.span = Some(span_to_any(&root));
+        let outer_span = attempt_span(&dep, &mut outer, 0);
+        let outer_span_id = outer_span.context().span_id_hex();
+        let root_trace = outer_span.context().trace_id_hex();
+
+        let mut pump_ctx = outer.fork();
+        pump_ctx.attempt_span = outer.attempt_span.clone();
+        let (ready_tx, ready_rx) = oneshot::channel::<Option<WiwiError>>();
+        let ret = gw
+            .pump(
+                dep,
+                key_ref("k0"),
+                pump_ctx,
+                mpsc::channel(4096).0,
+                ready_tx,
+                Arc::new(StdMutex::new(Vec::new())),
+                PumpSpan::Inherit,
+            )
+            .await;
+        assert!(ready_rx.await.unwrap().is_none());
+        assert!(ret.usage.is_some());
+        assert!(
+            outer_span.is_recording(),
+            "Inherit pump must not close the caller's attempt span"
+        );
+        Tracer::global().close(&outer_span, None, &[]);
+        Tracer::global().close(&root, None, &[]);
+        assert!(Tracer::global().force_flush(5000).await);
+        Tracer::global().configure(&wiwi_config::models::TelemetrySettings::default());
+        server.await.unwrap();
+        otlp_task.abort();
+
+        let heads = heads.lock().unwrap();
+        let tp = header_in(&heads[0], "traceparent").expect("traceparent propagated");
+        let p: Vec<&str> = tp.split('-').collect();
+        assert_eq!(p[1], root_trace);
+        assert_eq!(p[2], outer_span_id);
+
+        let spans = decode_otlp_bodies(&bodies.lock().unwrap());
+        let up: Vec<&DecodedSpan> = spans
+            .iter()
+            .filter(|s| s.name == "wiwi.upstream" && hex_str(&s.trace_id) == root_trace)
+            .collect();
+        assert_eq!(up.len(), 1, "no second attempt span opened by Inherit pump");
+        assert_eq!(hex_str(&up[0].span_id), outer_span_id);
     }
 }

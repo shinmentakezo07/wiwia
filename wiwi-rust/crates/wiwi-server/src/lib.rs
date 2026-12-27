@@ -13,6 +13,7 @@ pub mod backup;
 pub mod errors;
 pub mod healer;
 pub mod metrics;
+pub mod observability;
 pub mod playground;
 pub mod route_inventory;
 pub mod routers;

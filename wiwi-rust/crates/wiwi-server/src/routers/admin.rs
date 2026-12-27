@@ -237,8 +237,22 @@ async fn store_of(state: &SharedState) -> Option<Arc<ConfigStore>> {
 }
 
 async fn audit(state: &SharedState, actor: &str, action: &str, target: &str, diff: Value) {
-    let map = diff.as_object().cloned().unwrap_or_default();
-    state.logs.log_audit(actor, action, target, map).await;
+    crate::observability::audit_admin(state, actor, action, target, diff, Map::new()).await;
+}
+
+async fn audit_extra(
+    state: &SharedState,
+    actor: &str,
+    action: &str,
+    target: &str,
+    diff: Value,
+    extra: Map<String, Value>,
+) {
+    crate::observability::audit_admin(state, actor, action, target, diff, extra).await;
+}
+
+fn extra_map(v: Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap_or_default()
 }
 fn py_str_of(v: &Value) -> String {
     match v {
@@ -610,12 +624,13 @@ async fn reveal_provider_key(
             format!("unknown key '{label}' on provider '{name}'"),
         );
     };
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "provider_key.reveal",
         &format!("{name}/{label}"),
         json!({}),
+        extra_map(json!({"provider": name, "label": label})),
     )
     .await;
     json_response(200, json!({"label": label, "secret": key.secret}), &[])
@@ -735,12 +750,13 @@ async fn test_provider_key(
         Err(e) => ("unreachable", Value::Null, reqwest_exc_name(&e).to_string()),
     };
     let latency_ms = wiwi_cost::py_round(started.elapsed().as_secs_f64() * 1000.0, 0) as i64;
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "provider_key.test",
         &format!("{name}/{label}"),
         json!({"model": model, "verdict": verdict}),
+        extra_map(json!({"model": model, "verdict": verdict, "status": status_val, "latency_ms": latency_ms})),
     )
     .await;
     json_response(
@@ -858,12 +874,14 @@ async fn patch_provider_key(
             return map_db_err(e);
         }
     }
-    audit(
+    let changed = diff.len();
+    audit_extra(
         &state,
         &actor.username,
         "provider_key.update",
         &format!("{name}/{label}"),
         Value::Object(diff),
+        extra_map(json!({"provider": name, "label": label, "changed": changed})),
     )
     .await;
     let (mono, wall) = now();
@@ -917,12 +935,13 @@ async fn add_provider_key(
     let mut keys = acct.keys();
     keys.push(ProviderKey::new(&label, &secret, weight, true));
     acct.set_keys(keys);
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "provider_key.create",
         &format!("{name}/{label}"),
         json!({"weight": weight}),
+        extra_map(json!({"provider": name, "label": label, "weight": weight})),
     )
     .await;
     let (mono, wall) = now();
@@ -967,12 +986,13 @@ async fn delete_provider_key(
             worker.forget(&name).await;
         }
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "provider_key.delete",
         &format!("{name}/{label}"),
         Value::Null,
+        extra_map(json!({"provider": name, "label": label})),
     )
     .await;
     json_response(200, json!({"deleted": true, "label": label}), &[])
@@ -1134,12 +1154,13 @@ async fn add_provider(
             }
         }
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "provider.create",
         &name,
         json!({"provider_type": ptype, "base_url": base_url, "alias_id": alias_id}),
+        extra_map(json!({"provider": name, "provider_type": ptype, "alias_id": alias_id})),
     )
     .await;
     json_response(
@@ -1224,12 +1245,13 @@ async fn delete_provider(
         .iter()
         .map(|(g, m)| json!({"group": g, "model_id": m}))
         .collect();
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "provider.delete",
         &name,
         json!({"detached_deployments": detached_json}),
+        extra_map(json!({"provider": name, "detached_deployments": detached.len()})),
     )
     .await;
     json_response(
@@ -1520,12 +1542,14 @@ async fn patch_provider(
     } else {
         name.clone()
     };
-    audit(
+    let changed = diff.len();
+    audit_extra(
         &state,
         &actor.username,
         "provider.update",
         &target,
         Value::Object(diff),
+        extra_map(json!({"provider": target, "changed": changed})),
     )
     .await;
     let (mono, wall) = now();
@@ -1611,12 +1635,13 @@ async fn export_providers(
             "deployments": deps,
         }));
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "provider.export",
         &provider_filter,
         json!({"providers": out.len()}),
+        extra_map(json!({"providers": out.len()})),
     )
     .await;
     if !provider_filter.is_empty() && out.is_empty() {
@@ -2206,7 +2231,7 @@ async fn import_providers(
     }
     state.router.rebuild_cross_provider_pools();
     let provider_names: Vec<Value> = parsed.iter().map(|p| json!(p.name)).collect();
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "provider.import",
@@ -2216,6 +2241,11 @@ async fn import_providers(
             "keys": n_keys,
             "deployments": n_deps,
         }),
+        extra_map(json!({
+            "providers": parsed.len(),
+            "keys": n_keys,
+            "deployments": n_deps,
+        })),
     )
     .await;
     json_response(
@@ -2998,12 +3028,15 @@ async fn add_deployment(
             )
             .await;
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "deployment.create",
         &format!("{gname}/{pname}/{model_id}"),
         json!({"weight": weight}),
+        extra_map(
+            json!({"group": gname, "provider": pname, "model_id": model_id, "weight": weight}),
+        ),
     )
     .await;
     json_response(
@@ -3066,12 +3099,13 @@ async fn delete_deployment(
     if let Some(store) = store_of(&state).await {
         let _ = store.delete_deployment(&gname, &pname, &model_id).await;
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "deployment.delete",
         &format!("{gname}/{pname}/{model_id}"),
         json!({"group_emptied": !remaining_nonempty}),
+        extra_map(json!({"group": gname, "provider": pname, "model_id": model_id, "group_emptied": !remaining_nonempty})),
     )
     .await;
     json_response(
@@ -3204,12 +3238,17 @@ async fn patch_model_group(
         }
         result.insert("strategy".into(), json!(strategy));
     }
-    audit(
+    let weights_updated = result
+        .get("weights")
+        .and_then(Value::as_object)
+        .map_or(0, Map::len);
+    audit_extra(
         &state,
         &actor.username,
         "model_group.update",
         &gname,
         Value::Object(result.clone()),
+        extra_map(json!({"strategy": strategy, "weights_updated": weights_updated})),
     )
     .await;
     let mut out = Map::new();
@@ -3468,12 +3507,13 @@ async fn update_aliases(
         }
     }
     state.router.set_aliases(new_live.clone());
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "aliases.update",
         "model_group_alias",
         json!({"set": set_out, "unset": unset_out}),
+        extra_map(json!({"aliases_set": set_out.len(), "aliases_unset": unset_out.len()})),
     )
     .await;
     let dumped: Map<String, Value> = new_live
@@ -4226,15 +4266,21 @@ async fn put_pricing(
     let mut diff = Map::new();
     diff.insert("input_per_1m".into(), json!(ipt));
     diff.insert("output_per_1m".into(), json!(opt));
-    if let Some(sc) = &scope {
-        diff.insert("provider".into(), json!(sc));
+    if scope.as_deref().is_some_and(|s| !s.is_empty()) {
+        diff.insert("provider".into(), json!(scope));
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "pricing.update",
         &model_id,
         Value::Object(diff),
+        extra_map(json!({
+            "model_id": model_id,
+            "provider": scope,
+            "input_per_1m": ipt,
+            "output_per_1m": opt,
+        })),
     )
     .await;
 
@@ -4353,12 +4399,13 @@ async fn delete_pricing(
             let mut cost = state.cost.write();
             cost.remove_scope(&model_id, &scope);
         }
-        audit(
+        audit_extra(
             &state,
             &actor.username,
             "pricing.delete",
             &model_id,
             json!({"provider": scope}),
+            extra_map(json!({"model_id": model_id, "provider": scope, "existed": existed})),
         )
         .await;
         return json_response(
@@ -4378,12 +4425,13 @@ async fn delete_pricing(
         new_cost.remove(&model_id);
         *state.cost.write() = new_cost;
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "pricing.delete",
         &model_id,
-        json!({}),
+        Value::Null,
+        extra_map(json!({"model_id": model_id, "existed": existed})),
     )
     .await;
     json_response(200, json!({"deleted": existed, "model_id": model_id}), &[])
@@ -4418,12 +4466,13 @@ async fn put_alert_rules(
             .set_setting("alert_rules", &Value::Array(rules.clone()))
             .await;
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "alert_rules.update",
         "*",
         json!({"count": rules.len()}),
+        extra_map(json!({"count": rules.len()})),
     )
     .await;
     json_response(200, json!({"rules": rules}), &[])
@@ -4509,12 +4558,15 @@ async fn patch_user(
         }
         state.pg_bearers.drop_key(&uid);
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "user.update",
         &uid,
         json!({"role": role, "disabled": disabled, "revoked_keys": revoked}),
+        extra_map(
+            json!({"user_id": uid, "role": role, "disabled": disabled, "revoked_keys": revoked}),
+        ),
     )
     .await;
     let mut out = serde_json::to_value(&updated).unwrap_or_else(|_| json!({}));
@@ -4590,6 +4642,7 @@ async fn export_backup(
     headers: HeaderMap,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
+    let audit_started = std::time::Instant::now();
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -4635,17 +4688,24 @@ async fn export_backup(
         log_days,
         log_limit,
     };
+    let include_secrets = opts.include_secrets;
+    let include_bodies = opts.include_bodies;
     let doc = match crate::backup::build_backup(&state, opts).await {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
     let counts = doc.get("counts").cloned().unwrap_or_else(|| json!({}));
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "backup.export",
         &sections.join(","),
         counts,
+        extra_map(json!({
+            "include_secrets": include_secrets,
+            "include_bodies": include_bodies,
+            "duration_ms": crate::observability::elapsed_ms(audit_started),
+        })),
     )
     .await;
     json_response(200, doc, &[("Cache-Control", "no-store".to_string())])
@@ -4663,6 +4723,7 @@ async fn import_backup(
     Query(q): Query<std::collections::HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
+    let audit_started = std::time::Instant::now();
     let actor = match require_admin(&state, &headers).await {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -4717,12 +4778,16 @@ async fn import_backup(
             }
         }
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "backup.import",
         "",
         Value::Object(result.clone()),
+        extra_map(json!({
+            "sections": sections.len(),
+            "duration_ms": crate::observability::elapsed_ms(audit_started),
+        })),
     )
     .await;
     json_response(200, Value::Object(result), &[])
@@ -4894,12 +4959,13 @@ async fn put_cline_settings(
         }
     }
     let (applied, skipped) = apply_cline_defaults(&state, &cleaned).await;
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "cline_settings.apply",
         "default_models",
         json!({"applied": applied, "skipped": skipped, "models": cleaned}),
+        extra_map(json!({"models": cleaned.len()})),
     )
     .await;
     json_response(
@@ -5020,12 +5086,13 @@ async fn delete_cline_default(
         }
         state.router.rebuild_cross_provider_pools();
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "cline_settings.default_models.delete",
         &mid,
         json!({"removed_deployments": removed}),
+        extra_map(json!({"removed_deployments": removed})),
     )
     .await;
     json_response(

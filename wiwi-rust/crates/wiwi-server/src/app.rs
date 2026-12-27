@@ -6,7 +6,8 @@
 //! guards, error rendering, JSON-body admission and the chat pipeline, and
 //! `routers/` owns the HTTP shapes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -26,6 +27,7 @@ use wiwi_cache::{
 };
 use wiwi_context::{RequestContext, Surface};
 use wiwi_core::gateway::{build_log_event, Gateway, StreamItem};
+use wiwi_core::telemetry::{context_of, span_to_any, Span, Tracer};
 use wiwi_ir as ir;
 use wiwi_streaming::deltas as dl;
 
@@ -782,7 +784,34 @@ pub fn estimate_request_tokens(req: &ir::Request) -> i64 {
     total
 }
 
-/// Port of `run_chat_like` (non-streaming + streaming).
+/// Render an `_err` body with `middleware_rid` and optional `x-wiwi-trace-id`.
+fn err_response_with_rid(e: &APIError, middleware_rid: &str, trace_id: Option<String>) -> Response {
+    let mut headers = vec![("x-wiwi-request-id", middleware_rid.to_string())];
+    if let Some(tid) = trace_id {
+        headers.push(("x-wiwi-trace-id", tid));
+    }
+    json_response(e.status, Value::Object(render(e, middleware_rid)), &headers)
+}
+
+/// Port of `_err(..., span=ctx.span)`: close the request span with the error
+/// outcome FIRST (closing preserves the span context), then read the trace
+/// id and render the dialect error body with the middleware request id.
+fn err_response_for_span(e: &APIError, middleware_rid: &str, span: &Span) -> Response {
+    let tracer = Tracer::global();
+    tracer.close(
+        span,
+        Some(e.status),
+        &[
+            ("wiwi.status", json!(e.status)),
+            ("wiwi.error_type", json!(e.etype.clone())),
+        ],
+    );
+    let tid = tracer.trace_id_of_span(span);
+    err_response_with_rid(e, middleware_rid, tid)
+}
+
+/// Port of `run_chat_like` (non-streaming + streaming): thin outer wrapper
+/// that owns the `wiwi.request` server span (`app.py:2375-2402`).
 pub async fn run_chat_like(
     state: &SharedState,
     surface: Surface,
@@ -790,6 +819,81 @@ pub async fn run_chat_like(
     bearer_override: Option<String>,
     headers: &HeaderMap,
     body_len: usize,
+) -> Result<Response, APIError> {
+    let tracer = Tracer::global();
+    let mut middleware_rid = headers
+        .get("x-wiwi-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if middleware_rid.is_empty() {
+        middleware_rid = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+    }
+    let parent = tracer.extract(
+        headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.as_str(), val))),
+    );
+    let req_span = tracer.open(
+        "wiwi.request",
+        Some("server"),
+        parent.as_ref(),
+        &[
+            ("wiwi.surface", json!(surface.as_str())),
+            ("wiwi.request_id", json!(middleware_rid)),
+            (
+                "wiwi.model",
+                body.get("model").cloned().unwrap_or(Value::Null),
+            ),
+        ],
+    );
+    let handed_off = Arc::new(AtomicBool::new(false));
+    let result = run_chat_like_inner(
+        state,
+        surface,
+        body,
+        bearer_override,
+        headers,
+        body_len,
+        req_span.clone(),
+        handed_off.clone(),
+        middleware_rid.clone(),
+    )
+    .await;
+    match result {
+        Ok(mut resp) => {
+            if !handed_off.load(Ordering::Acquire) {
+                let st = resp.status().as_u16();
+                tracer.close(
+                    &req_span,
+                    if st >= 400 { Some(st) } else { None },
+                    &[("wiwi.status", json!(st))],
+                );
+            }
+            if !resp.headers().contains_key("x-wiwi-trace-id") {
+                if let Some(tid) = tracer.trace_id_of_span(&req_span) {
+                    if let Ok(v) = HeaderValue::from_str(&tid) {
+                        resp.headers_mut().insert("x-wiwi-trace-id", v);
+                    }
+                }
+            }
+            Ok(resp)
+        }
+        Err(e) => Ok(err_response_for_span(&e, &middleware_rid, &req_span)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chat_like_inner(
+    state: &SharedState,
+    surface: Surface,
+    body: Map<String, Value>,
+    bearer_override: Option<String>,
+    headers: &HeaderMap,
+    body_len: usize,
+    req_span: Span,
+    handed_off: Arc<AtomicBool>,
+    middleware_rid: String,
 ) -> Result<Response, APIError> {
     // TTFT/latency are measured from handler entry, so they include decode,
     // auth, rate-limit and budget admission — the same origin the Python
@@ -829,10 +933,18 @@ pub async fn run_chat_like(
                 ));
             };
             let store = state.response_store().await;
+            let rspan = Tracer::global().span(
+                "wiwi.retrieve",
+                None,
+                Some(&req_span.context()),
+                &[("wiwi.previous_response_id", json!(prev_id))],
+            );
             let prev = match store {
                 Some(s) => s.get(prev_id, &info0.key_id).await.ok().flatten(),
                 None => None,
             };
+            rspan.set_attribute("wiwi.found", json!(prev.is_some()));
+            Tracer::global().close(&rspan, None, &[]);
             let Some(prev) = prev else {
                 return Err(APIError::new(
                     404,
@@ -911,16 +1023,16 @@ pub async fn run_chat_like(
         .check(&info.key_id, info.rpm, info.tpm, est, &request_id)
         .await;
     if !allowed {
-        let mut resp = APIError::new(
+        let api_err = APIError::new(
             429,
             "rate_limit_error",
             format!("rate limit exceeded, retry in {retry_after}s"),
             surf,
-        )
-        .into_response();
+        );
+        let mut resp = err_response_for_span(&api_err, &middleware_rid, &req_span);
         resp.headers_mut().insert(
             header::RETRY_AFTER,
-            HeaderValue::from_str(&retry_after.to_string()).unwrap(),
+            HeaderValue::from_str(&retry_after.max(1).to_string()).unwrap(),
         );
         return Ok(resp);
     }
@@ -995,6 +1107,7 @@ pub async fn run_chat_like(
     ctx.est_tokens = est;
     ctx.session_id = session_id(headers, None);
     ctx.forward_headers = forward_headers(headers);
+    ctx.span = Some(span_to_any(&req_span));
     if state
         .config
         .read()
@@ -1007,6 +1120,9 @@ pub async fn run_chat_like(
     }
     let gateway = state.gateway.read().await.clone();
     let mut success_headers = vec![("x-wiwi-request-id", request_id.clone())];
+    if let Some(tid) = Tracer::global().trace_id_of_span(&req_span) {
+        success_headers.push(("x-wiwi-trace-id", tid));
+    }
     if !unpriced_model.is_empty() {
         success_headers.push((
             "x-wiwi-unpriced-model",
@@ -1015,6 +1131,134 @@ pub async fn run_chat_like(
     }
 
     timings.mark(3);
+    // -- durable stream replay (`app.py:2688-2812`) ---------------------------
+    let rs = state.config.read().await.router_settings.clone();
+    let replay_id = headers
+        .get("x-wiwi-stream-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let lei = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let replay_after: i64 = lei.trim().parse::<i64>().unwrap_or(0);
+    let mut journal_id = ctx.request_id.clone();
+    if rs.stream_journal_enabled && !replay_id.is_empty() && replay_after >= 0 {
+        let rstate = state.journals.replay_state(&replay_id, replay_after).await;
+        let owner_ok = rstate.owner.as_deref() == Some(info.key_id.as_str())
+            || (rstate.owner.is_none() && !state.journals.has_owner_intent(&replay_id))
+            || (rstate.owner.as_deref() == Some("master") && info.key_id == "master");
+        if owner_ok && (!rstate.frames.is_empty() || rstate.complete || rstate.active) {
+            ctx.metadata
+                .insert("stream_replayed".to_string(), json!(true));
+            state.logs.log_request(build_log_event(&ctx));
+            release_reservation(state, &info, &mut ctx).await;
+            Tracer::global().close(
+                &req_span,
+                None,
+                &[("wiwi.status", json!(200)), ("wiwi.replayed", json!(true))],
+            );
+            let last = rstate
+                .frames
+                .last()
+                .map(|(seq, _)| *seq)
+                .unwrap_or(replay_after);
+            let tail = if rstate.complete {
+                None
+            } else {
+                Some(state.journals.tail_reader(&replay_id, last))
+            };
+            let st = ReplayTailState {
+                initial: rstate.frames.into_iter().map(|(_, chunk)| chunk).collect(),
+                pending: VecDeque::new(),
+                tail,
+                journals: state.journals.clone(),
+                replay_id: replay_id.clone(),
+                deadline: std::time::Instant::now()
+                    + std::time::Duration::from_secs_f64(rs.stream_journal_ttl_s.max(0.0)),
+                keepalive_s: rs.stream_ping_interval_s,
+                next_keepalive: if rs.stream_ping_interval_s > 0.0 {
+                    Some(
+                        std::time::Instant::now()
+                            + std::time::Duration::from_secs_f64(rs.stream_ping_interval_s),
+                    )
+                } else {
+                    None
+                },
+            };
+            let stream = futures::stream::unfold(st, |mut st| async move {
+                if let Some(first) = st.initial.pop_front() {
+                    return Some((Ok::<_, std::io::Error>(first), st));
+                }
+                loop {
+                    if let Some(next) = st.pending.pop_front() {
+                        return Some((Ok(next), st));
+                    }
+                    let tail = st.tail.as_mut()?;
+                    if std::time::Instant::now() >= st.deadline {
+                        return None;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let items = tail.read_next_async().await;
+                    let mut finished = false;
+                    for (_, chunk, done) in items {
+                        if done {
+                            finished = true;
+                            break;
+                        }
+                        if !chunk.is_empty() {
+                            st.pending.push_back(chunk);
+                        }
+                    }
+                    if finished {
+                        st.tail = None;
+                        if let Some(next) = st.pending.pop_front() {
+                            return Some((Ok(next), st));
+                        }
+                        return None;
+                    }
+                    if let Some(next) = st.pending.pop_front() {
+                        return Some((Ok(next), st));
+                    }
+                    if let Some(nk) = st.next_keepalive {
+                        if std::time::Instant::now() >= nk {
+                            if st.keepalive_s > 0.0 {
+                                st.next_keepalive = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_secs_f64(st.keepalive_s),
+                                );
+                            }
+                            return Some((Ok(b": keep-alive\n\n".to_vec()), st));
+                        }
+                    }
+                    if tail.truncated_async().await
+                        || st.journals.is_expired_async(&st.replay_id, None).await
+                    {
+                        return None;
+                    }
+                }
+            });
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-accel-buffering", "no")
+                .header("x-wiwi-request-id", ctx.request_id.clone())
+                .header("x-wiwi-stream-replay", replay_id.clone())
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            if let Some(tid) = Tracer::global().trace_id_of_span(&req_span) {
+                if let Ok(v) = HeaderValue::from_str(&tid) {
+                    resp.headers_mut().insert("x-wiwi-trace-id", v);
+                }
+            }
+            return Ok(resp);
+        }
+        if owner_ok {
+            journal_id = replay_id;
+        }
+    }
     if ir_req.stream {
         return start_stream(
             state,
@@ -1027,6 +1271,10 @@ pub async fn run_chat_like(
             body,
             timings,
             unpriced_model,
+            journal_id,
+            req_span,
+            handed_off,
+            middleware_rid,
         )
         .await;
     }
@@ -1169,7 +1417,7 @@ pub async fn run_chat_like(
         );
         if codec.store_response && body.get("store") != Some(&Value::Bool(false)) {
             if let Some(store) = state.response_store().await {
-                let _ = store
+                if let Err(e) = store
                     .put(
                         &format!("resp_{}", ctx.request_id),
                         &info.key_id,
@@ -1177,11 +1425,19 @@ pub async fn run_chat_like(
                         &stored_input_items(&body),
                         &served,
                     )
-                    .await;
+                    .await
+                {
+                    tracing::warn!(request_id = %ctx.request_id, error = %e, "response_store_put_on_cache_hit_failed");
+                }
             }
         }
         state.logs.log_request(build_log_event(&ctx));
         release_reservation(state, &info, &mut ctx).await;
+        Tracer::global().close(
+            &req_span,
+            None,
+            &[("wiwi.status", json!(200)), ("wiwi.cache_hit", json!(true))],
+        );
         if cached_kind == "STALE" && !cache_key.is_empty() {
             schedule_stale_refresh(
                 state,
@@ -1273,7 +1529,7 @@ pub async fn run_chat_like(
             rebase_cached_body(&mut served, &ctx.request_id);
             if codec.store_response && body.get("store") != Some(&Value::Bool(false)) {
                 if let Some(store) = state.response_store().await {
-                    let _ = store
+                    if let Err(e) = store
                         .put(
                             &format!("resp_{}", ctx.request_id),
                             &info.key_id,
@@ -1281,7 +1537,10 @@ pub async fn run_chat_like(
                             &stored_input_items(&body),
                             &served,
                         )
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(request_id = %ctx.request_id, error = %e, "response_store_put_on_singleflight_failed");
+                    }
                 }
             }
             state.logs.log_request(build_log_event(&ctx));
@@ -1345,7 +1604,13 @@ pub async fn run_chat_like(
             }
             if codec.store_response && body.get("store") != Some(&Value::Bool(false)) {
                 if let Some(store) = state.response_store().await {
-                    let _ = store
+                    let pspan = Tracer::global().span(
+                        "wiwi.persist",
+                        None,
+                        Some(&req_span.context()),
+                        &[("wiwi.store_id", json!(format!("resp_{}", ctx.request_id)))],
+                    );
+                    if let Err(e) = store
                         .put(
                             &format!("resp_{}", ctx.request_id),
                             &info.key_id,
@@ -1353,7 +1618,15 @@ pub async fn run_chat_like(
                             &stored_input_items(&body),
                             &Value::Object(payload.clone()),
                         )
-                        .await;
+                        .await
+                    {
+                        state.logs.log_proxy(
+                            wiwi_logging::events::ProxyLevel::Error,
+                            format!("response store persist failed: {e}"),
+                            ctx.request_id.clone(),
+                        );
+                    }
+                    Tracer::global().close(&pspan, None, &[]);
                 }
             }
             state.logs.log_request(build_log_event(&ctx));
@@ -1361,6 +1634,21 @@ pub async fn run_chat_like(
             if let Some(t) = timings.header_value() {
                 headers.push(("x-wiwi-timings", t));
             }
+            Tracer::global().close(
+                &req_span,
+                None,
+                &[
+                    ("wiwi.status", json!(ctx.status)),
+                    (
+                        "wiwi.cost",
+                        if ctx.cost != 0.0 {
+                            json!(ctx.cost)
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                ],
+            );
             Ok(json_response(200, Value::Object(payload), &headers))
         }
         (Err(e), _) => {
@@ -1370,16 +1658,9 @@ pub async fn run_chat_like(
             ctx.error = Some(Arc::new(e));
             state.logs.log_request(build_log_event(&ctx));
             release_reservation(state, &info, &mut ctx).await;
-            let mut resp = APIError::new(status, etype, message, surf).into_response();
-            if let Some(r) = retry_after {
-                let _ = r;
-            }
-            resp.headers_mut().insert(
-                "x-wiwi-request-id",
-                HeaderValue::from_str(&ctx.request_id).unwrap(),
-            );
-            // The window the upstream stated rides along, as on the stream
-            // path: `int(max(1.0, retry_after))`, never a fractional second.
+            let api_err = APIError::new(status, etype, message, surf);
+            let mut resp = err_response_for_span(&api_err, &middleware_rid, &req_span);
+            // The window the upstream stated rides along: `int(max(1.0, retry_after))`.
             if let Some(r) = retry_after {
                 if let Ok(v) = HeaderValue::from_str(&format!("{}", r.max(1.0) as u64)) {
                     resp.headers_mut().insert(header::RETRY_AFTER, v);
@@ -1388,6 +1669,18 @@ pub async fn run_chat_like(
             Ok(resp)
         }
     }
+}
+
+/// State for the `_replay_iter` tail loop (`app.py:2718-2759`).
+struct ReplayTailState {
+    initial: VecDeque<Vec<u8>>,
+    pending: VecDeque<Vec<u8>>,
+    tail: Option<wiwi_streaming::tape_store::JournalTail>,
+    journals: Arc<wiwi_streaming::tape_store::JournalStore>,
+    replay_id: String,
+    deadline: std::time::Instant,
+    keepalive_s: f64,
+    next_keepalive: Option<std::time::Instant>,
 }
 
 /// Recompute an expired-but-served stale cache entry once in the background.
@@ -1470,6 +1763,88 @@ fn schedule_stale_refresh(
     });
 }
 
+/// Port of `_persist_journal_owner` (AUDIT #320, `app.py:2070-2124`).
+async fn persist_journal_owner(
+    state: &AppState,
+    journal: &Arc<wiwi_streaming::tape_store::StreamJournal>,
+    journal_id: &str,
+    kid: &str,
+) -> bool {
+    if kid.is_empty() || kid == "master" || state.journals.owner_intent_durable(journal_id) {
+        return true;
+    }
+    match journal.persist_owner(kid).await {
+        Ok(()) => {
+            state.journals.note_owner_durable(journal_id);
+            true
+        }
+        Err(e) => {
+            state.logs.log_proxy(
+                wiwi_logging::events::ProxyLevel::Error,
+                format!(
+                    "journal owner persist failed for {journal_id}; dropping the journal so no ownerless replay data is written, and streaming without reconnect-resume: {e}"
+                ),
+                journal_id.to_string(),
+            );
+            false
+        }
+    }
+}
+
+/// Port of `_abandon_journal` (`app.py:2126-2138`).
+async fn abandon_journal(
+    state: &AppState,
+    journal: &Option<Arc<wiwi_streaming::tape_store::StreamJournal>>,
+    journal_id: &str,
+) {
+    if let Some(j) = journal {
+        let _ = j.aclose().await;
+        state.journals.release(journal_id);
+    }
+}
+
+/// Port of `_drop_journal` (`app.py:2140-2180`): close, unlink and forget intent.
+async fn drop_journal(
+    state: &AppState,
+    journal: &Arc<wiwi_streaming::tape_store::StreamJournal>,
+    journal_id: &str,
+) {
+    let _ = journal.aclose().await;
+    state.journals.release(journal_id);
+    let _ = tokio::fs::remove_file(&journal.path).await;
+    state.journals.forget_owner(journal_id);
+}
+
+/// Port of the inner `_emit` of `_stream_response` (`app.py:3535-3558`).
+/// Returns false when the client receiver is gone.
+async fn stream_emit(
+    chunk: &[u8],
+    seq: &mut i64,
+    chunks: &mut i64,
+    event_ids: bool,
+    journal: &Option<Arc<wiwi_streaming::tape_store::StreamJournal>>,
+    tx: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
+) -> bool {
+    let frames = wiwi_streaming::sse::split_frames(chunk);
+    if frames.is_empty() {
+        return true;
+    }
+    *chunks += 1;
+    let first_seq = *seq + 1;
+    let tagged = if event_ids {
+        let (tagged, last_id) = inject_id(chunk, first_seq);
+        *seq = last_id;
+        tagged
+    } else {
+        *seq += frames.len() as i64;
+        chunk.to_vec()
+    };
+    if let Some(j) = journal {
+        let _ = j.append(*seq, &tagged, false, Some(first_seq)).await;
+    }
+    tx.send(Ok(tagged)).await.is_ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_stream(
     state: &SharedState,
@@ -1482,17 +1857,24 @@ async fn start_stream(
     body: Map<String, Value>,
     timings: StageTimings,
     unpriced_model: String,
+    journal_id: String,
+    req_span: Span,
+    handed_off: Arc<AtomicBool>,
+    middleware_rid: String,
 ) -> Result<Response, APIError> {
     let req_id = ctx.request_id.clone();
     let include_usage = ctx.ir_req.stream_options_include_usage;
-    let _store_prompts = state
-        .config
-        .read()
-        .await
-        .wiwi_settings
-        .store_prompts_in_spend_logs;
-    let event_ids = state.config.read().await.router_settings.stream_event_ids;
+    let rs = state.config.read().await.router_settings.clone();
+    let stream_journal_enabled = rs.stream_journal_enabled;
+    let event_ids = rs.stream_event_ids;
     let _ = codec;
+    // Open the journal BEFORE dispatch (`app.py:3002`): a reconnect arriving
+    // while this attempt waits for its first token finds it active and tails it.
+    let mut journal = if stream_journal_enabled {
+        Some(state.journals.open(&journal_id, Some(&info.key_id)).await)
+    } else {
+        None
+    };
     let mut out = gateway.stream(ctx);
     // Pull the first item before committing to a streaming response: a
     // connect-time failure is still a real JSON error.
@@ -1503,30 +1885,62 @@ async fn start_stream(
     );
     if first_is_error {
         if let Some(StreamItem::Delta(dl::IRStreamDelta::StreamError(e))) = &first {
-            // Join the pump for its context: the refused turn is logged and
-            // its reservations (TPM window, budget) are handed back, exactly
-            // like a refused non-streaming request. Dropping the context here
-            // leaked both on every connect-time failure.
+            // Python `app.py:3025-3055`: surface the classified status/etype
+            // (not a hardcoded 502 api_error) and `Retry-After` when known.
+            let status = e.status.map(|s| s as u16).unwrap_or(502);
+            let raw_etype = e
+                .etype
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dl::stream_error_type(e));
+            let etype = if raw_etype.is_empty() {
+                "api_error".to_string()
+            } else {
+                raw_etype
+            };
             drop(out.rx);
-            if let Ok(mut ctx) = out.handle.await {
-                ctx.status = 502;
-                ctx.error = Some(Arc::new(wiwi_providers::base::WiwiError::new(
-                    502,
-                    "api_error",
+            let mut retry_after: Option<f64> = None;
+            if let Ok(mut pctx) = out.handle.await {
+                if let Some(err) = &pctx.error {
+                    if let Some(we) = err.downcast_ref::<wiwi_providers::base::WiwiError>() {
+                        retry_after = we.retry_after;
+                    }
+                }
+                pctx.status = status;
+                pctx.error = Some(Arc::new(wiwi_providers::base::WiwiError::new(
+                    status,
+                    &etype,
                     e.message.clone(),
                 )));
-                state.logs.log_request(build_log_event(&ctx));
-                if ctx.usage.is_some() {
-                    record_spend(state, &info, &mut ctx).await;
+                state.logs.log_request(build_log_event(&pctx));
+                if pctx.usage.is_some() {
+                    record_spend(state, &info, &mut pctx).await;
                 } else {
-                    release_reservation(state, &info, &mut ctx).await;
+                    release_reservation(state, &info, &mut pctx).await;
                 }
             }
-            let mut err = APIError::new(502, "api_error", e.message.clone(), surface);
-            err.surface = surface;
-            return Err(err);
+            abandon_journal(state, &journal, &journal_id).await;
+            let api_err = APIError::new(status, etype, e.message.clone(), surface);
+            let mut resp = err_response_for_span(&api_err, &middleware_rid, &req_span);
+            if let Some(r) = retry_after {
+                if let Ok(v) = HeaderValue::from_str(&format!("{}", r.max(1.0) as u64)) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+            }
+            return Ok(resp);
         }
     }
+    // `_persist_journal_owner` gate before any data frame (`app.py:3074`).
+    let mut journal_disabled = false;
+    if let Some(j) = journal.take() {
+        if persist_journal_owner(state, &j, &journal_id, &info.key_id).await {
+            journal = Some(j);
+        } else {
+            drop_journal(state, &j, &journal_id).await;
+            journal_disabled = true;
+        }
+    }
+    let trace_id = Tracer::global().trace_id_of_span(&req_span);
     let encoder = Encoder::new(surface, &model, &req_id, include_usage);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
     let state2 = state.clone();
@@ -1534,21 +1948,26 @@ async fn start_stream(
     let info2 = info.clone();
     let model2 = model.clone();
     tokio::spawn(async move {
+        // `_stream_response` fallback journal open (`app.py:3382-3401`).
+        let mut journal = journal;
+        if journal.is_none() && !journal_disabled && stream_journal_enabled {
+            let j = state2.journals.open(&journal_id, Some(&info2.key_id)).await;
+            if persist_journal_owner(&state2, &j, &journal_id, &info2.key_id).await {
+                journal = Some(j);
+            } else {
+                drop_journal(&state2, &j, &journal_id).await;
+            }
+        }
         let mut encoder = encoder;
         let mut seq: i64 = 0;
         let mut chunks: i64 = 0;
         let mut completed = false;
         let mut errored = false;
+        let mut disconnected = false;
         let mut first_opt = first;
-        // Only a Responses turn that may be stored replays its deltas into a
-        // stored object, so the other surfaces do no per-delta work.
         let capture =
             surface == Surface::Responses && body2.get("store") != Some(&Value::Bool(false));
         let mut stream_deltas: Vec<dl::IRStreamDelta> = Vec::new();
-        // Forward items live as the pump produces them. Awaiting the pump's
-        // handle first buffered the whole turn (no streaming) and deadlocked
-        // once the bounded channel filled (Playground stuck on loading). The
-        // request context is collected after the receiver drains.
         loop {
             let item = match first_opt.take() {
                 Some(i) => Some(i),
@@ -1567,29 +1986,18 @@ async fn start_stream(
                         errored = true;
                     }
                     if let Some(chunk) = encoder.feed(&d) {
-                        if !chunk.is_empty() {
-                            chunks += 1;
-                            seq += split_frames(&chunk).len() as i64;
-                            let chunk = if event_ids {
-                                inject_id(&chunk, seq)
-                            } else {
-                                chunk
-                            };
-                            if tx.send(Ok(chunk)).await.is_err() {
-                                break;
-                            }
+                        if !chunk.is_empty()
+                            && !stream_emit(&chunk, &mut seq, &mut chunks, event_ids, &journal, &tx)
+                                .await
+                        {
+                            disconnected = true;
+                            break;
                         }
                     }
                 }
                 StreamItem::Frame(frame) => {
-                    chunks += 1;
-                    seq += split_frames(&frame).len() as i64;
-                    let frame = if event_ids {
-                        inject_id(&frame, seq)
-                    } else {
-                        frame
-                    };
-                    if tx.send(Ok(frame)).await.is_err() {
+                    if !stream_emit(&frame, &mut seq, &mut chunks, event_ids, &journal, &tx).await {
+                        disconnected = true;
                         break;
                     }
                 }
@@ -1598,49 +2006,91 @@ async fn start_stream(
         // Drop the receiver so a pump still sending (client disconnected)
         // unblocks, then collect its context for logging/spend.
         drop(out.rx);
+        // Terminal frames, in the dialect's required order — routed through
+        // `stream_emit` like Python so they get ids and land in the journal.
+        if !disconnected {
+            if errored {
+                if surface == Surface::Messages {
+                    let tail = encoder.terminal();
+                    if !tail.is_empty() {
+                        let _ = stream_emit(&tail, &mut seq, &mut chunks, event_ids, &journal, &tx)
+                            .await;
+                    }
+                    let _ = stream_emit(
+                        b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n",
+                        &mut seq,
+                        &mut chunks,
+                        event_ids,
+                        &journal,
+                        &tx,
+                    )
+                    .await;
+                }
+            } else if surface == Surface::Chat || surface == Surface::Playground {
+                let tail = encoder.terminal();
+                if !tail.is_empty() {
+                    let _ =
+                        stream_emit(&tail, &mut seq, &mut chunks, event_ids, &journal, &tx).await;
+                }
+                let _ = stream_emit(
+                    b"data: [DONE]\n\n",
+                    &mut seq,
+                    &mut chunks,
+                    event_ids,
+                    &journal,
+                    &tx,
+                )
+                .await;
+            } else if surface == Surface::Messages {
+                let tail = encoder.terminal();
+                if !tail.is_empty() {
+                    let _ =
+                        stream_emit(&tail, &mut seq, &mut chunks, event_ids, &journal, &tx).await;
+                }
+                let _ = stream_emit(
+                    b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n",
+                    &mut seq,
+                    &mut chunks,
+                    event_ids,
+                    &journal,
+                    &tx,
+                )
+                .await;
+            } else {
+                let tail = encoder.terminal();
+                if !tail.is_empty() {
+                    let _ =
+                        stream_emit(&tail, &mut seq, &mut chunks, event_ids, &journal, &tx).await;
+                }
+            }
+        }
+        // `_teardown_tail` (`app.py:3420`): journal finish + release runs before
+        // spend/persist; `aclose()` semantics are `finish(seq)`'s own close.
+        if let Some(j) = &journal {
+            let _ = j.finish(seq).await;
+            state2.journals.release(&journal_id);
+        }
         let mut ctx = match out.handle.await {
             Ok(c) => c,
-            Err(_) => return,
+            Err(_) => {
+                Tracer::global().close(
+                    &req_span,
+                    None,
+                    &[
+                        ("wiwi.status", json!(if errored { 502 } else { 200 })),
+                        ("wiwi.cost", Value::Null),
+                        ("wiwi.streamed", json!(true)),
+                        ("wiwi.errored", json!(true)),
+                        ("wiwi.chunks", json!(chunks)),
+                        ("wiwi.ttft_ms", Value::Null),
+                    ],
+                );
+                return;
+            }
         };
         if errored {
             ctx.status = 502;
         }
-        // Terminal frames, in the dialect's required order.
-        if errored {
-            if surface == Surface::Messages {
-                let tail = encoder.terminal();
-                if !tail.is_empty() {
-                    let _ = tx.send(Ok(tail)).await;
-                }
-                let _ = tx
-                    .send(Ok(
-                        b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n".to_vec(),
-                    ))
-                    .await;
-            }
-        } else if surface == Surface::Chat || surface == Surface::Playground {
-            let tail = encoder.terminal();
-            if !tail.is_empty() {
-                let _ = tx.send(Ok(tail)).await;
-            }
-            let _ = tx.send(Ok(b"data: [DONE]\n\n".to_vec())).await;
-        } else if surface == Surface::Messages {
-            let tail = encoder.terminal();
-            if !tail.is_empty() {
-                let _ = tx.send(Ok(tail)).await;
-            }
-            let _ = tx
-                .send(Ok(
-                    b"event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n".to_vec(),
-                ))
-                .await;
-        } else {
-            let tail = encoder.terminal();
-            if !tail.is_empty() {
-                let _ = tx.send(Ok(tail)).await;
-            }
-        }
-        let _ = chunks;
         // Teardown bookkeeping: log, settle usage/spend, persist the stored
         // Responses object when the turn completed cleanly.
         state2.logs.log_request(build_log_event(&ctx));
@@ -1658,18 +2108,20 @@ async fn start_stream(
             && body2.get("store") != Some(&Value::Bool(false))
         {
             if let Some(store) = state2.response_store().await {
-                // Rebuilt from the turn's own IR deltas, so the stored copy
-                // carries the same output items the client saw (text, tool
-                // calls, encrypted reasoning). A bare usage-only turn stored
-                // an empty `output`, and the next `previous_response_id`
-                // replayed none of the assistant's answer.
                 let payload =
                     wiwi_wire::openai_responses::ResponsesStreamEncoder::rebuild_stored_payload(
                         model2.clone(),
                         ctx.request_id.clone(),
                         &stream_deltas,
                     );
-                let _ = store
+                let parent_ctx = context_of(&ctx.span).or_else(|| Some(req_span.context()));
+                let pspan = Tracer::global().span(
+                    "wiwi.persist",
+                    None,
+                    parent_ctx.as_ref(),
+                    &[("wiwi.store_id", json!(format!("resp_{}", ctx.request_id)))],
+                );
+                if let Err(e) = store
                     .put(
                         &format!("resp_{}", ctx.request_id),
                         &info2.key_id,
@@ -1677,10 +2129,47 @@ async fn start_stream(
                         &stored_input_items(&body2),
                         &Value::Object(payload),
                     )
-                    .await;
+                    .await
+                {
+                    state2.logs.log_proxy(
+                        wiwi_logging::events::ProxyLevel::Error,
+                        format!("response store persist failed: {e}"),
+                        ctx.request_id.clone(),
+                    );
+                }
+                Tracer::global().close(&pspan, None, &[]);
             }
         }
+        let ttft_ms = ctx
+            .first_token_at
+            .map(|ft| {
+                json!((ft.saturating_duration_since(ctx.started).as_secs_f64() * 1000.0) as i64)
+            })
+            .unwrap_or(Value::Null);
+        Tracer::global().close(
+            &req_span,
+            None,
+            &[
+                (
+                    "wiwi.status",
+                    json!(if ctx.status != 0 { ctx.status } else { 200 }),
+                ),
+                (
+                    "wiwi.cost",
+                    if ctx.cost != 0.0 {
+                        json!(ctx.cost)
+                    } else {
+                        Value::Null
+                    },
+                ),
+                ("wiwi.streamed", json!(true)),
+                ("wiwi.errored", json!(errored)),
+                ("wiwi.chunks", json!(chunks)),
+                ("wiwi.ttft_ms", ttft_ms),
+            ],
+        );
     });
+    handed_off.store(true, Ordering::Release);
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let mut resp = Response::builder()
         .status(StatusCode::OK)
@@ -1690,6 +2179,11 @@ async fn start_stream(
         .header("x-wiwi-request-id", req_id)
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    if let Some(tid) = trace_id {
+        if let Ok(v) = HeaderValue::from_str(&tid) {
+            resp.headers_mut().insert("x-wiwi-trace-id", v);
+        }
+    }
     if !unpriced_model.is_empty() {
         if let Ok(v) = HeaderValue::from_str(&latin1_header_value(&unpriced_model)) {
             resp.headers_mut().insert("x-wiwi-unpriced-model", v);
@@ -1773,19 +2267,25 @@ pub fn split_frames(chunk: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// Port of `_inject_id`: retag every frame with the running sequence id.
-fn inject_id(chunk: &[u8], last_id: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(chunk.len() + 32);
-    let frames = split_frames(chunk);
+/// Port of `_inject_id(chunk, first_id) -> (bytes, last_id)` (`app.py:1652`):
+/// tag every non-empty frame with its own id starting at `first_id` and
+/// return the last id assigned (unchanged when *chunk* holds no frame).
+fn inject_id(chunk: &[u8], first_id: i64) -> (Vec<u8>, i64) {
+    let frames = wiwi_streaming::sse::split_frames(chunk);
     if frames.is_empty() {
-        return chunk.to_vec();
+        return (chunk.to_vec(), first_id);
     }
-    let first_id = last_id - frames.len() as i64 + 1;
-    for (id, frame) in (first_id..).zip(frames) {
-        out.extend_from_slice(format!("id: {id}\n").as_bytes());
+    let mut out = Vec::with_capacity(chunk.len() + frames.len() * 12);
+    let mut event_id = first_id;
+    for (i, frame) in frames.iter().enumerate() {
+        if i > 0 {
+            event_id += 1;
+        }
+        out.extend_from_slice(format!("id: {event_id}\n").as_bytes());
         out.extend_from_slice(frame);
+        out.extend_from_slice(b"\n\n");
     }
-    out
+    (out, event_id)
 }
 
 async fn record_tpm_usage(state: &AppState, info: &AuthInfo, ctx: &RequestContext) {

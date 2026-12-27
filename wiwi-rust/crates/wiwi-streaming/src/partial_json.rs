@@ -7,11 +7,43 @@
 //! raises on malformed or truncated input; returns the best-effort value
 //! (`{}` as ultimate fallback).
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::sse::py_isspace;
+
+static HEAL_COUNTS: LazyLock<Mutex<BTreeMap<String, i64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn heal_counts() -> &'static Mutex<BTreeMap<String, i64>> {
+    &HEAL_COUNTS
+}
+
+/// Port of `_record_heal` — increment each distinct category by 1 per repair
+/// attempt (never per occurrence).
+fn record_heal(categories: &BTreeSet<String>) {
+    if categories.is_empty() {
+        return;
+    }
+    let mut counts = heal_counts().lock();
+    for cat in categories {
+        *counts.entry(cat.clone()).or_insert(0) += 1;
+    }
+}
+
+/// Port of `heal_stats` — snapshot of the process-wide repair counters.
+pub fn heal_stats() -> BTreeMap<String, i64> {
+    heal_counts().lock().clone()
+}
+
+/// Port of `reset_heal_stats` — clear the repair counters.
+pub fn reset_heal_stats() {
+    heal_counts().lock().clear();
+}
 
 /// Pairs that need closing when truncated.
 fn closer_for(open: char) -> Option<char> {
@@ -473,7 +505,7 @@ fn needs_heal_hint(text: &str) -> bool {
 }
 
 /// Heal a single-quoted string starting at *start* into a JSON string.
-fn consume_single_quoted(text: &str, start: usize) -> (String, usize) {
+fn consume_single_quoted(text: &str, start: usize, cats: &mut BTreeSet<String>) -> (String, usize) {
     let n = text.len();
     let mut out = String::new();
     out.push('"');
@@ -525,18 +557,22 @@ fn consume_single_quoted(text: &str, start: usize) -> (String, usize) {
                             out.push_str(&text[j..j + 12]);
                             j += 12;
                         } else {
+                            cats.insert("lone_surrogate".to_string());
                             j += 6;
                         }
                     } else {
+                        cats.insert("lone_surrogate".to_string());
                         j += 6;
                     }
                 } else if (0xDC00..=0xDFFF).contains(&code) {
+                    cats.insert("lone_surrogate".to_string());
                     j += 6;
                 } else {
                     out.push_str(&text[j..j + 6]);
                     j += 6;
                 }
             } else {
+                cats.insert("invalid_escape".to_string());
                 out.push_str("\\\\");
                 if nxt < ' ' {
                     out.push_str(&control_escape(nxt));
@@ -546,6 +582,7 @@ fn consume_single_quoted(text: &str, start: usize) -> (String, usize) {
                 j += 1 + nxt.len_utf8();
             }
         } else if ch < ' ' {
+            cats.insert("control_char".to_string());
             out.push_str(&control_escape(ch));
             j += 1;
         } else {
@@ -562,7 +599,11 @@ fn consume_single_quoted(text: &str, start: usize) -> (String, usize) {
 /// lone surrogates, trailing/missing/duplicate commas, mismatched/extra
 /// closers, trailing garbage, non-JSON control whitespace, Python literals,
 /// comments, semicolons and single-quoted strings.
-fn heal_json_text(text: &str) -> String {
+fn heal_json_text(text: &str, cats: &mut BTreeSet<String>) -> String {
+    heal_json_text_with_limit(text, cats, MAX_HEALED_BYTES)
+}
+
+fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed: usize) -> String {
     let n = text.len();
     let mut out = String::with_capacity(text.len() + 8);
     let mut stack: Vec<char> = Vec::new();
@@ -609,18 +650,22 @@ fn heal_json_text(text: &str) -> String {
                                     out.push_str(&text[i..i + 12]);
                                     i += 12;
                                 } else {
+                                    cats.insert("lone_surrogate".to_string());
                                     i += 6;
                                 }
                             } else {
+                                cats.insert("lone_surrogate".to_string());
                                 i += 6; // lone high surrogate: drop
                             }
                         } else if (0xDC00..=0xDFFF).contains(&code) {
+                            cats.insert("lone_surrogate".to_string());
                             i += 6; // lone low surrogate: drop
                         } else {
                             out.push_str(&text[i..i + 6]);
                             i += 6;
                         }
                     } else {
+                        cats.insert("invalid_escape".to_string());
                         out.push_str("\\\\u"); // literal backslash + "u..."
                         i += 2;
                     }
@@ -629,11 +674,14 @@ fn heal_json_text(text: &str) -> String {
                     out.push(nxt);
                     i += 2;
                 } else if nxt == '\'' {
+                    cats.insert("invalid_escape".to_string());
                     out.push('\''); // \' inside a double-quoted string
                     i += 2;
                 } else {
+                    cats.insert("invalid_escape".to_string());
                     out.push_str("\\\\"); // keep the backslash literally
                     if nxt < ' ' {
+                        cats.insert("control_char".to_string());
                         out.push_str(&control_escape(nxt));
                     } else {
                         out.push(nxt);
@@ -641,21 +689,25 @@ fn heal_json_text(text: &str) -> String {
                     i += 1 + nxt.len_utf8();
                 }
             } else if ch < ' ' {
+                cats.insert("control_char".to_string());
                 out.push_str(&control_escape(ch));
                 i += 1;
             } else {
                 out.push(ch);
                 i += ch.len_utf8();
             }
-            if out.len() > MAX_HEALED_BYTES {
+            if out.len() > max_healed {
+                record_heal(cats);
                 return text.to_string();
             }
             continue;
         }
         if ch < ' ' {
+            cats.insert("whitespace".to_string());
             out.push(' ');
             i += 1;
-            if out.len() > MAX_HEALED_BYTES {
+            if out.len() > max_healed {
+                record_heal(cats);
                 return text.to_string();
             }
             continue;
@@ -664,10 +716,12 @@ fn heal_json_text(text: &str) -> String {
             if matches!(ch, ' ' | '\t' | '\n' | '\r') {
                 out.push(ch);
             } else {
+                cats.insert("whitespace".to_string());
                 out.push(' ');
             }
             i += ch.len_utf8();
-            if out.len() > MAX_HEALED_BYTES {
+            if out.len() > max_healed {
+                record_heal(cats);
                 return text.to_string();
             }
             continue;
@@ -679,6 +733,7 @@ fn heal_json_text(text: &str) -> String {
                 || ch.is_alphabetic()
                 || ch.is_ascii_digit();
             if (top == ']' && starts_value) || (top == '}' && matches!(ch, '"' | '\'')) {
+                cats.insert("missing_comma".to_string());
                 out.push(',');
                 last_value_end = false;
             }
@@ -689,7 +744,8 @@ fn heal_json_text(text: &str) -> String {
             out.push('"');
             i += 1;
         } else if ch == '\'' {
-            let (sq, next_i) = consume_single_quoted(text, i);
+            cats.insert("single_quote".to_string());
+            let (sq, next_i) = consume_single_quoted(text, i, cats);
             out.push_str(&sq);
             i = next_i;
             prev_sig = Some('"');
@@ -708,6 +764,7 @@ fn heal_json_text(text: &str) -> String {
                 stack.pop();
                 out.push(ch);
             } else if stack.contains(&ch) {
+                cats.insert("mismatched_closer".to_string());
                 while stack.last() != Some(&ch) {
                     if let Some(c) = stack.pop() {
                         out.push(c);
@@ -715,8 +772,9 @@ fn heal_json_text(text: &str) -> String {
                 }
                 stack.pop();
                 out.push(ch);
+            } else {
+                cats.insert("mismatched_closer".to_string()); // unmatched extra closer
             }
-            // else: unmatched extra closer — drop it
             prev_sig = Some(ch);
             if stack.is_empty() {
                 root_done = true;
@@ -759,6 +817,7 @@ fn heal_json_text(text: &str) -> String {
             let prev_bad = prev_sig.is_none()
                 || matches!(prev_sig, Some('{') | Some('[') | Some(',') | Some(':'));
             if trailing || prev_bad {
+                cats.insert("comma".to_string());
                 i += 1; // trailing / duplicate / leading comma
             } else {
                 out.push(',');
@@ -772,9 +831,11 @@ fn heal_json_text(text: &str) -> String {
             last_value_end = false;
             i += 1;
         } else if ch == ';' {
+            cats.insert("semicolon".to_string());
             i += 1;
         } else if ch == '/' {
             if i + 1 < n && matches!(text.as_bytes()[i + 1], b'/' | b'*') {
+                cats.insert("comment".to_string());
                 if text.as_bytes()[i + 1] == b'/' {
                     if let Some(pos) = text[i + 2..].find('\n') {
                         i = i + 2 + pos;
@@ -787,9 +848,11 @@ fn heal_json_text(text: &str) -> String {
                     i = n;
                 }
             } else {
+                cats.insert("stray_slash".to_string());
                 i += 1; // stray slash outside a string
             }
         } else if ch == '\\' {
+            cats.insert("stray_backslash".to_string());
             i += 1; // stray backslash outside a string
         } else {
             let mut j = i;
@@ -802,9 +865,22 @@ fn heal_json_text(text: &str) -> String {
             }
             let token = &text[i..j];
             match token {
-                "NaN" | "Infinity" | "-Infinity" | "None" | "undefined" => out.push_str("null"),
-                "True" => out.push_str("true"),
-                "False" => out.push_str("false"),
+                "NaN" | "Infinity" | "-Infinity" => {
+                    cats.insert("non_finite".to_string());
+                    out.push_str("null");
+                }
+                "None" | "undefined" => {
+                    cats.insert("python_literal".to_string());
+                    out.push_str("null");
+                }
+                "True" => {
+                    cats.insert("python_literal".to_string());
+                    out.push_str("true");
+                }
+                "False" => {
+                    cats.insert("python_literal".to_string());
+                    out.push_str("false");
+                }
                 _ => out.push_str(token),
             }
             prev_sig = token.chars().next_back().or(Some(ch));
@@ -814,13 +890,18 @@ fn heal_json_text(text: &str) -> String {
                 root_done = true;
             }
         }
-        if out.len() > MAX_HEALED_BYTES {
+        if out.len() > max_healed {
+            record_heal(cats);
             return text.to_string();
         }
     }
     if in_string {
         out.push('"');
     }
+    if i < n && text[i..].chars().any(|c| !py_isspace(c)) {
+        cats.insert("trailing_garbage".to_string());
+    }
+    record_heal(cats);
     out
 }
 
@@ -831,11 +912,22 @@ fn heal_json_text(text: &str) -> String {
 /// *key* drops the pair rather than closing a key that can never be given a
 /// value.
 pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
+    repair_truncated_json_with_cats(text, scanned, &mut BTreeSet::new())
+}
+
+fn repair_truncated_json_with_cats(
+    text: &str,
+    scanned: Option<Scanned>,
+    cats: &mut BTreeSet<String>,
+) -> String {
     let (base, scanned_val) = match scanned {
         Some(s) => (text, s),
         None => {
             let t = match text.strip_prefix('\u{feff}') {
-                Some(rest) => rest.trim_start_matches(py_isspace),
+                Some(rest) => {
+                    cats.insert("bom".to_string());
+                    rest.trim_start_matches(py_isspace)
+                }
                 None => text,
             };
             (t, scan_json(t))
@@ -931,8 +1023,9 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
         || (result.contains("\\u") && has_bad_unicode_escape(&result))
         || needs_heal_hint(&result)
     {
-        heal_json_text(&result)
+        heal_json_text(&result, cats)
     } else {
+        record_heal(cats);
         result
     }
 }
@@ -1364,5 +1457,63 @@ mod tests {
             parse_repaired_json(",\"a\": [.,' 2, 3]"),
             Some(serde_json::json!("a"))
         );
+    }
+
+    static HEAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn heal_stats_match_python_differential_table() {
+        let _guard = HEAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Differential expectations from Python `repair_to_object` +
+        // `heal_stats()` (one fresh reset per input).
+        let cases: &[(&str, &[(&str, i64)])] = &[
+            (r#"{"a": 1}"#, &[]),
+            (r#"{"a": [1, 2"#, &[]),
+            (r#"{'a': 'b', 'c': 'd'}"#, &[("single_quote", 1)]),
+            (r#"{"a": 1,, "b": 2,}"#, &[("comma", 1)]),
+            (r#"{"a": NaN, "b": NaN}"#, &[("non_finite", 1)]),
+            (r#"{"a": True, "b": None}"#, &[("python_literal", 1)]),
+            (r#"{"a": "x\dy", "b": "it's"}"#, &[("invalid_escape", 1)]),
+            ("{\"a\": \"line1\nline2\ttab\"}", &[("control_char", 1)]),
+            (
+                "// comment\n{\"a\": 1 /* c */};",
+                &[("comment", 1), ("trailing_garbage", 1), ("whitespace", 1)],
+            ),
+            ("\u{feff}{\"a\": 1}", &[("bom", 1)]),
+            ("\u{feff}{\"a\": 1,}", &[("bom", 1), ("comma", 1)]),
+            (r#"{"a": "\ud800"}"#, &[("lone_surrogate", 1)]),
+            (r#"{"a": 1} trailing"#, &[("trailing_garbage", 1)]),
+            (r#"[1 2]"#, &[("missing_comma", 1)]),
+        ];
+        for (input, expected) in cases {
+            reset_heal_stats();
+            repair_to_object(input);
+            let expected_map: BTreeMap<String, i64> = expected
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), *v))
+                .collect();
+            assert_eq!(heal_stats(), expected_map, "input={input:?}");
+        }
+        reset_heal_stats();
+    }
+
+    #[test]
+    fn heal_stats_overflow_records_once() {
+        let _guard = HEAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_heal_stats();
+        // Exceed a tiny injected heal budget while accumulating categories.
+        let src = r#"{'a': 1, 'b': 2, 'c': 3, 'd': 4}"#;
+        let out = heal_json_text_with_limit(src, &mut BTreeSet::new(), 4);
+        assert_eq!(out, src, "overflow returns original unhealed text");
+        let once = heal_stats();
+        assert!(once.contains_key("single_quote"));
+        assert!(once.values().all(|&v| v == 1), "recorded once: {once:?}");
+
+        // Non-overflow path with same categories increments each key once more.
+        let mut cats = BTreeSet::new();
+        heal_json_text(src, &mut cats);
+        let twice: BTreeMap<String, i64> = once.keys().map(|k| (k.clone(), 2)).collect();
+        assert_eq!(heal_stats(), twice);
+        reset_heal_stats();
     }
 }

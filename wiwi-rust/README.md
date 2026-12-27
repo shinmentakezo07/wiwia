@@ -114,6 +114,26 @@ The `rust` CI job is not on `main` yet; run these three gates locally before shi
   sweeper (`response_store_sweep_interval_s`, 0 disables). Sweeps skip SQL
   until either the oldest pending write's TTL or the per-TTL maintenance
   threshold is due, keeping an idle scale-to-zero Postgres asleep.
+* **OTLP tracing** (`wiwi-core/src/telemetry.rs`, `telemetry:` settings) exports
+  natively over OTLP/HTTP protobuf (`application/x-protobuf`) on a bounded
+  background thread — no `[otel]` extra needed. Implements Python's
+  `Tracer` (`configure`, `open`/`close`/`span`, `extract`,
+  `propagation_headers`, `trace_id_of`, `force_flush`, `shutdown`) with
+  `ParentBased(TraceIdRatioBased)` sampling, strict W3C `traceparent`/`tracestate`
+  extract/inject, root span `wiwi.request` (server) + per-attempt `wiwi.upstream`
+  (client) + `wiwi.retrieve`/`wiwi.persist` spans, `traceparent` injection on
+  outbound provider requests, and `x-wiwi-trace-id` on responses when tracing
+  is enabled.
+* **Stream journal replay** on live `/v1/*` routes honours `x-wiwi-stream-id`
+  plus `Last-Event-ID` with key-owner checks, durable owner records before
+  first data frame, and monotonic per-frame `id:` tagging.
+* **CLI precedence** (`wiwi-server/src/main.rs`) matches `wiwi/main.py`:
+  `--config`/`-c` > `WIWI_CONFIG` > `wiwi.yaml`; `--host` > `wiwi_settings.host`;
+  `--port` > `PORT` env (`_platform_port` range-checked) > `wiwi_settings.port`;
+  `--reload` runs a supervised child restarted on `*.py` changes under
+  `--reload-dir` (repeatable, default `wiwi`). Startup fails closed with
+  `RuntimeError`-equivalent exit 1 when neither `WIWI_SESSION_SECRET` nor
+  `master_key` is set (`create_app`/startup session-secret guard).
 * **Background lifespan workers** started by `src/main.rs` and stopped on
   graceful shutdown mirror Python's `lifespan`/`init_db`:
   - `ClineAutoRefresh` and `HermesAutoRefresh` (started via

@@ -36,9 +36,19 @@ fn err(status: u16, etype: &str, msg: impl Into<String>) -> Response {
     APIError::new(status, etype, msg, wiwi_context::Surface::Chat).into_response()
 }
 
-async fn audit(state: &SharedState, actor: &str, action: &str, target: &str, diff: Value) {
-    let map = diff.as_object().cloned().unwrap_or_default();
-    state.logs.log_audit(actor, action, target, map).await;
+async fn audit_extra(
+    state: &SharedState,
+    actor: &str,
+    action: &str,
+    target: &str,
+    diff: Value,
+    extra: Map<String, Value>,
+) {
+    crate::observability::audit_admin(state, actor, action, target, diff, extra).await;
+}
+
+fn extra_map(v: Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap_or_default()
 }
 
 // -- Cline -------------------------------------------------------------------
@@ -315,12 +325,13 @@ pub async fn cline_connect(
             format!("provider '{provider}' has no keys — add a pool key first, then connect"),
         );
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "cline_oauth.connect",
         &provider,
         json!({"email": email}),
+        extra_map(json!({"provider": provider})),
     )
     .await;
     json_response(
@@ -595,12 +606,13 @@ pub async fn cline_oauth_callback(
             Some("provider has no pool keys"),
         );
     }
-    audit(
+    audit_extra(
         &state,
         "master",
         "cline_oauth.connect",
         &provider,
         json!({"email": email, "flow": "auto"}),
+        extra_map(json!({"provider": provider, "flow": "auto"})),
     )
     .await;
     cline_callback_redirect(&return_path, &provider, email.as_deref(), None)
@@ -642,12 +654,13 @@ pub async fn cline_disconnect(
     // still reports "blocked by the refresh circuit breaker" because the
     // new credential inherited the *old* grant's death.
     state.cline_worker().await.forget(&provider).await;
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "cline_oauth.disconnect",
         &provider,
         Value::Null,
+        extra_map(json!({"provider": provider})),
     )
     .await;
     json_response(
@@ -712,12 +725,13 @@ pub async fn cline_refresh(
         }
         return err(502, "upstream_error", result.error);
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "cline_oauth.refresh",
         &provider,
         Value::Null,
+        extra_map(json!({"provider": provider})),
     )
     .await;
     let first_secret = state
@@ -1175,12 +1189,13 @@ pub async fn hermes_poll(
         .await
         .map(|a| a.username)
         .unwrap_or_default();
-    audit(
+    audit_extra(
         &state,
         &actor,
         "hermes_oauth.connect",
         &provider,
         Value::Null,
+        extra_map(json!({"provider": provider, "key_label": label})),
     )
     .await;
     json_response(
@@ -1275,12 +1290,13 @@ pub async fn hermes_refresh(
         }
         return err(502, "upstream_error", result.error);
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "hermes_oauth.refresh",
         &provider,
         Value::Null,
+        extra_map(json!({"provider": provider, "key_label": label})),
     )
     .await;
     let new_cred = state
@@ -1376,12 +1392,17 @@ pub async fn hermes_disconnect(
             worker.forget(&provider, label).await;
         }
     }
-    audit(
+    audit_extra(
         &state,
         &actor.username,
         "hermes_oauth.disconnect",
         &provider,
-        json!({"key_label": if wanted.is_empty() { Value::Null } else { json!(wanted) }, "disconnected": removed.len()}),
+        Value::Null,
+        extra_map(json!({
+            "provider": provider,
+            "key_label": if wanted.is_empty() { Value::Null } else { json!(wanted) },
+            "disconnected": removed.len(),
+        })),
     )
     .await;
     json_response(

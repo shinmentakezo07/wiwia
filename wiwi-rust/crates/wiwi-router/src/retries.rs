@@ -90,11 +90,12 @@ fn refund_deployment_slot(dep: &Deployment, ctx: &RequestContext) {
 /// picked after *delay* seconds.
 ///
 /// Nothing is dispatched during a backoff, so availability only improves
-/// while it lasts (cooldowns expire; nothing new is marked): asking about its
-/// end answers for the whole window (AUDIT #628).
-fn pickable_within(deps: &[Arc<Deployment>], delay: f64) -> bool {
+/// while it lasts (cooldowns and rpm/tpm windows expire; nothing new is
+/// marked): asking about its end answers for the whole window (AUDIT #628).
+/// Consults `Deployment.admissible_at` so rpm/tpm cap saturation counts too.
+fn pickable_within(deps: &[Arc<Deployment>], delay: f64, est_tokens: i64) -> bool {
     let at = monotonic() + delay;
-    deps.iter().any(|d| d.available_at(at))
+    deps.iter().any(|d| d.admissible_at(at, est_tokens))
 }
 
 /// Port of `execute_with_retries`.
@@ -471,7 +472,7 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                             // error the request already had — by the 5 s cap
                             // for a refusal carrying a long Retry-After
                             // (AUDIT #628).
-                            if pickable_within(&deps, delay) {
+                            if pickable_within(&deps, delay, ctx.est_tokens) {
                                 sleep_seconds(delay).await;
                             }
                         }
@@ -632,10 +633,58 @@ mod tests {
     #[test]
     fn pickable_within_looks_past_the_backoff() {
         let dep = deployment(vec![ProviderKey::new("k", "sk", 1, true)]);
-        assert!(pickable_within(std::slice::from_ref(&dep), 0.0));
+        assert!(pickable_within(std::slice::from_ref(&dep), 0.0, 0));
         dep.provider.update_key("k", |k| k.mark_cooling(30.0));
-        assert!(!pickable_within(std::slice::from_ref(&dep), 1.0));
-        assert!(pickable_within(std::slice::from_ref(&dep), 31.0));
+        assert!(!pickable_within(std::slice::from_ref(&dep), 1.0, 0));
+        assert!(pickable_within(std::slice::from_ref(&dep), 31.0, 0));
+    }
+
+    #[test]
+    fn pickable_within_consults_rpm_and_tpm_admissibility() {
+        // Deployment itself stays `available_at` throughout, but its rpm
+        // window is saturated: a short backoff will NOT make it pickable,
+        // whereas waiting out the 60s window will (AUDIT #628 + rpm/tpm).
+        let rpm_dep = Arc::new(Deployment::new(
+            "g",
+            account(vec![ProviderKey::new("k", "sk", 1, true)]),
+            "m",
+            1,
+            Some(1),
+            None,
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+            false,
+            None,
+            true,
+            None,
+        ));
+        rpm_dep.reserve_slot("r1", 0);
+        assert!(rpm_dep.available_at(monotonic() + 0.5));
+        assert!(!pickable_within(std::slice::from_ref(&rpm_dep), 0.5, 0));
+        assert!(pickable_within(std::slice::from_ref(&rpm_dep), 61.0, 0));
+
+        // TPM cap: est_tokens decides whether admission fits at backoff end.
+        let tpm_dep = Arc::new(Deployment::new(
+            "g",
+            account(vec![ProviderKey::new("k", "sk", 1, true)]),
+            "m",
+            1,
+            None,
+            Some(100),
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+            false,
+            None,
+            true,
+            None,
+        ));
+        tpm_dep.reserve_slot("t1", 60);
+        assert!(pickable_within(std::slice::from_ref(&tpm_dep), 0.5, 40));
+        assert!(!pickable_within(std::slice::from_ref(&tpm_dep), 0.5, 41));
     }
 
     #[tokio::test]

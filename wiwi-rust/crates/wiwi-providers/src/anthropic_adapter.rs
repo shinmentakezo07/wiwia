@@ -76,14 +76,17 @@ pub fn system_blocks_or_text(messages: &[ir::Message]) -> System {
     if text_parts.is_empty() {
         return System::None;
     }
-    if text_parts.iter().any(|p| p.cache_control.is_some()) {
+    if text_parts
+        .iter()
+        .any(|p| truthy_cc(&p.cache_control).is_some())
+    {
         let blocks = text_parts
             .iter()
             .map(|p| {
                 let mut b = Map::new();
                 b.insert("type".to_string(), json!("text"));
                 b.insert("text".to_string(), json!(p.text));
-                if let Some(cc) = p.cache_control.as_ref() {
+                if let Some(cc) = truthy_cc(&p.cache_control) {
                     b.insert("cache_control".to_string(), Value::Object(cc.clone()));
                 }
                 Value::Object(b)
@@ -137,6 +140,11 @@ pub fn with_response_format_instruction(
     }
 }
 
+/// Python `if p.cache_control:` truthiness: an empty `{}` marker is falsy.
+fn truthy_cc(cc: &ir::CacheControl) -> Option<&Map<String, Value>> {
+    cc.as_ref().filter(|m| !m.is_empty())
+}
+
 fn prefix_token_estimate(req: &ir::Request) -> i64 {
     let mut chars: i64 = 0;
     for t in &req.tools {
@@ -145,7 +153,9 @@ fn prefix_token_estimate(req: &ir::Request) -> i64 {
         if let Ok(rendered) =
             serde_json::to_string(&Value::Object(t.parameters_json_schema.clone()))
         {
-            chars += rendered.chars().count() as i64;
+            // Python: len(orjson.dumps(...)) — the UTF-8 BYTE length of the
+            // serialized schema, not the character count.
+            chars += rendered.len() as i64;
         }
     }
     for m in &req.messages {
@@ -166,16 +176,16 @@ fn count_breakpoints(req: &ir::Request) -> usize {
     n += req
         .tools
         .iter()
-        .filter(|t| t.cache_control.is_some())
+        .filter(|t| truthy_cc(&t.cache_control).is_some())
         .count();
     for m in &req.messages {
         for p in &m.parts {
             let cc = match p {
-                ir::Part::Text(t) => t.cache_control.is_some(),
-                ir::Part::Image(i) => i.cache_control.is_some(),
-                ir::Part::ToolUse(t) => t.cache_control.is_some(),
-                ir::Part::ToolResult(t) => t.cache_control.is_some(),
-                ir::Part::Document(d) => d.cache_control.is_some(),
+                ir::Part::Text(t) => truthy_cc(&t.cache_control).is_some(),
+                ir::Part::Image(i) => truthy_cc(&i.cache_control).is_some(),
+                ir::Part::ToolUse(t) => truthy_cc(&t.cache_control).is_some(),
+                ir::Part::ToolResult(t) => truthy_cc(&t.cache_control).is_some(),
+                ir::Part::Document(d) => truthy_cc(&d.cache_control).is_some(),
                 _ => false,
             };
             if cc {
@@ -197,16 +207,17 @@ fn image_block(img: &ir::ImagePart) -> Value {
     let mut blk = Map::new();
     blk.insert("type".to_string(), json!("image"));
     blk.insert("source".to_string(), source);
-    if let Some(cc) = img.cache_control.as_ref() {
+    if let Some(cc) = truthy_cc(&img.cache_control) {
         blk.insert("cache_control".to_string(), Value::Object(cc.clone()));
     }
     Value::Object(blk)
 }
 
 /// Port of `_flatten_extra_blocks` — the string the Anthropic decoder left in
-/// `content` when a result carried no text blocks.
+/// `content` when a result carried no text blocks. Mirrors stdlib
+/// `json.dumps(others)` (default separators and `ensure_ascii=True`).
 fn flatten_extra_blocks(p: &ir::ToolResultPart) -> String {
-    let others: Vec<Value> = p
+    let others: Vec<&Value> = p
         .extra_blocks
         .iter()
         .filter(|b| match b {
@@ -216,13 +227,168 @@ fn flatten_extra_blocks(p: &ir::ToolResultPart) -> String {
             ),
             _ => false,
         })
-        .cloned()
         .collect();
     if others.is_empty() {
         String::new()
     } else {
-        serde_json::to_string(&others).unwrap_or_default()
+        py_json_dumps_slice(&others, true)
     }
+}
+
+/// Python stdlib `json.dumps` on a list, matching `", "` / `": "` separators
+/// and the requested `ensure_ascii` flag (the same rendering `wiwi-wire`'s
+/// `anthropic_messages` uses for `content`).
+fn py_json_dumps_slice(items: &[&Value], ensure_ascii: bool) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_py_json(item, ensure_ascii, &mut out);
+    }
+    out.push(']');
+    out
+}
+
+fn write_py_json(v: &Value, ensure_ascii: bool, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if n.is_f64() {
+                out.push_str(&py_float_repr(n.as_f64().unwrap_or(0.0)));
+            } else {
+                out.push_str(&n.to_string());
+            }
+        }
+        Value::String(s) => write_py_json_str(s, ensure_ascii, out),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, item) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json(item, ensure_ascii, out);
+            }
+            out.push(']');
+        }
+        Value::Object(m) => {
+            out.push('{');
+            for (i, (k, val)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json_str(k, ensure_ascii, out);
+                out.push_str(": ");
+                write_py_json(val, ensure_ascii, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn py_float_repr(f: f64) -> String {
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
+    }
+    let raw = serde_json::Number::from_f64(f)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| format!("{f}"));
+    let (neg, body) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, raw),
+    };
+    let (mant, exp): (&str, i32) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+        None => (body.as_str(), 0),
+    };
+    let mut point_pos: i32 = match mant.find('.') {
+        Some(dot) => dot as i32,
+        None => mant.len() as i32,
+    } + exp;
+    let all_digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let trimmed_lead = all_digits.trim_start_matches('0');
+    point_pos -= (all_digits.len() - trimmed_lead.len()) as i32;
+    let digits = trimmed_lead.trim_end_matches('0');
+    if digits.is_empty() {
+        return if neg { "-0.0" } else { "0.0" }.to_string();
+    }
+    let nd = digits.len() as i32;
+    let decpt = point_pos;
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if decpt <= -4 || decpt > 16 {
+        out.push(digits.as_bytes()[0] as char);
+        if nd > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let exp10 = decpt - 1;
+        out.push('e');
+        out.push(if exp10 < 0 { '-' } else { '+' });
+        let mag = exp10.unsigned_abs();
+        if mag < 10 {
+            out.push('0');
+        }
+        out.push_str(&mag.to_string());
+    } else if decpt <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-decpt) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    } else if decpt >= nd {
+        out.push_str(digits);
+        for _ in 0..(decpt - nd) {
+            out.push('0');
+        }
+        out.push_str(".0");
+    } else {
+        out.push_str(&digits[..decpt as usize]);
+        out.push('.');
+        out.push_str(&digits[decpt as usize..]);
+    }
+    out
+}
+
+fn write_py_json_str(s: &str, ensure_ascii: bool, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if ensure_ascii && (' '..='~').contains(&c) => out.push(c),
+            c if !ensure_ascii && (c as u32) >= 0x20 => out.push(c),
+            c => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    out.push_str("\\u");
+                    for shift in [12, 8, 4, 0] {
+                        out.push(HEX[(code >> shift) as usize & 0xF] as char);
+                    }
+                } else {
+                    let v = code - 0x10000;
+                    let hi = 0xD800 + (v >> 10);
+                    let lo = 0xDC00 + (v & 0x3FF);
+                    for unit in [hi, lo] {
+                        out.push_str("\\u");
+                        for shift in [12, 8, 4, 0] {
+                            out.push(HEX[(unit >> shift) as usize & 0xF] as char);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push('"');
 }
 
 fn py_truthy(v: &Value) -> bool {
@@ -270,11 +436,13 @@ impl AnthropicAdapter {
         {
             return false;
         }
-        let min_tokens = match params
-            .get("prompt_cache_min_tokens")
-            .and_then(ir::coerce_int)
-        {
-            Some(n) if n > 0 => n,
+        // Python: `if not isinstance(min_tokens, int) or min_tokens <= 0` —
+        // floats (even whole floats like 2048.0) fall back to the default.
+        let min_tokens = match params.get("prompt_cache_min_tokens") {
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n
+                .as_i64()
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_PROMPT_CACHE_MIN_TOKENS),
             _ => DEFAULT_PROMPT_CACHE_MIN_TOKENS,
         };
         prefix_token_estimate(req) >= min_tokens
@@ -303,7 +471,7 @@ impl AnthropicAdapter {
             }
             if idx >= 0 {
                 if let Some(slot) = system.get_mut(idx as usize).and_then(Value::as_object_mut) {
-                    if !slot.contains_key("cache_control") {
+                    if !slot.get("cache_control").map(py_truthy).unwrap_or(false) {
                         slot.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
                     }
                 }
@@ -311,7 +479,7 @@ impl AnthropicAdapter {
         }
         if let Some(Value::Array(tools)) = body.get_mut("tools") {
             if let Some(last) = tools.last_mut().and_then(Value::as_object_mut) {
-                if !last.contains_key("cache_control") {
+                if !last.get("cache_control").map(py_truthy).unwrap_or(false) {
                     last.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
                 }
             }
@@ -422,7 +590,7 @@ impl ProviderAdapter for AnthropicAdapter {
                         let mut b = Map::new();
                         b.insert("type".to_string(), json!("text"));
                         b.insert("text".to_string(), json!(t.text));
-                        if let Some(cc) = t.cache_control.as_ref() {
+                        if let Some(cc) = truthy_cc(&t.cache_control) {
                             b.insert("cache_control".to_string(), Value::Object(cc.clone()));
                         }
                         blocks.push(Value::Object(b));
@@ -446,7 +614,7 @@ impl ProviderAdapter for AnthropicAdapter {
                         if let Some(context) = d.context.as_ref().filter(|c| !c.is_empty()) {
                             doc.insert("context".to_string(), json!(context));
                         }
-                        if let Some(cc) = d.cache_control.as_ref() {
+                        if let Some(cc) = truthy_cc(&d.cache_control) {
                             doc.insert("cache_control".to_string(), Value::Object(cc.clone()));
                         }
                         blocks.push(Value::Object(doc));
@@ -466,28 +634,30 @@ impl ProviderAdapter for AnthropicAdapter {
                             );
                             continue;
                         }
-                        let utype = if t.block_type == ir::ToolUseBlockType::ServerToolUse {
-                            "server_tool_use"
-                        } else if t.block_type == ir::ToolUseBlockType::McpToolUse {
-                            "mcp_tool_use"
-                        } else if bt::is_builtin_name(&t.name) && t.builtin.is_some() {
-                            "server_tool_use"
-                        } else {
-                            "tool_use"
-                        };
+                        // Python: `p.block_type or ...` — `ToolUsePart.block_type`
+                        // is always non-empty (`__post_init__`), so the original
+                        // block type is replayed verbatim.
+                        let utype = t.block_type.as_str();
                         let mut ub = Map::new();
                         ub.insert("type".to_string(), json!(utype));
                         ub.insert("id".to_string(), json!(t.id));
                         ub.insert("name".to_string(), json!(t.name));
                         ub.insert("input".to_string(), Value::Object(t.args.clone()));
-                        if let Some(cc) = t.cache_control.as_ref() {
+                        if let Some(cc) = truthy_cc(&t.cache_control) {
                             ub.insert("cache_control".to_string(), Value::Object(cc.clone()));
                         }
                         blocks.push(Value::Object(ub));
                     }
                     ir::Part::ToolResult(r) => {
-                        if r.block_type != "tool_result" && !paired_hosted.contains(&r.tool_use_id)
+                        // Mirror `ToolResultPart.__post_init__`'s degrade rule.
+                        let btype = if r.block_type == "tool_result"
+                            || r.block_type.ends_with("_tool_result")
                         {
+                            r.block_type.as_str()
+                        } else {
+                            "tool_result"
+                        };
+                        if btype != "tool_result" && !paired_hosted.contains(&r.tool_use_id) {
                             let mut kept = false;
                             if !r.content.is_empty() {
                                 blocks.push(json!({"type": "text", "text": r.content}));
@@ -498,10 +668,11 @@ impl ProviderAdapter for AnthropicAdapter {
                                 kept = true;
                             }
                             if !r.extra_blocks.is_empty() {
+                                // Python: json.dumps(p.extra_blocks, ensure_ascii=False).
+                                let refs: Vec<&Value> = r.extra_blocks.iter().collect();
                                 blocks.push(json!({
                                     "type": "text",
-                                    "text": serde_json::to_string(&r.extra_blocks)
-                                        .unwrap_or_default(),
+                                    "text": py_json_dumps_slice(&refs, false),
                                 }));
                                 kept = true;
                             }
@@ -515,13 +686,13 @@ impl ProviderAdapter for AnthropicAdapter {
                             continue;
                         }
                         let mut result = Map::new();
-                        result.insert("type".to_string(), json!(r.block_type));
+                        result.insert("type".to_string(), json!(btype));
                         result.insert("tool_use_id".to_string(), json!(r.tool_use_id));
                         result.insert("content".to_string(), json!(r.content));
                         if r.is_error {
                             result.insert("is_error".to_string(), json!(true));
                         }
-                        if let Some(cc) = r.cache_control.as_ref() {
+                        if let Some(cc) = truthy_cc(&r.cache_control) {
                             result.insert("cache_control".to_string(), Value::Object(cc.clone()));
                         }
                         if !r.images.is_empty() || !r.extra_blocks.is_empty() {
@@ -538,14 +709,17 @@ impl ProviderAdapter for AnthropicAdapter {
                         blocks.push(Value::Object(result));
                     }
                     ir::Part::Thinking(t) => {
-                        if t.block_type == ir::ThinkingBlockType::RedactedThinking
-                            && !t.data.as_deref().unwrap_or("").is_empty()
-                        {
-                            blocks.push(json!({
-                                "type": "redacted_thinking",
-                                "data": t.data.clone().unwrap_or_default(),
-                            }));
-                            continue;
+                        if t.block_type == ir::ThinkingBlockType::RedactedThinking {
+                            if let Some(data) = t.data.as_ref() {
+                                // Python: `p.block_type == "redacted_thinking"
+                                // and p.data is not None` — an empty string is
+                                // replayed verbatim too.
+                                blocks.push(json!({
+                                    "type": "redacted_thinking",
+                                    "data": data,
+                                }));
+                                continue;
+                            }
                         }
                         if t.signature.as_deref().unwrap_or("").is_empty() {
                             // An unsigned thinking block is a guaranteed 400 on
@@ -701,9 +875,11 @@ impl ProviderAdapter for AnthropicAdapter {
             }
         }
 
+        // Python: `not deployment_params.get("drop_params", True)` — an
+        // explicit null or falsy value disables dropping (forwards extras).
         let drop_params = deployment_params
             .get("drop_params")
-            .map(|v| !py_truthy(v))
+            .map(py_truthy)
             .unwrap_or(true);
         let extras = req.extras.clone();
         for (k, v) in &extras {
@@ -868,7 +1044,14 @@ impl ProviderAdapter for AnthropicAdapter {
                     turn.thinking.push(ir::ThinkingPart {
                         text: String::new(),
                         block_type: ir::ThinkingBlockType::RedactedThinking,
-                        data: block.get("data").and_then(Value::as_str).map(String::from),
+                        // Python: `rd = block.get("data", "")` then non-str -> "".
+                        data: Some(
+                            block
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        ),
                         ..Default::default()
                     });
                 }
@@ -946,7 +1129,13 @@ impl ProviderAdapter for AnthropicAdapter {
         let Some(payload) = payload.as_object() else {
             return Vec::new();
         };
-        let etype = payload.get("type").and_then(Value::as_str).unwrap_or(event);
+        // Python: `etype = payload.get("type", event)` — an explicit non-string
+        // `"type"` (null, number, ...) does NOT fall back to the SSE event name.
+        let etype = match payload.get("type") {
+            None => event,
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => return Vec::new(),
+        };
         let mut out: Vec<dl::IRStreamDelta> = Vec::new();
         match etype {
             "message_start" => {
@@ -972,10 +1161,17 @@ impl ProviderAdapter for AnthropicAdapter {
                 let idx = block_index(payload);
                 match cb.get("type").and_then(Value::as_str) {
                     Some("redacted_thinking") => {
+                        // Python: `data=cb.get("data", "")` — missing key yields
+                        // "", an explicit null yields None.
+                        let data = match cb.get("data") {
+                            None => Some(String::new()),
+                            Some(Value::Null) => None,
+                            Some(v) => Some(v.as_str().unwrap_or("").to_string()),
+                        };
                         out.push(dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
                             text: String::new(),
                             block_type: Some("redacted_thinking".to_string()),
-                            data: cb.get("data").and_then(Value::as_str).map(String::from),
+                            data,
                             ..Default::default()
                         }));
                     }
@@ -1565,5 +1761,267 @@ mod tests {
         assert_eq!(block_index(&m(json!({"index": true}))), None);
         assert_eq!(block_index(&m(json!({"index": [0]}))), None);
         assert_eq!(block_index(&m(json!({"index": "1"}))), None);
+    }
+
+    #[test]
+    fn empty_cache_control_is_falsy_except_on_tool_definitions() {
+        let empty_cc = Some(Map::new());
+        let mut a = AnthropicAdapter::new();
+        let mut tool = ir::Tool::new("f", "d");
+        tool.cache_control = empty_cc.clone();
+        let r = ir::Request {
+            tools: vec![tool],
+            messages: vec![
+                ir::Message {
+                    role: ir::Role::System,
+                    parts: vec![ir::Part::Text(ir::TextPart {
+                        text: "sys".into(),
+                        cache_control: empty_cc.clone(),
+                    })],
+                },
+                ir::Message {
+                    role: ir::Role::User,
+                    parts: vec![ir::Part::Text(ir::TextPart {
+                        text: "hi".into(),
+                        cache_control: empty_cc,
+                    })],
+                },
+            ],
+            ..Default::default()
+        };
+        let body = encode(&mut a, &r);
+        assert_eq!(body["system"], json!("sys"));
+        assert!(body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none());
+        // Tool entries check `is not None` in Python, so `{}` survives there.
+        assert_eq!(body["tools"][0]["cache_control"], json!({}));
+        // Empty `{}` is not a caller breakpoint: auto-injection still runs.
+        assert_eq!(count_breakpoints(&r), 0);
+    }
+
+    #[test]
+    fn paired_tool_use_replays_its_own_block_type_and_result_degrades_junk() {
+        let mut a = AnthropicAdapter::new();
+        let r = req(vec![ir::Message {
+            role: ir::Role::Assistant,
+            parts: vec![
+                ir::Part::ToolUse(ir::ToolUsePart {
+                    id: "c1".into(),
+                    name: "web_search".into(),
+                    builtin: Some("web_search".into()),
+                    block_type: ir::ToolUseBlockType::ToolUse,
+                    ..Default::default()
+                }),
+                ir::Part::ToolResult(ir::ToolResultPart {
+                    tool_use_id: "c1".into(),
+                    content: "ok".into(),
+                    block_type: "web_search_tool_result".into(),
+                    ..Default::default()
+                }),
+                ir::Part::ToolResult(ir::ToolResultPart {
+                    tool_use_id: "c2".into(),
+                    content: "other".into(),
+                    block_type: "not_a_result".into(),
+                    ..Default::default()
+                }),
+            ],
+        }]);
+        let body = encode(&mut a, &r);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], json!("tool_use"));
+        assert_eq!(content[1]["type"], json!("web_search_tool_result"));
+        assert_eq!(content[2]["type"], json!("tool_result"));
+    }
+
+    #[test]
+    fn redacted_thinking_empty_string_data_is_replayed_verbatim() {
+        let mut a = AnthropicAdapter::new();
+        let r = req(vec![ir::Message {
+            role: ir::Role::Assistant,
+            parts: vec![
+                ir::Part::Thinking(ir::ThinkingPart {
+                    text: String::new(),
+                    block_type: ir::ThinkingBlockType::RedactedThinking,
+                    data: Some(String::new()),
+                    ..Default::default()
+                }),
+                ir::Part::Thinking(ir::ThinkingPart {
+                    text: String::new(),
+                    block_type: ir::ThinkingBlockType::RedactedThinking,
+                    data: None,
+                    ..Default::default()
+                }),
+            ],
+        }]);
+        let body = encode(&mut a, &r);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([{"type": "redacted_thinking", "data": ""}])
+        );
+        assert_eq!(a.warnings.len(), 1, "only the None-data block warns");
+    }
+
+    #[test]
+    fn tool_result_extra_blocks_match_python_json_dumps_rendering() {
+        let extra = json!({"type": "tool_reference", "tool_name": "café"});
+        // `wiwi-wire` flattened this via stdlib `json.dumps` (spaces + ascii).
+        let flattened = py_json_dumps_slice(&[&extra], true);
+        assert_eq!(
+            flattened,
+            "[{\"type\": \"tool_reference\", \"tool_name\": \"caf\\u00e9\"}]"
+        );
+        let mut a = AnthropicAdapter::new();
+        let r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![ir::Part::ToolResult(ir::ToolResultPart {
+                tool_use_id: "t1".into(),
+                content: flattened,
+                extra_blocks: vec![extra],
+                ..Default::default()
+            })],
+        }]);
+        let body = encode(&mut a, &r);
+        // Duplicate flattened text block is suppressed.
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"],
+            json!([{"type": "tool_reference", "tool_name": "café"}])
+        );
+
+        // Orphan server-tool result: text plus json.dumps(..., ensure_ascii=False).
+        let r2 = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![ir::Part::ToolResult(ir::ToolResultPart {
+                tool_use_id: "t2".into(),
+                content: String::new(),
+                block_type: "web_search_tool_result".into(),
+                extra_blocks: vec![json!({"type": "x", "s": "é", "n": 1.0})],
+                ..Default::default()
+            })],
+        }]);
+        let body2 = encode(&mut a, &r2);
+        assert_eq!(
+            body2["messages"][0]["content"][0]["text"],
+            json!("[{\"type\": \"x\", \"s\": \"é\", \"n\": 1.0}]")
+        );
+    }
+
+    #[test]
+    fn drop_params_null_or_falsy_forwards_non_standard_extras() {
+        for drop_param in [
+            Value::Null,
+            json!(false),
+            json!(0),
+            Value::String(String::new()),
+        ] {
+            let mut r = req(vec![ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            }]);
+            r.extras.insert("custom_knob".into(), json!(7));
+            r.extras.insert("model".into(), json!("evil-override"));
+            r.extras.insert("metadata".into(), json!({"a": 1}));
+            let mut params = Map::new();
+            params.insert("drop_params".into(), drop_param);
+            let mut a = AnthropicAdapter::new();
+            let body = a.encode_request(&r, "claude-x", &params);
+            assert_eq!(body["custom_knob"], json!(7));
+            assert_eq!(body["model"], json!("claude-x"), "setdefault keeps model");
+            assert_eq!(body["metadata"], json!({"a": 1}));
+        }
+
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("hi")],
+        }]);
+        r.extras.insert("custom_knob".into(), json!(7));
+        r.extras.insert("metadata".into(), json!({"a": 1}));
+        let mut params = Map::new();
+        params.insert("drop_params".into(), json!(true));
+        let body = AnthropicAdapter::new().encode_request(&r, "m", &params);
+        assert!(body.get("custom_knob").is_none());
+        assert_eq!(body["metadata"], json!({"a": 1}));
+    }
+
+    #[test]
+    fn prompt_cache_min_tokens_float_falls_back_to_default_and_schema_counts_bytes() {
+        let long_sys = "x".repeat(4800); // 1200 estimated tokens.
+        let r = req(vec![
+            ir::Message {
+                role: ir::Role::System,
+                parts: vec![text_part(&long_sys)],
+            },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("hi")],
+            },
+        ]);
+        let mut params = Map::new();
+        params.insert("prompt_cache".into(), json!(true));
+        // A float min_tokens is rejected by Python isinstance(int): default 1024.
+        params.insert("prompt_cache_min_tokens".into(), json!(2048.0));
+        let body = AnthropicAdapter::new().encode_request(&r, "m", &params);
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "1200-token estimate clears default 1024, not 2048"
+        );
+
+        // Schema contribution uses the UTF-8 byte length of serialized JSON.
+        let mut tool = ir::Tool::new("t", "");
+        tool.parameters_json_schema = serde_json::from_value(json!({
+            "description": "é".repeat(100)
+        }))
+        .unwrap();
+        let r2 = ir::Request {
+            tools: vec![tool],
+            ..Default::default()
+        };
+        let schema_bytes =
+            serde_json::to_string(&Value::Object(r2.tools[0].parameters_json_schema.clone()))
+                .unwrap()
+                .len() as i64;
+        assert_eq!(prefix_token_estimate(&r2), (1 + schema_bytes) / 4);
+    }
+
+    #[test]
+    fn redacted_thinking_decode_defaults_data_to_empty_string() {
+        let turn = AnthropicAdapter::new().decode_response(
+            200,
+            br#"{"content":[{"type":"redacted_thinking"},{"type":"redacted_thinking","data":null}]}"#,
+        );
+        assert_eq!(turn.thinking.len(), 2);
+        assert_eq!(turn.thinking[0].data.as_deref(), Some(""));
+        assert_eq!(turn.thinking[1].data.as_deref(), Some(""));
+
+        let mut a = AnthropicAdapter::new();
+        let out = ev(
+            &mut a,
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "redacted_thinking"}}),
+        );
+        assert!(
+            matches!(&out[0], dl::IRStreamDelta::ThinkingDelta(d) if d.data.as_deref() == Some(""))
+        );
+        let out = ev(
+            &mut a,
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "redacted_thinking", "data": null}}),
+        );
+        assert!(matches!(&out[0], dl::IRStreamDelta::ThinkingDelta(d) if d.data.is_none()));
+    }
+
+    #[test]
+    fn stream_non_string_type_does_not_fall_back_to_sse_event_name() {
+        let mut a = AnthropicAdapter::new();
+        assert!(a
+            .decode_stream_event("message_stop", "{\"type\": null}")
+            .is_empty());
+        assert!(a
+            .decode_stream_event("message_start", "{\"type\": 7, \"message\": {}}")
+            .is_empty());
+        // Missing `type` key still falls back to the SSE event name.
+        let out = a.decode_stream_event("message_stop", "{}");
+        assert!(matches!(&out[..], [dl::IRStreamDelta::StreamEnd]));
     }
 }

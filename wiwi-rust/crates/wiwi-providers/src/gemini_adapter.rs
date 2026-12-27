@@ -208,7 +208,7 @@ impl ProviderAdapter for GeminiAdapter {
                         parts.push(Value::Object(entry));
                     }
                     ir::Part::Image(img) => {
-                        if img.file_id.is_some() {
+                        if img.file_id.as_deref().is_some_and(|s| !s.is_empty()) {
                             self.warn(
                                 "a Files-API image reference was dropped: Gemini \
                                  has no equivalent",
@@ -223,7 +223,7 @@ impl ProviderAdapter for GeminiAdapter {
                     }
                     ir::Part::Text(t) => parts.push(json!({"text": t.text})),
                     ir::Part::Document(d) => {
-                        if d.file_id.is_some() {
+                        if d.file_id.as_deref().is_some_and(|s| !s.is_empty()) {
                             self.warn(
                                 "a Files-API document reference was dropped: Gemini \
                                  has no equivalent",
@@ -235,7 +235,9 @@ impl ProviderAdapter for GeminiAdapter {
                         } else if let Some(url) = d.url.as_ref().filter(|u| !u.is_empty()) {
                             parts.push(json!({"file_data": {"file_uri": url}}));
                         }
-                        if d.name.is_some() || d.context.is_some() {
+                        if d.name.as_deref().is_some_and(|s| !s.is_empty())
+                            || d.context.as_deref().is_some_and(|s| !s.is_empty())
+                        {
                             self.warn(
                                 "a document's title/context was dropped: Gemini \
                                  has no field for it",
@@ -263,12 +265,16 @@ impl ProviderAdapter for GeminiAdapter {
                             Ok(v) => v,
                             Err(_) => json!({"result": r.content}),
                         };
-                        let fname = tool_names.get(&r.tool_use_id).cloned().unwrap_or_else(|| {
-                            r.tool_use_id
-                                .strip_prefix("call_")
-                                .unwrap_or(&r.tool_use_id)
-                                .to_string()
-                        });
+                        let fname = tool_names
+                            .get(&r.tool_use_id)
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                r.tool_use_id
+                                    .strip_prefix("call_")
+                                    .unwrap_or(&r.tool_use_id)
+                                    .to_string()
+                            });
                         parts.push(json!({"functionResponse": {"name": fname, "response": resp}}));
                         if !r.images.is_empty() {
                             self.warn(
@@ -426,7 +432,7 @@ impl ProviderAdapter for GeminiAdapter {
                     json!({"functionCallingConfig": fcc}),
                 );
             }
-            if req.gen_params.disable_parallel_tool_use.is_some() {
+            if req.gen_params.disable_parallel_tool_use == Some(true) {
                 self.warn(
                     "disable_parallel_tool_use has no Gemini equivalent; \
                      parallel tool calls cannot be suppressed",
@@ -513,7 +519,7 @@ impl ProviderAdapter for GeminiAdapter {
                     "unknown gemini error",
                 ),
                 kind: "status".to_string(),
-                status: err.get("code").and_then(|c| c.as_u64()).map(|c| c as i64),
+                status: err.get("code").and_then(Value::as_i64),
                 etype: None,
             })];
         }
@@ -588,8 +594,12 @@ impl ProviderAdapter for GeminiAdapter {
                 out.push(dl::IRStreamDelta::ToolCallArgsDelta(
                     dl::ToolCallArgsDelta {
                         index: n,
-                        args_fragment: serde_json::to_string(fc.get("args").unwrap_or(&json!({})))
-                            .unwrap_or_else(|_| "{}".to_string()),
+                        args_fragment: serde_json::to_string(
+                            fc.get("args")
+                                .filter(|v| py_truthy(v))
+                                .unwrap_or(&json!({})),
+                        )
+                        .unwrap_or_else(|_| "{}".to_string()),
                     },
                 ));
                 out.push(dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
@@ -609,7 +619,13 @@ impl ProviderAdapter for GeminiAdapter {
             self.saw_tail = true;
             return out;
         }
-        let u = payload.get("usageMetadata").and_then(Value::as_object);
+        // Non-block arms test truthiness (`if u:`): an empty `{}` usageMetadata
+        // is falsy and must neither emit a zero UsageFinal nor close the stream.
+        // (The block arm above intentionally uses isinstance(u, dict).)
+        let u = payload
+            .get("usageMetadata")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty());
         let finish = cand.get("finishReason").filter(|v| py_truthy(v)).cloned();
         if finish.is_some() && !self.saw_tail {
             if let Some(u) = u {
@@ -953,5 +969,134 @@ mod tests {
         assert!(a
             .decode_stream_event("", r#"{"candidates":[{"content":5}]}"#)
             .is_empty());
+    }
+
+    #[test]
+    fn speaks_messages_and_realtime_default_to_false_and_none() {
+        let a = GeminiAdapter::new();
+        assert!(!a.speaks_messages("gemini-2.5-pro"));
+        assert_eq!(a.realtime_url("https://x"), None);
+    }
+
+    #[test]
+    fn empty_file_id_and_empty_doc_metadata_fall_through_without_warning() {
+        let mut a = GeminiAdapter::new();
+        let r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![
+                ir::Part::Image(ir::ImagePart {
+                    file_id: Some("".into()),
+                    b64: Some("abc".into()),
+                    mime: "image/png".into(),
+                    ..Default::default()
+                }),
+                ir::Part::Document(ir::DocumentPart {
+                    file_id: Some("".into()),
+                    b64: Some("pdf".into()),
+                    mime: "application/pdf".into(),
+                    name: Some("".into()),
+                    context: Some("".into()),
+                    ..Default::default()
+                }),
+            ],
+        }]);
+        let body = encode(&mut a, &r);
+        let parts = body["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["inline_data"]["data"], json!("abc"));
+        assert_eq!(parts[1]["inline_data"]["data"], json!("pdf"));
+        assert!(a.take_warnings().is_empty());
+    }
+
+    #[test]
+    fn empty_matched_tool_name_falls_back_to_stripped_tool_use_id() {
+        let mut a = GeminiAdapter::new();
+        let r = req(vec![
+            ir::Message {
+                role: ir::Role::Assistant,
+                parts: vec![ir::Part::ToolUse(ir::ToolUsePart {
+                    id: "call_t_0".into(),
+                    name: "".into(),
+                    args: Map::new(),
+                    ..Default::default()
+                })],
+            },
+            ir::Message {
+                role: ir::Role::Tool,
+                parts: vec![ir::Part::ToolResult(ir::ToolResultPart {
+                    tool_use_id: "call_t_0".into(),
+                    content: "{}".into(),
+                    ..Default::default()
+                })],
+            },
+        ]);
+        let body = encode(&mut a, &r);
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionResponse"]["name"],
+            json!("t_0")
+        );
+    }
+
+    #[test]
+    fn disable_parallel_tool_use_false_emits_no_warning() {
+        let mut a = GeminiAdapter::new();
+        let mut r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("hi")],
+        }]);
+        r.tools = vec![ir::Tool {
+            name: "f".into(),
+            description: String::new(),
+            parameters_json_schema: Map::new(),
+            ..Default::default()
+        }];
+        r.gen_params.disable_parallel_tool_use = Some(false);
+        encode(&mut a, &r);
+        assert!(a.take_warnings().is_empty());
+        r.gen_params.disable_parallel_tool_use = Some(true);
+        encode(&mut a, &r);
+        assert_eq!(a.take_warnings().len(), 1);
+    }
+
+    #[test]
+    fn stream_falsy_function_call_args_serialize_as_empty_object() {
+        let mut a = GeminiAdapter::new();
+        for args in ["null", "false", "0", "\"\"", "[]"] {
+            a.reset();
+            let data = format!(
+                r#"{{"candidates":[{{"content":{{"parts":[{{"functionCall":{{"name":"f","args":{args}}}}}]}}}}]}}"#
+            );
+            let out = a.decode_stream_event("", &data);
+            assert!(
+                matches!(&out[2], dl::IRStreamDelta::ToolCallArgsDelta(t) if t.args_fragment == "{}"),
+                "args={args}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_empty_usage_object_does_not_emit_usage_or_close_non_block() {
+        let mut a = GeminiAdapter::new();
+        let finish = a.decode_stream_event(
+            "",
+            r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{}}"#,
+        );
+        // StreamStart + Finish + StreamEnd, without a zero UsageFinal.
+        assert_eq!(finish.len(), 3, "{finish:?}");
+        assert!(matches!(&finish[1], dl::IRStreamDelta::Finish(_)));
+
+        a.reset();
+        let usage_only = a.decode_stream_event("", r#"{"candidates":[{}],"usageMetadata":{}}"#);
+        assert_eq!(usage_only.len(), 1, "{usage_only:?}");
+        assert!(matches!(&usage_only[0], dl::IRStreamDelta::StreamStart(_)));
+
+        // Block arm uses isinstance(u, dict), so an empty dict still emits UsageFinal.
+        a.reset();
+        let blocked = a.decode_stream_event(
+            "",
+            r#"{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{}}"#,
+        );
+        assert!(blocked
+            .iter()
+            .any(|d| matches!(d, dl::IRStreamDelta::UsageFinal(_))));
     }
 }

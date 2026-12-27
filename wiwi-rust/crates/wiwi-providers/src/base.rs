@@ -212,7 +212,11 @@ pub fn extract_error_type(body_text: &str) -> String {
 // field: `retryAfterMs` in milliseconds, `retryAfter`/`retry_after` in
 // seconds. Measured on Zen: `retryAfterMs: 32217000` (~9 h) on the
 // `429 FreeUsageLimitError` that a spent free allowance produces.
-fn extract_retry_window(body_text: &str) -> Option<f64> {
+/// Port of `_extract_retry_window` — the reset window an error body states,
+/// in seconds, or `None`. Looks at the top level and inside `error` for
+/// `retryAfterMs`/`retry_after_ms` (ms) or `retryAfter`/`retry_after`/
+/// `retryAfterSeconds` (s); booleans and non-numbers never count.
+pub fn extract_retry_window(body_text: &str) -> Option<f64> {
     let Ok(Value::Object(data)) = serde_json::from_str::<Value>(body_text) else {
         return None;
     };
@@ -357,7 +361,10 @@ pub fn error_from_provider_status(status: u16, body_text: &str, provider: &str) 
     err
 }
 
-fn classify_provider_status(status: u16, body_text: &str, provider: &str) -> WiwiError {
+/// Port of `_classify_provider_status` — status code → `WiwiError` table
+/// without `upstream_type` / body retry-window decoration (see
+/// [`error_from_provider_status`] for the full entry point).
+pub fn classify_provider_status(status: u16, body_text: &str, provider: &str) -> WiwiError {
     let msg = {
         let m = extract_error_message(body_text);
         if m.is_empty() {
@@ -647,6 +654,13 @@ pub trait ProviderAdapter: Send {
         false
     }
 
+    /// Whether this provider, serving `model_id`, natively speaks the
+    /// Anthropic Messages dialect (`ProviderAdapter.speaks_messages`).
+    /// Default False; adapters that speak Messages override it.
+    fn speaks_messages(&self, _model_id: &str) -> bool {
+        false
+    }
+
     /// Hand the encoded request body to adapters whose DECODE path needs it
     /// (NIM's native-tool parser reads the tool schemas back out). The Python
     /// calls this through `getattr(adapter, "set_tool_context", None)`.
@@ -842,6 +856,114 @@ mod tests {
             (e.etype.as_str(), e.retryable),
             ("invalid_request_error", false)
         );
+    }
+
+    #[test]
+    fn retry_window_edge_cases() {
+        // Snake-case ms key and mixed-case keys are matched case-insensitively.
+        assert_eq!(
+            extract_retry_window(r#"{"retry_after_ms": 2500}"#),
+            Some(2.5)
+        );
+        assert_eq!(
+            extract_retry_window(r#"{"RetryAfterSeconds": 1.5}"#),
+            Some(1.5)
+        );
+        // Top-level scope wins over nested `error` scope.
+        assert_eq!(
+            extract_retry_window(r#"{"retryAfter": 5, "error": {"retryAfterMs": 1000}}"#),
+            Some(5.0)
+        );
+        // Negative windows clamp to 0.0; strings/null/bools are ignored.
+        assert_eq!(extract_retry_window(r#"{"retryAfter": -3}"#), Some(0.0));
+        assert_eq!(
+            extract_retry_window(r#"{"retryAfter": "30", "error": {"retry_after": 7}}"#),
+            Some(7.0)
+        );
+        assert_eq!(extract_retry_window(r#"[{"retryAfter": 5}]"#), None);
+        assert_eq!(extract_retry_window(""), None);
+    }
+
+    #[test]
+    fn classification_full_status_table() {
+        let body = r#"{"error":{"message":"nope"}}"#;
+        for status in [402u16, 404, 409, 422] {
+            let e = classify_provider_status(status, body, "prov");
+            assert_eq!(
+                (e.status, e.etype.as_str(), e.retryable),
+                (502, "api_error", false),
+                "{status}"
+            );
+            assert_eq!(e.message, format!("prov error {status}: nope"));
+        }
+        for status in [501u16, 599] {
+            let e = classify_provider_status(status, body, "prov");
+            assert_eq!(
+                (e.status, e.etype.as_str(), e.retryable),
+                (502, "api_error", true)
+            );
+        }
+        for status in [408u16, 500, 502, 503] {
+            let e = classify_provider_status(status, body, "prov");
+            assert_eq!(
+                (e.status, e.etype.as_str(), e.retryable),
+                (502, "api_connection_error", true)
+            );
+        }
+        let e = classify_provider_status(504, body, "prov");
+        assert_eq!((e.status, e.etype.as_str()), (504, "timeout"));
+        // Empty extraction falls back to "<provider> returned HTTP <status>".
+        let e = classify_provider_status(503, "", "prov");
+        assert_eq!(e.message, "prov error 503: prov returned HTTP 503");
+        // Non-dict JSON body uses raw text as message.
+        let e = classify_provider_status(404, "null", "prov");
+        assert_eq!(e.message, "prov error 404: null");
+        // 402 body retry window decorates retry_after via full entry point.
+        let e = error_from_provider_status(402, r#"{"retry_after": 12}"#, "prov");
+        assert_eq!(e.retry_after, Some(12.0));
+        // 400 context keyword precedence and case-insensitive match.
+        for m in [
+            "maximum tokens exceeded",
+            "CONTEXT length",
+            "input too long",
+        ] {
+            let b = serde_json::json!({"error": {"message": m}}).to_string();
+            let e = classify_provider_status(400, &b, "p");
+            assert_eq!(
+                (e.etype.as_str(), e.retryable),
+                ("context_window_exceeded", false)
+            );
+        }
+        let e = classify_provider_status(
+            400,
+            r#"{"error":{"message":"ILLEGAL API INVOCATION"}}"#,
+            "p",
+        );
+        assert_eq!((e.etype.as_str(), e.retryable), ("permission_error", true));
+    }
+
+    #[test]
+    fn message_extraction_edge_cases() {
+        // Truncates to 500 characters (Unicode-safe code points).
+        let long = "é".repeat(600);
+        assert_eq!(extract_error_message(&long).chars().count(), 500);
+        // metadata.raw equal to msg does not duplicate; missing provider_name -> upstream.
+        let b = r#"{"error":{"message":"same","metadata":{"raw":"same"}}}"#;
+        assert_eq!(extract_error_message(b), "same");
+        let b = r#"{"error":{"message":"outer","metadata":{"raw":"inner"}}}"#;
+        assert_eq!(extract_error_message(b), "outer (upstream: inner)");
+        // Non-string provider_name falls back to upstream.
+        let b = r#"{"error":{"message":"outer","metadata":{"raw":"inner","provider_name":7}}}"#;
+        assert_eq!(extract_error_message(b), "outer (upstream: inner)");
+        // Empty error.message with metadata does not emit metadata; falls back to body.
+        let b = r#"{"error":{"message":"","metadata":{"raw":"inner"}}}"#;
+        assert_eq!(extract_error_message(b), b);
+        // `detail` arrays are NOT special-cased in Python: whole body is returned.
+        let b = r#"{"detail":[{"msg":"field required"}]}"#;
+        assert_eq!(extract_error_message(b), b);
+        // Credentials inside extracted message are scrubbed.
+        let b = r#"{"error":"Invalid key sk-live-abcdef123456789"}"#;
+        assert_eq!(extract_error_message(b), "Invalid key sk-***");
     }
 
     #[test]
