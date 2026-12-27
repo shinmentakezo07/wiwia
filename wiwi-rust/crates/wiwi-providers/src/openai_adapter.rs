@@ -306,6 +306,7 @@ pub struct OpenAIAdapter {
     pub warnings: Vec<String>,
     /// Whether the upstream honours a top-level `top_k` (IFM opts in).
     pub supports_top_k: bool,
+    pub(crate) suppress_tool_drop_warnings: bool,
     pub(crate) open_tool_indices: HashSet<i64>,
     /// accumulated name fragments per index
     pub(crate) tool_names: HashMap<i64, String>,
@@ -321,6 +322,21 @@ pub struct OpenAIAdapter {
 impl OpenAIAdapter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Encode the base request body without base-only tool drop warnings;
+    /// OpenRouter replaces the tool list with its own polymorphic rendering.
+    pub(crate) fn encode_request_for_subclass_tools(
+        &mut self,
+        req: &ir::Request,
+        model_id: &str,
+        deployment_params: &Map<String, Value>,
+    ) -> Map<String, Value> {
+        let previous = self.suppress_tool_drop_warnings;
+        self.suppress_tool_drop_warnings = true;
+        let body = self.encode_request(req, model_id, deployment_params);
+        self.suppress_tool_drop_warnings = previous;
+        body
     }
 
     pub(crate) fn tool_call_continues(&self, idx: i64, call_id: &Value) -> bool {
@@ -365,10 +381,12 @@ impl OpenAIAdapter {
         let mut out: Vec<Value> = Vec::new();
         for t in &req.tools {
             if let Some(builtin) = t.builtin.as_ref() {
-                self.warn(format!(
-                    "provider-hosted tool '{}' ({}) is not supported by this provider and was dropped",
-                    t.name, builtin
-                ));
+                if !self.suppress_tool_drop_warnings {
+                    self.warn(format!(
+                        "provider-hosted tool '{}' ({}) is not supported by this provider and was dropped",
+                        t.name, builtin
+                    ));
+                }
                 continue;
             }
             let mut description = t.description.clone();
@@ -390,15 +408,17 @@ impl OpenAIAdapter {
             if let Some(strict) = t.strict {
                 f.insert("strict".to_string(), json!(strict));
             }
-            if t.cache_control.is_some() {
-                self.warn(
-                    "tool 'cache_control' has no Chat Completions equivalent and was dropped",
-                );
-            }
-            if t.defer_loading.is_some() {
-                self.warn(
-                    "tool 'defer_loading' has no Chat Completions equivalent and was dropped",
-                );
+            if !self.suppress_tool_drop_warnings {
+                if t.cache_control.is_some() {
+                    self.warn(
+                        "tool 'cache_control' has no Chat Completions equivalent and was dropped",
+                    );
+                }
+                if t.defer_loading.is_some() {
+                    self.warn(
+                        "tool 'defer_loading' has no Chat Completions equivalent and was dropped",
+                    );
+                }
             }
             out.push(json!({"type": "function", "function": f}));
         }

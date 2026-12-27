@@ -63,7 +63,52 @@ const QUOTE: char = '"';
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 pub const MAX_REPAIR_DEPTH: usize = 4096;
 
-const MAX_HEALED_BYTES: usize = MAX_BUFFER_BYTES * 2;
+const MAX_HEALED_CHARS: usize = MAX_BUFFER_BYTES * 2;
+
+/// Maximum JSON container nesting accepted before we return a parse error.
+/// Measured on this host's CPython 3.12.11: `json.loads` (C scanner) accepts up
+/// to 9997 nested containers (`sys.getrecursionlimit()` is 1000). We disable
+/// serde's 128 limit but still bound depth at 512 so serde's recursive
+/// `Value` deserialization AND drop never overflow a 2 MiB tokio worker stack
+/// (measured: 512 passes for nested arrays and objects on a 2 MiB debug thread,
+/// while 768 nested objects / 1024 arrays overflow it).
+const MAX_JSON_DEPTH: usize = 512;
+
+/// `json.loads` equivalent over serde: no 128-container recursion cap, and
+/// trailing non-whitespace data rejected (`de.end()`).
+fn from_json_str<T: serde::de::DeserializeOwned>(s: &str) -> serde_json::Result<T> {
+    let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
+    for b in s.bytes() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_JSON_DEPTH {
+                    return Err(serde::de::Error::custom(
+                        "JSON nesting exceeds Python limit",
+                    ));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(s);
+    de.disable_recursion_limit();
+    let v = T::deserialize(&mut de)?;
+    de.end()?;
+    Ok(v)
+}
 
 /// Scanner state — lets the parser resume the scan where the previous `feed`
 /// stopped instead of rescanning the whole buffer (quadratic otherwise;
@@ -600,12 +645,15 @@ fn consume_single_quoted(text: &str, start: usize, cats: &mut BTreeSet<String>) 
 /// closers, trailing garbage, non-JSON control whitespace, Python literals,
 /// comments, semicolons and single-quoted strings.
 fn heal_json_text(text: &str, cats: &mut BTreeSet<String>) -> String {
-    heal_json_text_with_limit(text, cats, MAX_HEALED_BYTES)
+    heal_json_text_with_limit(text, cats, MAX_HEALED_CHARS)
 }
 
 fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed: usize) -> String {
     let n = text.len();
     let mut out = String::with_capacity(text.len() + 8);
+    // Python's budget counts Unicode characters (`len(piece)`), not UTF-8 bytes.
+    let mut out_chars = 0usize;
+    let mut counted_bytes = 0usize;
     let mut stack: Vec<char> = Vec::new();
     let mut in_string = false;
     let mut root_done = false;
@@ -696,7 +744,9 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
                 out.push(ch);
                 i += ch.len_utf8();
             }
-            if out.len() > max_healed {
+            out_chars += out[counted_bytes..].chars().count();
+            counted_bytes = out.len();
+            if out_chars > max_healed {
                 record_heal(cats);
                 return text.to_string();
             }
@@ -706,7 +756,9 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
             cats.insert("whitespace".to_string());
             out.push(' ');
             i += 1;
-            if out.len() > max_healed {
+            out_chars += out[counted_bytes..].chars().count();
+            counted_bytes = out.len();
+            if out_chars > max_healed {
                 record_heal(cats);
                 return text.to_string();
             }
@@ -720,7 +772,9 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
                 out.push(' ');
             }
             i += ch.len_utf8();
-            if out.len() > max_healed {
+            out_chars += out[counted_bytes..].chars().count();
+            counted_bytes = out.len();
+            if out_chars > max_healed {
                 record_heal(cats);
                 return text.to_string();
             }
@@ -890,7 +944,9 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
                 root_done = true;
             }
         }
-        if out.len() > max_healed {
+        out_chars += out[counted_bytes..].chars().count();
+        counted_bytes = out.len();
+        if out_chars > max_healed {
             record_heal(cats);
             return text.to_string();
         }
@@ -1037,14 +1093,30 @@ pub fn parse_repaired_json(text: &str) -> Option<Value> {
         return None;
     }
     let repaired = repair_truncated_json(text, None);
-    serde_json::from_str::<Value>(&repaired).ok()
+    from_json_str::<Value>(&repaired).ok()
 }
 
 /// Port of `repair_to_object` — repair/heal *text* and return it as a JSON
-/// object, or `None` when it cannot be parsed into one.
+/// object, or `None` when it cannot be parsed into one. Logs repair category
+/// names and character count (never the payload) at debug level when healed.
 pub fn repair_to_object(text: &str) -> Option<serde_json::Map<String, Value>> {
-    match parse_repaired_json(text) {
-        Some(Value::Object(map)) => Some(map),
+    if text.trim_matches(py_isspace).is_empty() {
+        return None;
+    }
+    let mut cats = BTreeSet::new();
+    let repaired = repair_truncated_json_with_cats(text, None, &mut cats);
+    match from_json_str::<Value>(&repaired) {
+        Ok(Value::Object(map)) => {
+            if !cats.is_empty() {
+                let categories: Vec<&String> = cats.iter().collect();
+                tracing::debug!(
+                    categories = ?categories,
+                    chars = text.chars().count(),
+                    "tool_args_repaired"
+                );
+            }
+            Some(map)
+        }
         _ => None,
     }
 }
@@ -1078,12 +1150,12 @@ pub fn parse_partial(text: &str, scanned: Option<Scanned>) -> (Value, bool) {
     // flagged cannot be strict JSON, so skip the doomed whole-buffer parse on
     // the streaming hot path.
     if stack.is_empty() && !*in_string && !*malformed {
-        if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if let Ok(v) = from_json_str::<Value>(text) {
             return (v, true);
         }
     }
     let repaired = repair_truncated_json(text, Some(scanned_val));
-    match serde_json::from_str::<Value>(&repaired) {
+    match from_json_str::<Value>(&repaired) {
         Ok(v) => (v, false),
         Err(_) => (Value::Object(serde_json::Map::new()), false),
     }
@@ -1218,7 +1290,7 @@ impl PartialJSONParser {
         let scanned = self.scanned();
         let repaired =
             repair_truncated_json(self.buf.trim_start_matches(py_isspace), Some(scanned));
-        match serde_json::from_str::<Value>(&repaired) {
+        match from_json_str::<Value>(&repaired) {
             Ok(v) if v.is_object() => v,
             Ok(v) => serde_json::json!({"value": v}),
             Err(_) => Value::Object(serde_json::Map::new()),
@@ -1495,6 +1567,120 @@ mod tests {
             assert_eq!(heal_stats(), expected_map, "input={input:?}");
         }
         reset_heal_stats();
+    }
+
+    #[test]
+    fn heal_budget_counts_characters_not_utf8_bytes() {
+        let _guard = HEAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Healed output `"éé"` is 4 Unicode characters but 8 UTF-8 bytes.
+        let mut cats = BTreeSet::new();
+        assert_eq!(heal_json_text_with_limit("'éé'", &mut cats, 4), "\"éé\"");
+        let mut cats = BTreeSet::new();
+        assert_eq!(heal_json_text_with_limit("'éé'", &mut cats, 3), "'éé'");
+    }
+
+    #[test]
+    fn deep_json_parses_up_to_bounded_limit_and_rejects_deeper() {
+        // Default tokio worker stack (2 MiB): both parse and Value drop must
+        // stay safe at MAX_JSON_DEPTH for arrays and objects alike.
+        let worker = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let at_limit = format!(
+                    "{}1{}",
+                    "[".repeat(MAX_JSON_DEPTH),
+                    "]".repeat(MAX_JSON_DEPTH)
+                );
+                assert!(parse_repaired_json(&at_limit).is_some());
+                assert!(parse_partial(&at_limit, None).1);
+
+                let obj_limit = format!(
+                    "{}1{}",
+                    "{\"a\":".repeat(MAX_JSON_DEPTH),
+                    "}".repeat(MAX_JSON_DEPTH)
+                );
+                assert!(parse_repaired_json(&obj_limit).is_some());
+                assert!(repair_to_object(&obj_limit).is_some());
+
+                let over = format!(
+                    "{}1{}",
+                    "[".repeat(MAX_JSON_DEPTH + 1),
+                    "]".repeat(MAX_JSON_DEPTH + 1)
+                );
+                assert!(parse_repaired_json(&over).is_none());
+                assert!(!parse_partial(&over, None).1);
+            })
+            .unwrap();
+        worker.join().unwrap();
+
+        // Brackets inside strings must not count toward nesting depth.
+        let brackets = "{\"s\":\"".to_string() + &"[".repeat(500) + "\"}";
+        assert!(parse_repaired_json(&brackets).is_some());
+        // Trailing non-whitespace data is rejected like json.loads.
+        assert!(from_json_str::<Value>("{\"a\":1} {\"b\":2}").is_err());
+    }
+
+    #[test]
+    fn repair_to_object_emits_tool_args_repaired_debug_event() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::subscriber::set_default;
+
+        #[derive(Default)]
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Visitor(Vec<String>);
+        impl Visit for Visitor {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push(format!("{}={value}", field.name()));
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.push(format!("{}={value}", field.name()));
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={value:?}", field.name()));
+            }
+        }
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.level() <= &tracing::Level::DEBUG
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut v = Visitor(Vec::new());
+                event.record(&mut v);
+                self.0.lock().unwrap().push(format!(
+                    "{} {}",
+                    event.metadata().name(),
+                    v.0.join(" ")
+                ));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let _guard = set_default(Capture(Arc::clone(&events)));
+            assert!(repair_to_object("{'é': 1}").is_some());
+            assert!(repair_to_object("{\"a\": 1}").is_some());
+        }
+        let got = events.lock().unwrap();
+        assert_eq!(got.len(), 1, "only the healed parse logs: {got:?}");
+        assert!(
+            got[0].contains("message=tool_args_repaired"),
+            "{:?}",
+            got[0]
+        );
+        assert!(got[0].contains("single_quote"), "{:?}", got[0]);
+        assert!(
+            got[0].contains("chars=8"),
+            "8 chars not 9 bytes: {:?}",
+            got[0]
+        );
     }
 
     #[test]

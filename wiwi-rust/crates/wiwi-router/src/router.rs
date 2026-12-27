@@ -1572,21 +1572,15 @@ mod tests {
             .pick_deployment(&deps, &mut other, &HashSet::new())
             .expect("unrelated request picks");
         other_dep.release_slot(&other.request_id);
-        // With round-robin strategy the unrelated request alternates away from
-        // `first` rather than always sticking to the prefix pin.
-        let mut hits_first = 0;
-        for _ in 0..4 {
-            let mut o2 = ctx("g");
-            o2.ir_req.messages = other.ir_req.messages.clone();
-            let d = router
-                .pick_deployment(&deps, &mut o2, &HashSet::new())
-                .unwrap();
-            if d.id == first.id {
-                hits_first += 1;
-            }
-            d.release_slot(&o2.request_id);
-        }
-        assert!(hits_first < 4, "unrelated prompts must not share the pin");
+        // Assert on the pin lookup directly: with the default `SimpleShuffle`
+        // (random weighted) strategy an unpinned pick still lands on `first`
+        // with probability 1/2, so a 4-pick loop flakes at ~6.25% per run.
+        assert!(
+            router
+                .prefix_pin(&deps, &HashSet::new(), None, &mut other)
+                .is_none(),
+            "unrelated prompts must not share the pin"
+        );
     }
 
     #[test]

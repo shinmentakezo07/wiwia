@@ -387,6 +387,106 @@ impl Db {
             }
         }
     }
+
+    /// Open a multi-statement transaction (`engine.begin()` in Python).
+    /// Uncommitted transactions roll back automatically on drop.
+    pub async fn begin(&self) -> Result<DbTransaction, sqlx::Error> {
+        match self {
+            Db::Sqlite(pool) => Ok(DbTransaction::Sqlite(pool.begin().await?)),
+            Db::Postgres(pool) => Ok(DbTransaction::Postgres(pool.begin().await?)),
+        }
+    }
+}
+
+/// A transaction handle over the same named-parameter SQL dialect as [`Db`].
+pub enum DbTransaction {
+    Sqlite(sqlx::Transaction<'static, sqlx::Sqlite>),
+    Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
+}
+
+impl DbTransaction {
+    pub fn is_pg(&self) -> bool {
+        matches!(self, DbTransaction::Postgres(_))
+    }
+
+    pub async fn execute(
+        &mut self,
+        sql: &str,
+        params: &[(&str, SqlVal)],
+    ) -> Result<u64, sqlx::Error> {
+        match self {
+            DbTransaction::Sqlite(tx) => {
+                let (sql, names) = translate_named(sql, false);
+                let q = bind_named!(sqlx::query::<sqlx::Sqlite>(&sql), names, params);
+                Ok(q.execute(&mut **tx).await?.rows_affected())
+            }
+            DbTransaction::Postgres(tx) => {
+                let (sql, names) = translate_named(sql, true);
+                let q = bind_named!(sqlx::query::<sqlx::Postgres>(&sql), names, params);
+                Ok(q.execute(&mut **tx).await?.rows_affected())
+            }
+        }
+    }
+
+    pub async fn fetch_optional(
+        &mut self,
+        sql: &str,
+        params: &[(&str, SqlVal)],
+    ) -> Result<Option<DbRow>, sqlx::Error> {
+        match self {
+            DbTransaction::Sqlite(tx) => {
+                let (sql, names) = translate_named(sql, false);
+                let q = bind_named!(sqlx::query::<sqlx::Sqlite>(&sql), names, params);
+                Ok(q.fetch_optional(&mut **tx).await?.map(DbRow::Sqlite))
+            }
+            DbTransaction::Postgres(tx) => {
+                let (sql, names) = translate_named(sql, true);
+                let q = bind_named!(sqlx::query::<sqlx::Postgres>(&sql), names, params);
+                Ok(q.fetch_optional(&mut **tx).await?.map(DbRow::Postgres))
+            }
+        }
+    }
+
+    pub async fn fetch_all(
+        &mut self,
+        sql: &str,
+        params: &[(&str, SqlVal)],
+    ) -> Result<Vec<DbRow>, sqlx::Error> {
+        match self {
+            DbTransaction::Sqlite(tx) => {
+                let (sql, names) = translate_named(sql, false);
+                let q = bind_named!(sqlx::query::<sqlx::Sqlite>(&sql), names, params);
+                Ok(q.fetch_all(&mut **tx)
+                    .await?
+                    .into_iter()
+                    .map(DbRow::Sqlite)
+                    .collect())
+            }
+            DbTransaction::Postgres(tx) => {
+                let (sql, names) = translate_named(sql, true);
+                let q = bind_named!(sqlx::query::<sqlx::Postgres>(&sql), names, params);
+                Ok(q.fetch_all(&mut **tx)
+                    .await?
+                    .into_iter()
+                    .map(DbRow::Postgres)
+                    .collect())
+            }
+        }
+    }
+
+    pub async fn commit(self) -> Result<(), sqlx::Error> {
+        match self {
+            DbTransaction::Sqlite(tx) => tx.commit().await,
+            DbTransaction::Postgres(tx) => tx.commit().await,
+        }
+    }
+
+    pub async fn rollback(self) -> Result<(), sqlx::Error> {
+        match self {
+            DbTransaction::Sqlite(tx) => tx.rollback().await,
+            DbTransaction::Postgres(tx) => tx.rollback().await,
+        }
+    }
 }
 
 /// `sqlalchemy.exc.IntegrityError` on a UNIQUE constraint — the condition the

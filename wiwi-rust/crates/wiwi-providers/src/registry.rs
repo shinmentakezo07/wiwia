@@ -59,14 +59,9 @@ pub fn is_known(provider_type: &str) -> bool {
 /// predicate for whether a provider type serving *model_id* natively speaks
 /// the Anthropic Messages dialect. Unknown types answer `false`.
 pub fn speaks_messages(provider_type: &str, model_id: &str) -> bool {
-    match provider_type {
-        "anthropic" => true,
-        "opencode" => {
-            crate::opencode_adapter::route_for_model(model_id)
-                == crate::opencode_adapter::Route::Messages
-        }
-        _ => false,
-    }
+    fresh_adapter(provider_type)
+        .map(|adapter| adapter.speaks_messages(model_id))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -122,6 +117,17 @@ mod tests {
     #[test]
     fn speaks_messages_and_unknown_types() {
         assert!(speaks_messages("anthropic", "claude-3-5-sonnet"));
+        assert!(fresh_adapter("anthropic")
+            .unwrap()
+            .speaks_messages("claude-3-5-sonnet"));
+        assert!(fresh_adapter("opencode")
+            .unwrap()
+            .speaks_messages("claude-sonnet-4"));
+        assert!(!fresh_adapter("opencode")
+            .unwrap()
+            .speaks_messages("qwen3.8-max"));
+        assert!(!speaks_messages("opencode", "qwen3.8-max"));
+        assert!(speaks_messages("opencode", "claude-sonnet-4"));
         assert!(!speaks_messages("openai", "gpt-4o"));
         assert!(!speaks_messages("unknown", "m"));
         assert!(get_adapter("unknown").is_none());

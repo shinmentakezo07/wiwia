@@ -102,7 +102,7 @@ where
                 encrypted = Some(blob.clone());
             }
         }
-        if let Some(sig) = &d.signature {
+        if let Some(sig) = d.signature.as_ref().filter(|s| !s.is_empty()) {
             signature = Some(sig.clone());
             // The signature is the block's END marker: this run is complete,
             // so the next thinking text opens a new part. Without the flush
@@ -965,5 +965,39 @@ mod tests {
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].text, "");
         assert_eq!(parts[0].encrypted_content.as_deref(), Some("BLOB2"));
+    }
+
+    #[test]
+    fn empty_signature_neither_signs_nor_flushes_thinking_run() {
+        let deltas = vec![
+            IRStreamDelta::ThinkingDelta(ThinkingDelta {
+                text: "a".into(),
+                signature: Some(String::new()),
+                ..Default::default()
+            }),
+            thinking("b"),
+        ];
+        let parts = fold_thinking_parts(&deltas);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "ab");
+        assert_eq!(parts[0].signature, None);
+
+        // A later non-empty signature still closes and signs the run.
+        let signed = vec![
+            deltas[0].clone(),
+            thinking("b"),
+            IRStreamDelta::ThinkingDelta(ThinkingDelta {
+                text: String::new(),
+                signature: Some("sig".into()),
+                ..Default::default()
+            }),
+            thinking("c"),
+        ];
+        let parts = fold_thinking_parts(&signed);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].text, "ab");
+        assert_eq!(parts[0].signature.as_deref(), Some("sig"));
+        assert_eq!(parts[1].text, "c");
+        assert_eq!(parts[1].signature, None);
     }
 }

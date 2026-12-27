@@ -737,53 +737,6 @@ fn stored_input_items(body: &Map<String, Value>) -> Vec<Value> {
     }
 }
 
-/// Port of `estimate_request_tokens` at the granularity the count_tokens
-/// surface needs: text and tool schemas through the shared estimator, plus
-/// binary media sized from its base64 payload.
-pub fn estimate_request_tokens(req: &ir::Request) -> i64 {
-    let mut total: i64 = 2;
-    for m in &req.messages {
-        total += 4;
-        for part in &m.parts {
-            match part {
-                ir::Part::Text(t) => total += wiwi_cost::estimate_tokens(&t.text, Some(&req.model)),
-                ir::Part::Thinking(t) => {
-                    total += wiwi_cost::estimate_tokens(&t.text, Some(&req.model))
-                }
-                ir::Part::ToolResult(t) => {
-                    total += wiwi_cost::estimate_tokens(&t.content, Some(&req.model));
-                    for img in &t.images {
-                        let bytes = img
-                            .b64
-                            .as_ref()
-                            .map(|d| (d.len() as i64 * 3) / 4)
-                            .unwrap_or(0);
-                        total += wiwi_cost::estimate_media_tokens(bytes, &img.mime);
-                    }
-                }
-                ir::Part::Image(img) => {
-                    let bytes = img
-                        .b64
-                        .as_ref()
-                        .map(|d| (d.len() as i64 * 3) / 4)
-                        .unwrap_or(0);
-                    total += wiwi_cost::estimate_media_tokens(bytes, &img.mime);
-                }
-                _ => {}
-            }
-        }
-    }
-    for tool in &req.tools {
-        total += wiwi_cost::estimate_tokens(&tool.name, Some(&req.model));
-        total += wiwi_cost::estimate_tokens(&tool.description, Some(&req.model));
-        total += wiwi_cost::estimate_tokens(
-            &Value::Object(tool.parameters_json_schema.clone()).to_string(),
-            Some(&req.model),
-        );
-    }
-    total
-}
-
 /// Render an `_err` body with `middleware_rid` and optional `x-wiwi-trace-id`.
 fn err_response_with_rid(e: &APIError, middleware_rid: &str, trace_id: Option<String>) -> Response {
     let mut headers = vec![("x-wiwi-request-id", middleware_rid.to_string())];
@@ -819,6 +772,30 @@ pub async fn run_chat_like(
     bearer_override: Option<String>,
     headers: &HeaderMap,
     body_len: usize,
+) -> Result<Response, APIError> {
+    run_chat_like_with_query(
+        state,
+        surface,
+        body,
+        bearer_override,
+        headers,
+        body_len,
+        None,
+    )
+    .await
+}
+
+/// Same as `run_chat_like`, plus the request's `session_id` query parameter
+/// (Python `_session_id` falls back to `request.query_params["session_id"]`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_chat_like_with_query(
+    state: &SharedState,
+    surface: Surface,
+    body: Map<String, Value>,
+    bearer_override: Option<String>,
+    headers: &HeaderMap,
+    body_len: usize,
+    query_session: Option<String>,
 ) -> Result<Response, APIError> {
     let tracer = Tracer::global();
     let mut middleware_rid = headers
@@ -858,6 +835,7 @@ pub async fn run_chat_like(
         req_span.clone(),
         handed_off.clone(),
         middleware_rid.clone(),
+        query_session,
     )
     .await;
     match result {
@@ -894,6 +872,7 @@ async fn run_chat_like_inner(
     req_span: Span,
     handed_off: Arc<AtomicBool>,
     middleware_rid: String,
+    query_session: Option<String>,
 ) -> Result<Response, APIError> {
     // TTFT/latency are measured from handler entry, so they include decode,
     // auth, rate-limit and budget admission — the same origin the Python
@@ -986,7 +965,16 @@ async fn run_chat_like_inner(
             surf,
         ));
     };
-    let resp_model = ir_req.model.clone();
+    // ForceMapping rewrite (`app.py:2509-2515`): a first-hop rich alias with
+    // `force_mapping: false` reveals the resolved group in the response.
+    let resp_model = match state.router.settings.model_group_alias.get(&ir_req.model) {
+        Some(wiwi_config::models::AliasValue::Entry(entry))
+            if !entry.force_mapping && group != ir_req.model =>
+        {
+            group.clone()
+        }
+        _ => ir_req.model.clone(),
+    };
     let est = if merged_history {
         (serde_json::to_vec(&body)
             .map(|b| b.len())
@@ -995,7 +983,8 @@ async fn run_chat_like_inner(
     } else if body_len > 0 {
         (body_len / 4) as i64
     } else {
-        estimate_request_tokens(&ir_req)
+        let est_ctx = RequestContext::new(surf, ir_req.clone());
+        wiwi_core::gateway::estimate_request_tokens(&est_ctx, Some(&ir_req.model)).await
     };
     let unpriced_model = if info.key_type != wiwi_auth::KeyType::Master
         && info.max_budget.is_some()
@@ -1105,7 +1094,7 @@ async fn run_chat_like_inner(
     ctx.group = Some(group.clone());
     ctx.budget_reserved = reserved;
     ctx.est_tokens = est;
-    ctx.session_id = session_id(headers, None);
+    ctx.session_id = session_id(headers, query_session.as_deref());
     ctx.forward_headers = forward_headers(headers);
     ctx.span = Some(span_to_any(&req_span));
     if state
@@ -1649,7 +1638,9 @@ async fn run_chat_like_inner(
                     ),
                 ],
             );
-            Ok(json_response(200, Value::Object(payload), &headers))
+            let mut resp = json_response(200, Value::Object(payload), &headers);
+            apply_warning_headers(resp.headers_mut(), &ctx.metadata);
+            Ok(resp)
         }
         (Err(e), _) => {
             let (status, etype, message, retry_after) =
@@ -1657,11 +1648,12 @@ async fn run_chat_like_inner(
             ctx.status = status;
             ctx.error = Some(Arc::new(e));
             state.logs.log_request(build_log_event(&ctx));
-            release_reservation(state, &info, &mut ctx).await;
+            settle_partial_or_release(state, &info, &mut ctx).await;
             let api_err = APIError::new(status, etype, message, surf);
             let mut resp = err_response_for_span(&api_err, &middleware_rid, &req_span);
-            // The window the upstream stated rides along: `int(max(1.0, retry_after))`.
-            if let Some(r) = retry_after {
+            // The window the upstream stated rides along: `int(max(1.0, retry_after))`
+            // (Python `if e.retry_after:` — 0.0 is falsy and adds no header).
+            if let Some(r) = retry_after.filter(|r| *r != 0.0) {
                 if let Ok(v) = HeaderValue::from_str(&format!("{}", r.max(1.0) as u64)) {
                     resp.headers_mut().insert(header::RETRY_AFTER, v);
                 }
@@ -1875,59 +1867,56 @@ async fn start_stream(
     } else {
         None
     };
+    let initial_metadata = ctx.metadata.clone();
+    let store_prompts = state
+        .config
+        .read()
+        .await
+        .wiwi_settings
+        .store_prompts_in_spend_logs;
     let mut out = gateway.stream(ctx);
-    // Pull the first item before committing to a streaming response: a
-    // connect-time failure is still a real JSON error.
+    // Python `app.py:3024-3056` pulls ONE item: a pre-connect `WiwiError`
+    // raises out of `anext` (Rust `drive_stream` puts it on `ctx.error` and
+    // closes `rx` without emitting an item). A pump `StreamError` AFTER connect
+    // IS a stream item and goes to `_stream_response` as in-band SSE 200.
     let first = out.rx.recv().await;
-    let first_is_error = matches!(
-        &first,
-        Some(StreamItem::Delta(dl::IRStreamDelta::StreamError(_)))
-    );
-    if first_is_error {
-        if let Some(StreamItem::Delta(dl::IRStreamDelta::StreamError(e))) = &first {
-            // Python `app.py:3025-3055`: surface the classified status/etype
-            // (not a hardcoded 502 api_error) and `Retry-After` when known.
-            let status = e.status.map(|s| s as u16).unwrap_or(502);
-            let raw_etype = e
-                .etype
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| dl::stream_error_type(e));
-            let etype = if raw_etype.is_empty() {
-                "api_error".to_string()
-            } else {
-                raw_etype
-            };
-            drop(out.rx);
-            let mut retry_after: Option<f64> = None;
-            if let Ok(mut pctx) = out.handle.await {
-                if let Some(err) = &pctx.error {
-                    if let Some(we) = err.downcast_ref::<wiwi_providers::base::WiwiError>() {
-                        retry_after = we.retry_after;
+    let mut finished_ctx: Option<RequestContext> = None;
+    if first.is_none() {
+        if let Ok(mut pctx) = (&mut out.handle).await {
+            if let Some(we) = pctx
+                .error
+                .as_deref()
+                .and_then(|e| e.downcast_ref::<wiwi_providers::base::WiwiError>())
+            {
+                let status = we.status;
+                let etype = we.etype.clone();
+                let message = we.message.clone();
+                let retry_after = we.retry_after;
+                pctx.status = status;
+                state.logs.log_request(build_log_event(&pctx));
+                drop(out.rx);
+                abandon_journal(state, &journal, &journal_id).await;
+                settle_partial_or_release(state, &info, &mut pctx).await;
+                let api_err = APIError::new(status, etype, message, surface);
+                let mut resp = err_response_for_span(&api_err, &middleware_rid, &req_span);
+                if let Some(r) = retry_after.filter(|r| *r != 0.0) {
+                    if let Ok(v) = HeaderValue::from_str(&format!("{}", r.max(1.0) as u64)) {
+                        resp.headers_mut().insert(header::RETRY_AFTER, v);
                     }
                 }
-                pctx.status = status;
-                pctx.error = Some(Arc::new(wiwi_providers::base::WiwiError::new(
-                    status,
-                    &etype,
-                    e.message.clone(),
-                )));
-                state.logs.log_request(build_log_event(&pctx));
-                if pctx.usage.is_some() {
-                    record_spend(state, &info, &mut pctx).await;
-                } else {
-                    release_reservation(state, &info, &mut pctx).await;
-                }
+                return Ok(resp);
             }
-            abandon_journal(state, &journal, &journal_id).await;
-            let api_err = APIError::new(status, etype, e.message.clone(), surface);
-            let mut resp = err_response_for_span(&api_err, &middleware_rid, &req_span);
-            if let Some(r) = retry_after {
-                if let Ok(v) = HeaderValue::from_str(&format!("{}", r.max(1.0) as u64)) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, v);
-                }
-            }
-            return Ok(resp);
+            finished_ctx = Some(pctx);
+        }
+    }
+    // Merge pump-recorded translation warnings (mirrored before the pump's
+    // first body line) with any advisory metadata already on the request ctx.
+    let mut warning_metadata = out.live_metadata.lock().unwrap().clone();
+    for (k, v) in &initial_metadata {
+        if k == "translation_warnings" || k == "tool_args_violations" {
+            warning_metadata
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
         }
     }
     // `_persist_journal_owner` gate before any data frame (`app.py:3074`).
@@ -1968,6 +1957,19 @@ async fn start_stream(
         let capture =
             surface == Surface::Responses && body2.get("store") != Some(&Value::Bool(false));
         let mut stream_deltas: Vec<dl::IRStreamDelta> = Vec::new();
+        // `_capture_delta` accumulators for spend-log `response_body` and
+        // `ctx.stop_reason` (`app.py:3317-3352`).
+        let capture_logs = store_prompts || capture;
+        let mut stream_text = String::new();
+        let mut stream_thinking: Vec<String> = Vec::new();
+        // BTreeMap iterates sorted by tool index (`sorted(stream_tools.items())`).
+        let mut stream_tools: std::collections::BTreeMap<
+            i64,
+            (String, String, String, Option<String>),
+        > = std::collections::BTreeMap::new();
+        let mut stream_usage: Option<dl::UsageFinal> = None;
+        let mut stream_error_message: Option<String> = None;
+        let mut stream_stop_reason: Option<String> = None;
         loop {
             let item = match first_opt.take() {
                 Some(i) => Some(i),
@@ -1979,11 +1981,51 @@ async fn start_stream(
                     if capture {
                         stream_deltas.push(d.clone());
                     }
-                    if let dl::IRStreamDelta::StreamEnd = d {
-                        completed = true;
+                    match &d {
+                        dl::IRStreamDelta::StreamEnd => completed = true,
+                        dl::IRStreamDelta::StreamError(e) => {
+                            if !errored {
+                                stream_error_message = Some(e.message.clone());
+                            }
+                            errored = true;
+                        }
+                        dl::IRStreamDelta::UsageFinal(u) => {
+                            stream_usage = Some(u.clone());
+                        }
+                        _ => {}
                     }
-                    if let dl::IRStreamDelta::StreamError(_) = d {
-                        errored = true;
+                    if capture_logs {
+                        match &d {
+                            dl::IRStreamDelta::TextDelta(t) => stream_text.push_str(&t.text),
+                            dl::IRStreamDelta::ThinkingDelta(t) => {
+                                stream_thinking.push(t.text.clone());
+                            }
+                            dl::IRStreamDelta::ToolCallOpen(o) => {
+                                stream_tools.insert(
+                                    o.index,
+                                    (
+                                        o.id.clone(),
+                                        o.name.clone(),
+                                        String::new(),
+                                        o.builtin.clone(),
+                                    ),
+                                );
+                            }
+                            dl::IRStreamDelta::ToolCallArgsDelta(a) => {
+                                if let Some(entry) = stream_tools.get_mut(&a.index) {
+                                    entry.2.push_str(&a.args_fragment);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let dl::IRStreamDelta::Finish(f) = &d {
+                        stream_stop_reason = Some(
+                            f.stop_reason
+                                .unwrap_or(ir::StopReason::Stop)
+                                .as_str()
+                                .to_string(),
+                        );
                     }
                     if let Some(chunk) = encoder.feed(&d) {
                         if !chunk.is_empty()
@@ -2070,33 +2112,81 @@ async fn start_stream(
             let _ = j.finish(seq).await;
             state2.journals.release(&journal_id);
         }
-        let mut ctx = match out.handle.await {
-            Ok(c) => c,
-            Err(_) => {
-                Tracer::global().close(
-                    &req_span,
-                    None,
-                    &[
-                        ("wiwi.status", json!(if errored { 502 } else { 200 })),
-                        ("wiwi.cost", Value::Null),
-                        ("wiwi.streamed", json!(true)),
-                        ("wiwi.errored", json!(true)),
-                        ("wiwi.chunks", json!(chunks)),
-                        ("wiwi.ttft_ms", Value::Null),
-                    ],
-                );
-                return;
-            }
+        let mut ctx = match finished_ctx {
+            Some(c) => c,
+            None => match out.handle.await {
+                Ok(c) => c,
+                Err(_) => {
+                    Tracer::global().close(
+                        &req_span,
+                        None,
+                        &[
+                            ("wiwi.status", json!(if errored { 502 } else { 200 })),
+                            ("wiwi.cost", Value::Null),
+                            ("wiwi.streamed", json!(true)),
+                            ("wiwi.errored", json!(true)),
+                            ("wiwi.chunks", json!(chunks)),
+                            ("wiwi.ttft_ms", Value::Null),
+                        ],
+                    );
+                    return;
+                }
+            },
         };
+        if let Some(sr) = stream_stop_reason {
+            ctx.stop_reason = Some(sr);
+        }
         if errored {
             ctx.status = 502;
+            ctx.error = Some(Arc::new(wiwi_providers::base::WiwiError::new(
+                502,
+                "api_error",
+                stream_error_message.unwrap_or_default(),
+            )));
+        }
+        if store_prompts {
+            let usage_body = stream_usage
+                .as_ref()
+                .or(ctx.stream_usage.as_ref())
+                .map(|u| {
+                    json!({
+                        "prompt_tokens": u.prompt,
+                        "completion_tokens": u.output,
+                        "cached_tokens": u.cached,
+                        "reasoning_tokens": u.reasoning,
+                    })
+                })
+                .unwrap_or(Value::Null);
+            let thinking: Vec<Value> = stream_thinking.iter().map(|t| json!({"text": t})).collect();
+            let tool_calls: Vec<Value> = stream_tools
+                .values()
+                .map(|(id, name, args, builtin)| {
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "arguments": args,
+                        "builtin": builtin,
+                    })
+                })
+                .collect();
+            ctx.metadata.insert(
+                "response_body".to_string(),
+                json!({
+                    "text": stream_text,
+                    "thinking": thinking,
+                    "tool_calls": tool_calls,
+                    "stop_reason": ctx.stop_reason.as_deref().unwrap_or("stop"),
+                    "usage": usage_body,
+                    "streamed": true,
+                }),
+            );
         }
         // Teardown bookkeeping: log, settle usage/spend, persist the stored
         // Responses object when the turn completed cleanly.
         state2.logs.log_request(build_log_event(&ctx));
         record_tpm_usage(&state2, &info2, &ctx).await;
         if ctx.usage.is_some() {
-            if ctx.auth.is_some() {
+            if info2.key_type != wiwi_auth::KeyType::Master {
                 record_spend(&state2, &info2, &mut ctx).await;
             }
         } else {
@@ -2194,6 +2284,7 @@ async fn start_stream(
             resp.headers_mut().insert("x-wiwi-timings", v);
         }
     }
+    apply_warning_headers(resp.headers_mut(), &warning_metadata);
     Ok(resp)
 }
 
@@ -2303,14 +2394,111 @@ async fn record_tpm_usage(state: &AppState, info: &AuthInfo, ctx: &RequestContex
 
 /// Port of `_release_tpm_reservation`.
 async fn release_reservation(state: &AppState, info: &AuthInfo, ctx: &mut RequestContext) {
-    state.limiter.release(&info.key_id, &ctx.request_id).await;
+    // Never refund a turn that already has usage: its cost is settled via
+    // `record_spend` (`_settle_partial_or_release`).
+    if ctx.usage.is_some() {
+        return;
+    }
     if ctx.budget_reserved > 0.0 {
         if let Some(auth) = state.auth.read().await.clone() {
-            let _ = auth
-                .release_budget_reservation(&info.key_id, ctx.budget_reserved)
-                .await;
+            let reserved = ctx.budget_reserved;
+            match auth
+                .release_budget_reservation(&info.key_id, reserved)
+                .await
+            {
+                Ok(_) => ctx.budget_reserved = 0.0,
+                Err(e) => {
+                    // Stranded reservation still shrinks headroom in the DB:
+                    // count it and leave `budget_reserved` set for a retry.
+                    state.spend_charge_failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        key_id = %info.key_id,
+                        reserved,
+                        error = %e,
+                        "spend_reservation_release_failed"
+                    );
+                }
+            }
         }
-        ctx.budget_reserved = 0.0;
+    }
+    state.limiter.release(&info.key_id, &ctx.request_id).await;
+}
+
+/// Port of `_settle_partial_or_release` (`app.py:2041-2067`).
+async fn settle_partial_or_release(state: &AppState, info: &AuthInfo, ctx: &mut RequestContext) {
+    if ctx
+        .metadata
+        .get("_spend_settled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    if ctx.usage.is_some() {
+        record_tpm_usage(state, info, ctx).await;
+        if info.key_type != wiwi_auth::KeyType::Master {
+            let _ = record_spend(state, info, ctx).await;
+        } else if ctx.budget_reserved > 0.0 {
+            if let Some(auth) = state.auth.read().await.clone() {
+                if auth
+                    .release_budget_reservation(&info.key_id, ctx.budget_reserved)
+                    .await
+                    .is_ok()
+                {
+                    ctx.budget_reserved = 0.0;
+                }
+            }
+        }
+        ctx.metadata
+            .insert("_spend_settled".to_string(), Value::Bool(true));
+        return;
+    }
+    release_reservation(state, info, ctx).await;
+}
+
+/// Port of `_warning_header_value` (`app.py:685-709`): join non-empty strings
+/// with `"; "`, cap at 900 chars (`...` suffix), coerce to latin-1 and strip
+/// controls/edge whitespace.
+fn warning_header_value(raw: Option<&Value>) -> Option<String> {
+    const MAX_WARNING_HEADER: usize = 900;
+    let arr = raw?.as_array()?;
+    let msgs: Vec<&str> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if msgs.is_empty() {
+        return None;
+    }
+    let joined = msgs.join("; ");
+    let value = if joined.chars().count() > MAX_WARNING_HEADER {
+        let head: String = joined.chars().take(MAX_WARNING_HEADER - 3).collect();
+        format!("{head}...")
+    } else {
+        joined
+    };
+    let clean = latin1_header_value(&value);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Port of `_with_warnings` (`app.py:712-745`): caller-visible translation and
+/// tool-args advisory headers, omitted when empty or unencodable.
+fn apply_warning_headers(headers: &mut HeaderMap, metadata: &Map<String, Value>) {
+    for (key, header_name) in [
+        ("translation_warnings", "x-wiwi-translation-warnings"),
+        ("tool_args_violations", "x-wiwi-tool-args-warnings"),
+    ] {
+        if let Some(value) = warning_header_value(metadata.get(key)) {
+            // Wire encoding is latin-1 (one byte per code point <= 0xff).
+            let bytes: Vec<u8> = value.chars().map(|c| c as u8).collect();
+            if let Ok(hv) = HeaderValue::from_bytes(&bytes) {
+                headers.insert(header_name, hv);
+            }
+        }
     }
 }
 
@@ -2749,5 +2937,108 @@ mod proxy_tests {
         assert!(!request_is_https(&proto, peer("198.51.100.4:1"), &trusted));
         assert!(request_is_https(&proto, peer("10.0.0.2:1"), &trusted));
         assert!(!request_is_https(&proto, peer("10.0.0.2:1"), &[]));
+    }
+}
+
+#[cfg(test)]
+mod app_gap_tests {
+    use super::*;
+
+    #[test]
+    fn warning_header_join_filter_latin1_and_truncation() {
+        assert!(warning_header_value(None).is_none());
+        assert!(warning_header_value(Some(&json!([]))).is_none());
+        assert!(warning_header_value(Some(&json!("not a list"))).is_none());
+        assert!(warning_header_value(Some(&json!(["", 7, Value::Null]))).is_none());
+
+        // Non-strings/empties skipped, "; " join, C0 -> space, non-latin1 -> '?',
+        // outer whitespace trimmed, latin-1 wire bytes (é is single byte 0xe9).
+        let meta = json!({
+            "translation_warnings": ["\nfirst\r", "", 42, "café → 日本"],
+            "tool_args_violations": ["lookup.n expected integer"],
+        });
+        let mut hm = HeaderMap::new();
+        apply_warning_headers(&mut hm, meta.as_object().unwrap());
+        let hv = hm
+            .get("x-wiwi-translation-warnings")
+            .expect("header present");
+        assert_eq!(hv.as_bytes(), b"first ; caf\xe9 ? ??");
+        assert_eq!(
+            hm.get("x-wiwi-tool-args-warnings").map(|v| v.as_bytes()),
+            Some(&b"lookup.n expected integer"[..])
+        );
+
+        // >900 char values truncate to 897 chars + literal "..." (never U+2026).
+        let long = "é".repeat(950);
+        let v = warning_header_value(Some(&json!([long]))).unwrap();
+        assert_eq!(v.chars().count(), 900);
+        assert!(v.ends_with("..."));
+    }
+
+    #[test]
+    fn session_id_header_authority_query_fallback_and_bounds() {
+        let mut h = HeaderMap::new();
+        assert_eq!(session_id(&h, Some(" qsess ")), Some("qsess".to_string()));
+        assert_eq!(session_id(&h, Some("")), None);
+        h.insert("x-wiwi-session-id", HeaderValue::from_static(""));
+        assert_eq!(
+            session_id(&h, Some("qsess")),
+            Some("qsess".to_string()),
+            "empty header is falsy in Python and falls back to query"
+        );
+        h.insert("x-wiwi-session-id", HeaderValue::from_static("   "));
+        assert_eq!(
+            session_id(&h, Some("qsess")),
+            None,
+            "non-empty whitespace header is truthy in Python, strips to None"
+        );
+        h.insert("x-wiwi-session-id", HeaderValue::from_static("hdr"));
+        assert_eq!(session_id(&h, Some("qsess")), Some("hdr".to_string()));
+
+        let long_q = "x".repeat(200);
+        assert_eq!(
+            session_id(&HeaderMap::new(), Some(&long_q)).unwrap().len(),
+            128
+        );
+    }
+
+    #[tokio::test]
+    async fn release_reservation_never_refunds_request_with_usage() {
+        let dir = std::env::temp_dir().join(format!(
+            "wiwi-app-gap-rel-{}-{}.db",
+            std::process::id(),
+            wiwi_recovery::wall_clock().to_string().replace('.', "")
+        ));
+        let raw = format!(
+            "general_settings:\n  master_key: 'sk-master-gap-test'\n  database_url: '{}'\n",
+            dir.to_string_lossy()
+        );
+        let config = wiwi_config::load_config_from_string(&raw).expect("config");
+        let state = AppState::new(config).expect("state");
+        state.init_db().await.expect("init_db");
+
+        let req = ir::Request::new("gpt-4o");
+        let mut ctx = RequestContext::new(Surface::Chat, req);
+        ctx.budget_reserved = 4.25;
+        ctx.usage = Some(ir::Usage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            ..Default::default()
+        });
+        // Master AuthInfo is not needed once the guard returns; fetch a real
+        // master identity via authenticate to be faithful.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-master-gap-test"),
+        );
+        let info = authenticate(&state, &headers, "gpt-4o", Surface::Chat, None)
+            .await
+            .expect("master auth");
+        release_reservation(&state, &info, &mut ctx).await;
+        assert_eq!(
+            ctx.budget_reserved, 4.25,
+            "budget reservation must not be refunded when usage exists"
+        );
     }
 }

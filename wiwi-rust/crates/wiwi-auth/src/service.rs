@@ -1452,10 +1452,9 @@ impl AuthService {
     /// `owner_id = None` targets unowned keys (admin sessions), which need
     /// IS NULL — see [`count_keys`](Self::count_keys).
     ///
-    /// (Python runs the select and the updates inside one `engine.begin()`
-    /// block; the port issues them sequentially — each statement is
-    /// idempotent and the cache eviction below makes a partial crash safe to
-    /// retry.)
+    /// The select and all expiry updates run inside one transaction (Python's
+    /// `engine.begin()` block); on any error it rolls back and the cache is
+    /// left untouched.
     pub async fn expire_keys(
         &self,
         owner_id: Option<&str>,
@@ -1485,15 +1484,18 @@ impl AuthService {
             params.push(("a", SqlVal::text(a)));
         }
         sql.push_str(" ORDER BY created_at DESC");
-        let rows = self.db.fetch_all(&sql, &params).await?;
-        let stale = if keep_newest >= rows.len() {
-            &[][..]
-        } else {
-            &rows[keep_newest..]
-        };
-        for row in stale {
-            self.db
-                .execute(
+        let mut tx = self.db.begin().await?;
+        let res: Result<Vec<String>, AuthError> = async {
+            let rows = tx.fetch_all(&sql, &params).await?;
+            let stale = if keep_newest >= rows.len() {
+                &[][..]
+            } else {
+                &rows[keep_newest..]
+            };
+            let mut ids = Vec::with_capacity(stale.len());
+            for row in stale {
+                let key_id = row.text(1)?;
+                tx.execute(
                     "UPDATE vkeys SET expires_at = :now, updated_at = :now WHERE id = :id",
                     &[
                         ("now", SqlVal::real(now)),
@@ -1501,11 +1503,24 @@ impl AuthService {
                     ],
                 )
                 .await?;
+                ids.push(key_id);
+            }
+            Ok(ids)
         }
-        for row in stale {
-            self.drop_cached(&row.text(1)?);
+        .await;
+        match res {
+            Ok(key_ids) => {
+                tx.commit().await?;
+                for key_id in &key_ids {
+                    self.drop_cached(key_id);
+                }
+                Ok(key_ids.len())
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
         }
-        Ok(stale.len())
     }
 
     /// Port of `key_owner`.
@@ -2575,6 +2590,52 @@ mod tests {
         assert!(svc.authenticate(&plaintexts[1]).await.unwrap().is_none());
         assert!(svc.authenticate(&plaintexts[2]).await.unwrap().is_some());
         assert!(svc.authenticate(&plaintexts[3]).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn expire_keys_rolls_back_partial_updates_on_failure() {
+        let svc = svc().await;
+        for _ in 0..4 {
+            svc.create_key(params("playground")).await.unwrap();
+        }
+        let ids = svc
+            .db
+            .fetch_all("SELECT id FROM vkeys", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.text(0).unwrap())
+            .collect::<Vec<_>>();
+        // Fail UPDATEs for one specific key via a SQLite trigger: the other
+        // rows updated earlier in the loop must still roll back atomically.
+        svc.db
+            .execute(
+                &format!(
+                    "CREATE TRIGGER fail_expire BEFORE UPDATE ON vkeys \
+                     WHEN NEW.id = '{}' BEGIN SELECT RAISE(ABORT, 'boom'); END",
+                    ids[2]
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(svc.expire_keys(None, None, 0).await.is_err());
+        // All 4 keys remain live (unexpired) after rollback.
+        assert_eq!(svc.count_keys(None, None).await.unwrap(), 4);
+        let expired_rows = svc
+            .db
+            .fetch_all(
+                "SELECT COUNT(*) FROM vkeys WHERE expires_at IS NOT NULL",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired_rows[0].int(0).unwrap(), 0);
+        svc.db
+            .execute("DROP TRIGGER fail_expire", &[])
+            .await
+            .unwrap();
+        assert_eq!(svc.expire_keys(None, None, 2).await.unwrap(), 2);
     }
 
     #[tokio::test]

@@ -35,7 +35,7 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order: Python dicts are insertion-ordered and several code paths
 # (request-body construction for shape-matching providers, backup JSON) depend
 # on key order; serde_json's default BTreeMap would silently sort keys.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 serde_yaml = "0.9"
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "json"] }
 chrono = { version = "0.4", features = ["serde"] }

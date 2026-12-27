@@ -151,7 +151,9 @@ impl ProviderAdapter for OpenRouterAdapter {
         // translations. The Python overrides `_encode_tools`, so the base
         // encoder renders the tool list through THE SUBCLASS; here the inner
         // adapter's own (function-only) rendering is discarded and replaced.
-        let mut body = self.inner.encode_request(req, model_id, deployment_params);
+        let mut body =
+            self.inner
+                .encode_request_for_subclass_tools(req, model_id, deployment_params);
         self.inner
             .warnings
             .retain(|w| !(w.contains("provider-hosted tool") && w.contains("was dropped")));
@@ -659,6 +661,26 @@ mod tests {
 
     fn encode(a: &mut OpenRouterAdapter, r: &ir::Request) -> Map<String, Value> {
         a.encode_request(r, "or-model", &Map::new())
+    }
+
+    #[test]
+    fn subclass_tools_do_not_emit_base_tool_drop_warnings() {
+        let mut r = req(vec![]);
+        let mut tool = ir::Tool::new("fn1", "desc");
+        tool.cache_control = Some(Map::new());
+        tool.defer_loading = Some(true);
+        r.tools = vec![tool];
+
+        let mut base = OpenAIAdapter::new();
+        base.encode_request(&r, "m", &Map::new());
+        let base_warnings = base.take_warnings();
+        assert!(base_warnings.iter().any(|w| w.contains("cache_control")));
+        assert!(base_warnings.iter().any(|w| w.contains("defer_loading")));
+
+        let mut or = OpenRouterAdapter::new();
+        encode(&mut or, &r);
+        let warnings = or.take_warnings();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     }
 
     #[test]

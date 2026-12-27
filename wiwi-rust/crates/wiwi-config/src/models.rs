@@ -457,10 +457,12 @@ impl RoutingStrategy {
 /// Port of `Literal["off", "content_only", "enabled"]` (mid-stream resume).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum StreamResume {
+    #[serde(rename = "off")]
     #[default]
     Off,
     #[serde(rename = "content_only")]
     ContentOnly,
+    #[serde(rename = "enabled")]
     Enabled,
 }
 
@@ -480,6 +482,7 @@ pub enum FailoverMode {
     #[serde(rename = "any_error")]
     #[default]
     AnyError,
+    #[serde(rename = "standard")]
     Standard,
 }
 
@@ -811,15 +814,10 @@ impl Default for RealtimeSettings {
 /// memory budget can lower it, and a Redis backend ignores the cap
 /// entirely.
 ///
-/// `deny_unknown_fields` — deliberately stricter than Python's Pydantic
-/// default (`extra="ignore"`; `CacheSettings` sets no `ConfigDict`) — makes
-/// a typo'd knob fail loudly at startup instead of silently doing nothing.
-/// This is a divergence in the error channel only: every config Python
-/// accepts that carries known fields loads identically here, and the
-/// stricter surface is exactly the case where the silent drop bit
-/// (AUDIT #729) — 12 real knobs parsed fine and did nothing.
+/// Unknown keys are ignored, matching Pydantic's default (`extra="ignore"`;
+/// `CacheSettings` sets no `ConfigDict`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct CacheSettings {
     pub enabled: bool,
     pub ttl_s: f64,
@@ -2039,22 +2037,34 @@ mod tests {
     }
 
     #[test]
-    fn cache_settings_unknown_field_is_rejected_naming_the_field() {
-        // deny_unknown_fields: a typo'd knob must fail loudly at startup
-        // instead of silently doing nothing (the exact trap of AUDIT #729).
-        let msg = err_of("cache_settings:\n  enabled: true\n  semantic_threshhold: 0.9\n");
-        assert!(msg.contains("invalid config"), "{msg}");
-        assert!(msg.contains("semantic_threshhold"), "{msg}");
-        assert!(
-            msg.contains("unknown field"),
-            "error should name the field as unknown: {msg}"
-        );
+    fn cache_settings_unknown_field_is_ignored_like_pydantic() {
+        // Python CacheSettings uses Pydantic's default extra="ignore".
+        let cfg = load("cache_settings:\n  enabled: true\n  unknown_knob: 1\n")
+            .expect("unknown cache_settings keys are ignored");
+        assert!(cfg.cache_settings.enabled);
+    }
+
+    #[test]
+    fn stream_resume_and_failover_mode_lowercase_literals() {
+        let cfg = load(&one_provider(
+            "router_settings:\n  stream_resume: enabled\n  failover_mode: standard\n",
+        ))
+        .unwrap();
+        assert_eq!(cfg.router_settings.stream_resume, StreamResume::Enabled);
+        assert_eq!(cfg.router_settings.failover_mode, FailoverMode::Standard);
+        let off = load(&one_provider(
+            "router_settings:\n  stream_resume: off\n  failover_mode: any_error\n",
+        ))
+        .unwrap();
+        assert_eq!(off.router_settings.stream_resume, StreamResume::Off);
+        assert_eq!(off.router_settings.failover_mode, FailoverMode::AnyError);
+        assert!(serde_yaml::from_str::<StreamResume>("\"Off\"").is_err());
+        assert!(serde_yaml::from_str::<FailoverMode>("\"Standard\"").is_err());
     }
 
     #[test]
     fn cache_settings_empty_section_loads_python_defaults() {
-        // An empty/partial cache_settings block is exactly Python's default
-        // surface — deny_unknown_fields must not change that.
+        // An empty/partial cache_settings block is exactly Python's default surface.
         let cfg = load("cache_settings:\n  enabled: true\n").unwrap();
         let cs = cfg.cache_settings;
         assert!(cs.enabled);
@@ -2077,9 +2087,8 @@ mod tests {
 
     #[test]
     fn cache_settings_serde_roundtrip_preserves_all_fields() {
-        // Guard for the deny_unknown_fields addition: nothing internal
-        // serializes CacheSettings and re-reads it today, but if one ever
-        // does (config export/backup), the round-trip must stay lossless.
+        // Config export/backup may serialize and re-read CacheSettings;
+        // the round-trip must stay lossless.
         let cs = CacheSettings {
             enabled: true,
             ttl_s: 90.0,

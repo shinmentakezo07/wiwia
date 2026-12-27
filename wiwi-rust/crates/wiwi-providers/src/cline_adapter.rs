@@ -68,8 +68,17 @@ fn client_sent_thinking(req: &ir::Request) -> bool {
     gp.reasoning_effort.is_some() || gp.thinking_budget.is_some() || gp.thinking_type.is_some()
 }
 
+fn platform_name(os: &str) -> &str {
+    match os {
+        "macos" => "darwin",
+        "windows" => "win32",
+        "linux" => "linux",
+        other => other,
+    }
+}
+
 fn current_platform() -> String {
-    std::env::consts::OS.to_string()
+    platform_name(std::env::consts::OS).to_string()
 }
 
 /// Port of `ClineAdapter` (an `OpenAIAdapter` subclass in the Python).
@@ -333,6 +342,14 @@ mod tests {
             r#"{"success":true,"data":{"choices":[{"delta":{"content":"hi"}}]}}"#,
         );
         assert!(matches!(&out[0], dl::IRStreamDelta::TextDelta(t) if t.text == "hi"));
+    }
+
+    #[test]
+    fn x_platform_uses_node_sys_platform_names() {
+        assert_eq!(platform_name("macos"), "darwin");
+        assert_eq!(platform_name("windows"), "win32");
+        assert_eq!(platform_name("linux"), "linux");
+        assert_eq!(platform_name("freebsd"), "freebsd");
     }
 
     #[test]

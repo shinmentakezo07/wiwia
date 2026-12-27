@@ -7,7 +7,7 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -15,8 +15,47 @@ use serde_json::{json, Value};
 
 use wiwi_context::Surface;
 
-use crate::app::{authenticate, json_body, json_response, run_chat_like, SharedState};
+use crate::app::{authenticate, json_body, json_response, run_chat_like_with_query, SharedState};
 use crate::errors::APIError;
+
+/// Extract `session_id` from the query string without rejecting a request
+/// over malformed unrelated query encoding (Starlette `query_params.get`).
+fn query_session(uri: &Uri) -> Option<String> {
+    let q = uri.query()?;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == "session_id" {
+            return Some(percent_decode_query(v));
+        }
+    }
+    None
+}
+
+fn percent_decode_query(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -36,14 +75,16 @@ pub fn router() -> Router<SharedState> {
 async fn chat_completions(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     let len = body.len();
+    let qs = query_session(&uri);
     let body = match json_body(&state, &headers, "/v1/chat/completions", body, None).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    match run_chat_like(&state, Surface::Chat, body, None, &headers, len).await {
+    match run_chat_like_with_query(&state, Surface::Chat, body, None, &headers, len, qs).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
@@ -52,6 +93,7 @@ async fn chat_completions(
 async fn playground_completions(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     let actor = match crate::app::require_user(&state, &headers).await {
@@ -79,7 +121,17 @@ async fn playground_completions(
             .into_response()
         }
     };
-    match run_chat_like(&state, Surface::Chat, body, Some(bearer), &headers, len).await {
+    match run_chat_like_with_query(
+        &state,
+        Surface::Chat,
+        body,
+        Some(bearer),
+        &headers,
+        len,
+        query_session(&uri),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
@@ -88,14 +140,17 @@ async fn playground_completions(
 async fn responses_api(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     let len = body.len();
+    let qs = query_session(&uri);
     let body = match json_body(&state, &headers, "/v1/responses", body, None).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    match run_chat_like(&state, Surface::Responses, body, None, &headers, len).await {
+    match run_chat_like_with_query(&state, Surface::Responses, body, None, &headers, len, qs).await
+    {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
@@ -170,14 +225,18 @@ async fn responses_delete(
 async fn completions_api(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     let len = body.len();
+    let qs = query_session(&uri);
     let body = match json_body(&state, &headers, "/v1/completions", body, None).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    match run_chat_like(&state, Surface::Completions, body, None, &headers, len).await {
+    match run_chat_like_with_query(&state, Surface::Completions, body, None, &headers, len, qs)
+        .await
+    {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
@@ -186,14 +245,16 @@ async fn completions_api(
 async fn messages_api(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     let len = body.len();
+    let qs = query_session(&uri);
     let body = match json_body(&state, &headers, "/v1/messages", body, None).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    match run_chat_like(&state, Surface::Messages, body, None, &headers, len).await {
+    match run_chat_like_with_query(&state, Surface::Messages, body, None, &headers, len, qs).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
@@ -218,7 +279,11 @@ async fn count_tokens(
     if let Err(e) = authenticate(&state, &headers, &ir_req.model, Surface::Messages, None).await {
         return e.into_response();
     }
-    let total = crate::app::estimate_request_tokens(&ir_req).max(1);
+    let model = ir_req.model.clone();
+    let ctx = wiwi_context::RequestContext::new(Surface::Messages, ir_req);
+    let total = wiwi_core::gateway::estimate_request_tokens(&ctx, Some(&model))
+        .await
+        .max(1);
     json_response(200, json!({"input_tokens": total}), &[])
 }
 
@@ -233,4 +298,21 @@ async fn list_models(State(state): State<SharedState>, headers: HeaderMap) -> Re
         .map(|n| json!({"id": n, "object": "model", "owned_by": "wiwi"}))
         .collect();
     json_response(200, json!({"object": "list", "data": data}), &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_session_decodes_percent_and_plus_without_rejecting_other_params() {
+        let uri: Uri = "/v1/chat/completions?foo=%ZZ&session_id=sess%20a%2Bb+c"
+            .parse()
+            .unwrap();
+        assert_eq!(query_session(&uri), Some("sess a+b c".to_string()));
+        let none: Uri = "/v1/chat/completions?other=1".parse().unwrap();
+        assert_eq!(query_session(&none), None);
+        let empty: Uri = "/v1/chat/completions?session_id=".parse().unwrap();
+        assert_eq!(query_session(&empty), Some(String::new()));
+    }
 }

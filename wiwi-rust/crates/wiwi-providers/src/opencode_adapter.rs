@@ -405,7 +405,7 @@ pub struct OpencodeAdapter {
     msg: AnthropicAdapter,
     gem: GeminiAdapter,
     last_route: Cell<Route>,
-    spoof_session: Option<String>,
+    spoof_session: Mutex<Option<String>>,
     /// Responses-upstream per-stream state: item_id → (index, name, call_id, buf, closed).
     resp_tools: Vec<RespTool>,
     resp_next_index: i64,
@@ -446,7 +446,7 @@ impl OpencodeAdapter {
             msg: AnthropicAdapter::new(),
             gem: GeminiAdapter::new(),
             last_route: Cell::new(Route::Chat),
-            spoof_session: None,
+            spoof_session: Mutex::new(None),
             resp_tools: Vec::new(),
             resp_next_index: 0,
             resp_started: false,
@@ -552,13 +552,25 @@ impl OpencodeAdapter {
         let Some(payload) = payload.as_object() else {
             return Vec::new();
         };
-        let etype = payload
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or(if event.is_empty() { None } else { Some(event) })
-            .unwrap_or("")
-            .to_string();
+        let type_value = payload.get("type");
+        let type_truthy = match type_value {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Object(o)) => !o.is_empty(),
+        };
+        let etype = if type_truthy {
+            match type_value.unwrap_or(&Value::Null) {
+                Value::String(s) => s.clone(),
+                Value::Bool(true) => "True".to_string(),
+                Value::Bool(false) => "False".to_string(),
+                other => other.to_string(),
+            }
+        } else {
+            event.to_string()
+        };
         let mut out: Vec<dl::IRStreamDelta> = Vec::new();
         if !self.resp_started {
             out.push(dl::IRStreamDelta::StreamStart(dl::StreamStart::default()));
@@ -1000,7 +1012,7 @@ pub fn encode_responses_request(
                     }
                 }
                 ir::Part::Image(img) => {
-                    if img.file_id.is_some() {
+                    if img.file_id.as_deref().is_some_and(|s| !s.is_empty()) {
                         warnings.push(
                             "a Files-API image reference was dropped: this route has no equivalent"
                                 .to_string(),
@@ -1331,6 +1343,10 @@ impl ProviderAdapter for OpencodeAdapter {
         "opencode"
     }
 
+    fn speaks_messages(&self, model_id: &str) -> bool {
+        route_for_model(model_id) == Route::Messages
+    }
+
     fn force_stream(&self) -> bool {
         true
     }
@@ -1363,9 +1379,13 @@ impl ProviderAdapter for OpencodeAdapter {
             // `Bearer public`.
             h.insert("Authorization".to_string(), ANONYMOUS_BEARER.to_string());
         }
-        let session = match self.spoof_session.as_ref() {
-            Some(s) => s.clone(),
-            None => stable_session_id(&format!("opencode:{}:{}", key.label, key.secret)),
+        let session = {
+            let mut cached = self.spoof_session.lock();
+            cached
+                .get_or_insert_with(|| {
+                    stable_session_id(&format!("opencode:{}:{}", key.label, key.secret))
+                })
+                .clone()
         };
         h.insert("x-opencode-session".to_string(), session.clone());
         h.insert("x-opencode-session-id".to_string(), session);
@@ -1530,7 +1550,7 @@ impl ProviderAdapter for OpencodeAdapter {
         self.msg.reset();
         self.gem.reset();
         self.last_route.set(Route::Chat);
-        self.spoof_session = None;
+        *self.spoof_session.lock() = None;
         self.resp_tools.clear();
         self.resp_next_index = 0;
         self.resp_started = false;
@@ -1612,6 +1632,20 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn spoof_session_is_cached_per_adapter_until_reset() {
+        let mut a = OpencodeAdapter::new();
+        let key_a = ProviderKeyRef::new("lab-a", "sk-a");
+        let key_b = ProviderKeyRef::new("lab-b", "sk-b");
+        let first = a.headers(&key_a)["x-opencode-session"].clone();
+        let second = a.headers(&key_b)["x-opencode-session"].clone();
+        assert_eq!(first, second, "headers must reuse cached spoof session");
+        a.reset();
+        let after_reset = a.headers(&key_b)["x-opencode-session"].clone();
+        assert_ne!(first, after_reset);
+        assert_eq!(after_reset, stable_session_id("opencode:lab-b:sk-b"));
     }
 
     #[test]

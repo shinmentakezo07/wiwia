@@ -14,17 +14,17 @@
 //!   nothing is deleted — except a `detached` deployment and an `alias: null`
 //!   tombstone, both of which record a *source-side* removal.
 //!
+//! Import atomicity matches Python: `logs`/`rollups`/`responses` run in one
+//! `Db::begin()` transaction and each rollup/response row runs under its own
+//! `SAVEPOINT` (`ROLLBACK TO` + `RELEASE` on failure), so per-row
+//! `{written, failed}` isolation survives alongside whole-pass rollback. A
+//! `logs` insert failure rolls back the entire bulk transaction and returns
+//! 500 `api_error`; after a successful commit the log sink's query cache is
+//! invalidated. `users` upserts likewise run in one transaction and roll back
+//! in full on any DB error (500 `api_error`).
+//!
 //! ## Deliberate deviations from the Python
 //!
-//! * The Python wraps the bulk sections (`logs`/`rollups`/`responses`) in one
-//!   outer transaction and each rollup/response row in a `SAVEPOINT`. The
-//!   Rust `Db` abstraction has no transaction handle, so every row here is its
-//!   own autocommitted statement. That preserves the requirement that matters:
-//!   **per-row isolation** and `{written, failed}` counts — one bad row is
-//!   rolled back alone and counted, not allowed to abort the section. What is
-//!   lost is whole-pass atomicity: a hard failure mid-section does not roll
-//!   back rows already written. `logs` still aborts on its first insert error
-//!   (the Python raises too), but earlier rows remain committed.
 //! * Bulk exports read the tables through direct SQL (`Db::fetch_all`) rather
 //!   than the public `read_requests`/`read_audit` readers, which project away
 //!   `id` and reshape rows to `public_dict`. Paging is keyset on `id` at 2000
@@ -36,7 +36,7 @@ use std::sync::Arc;
 use axum::response::IntoResponse;
 use serde_json::{json, Map, Value};
 
-use wiwi_auth::{coerce_limit, coerce_models, Db, DbRow, SqlVal};
+use wiwi_auth::{coerce_limit, coerce_models, Db, DbRow, DbTransaction, SqlVal};
 use wiwi_config::models::{
     alias_value_eq, alias_value_to_json, coerce_alias_value, StringMap, PROVIDER_TYPES,
 };
@@ -2391,7 +2391,7 @@ pub async fn apply_backup(
         );
     }
     if selected.contains("keys") {
-        let (applied, without) = apply_keys(state, &plan.keys).await;
+        let (applied, without) = apply_keys(state, &plan.keys).await?;
         result.insert("keys".into(), json!(applied));
         if !without.is_empty() {
             result.insert(
@@ -2403,24 +2403,24 @@ pub async fn apply_backup(
     if selected.contains("deployments") {
         result.insert(
             "deployments".into(),
-            json!(apply_deployments(state, &plan.deployments).await),
+            json!(apply_deployments(state, &plan.deployments).await?),
         );
     }
     if selected.contains("aliases") {
         result.insert(
             "aliases".into(),
-            json!(apply_aliases(state, &plan.aliases).await),
+            json!(apply_aliases(state, &plan.aliases).await?),
         );
     }
     if selected.contains("settings") {
-        let (applied, skipped) = apply_settings(state, &plan.settings).await;
+        let (applied, skipped) = apply_settings(state, &plan.settings).await?;
         result.insert("settings".into(), json!(applied));
         result.insert("settings_skipped".into(), json!(skipped));
     }
     if selected.contains("prices") {
         result.insert(
             "prices".into(),
-            json!(apply_prices(state, &plan.prices).await),
+            json!(apply_prices(state, &plan.prices).await?),
         );
     }
     // Users are applied only when selected; a vkeys-only import resolves
@@ -2442,9 +2442,13 @@ pub async fn apply_backup(
     if selected.contains("audit") {
         result.insert("audit_skipped".into(), json!(plan.audit.len()));
     }
-    // `cline_default_models` is not part of the HTTP response: Python's route
-    // pops it to run the Cline reconciler before serializing `result`, and the
-    // Rust route returns `apply_backup`'s map verbatim.
+    if selected.contains("settings") {
+        if let Some(models) = &plan.cline_default_models {
+            // The route pops this key to run the Cline reconciler before
+            // serializing `result`, matching `admin_backup.py`.
+            result.insert("cline_default_models".into(), json!(models));
+        }
+    }
     Ok(result)
 }
 
@@ -2454,23 +2458,66 @@ async fn apply_bulk(
     selected: &HashSet<&str>,
 ) -> Result<Map<String, Value>, BackupError> {
     let mut out = Map::new();
-    if selected.contains("logs") {
-        let written = apply_logs(state, &plan.logs).await?;
-        out.insert("logs".into(), json!(written));
+    let Some(db) = state.db().await else {
+        if selected.contains("logs") {
+            out.insert("logs".into(), json!(0));
+        }
+        if selected.contains("rollups") || selected.contains("responses") {
+            let zeros = json!({"written": 0, "failed": 0});
+            if selected.contains("rollups") {
+                out.insert("rollups".into(), zeros.clone());
+            }
+            if selected.contains("responses") {
+                out.insert("responses".into(), zeros);
+            }
+        }
+        return Ok(out);
+    };
+    let mut tx = db.begin().await.map_err(bulk_db_error)?;
+    let applied: Result<Map<String, Value>, sqlx::Error> = async {
+        let mut out = Map::new();
+        if selected.contains("logs") {
+            let written = apply_logs(&mut tx, &plan.logs).await?;
+            out.insert("logs".into(), json!(written));
+        }
+        if selected.contains("rollups") {
+            out.insert(
+                "rollups".into(),
+                Value::Object(apply_rollups(&mut tx, &plan.rollups).await?),
+            );
+        }
+        if selected.contains("responses") {
+            out.insert(
+                "responses".into(),
+                Value::Object(apply_responses(&mut tx, &plan.responses).await?),
+            );
+        }
+        Ok(out)
     }
-    if selected.contains("rollups") {
-        out.insert(
-            "rollups".into(),
-            Value::Object(apply_rollups(state, &plan.rollups).await?),
-        );
-    }
-    if selected.contains("responses") {
-        out.insert(
-            "responses".into(),
-            Value::Object(apply_responses(state, &plan.responses).await?),
-        );
+    .await;
+    let out = match applied {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(bulk_db_error(e));
+        }
+    };
+    tx.commit().await.map_err(bulk_db_error)?;
+    if let Some(sink) = state.logs.db_sink() {
+        sink.invalidate_cache();
     }
     Ok(out)
+}
+
+fn bulk_db_error(e: sqlx::Error) -> BackupError {
+    BackupError::status(
+        format!(
+            "import failed while writing the log/rollup/response sections and was rolled back in \
+             full: {e}"
+        ),
+        500,
+        "api_error",
+    )
 }
 
 // -- SQL helpers -------------------------------------------------------------
@@ -2546,8 +2593,45 @@ fn bind_params(row: &Map<String, Value>, cols: &[(String, ColKind)]) -> Vec<(Str
         .collect()
 }
 
-async fn execute_row(
-    db: &Db,
+async fn tx_table_columns(
+    tx: &mut DbTransaction,
+    table: &str,
+) -> Result<Vec<(String, ColKind)>, sqlx::Error> {
+    if tx.is_pg() {
+        let rows = tx
+            .fetch_all(
+                "SELECT column_name, data_type FROM information_schema.columns \
+                 WHERE table_schema = current_schema() AND table_name = :t",
+                &[("t", SqlVal::text(table))],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let name = r.text(0).unwrap_or_default();
+                let decl = r.text(1).unwrap_or_default();
+                (name, kind_from_decl(&decl))
+            })
+            .collect())
+    } else {
+        let rows = tx
+            .fetch_all(&format!("PRAGMA table_info({table})"), &[])
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let name = r.text(1).unwrap_or_default();
+                let decl = r.text(2).unwrap_or_default();
+                (name, kind_from_decl(&decl))
+            })
+            .collect())
+    }
+}
+
+// -- bulk section apply ------------------------------------------------------
+
+async fn execute_tx_row(
+    tx: &mut DbTransaction,
     sql: &str,
     row: &Map<String, Value>,
     cols: &[(String, ColKind)],
@@ -2557,27 +2641,24 @@ async fn execute_row(
         .iter()
         .map(|(k, v)| (k.as_str(), v.clone()))
         .collect();
-    db.execute(sql, &pref).await
+    tx.execute(sql, &pref).await
 }
 
-// -- bulk section apply ------------------------------------------------------
-
-async fn apply_logs(state: &AppState, rows: &[Map<String, Value>]) -> Result<i64, BackupError> {
+async fn apply_logs(
+    tx: &mut DbTransaction,
+    rows: &[Map<String, Value>],
+) -> Result<i64, sqlx::Error> {
     if rows.is_empty() {
         return Ok(0);
     }
-    let Some(db) = state.db().await else {
-        return Ok(0);
-    };
-    let present = table_columns(&db, "request_logs").await?;
+    let present = tx_table_columns(tx, "request_logs").await?;
     let cols = columns_for(&union_columns(rows), &present);
     if !cols.iter().any(|(n, _)| n == "request_id") {
         return Ok(0);
     }
-    let existing_rows = db
+    let existing_rows = tx
         .fetch_all("SELECT request_id FROM request_logs", &[])
-        .await
-        .map_err(db_error)?;
+        .await?;
     let mut existing: HashSet<String> = existing_rows
         .iter()
         .map(|r| r.text(0).unwrap_or_default())
@@ -2591,16 +2672,7 @@ async fn apply_logs(state: &AppState, rows: &[Map<String, Value>]) -> Result<i64
         if existing.contains(rid) {
             continue;
         }
-        execute_row(&db, &sql, row, &cols).await.map_err(|e| {
-            BackupError::status(
-                format!(
-                    "import failed while writing the log/rollup/response sections and was \
-                     rolled back in full: {e}"
-                ),
-                500,
-                "api_error",
-            )
-        })?;
+        execute_tx_row(tx, &sql, row, &cols).await?;
         existing.insert(rid.to_string());
         written += 1;
     }
@@ -2608,21 +2680,17 @@ async fn apply_logs(state: &AppState, rows: &[Map<String, Value>]) -> Result<i64
 }
 
 async fn apply_rollups(
-    state: &AppState,
+    tx: &mut DbTransaction,
     rows: &[Map<String, Value>],
-) -> Result<Map<String, Value>, BackupError> {
+) -> Result<Map<String, Value>, sqlx::Error> {
     let mut out = Map::new();
-    let Some(db) = state.db().await else {
-        out.insert("written".into(), json!(0));
-        out.insert("failed".into(), json!(0));
-        return Ok(out);
-    };
     if rows.is_empty() {
         out.insert("written".into(), json!(0));
         out.insert("failed".into(), json!(0));
         return Ok(out);
     }
-    let present = table_columns(&db, "request_rollups").await?;
+    let is_pg = tx.is_pg();
+    let present = tx_table_columns(tx, "request_rollups").await?;
     let cols = columns_for(&union_columns(rows), &present);
     if !ROLLUP_KEY
         .iter()
@@ -2632,7 +2700,7 @@ async fn apply_rollups(
         out.insert("failed".into(), json!(rows.len()));
         return Ok(out);
     }
-    let sql = if db.is_pg() {
+    let sql = if is_pg {
         let base = build_insert_sql("request_rollups", &cols);
         let updates = cols
             .iter()
@@ -2658,14 +2726,26 @@ async fn apply_rollups(
     };
     let mut written = 0i64;
     let mut failed = 0i64;
-    for row in rows {
-        match execute_row(&db, &sql, row, &cols).await {
-            Ok(n) if n > 0 => written += 1,
-            Ok(_) => {
-                failed += 1;
-                tracing::warn!("backup_rollup_row_ignored");
+    for (idx, row) in rows.iter().enumerate() {
+        // SAVEPOINT before each row: on Postgres a failed statement aborts the
+        // whole transaction until ROLLBACK TO SAVEPOINT. Only savepoint/rollback
+        // failures themselves escape and roll back the whole bulk pass.
+        let sp = format!("wiwi_row_{idx}");
+        tx.execute(&format!("SAVEPOINT {sp}"), &[]).await?;
+        match execute_tx_row(tx, &sql, row, &cols).await {
+            Ok(n) => {
+                tx.execute(&format!("RELEASE SAVEPOINT {sp}"), &[]).await?;
+                if n > 0 {
+                    written += 1;
+                } else {
+                    failed += 1;
+                    tracing::warn!("backup_rollup_row_ignored");
+                }
             }
             Err(e) => {
+                tx.execute(&format!("ROLLBACK TO SAVEPOINT {sp}"), &[])
+                    .await?;
+                tx.execute(&format!("RELEASE SAVEPOINT {sp}"), &[]).await?;
                 failed += 1;
                 tracing::warn!(error = %e, "backup_rollup_row_failed");
             }
@@ -2680,28 +2760,24 @@ async fn apply_rollups(
 }
 
 async fn apply_responses(
-    state: &AppState,
+    tx: &mut DbTransaction,
     rows: &[Map<String, Value>],
-) -> Result<Map<String, Value>, BackupError> {
+) -> Result<Map<String, Value>, sqlx::Error> {
     let mut out = Map::new();
-    let Some(db) = state.db().await else {
-        out.insert("written".into(), json!(0));
-        out.insert("failed".into(), json!(0));
-        return Ok(out);
-    };
     if rows.is_empty() {
         out.insert("written".into(), json!(0));
         out.insert("failed".into(), json!(0));
         return Ok(out);
     }
-    let present = table_columns(&db, "stored_responses").await?;
+    let is_pg = tx.is_pg();
+    let present = tx_table_columns(tx, "stored_responses").await?;
     let cols = columns_for(&union_columns(rows), &present);
     if !cols.iter().any(|(n, _)| n == "id") {
         out.insert("written".into(), json!(0));
         out.insert("failed".into(), json!(rows.len()));
         return Ok(out);
     }
-    let sql = if db.is_pg() {
+    let sql = if is_pg {
         format!(
             "{} ON CONFLICT (id) DO NOTHING",
             build_insert_sql("stored_responses", &cols)
@@ -2720,19 +2796,31 @@ async fn apply_responses(
     };
     let mut written = 0i64;
     let mut failed = 0i64;
-    for row in rows {
-        match execute_row(&db, &sql, row, &cols).await {
-            Ok(n) if n > 0 => written += 1,
-            Ok(_) => {
-                failed += 1;
-                let rid = row.get("id").and_then(Value::as_str).unwrap_or("");
-                tracing::warn!(response_id = rid, "backup_response_row_ignored");
+    for (idx, row) in rows.iter().enumerate() {
+        let sp = format!("wiwi_row_{idx}");
+        tx.execute(&format!("SAVEPOINT {sp}"), &[]).await?;
+        match execute_tx_row(tx, &sql, row, &cols).await {
+            Ok(n) => {
+                tx.execute(&format!("RELEASE SAVEPOINT {sp}"), &[]).await?;
+                if n > 0 {
+                    written += 1;
+                } else {
+                    failed += 1;
+                    let rid = row.get("id").and_then(Value::as_str).unwrap_or("");
+                    tracing::warn!(response_id = rid, "backup_response_row_ignored");
+                }
             }
             Err(e) => {
+                tx.execute(&format!("ROLLBACK TO SAVEPOINT {sp}"), &[])
+                    .await?;
+                tx.execute(&format!("RELEASE SAVEPOINT {sp}"), &[]).await?;
                 failed += 1;
                 tracing::warn!(error = %e, "backup_response_row_failed");
             }
         }
+    }
+    if failed > 0 {
+        tracing::warn!(failed, written, "backup_response_rows_failed");
     }
     out.insert("written".into(), json!(written));
     out.insert("failed".into(), json!(failed));
@@ -2875,7 +2963,10 @@ async fn apply_providers(
     Ok(applied)
 }
 
-async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, Vec<String>) {
+async fn apply_keys(
+    state: &AppState,
+    entries: &[Map<String, Value>],
+) -> Result<(i64, Vec<String>), BackupError> {
     let store = state.config_store().await;
     let mut applied = 0;
     for k in entries {
@@ -2898,16 +2989,18 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
             });
             if let Some(store) = &store {
                 if let Some(secret) = &doc_secret {
-                    let _ = store
+                    store
                         .add_key(provider, label, secret, weight, enabled)
-                        .await;
+                        .await
+                        .map_err(db_error)?;
                 } else {
                     // Secret-less document, existing key: update routing fields
                     // only so the stored credential is preserved (and a
                     // tombstone for this key is cleared so it survives restart).
-                    let _ = store
+                    store
                         .upsert_key_routing(provider, label, weight, enabled, false)
-                        .await;
+                        .await
+                        .map_err(db_error)?;
                 }
             }
         } else {
@@ -2917,8 +3010,7 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
                     secret = store
                         .get_key_secret(provider, label)
                         .await
-                        .ok()
-                        .flatten()
+                        .map_err(db_error)?
                         .unwrap_or_default()
                         .trim()
                         .to_string();
@@ -2926,20 +3018,22 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
             }
             let placeholder = secret.is_empty();
             let enabled = enabled && !placeholder;
-            let mut keys = acct.keys();
-            keys.push(ProviderKey::new(label, secret.clone(), weight, enabled));
-            acct.set_keys(keys);
             if let Some(store) = &store {
                 if secret.is_empty() {
-                    let _ = store
+                    store
                         .upsert_key_routing(provider, label, weight, enabled, false)
-                        .await;
+                        .await
+                        .map_err(db_error)?;
                 } else {
-                    let _ = store
+                    store
                         .add_key(provider, label, &secret, weight, enabled)
-                        .await;
+                        .await
+                        .map_err(db_error)?;
                 }
             }
+            let mut keys = acct.keys();
+            keys.push(ProviderKey::new(label, secret, weight, enabled));
+            acct.set_keys(keys);
         }
         applied += 1;
     }
@@ -2956,10 +3050,13 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
             }
         }
     }
-    (applied, without)
+    Ok((applied, without))
 }
 
-async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
+async fn apply_deployments(
+    state: &AppState,
+    entries: &[Map<String, Value>],
+) -> Result<i64, BackupError> {
     let store = state.config_store().await;
     let mut applied = 0;
     for d in entries {
@@ -2979,12 +3076,15 @@ async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> 
             .find(|x| x.provider.name == provider && x.model_id == model);
         let detached = d.get("detached").and_then(Value::as_bool).unwrap_or(false);
         if detached {
+            if let Some(store) = &store {
+                store
+                    .delete_deployment(group, provider, model)
+                    .await
+                    .map_err(db_error)?;
+            }
             state.router.remove_deployments(group, |x| {
                 x.provider.name == provider && x.model_id == model
             });
-            if let Some(store) = &store {
-                let _ = store.delete_deployment(group, provider, model).await;
-            }
             applied += 1;
             continue;
         }
@@ -3009,41 +3109,6 @@ async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> 
             Some(b) => b,
             None => existing.as_ref().map(|e| e.prompt_cache).unwrap_or(false),
         };
-        if existing.is_some() {
-            // Update in place: preserves id, list position and DepState (health,
-            // inflight, cooldowns) exactly as Python's field mutation does.
-            state
-                .router
-                .update_deployment_weight(group, provider, model, weight);
-            state.router.update_deployment_limits(
-                group,
-                provider,
-                model,
-                rpm,
-                tpm,
-                timeout,
-                max_tokens,
-                prompt_cache,
-            );
-        } else {
-            let dep = Deployment::new(
-                group,
-                acct,
-                model,
-                weight,
-                rpm,
-                tpm,
-                timeout,
-                max_tokens,
-                StringMap::new(),
-                Map::new(),
-                prompt_cache,
-                None,
-                false,
-                None,
-            );
-            state.router.add_deployment(Arc::new(dep));
-        }
         if let Some(store) = &store {
             // Python's `add_deployment` keeps the STORED DB value for an omitted
             // limit (`_UNSET`) and writes NULL for an explicit `null`. Fetch the
@@ -3061,8 +3126,7 @@ async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> 
                         ],
                     )
                     .await
-                    .ok()
-                    .flatten(),
+                    .map_err(db_error)?,
                 None => None,
             };
             let stored_rpm = stored_row
@@ -3106,19 +3170,55 @@ async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> 
             } else {
                 stored_pc
             };
-            let _ = store
+            store
                 .upsert_deployment(
                     group, provider, model, weight, db_rpm, db_tpm, db_timeout, db_mt, db_pc,
                 )
-                .await;
+                .await
+                .map_err(db_error)?;
+        }
+        if existing.is_some() {
+            // Update in place: preserves id, list position and DepState (health,
+            // inflight, cooldowns) exactly as Python's field mutation does.
+            state
+                .router
+                .update_deployment_weight(group, provider, model, weight);
+            state.router.update_deployment_limits(
+                group,
+                provider,
+                model,
+                rpm,
+                tpm,
+                timeout,
+                max_tokens,
+                prompt_cache,
+            );
+        } else {
+            let dep = Deployment::new(
+                group,
+                acct,
+                model,
+                weight,
+                rpm,
+                tpm,
+                timeout,
+                max_tokens,
+                StringMap::new(),
+                Map::new(),
+                prompt_cache,
+                None,
+                true,
+                None,
+            );
+            state.router.add_deployment(Arc::new(dep));
         }
         applied += 1;
     }
     state.router.rebuild_cross_provider_pools();
-    applied
+    Ok(applied)
 }
 
-async fn apply_aliases(state: &AppState, entries: &Map<String, Value>) -> i64 {
+async fn apply_aliases(state: &AppState, entries: &Map<String, Value>) -> Result<i64, BackupError> {
     let base = state
         .config
         .read()
@@ -3141,17 +3241,21 @@ async fn apply_aliases(state: &AppState, entries: &Map<String, Value>) -> i64 {
             }
         }
     }
-    state.router.set_aliases(live.clone());
     if let Some(store) = state.config_store().await {
         let overlay = alias_overlay(&base, &live);
-        let _ = store
+        store
             .set_setting("model_group_alias", &Value::Object(overlay))
-            .await;
+            .await
+            .map_err(db_error)?;
     }
-    entries.len() as i64
+    state.router.set_aliases(live);
+    Ok(entries.len() as i64)
 }
 
-async fn apply_settings(state: &AppState, entries: &Map<String, Value>) -> (i64, i64) {
+async fn apply_settings(
+    state: &AppState,
+    entries: &Map<String, Value>,
+) -> Result<(i64, i64), BackupError> {
     let store = state.config_store().await;
     let mut applied = 0;
     let mut skipped = 0;
@@ -3169,7 +3273,7 @@ async fn apply_settings(state: &AppState, entries: &Map<String, Value>) -> (i64,
             continue;
         }
         if let Some(store) = &store {
-            let _ = store.set_setting(key, value).await;
+            store.set_setting(key, value).await.map_err(db_error)?;
         }
         if key == "alert_rules" {
             if let Some(list) = value.as_array() {
@@ -3186,16 +3290,19 @@ async fn apply_settings(state: &AppState, entries: &Map<String, Value>) -> (i64,
         }
         applied += 1;
     }
-    (applied, skipped)
+    Ok((applied, skipped))
 }
 
-async fn apply_prices(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
+async fn apply_prices(
+    state: &AppState,
+    entries: &[Map<String, Value>],
+) -> Result<i64, BackupError> {
     let store = state.config_store().await;
     let existing_db: HashSet<String> = match &store {
         Some(s) => s
             .load_prices()
             .await
-            .unwrap_or_default()
+            .map_err(db_error)?
             .into_iter()
             .map(|(m, _)| m)
             .collect(),
@@ -3227,7 +3334,10 @@ async fn apply_prices(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
         // not invent a 0-rate base row.
         if let Some(store) = &store {
             if existing_db.contains(mid) || has_base {
-                let _ = store.upsert_price(mid, &Value::Object(write_base)).await;
+                store
+                    .upsert_price(mid, &Value::Object(write_base))
+                    .await
+                    .map_err(db_error)?;
             }
         }
         if let Some(Value::Object(scopes)) = p.get("providers") {
@@ -3236,7 +3346,10 @@ async fn apply_prices(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
                     continue;
                 };
                 if let Some(store) = &store {
-                    let _ = store.upsert_price_scope(mid, scope, rates_map).await;
+                    store
+                        .upsert_price_scope(mid, scope, rates_map)
+                        .await
+                        .map_err(db_error)?;
                 }
                 let mut scope_entry = merged
                     .get("providers")
@@ -3260,7 +3373,7 @@ async fn apply_prices(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
         state.cost.write().insert_entry(mid, merged);
         applied += 1;
     }
-    applied
+    Ok(applied)
 }
 
 async fn apply_users(
@@ -3272,94 +3385,108 @@ async fn apply_users(
         return Ok(id_map);
     };
     let now = wiwi_recovery::wall_clock();
-    for u in entries {
-        let username = u.get("username").and_then(Value::as_str).unwrap_or("");
-        if username.is_empty() {
-            continue;
-        }
-        let role = u.get("role").and_then(Value::as_str).unwrap_or("user");
-        let disabled = u.get("disabled").and_then(Value::as_bool).unwrap_or(false);
-        let password = u.get("password_hash").and_then(Value::as_str);
-        let source_id = u.get("id").and_then(Value::as_str).unwrap_or("");
-        let existing = db
-            .fetch_optional(
-                "SELECT id FROM users WHERE username = :u",
-                &[("u", SqlVal::text(username))],
-            )
-            .await
-            .map_err(db_error)?;
-        if let Some(row) = existing {
-            let existing_id = row.text(0).unwrap_or_default();
-            let mut sets = vec!["role = :r", "disabled = :d", "updated_at = :t"];
-            let mut params: Vec<(&str, SqlVal)> = vec![
-                ("u", SqlVal::text(username)),
-                ("r", SqlVal::text(role)),
-                ("d", SqlVal::int(if disabled { 1 } else { 0 })),
-                ("t", SqlVal::real(now)),
-            ];
-            if let Some(pw) = password.filter(|p| !p.is_empty()) {
-                sets.push("password_hash = :h");
-                params.push(("h", SqlVal::text(pw)));
+    let mut tx = db.begin().await.map_err(users_db_error)?;
+    let result: Result<(), sqlx::Error> = async {
+        for u in entries {
+            let username = u.get("username").and_then(Value::as_str).unwrap_or("");
+            if username.is_empty() {
+                continue;
             }
-            let sql = format!("UPDATE users SET {} WHERE username = :u", sets.join(", "));
-            db.execute(&sql, &params).await.map_err(db_error)?;
-            id_map.insert(source_id.to_string(), existing_id);
-        } else {
-            let mut uid = if source_id.is_empty() {
-                format!("bk{username}")
-            } else {
-                source_id.to_string()
-            };
-            // A source `id` already taken by a DIFFERENT username on this
-            // gateway is re-keyed rather than raising a PK IntegrityError or
-            // clobbering the existing user (mirrors `_apply_users`).
-            let id_taken = db
+            let role = u.get("role").and_then(Value::as_str).unwrap_or("user");
+            let disabled = u.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+            let password = u.get("password_hash").and_then(Value::as_str);
+            let source_id = u.get("id").and_then(Value::as_str).unwrap_or("");
+            let existing = tx
                 .fetch_optional(
-                    "SELECT id FROM users WHERE id = :i",
-                    &[("i", SqlVal::text(uid.as_str()))],
+                    "SELECT id FROM users WHERE username = :u",
+                    &[("u", SqlVal::text(username))],
                 )
-                .await
-                .map_err(db_error)?
-                .is_some();
-            if id_taken {
-                let base = format!("bk{username}");
-                uid = base.clone();
-                let mut n = 0;
-                loop {
-                    let taken = db
-                        .fetch_optional(
-                            "SELECT id FROM users WHERE id = :i",
-                            &[("i", SqlVal::text(uid.as_str()))],
-                        )
-                        .await
-                        .map_err(db_error)?
-                        .is_some();
-                    if !taken {
-                        break;
-                    }
-                    n += 1;
-                    uid = format!("{base}-{n}");
-                }
-            }
-            db.execute(
-                "INSERT INTO users (id, username, password_hash, role, disabled, \
-                 created_at, updated_at) VALUES (:i,:u,:h,:r,:d,:c,:t)",
-                &[
-                    ("i", SqlVal::text(uid.as_str())),
+                .await?;
+            if let Some(row) = existing {
+                let existing_id = row.text(0).unwrap_or_default();
+                let mut sets = vec!["role = :r", "disabled = :d", "updated_at = :t"];
+                let mut params: Vec<(&str, SqlVal)> = vec![
                     ("u", SqlVal::text(username)),
-                    ("h", SqlVal::text(password.unwrap_or(""))),
                     ("r", SqlVal::text(role)),
                     ("d", SqlVal::int(if disabled { 1 } else { 0 })),
-                    ("c", SqlVal::real(now)),
                     ("t", SqlVal::real(now)),
-                ],
-            )
-            .await
-            .map_err(db_error)?;
-            id_map.insert(source_id.to_string(), uid);
+                ];
+                if let Some(pw) = password.filter(|p| !p.is_empty()) {
+                    sets.push("password_hash = :h");
+                    params.push(("h", SqlVal::text(pw)));
+                }
+                let sql = format!("UPDATE users SET {} WHERE username = :u", sets.join(", "));
+                tx.execute(&sql, &params).await?;
+                id_map.insert(source_id.to_string(), existing_id);
+            } else {
+                let mut uid = if source_id.is_empty() {
+                    format!("bk{username}")
+                } else {
+                    source_id.to_string()
+                };
+                // A source `id` already taken by a DIFFERENT username on this
+                // gateway is re-keyed rather than raising a PK IntegrityError or
+                // clobbering the existing user (mirrors `_apply_users`).
+                let id_taken = tx
+                    .fetch_optional(
+                        "SELECT id FROM users WHERE id = :i",
+                        &[("i", SqlVal::text(uid.as_str()))],
+                    )
+                    .await?
+                    .is_some();
+                if id_taken {
+                    let base = format!("bk{username}");
+                    uid = base.clone();
+                    let mut n = 0;
+                    loop {
+                        let taken = tx
+                            .fetch_optional(
+                                "SELECT id FROM users WHERE id = :i",
+                                &[("i", SqlVal::text(uid.as_str()))],
+                            )
+                            .await?
+                            .is_some();
+                        if !taken {
+                            break;
+                        }
+                        n += 1;
+                        uid = format!("{base}-{n}");
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO users (id, username, password_hash, role, disabled, \
+                     created_at, updated_at) VALUES (:i,:u,:h,:r,:d,:c,:t)",
+                    &[
+                        ("i", SqlVal::text(uid.as_str())),
+                        ("u", SqlVal::text(username)),
+                        ("h", SqlVal::text(password.unwrap_or(""))),
+                        ("r", SqlVal::text(role)),
+                        ("d", SqlVal::int(if disabled { 1 } else { 0 })),
+                        ("c", SqlVal::real(now)),
+                        ("t", SqlVal::real(now)),
+                    ],
+                )
+                .await?;
+                id_map.insert(source_id.to_string(), uid);
+            }
         }
+        Ok(())
     }
+    .await;
+    if let Err(e) = result {
+        let _ = tx.rollback().await;
+        return Err(users_db_error(e));
+    }
+    tx.commit().await.map_err(users_db_error)?;
     Ok(id_map)
+}
+
+fn users_db_error(e: sqlx::Error) -> BackupError {
+    BackupError::status(
+        format!("import failed while writing the users section: {e}"),
+        500,
+        "api_error",
+    )
 }
 
 async fn user_exists(db: &Db, user_id: &str) -> bool {
@@ -3533,4 +3660,33 @@ async fn apply_vkeys(
         auth.invalidate_cache();
     }
     Ok(applied)
+}
+
+#[cfg(test)]
+mod parity_unit_tests {
+    use super::{bulk_db_error, users_db_error};
+
+    #[test]
+    fn bulk_and_users_db_errors_use_python_500_api_error_envelope() {
+        let e = bulk_db_error(sqlx::Error::RowNotFound);
+        assert_eq!(e.status, 500);
+        assert_eq!(e.etype, "api_error");
+        assert!(
+            e.message.starts_with(
+                "import failed while writing the log/rollup/response sections and was rolled back in full: "
+            ),
+            "{}",
+            e.message
+        );
+
+        let u = users_db_error(sqlx::Error::RowNotFound);
+        assert_eq!(u.status, 500);
+        assert_eq!(u.etype, "api_error");
+        assert!(
+            u.message
+                .starts_with("import failed while writing the users section: "),
+            "{}",
+            u.message
+        );
+    }
 }

@@ -309,9 +309,12 @@ pub async fn cline_connect(
     // persisted first, the pool keys second — the same ordering the refresh
     // worker uses.
     if let Some(store) = state.config_store().await {
-        let _ = store
+        if let Err(e) = store
             .set_setting(&cline_setting_key(&provider), &Value::Object(record))
-            .await;
+            .await
+        {
+            return err(500, "api_error", e.to_string());
+        }
     }
     let written = state
         .cline_worker()
@@ -589,9 +592,12 @@ pub async fn cline_oauth_callback(
         .and_then(Value::as_str)
         .map(str::to_string);
     if let Some(store) = state.config_store().await {
-        let _ = store
+        if let Err(e) = store
             .set_setting(&cline_setting_key(&provider), &Value::Object(record))
-            .await;
+            .await
+        {
+            return err(500, "api_error", e.to_string());
+        }
     }
     let written = state
         .cline_worker()
@@ -645,7 +651,9 @@ pub async fn cline_disconnect(
         );
     }
     if let Some(store) = state.config_store().await {
-        let _ = store.delete_setting(&cline_setting_key(&provider)).await;
+        if let Err(e) = store.delete_setting(&cline_setting_key(&provider)).await {
+            return err(500, "api_error", e.to_string());
+        }
     }
     // Reclaim the per-provider lock / generation counter / dead-code entry
     // and — the point of this call — clear the refresh circuit. Nothing
@@ -1424,10 +1432,14 @@ fn _dep(_: &Deployment) {}
 /// login. `create_app` must merge this router (see `app.rs`) or the redirect
 /// flow 404s even though the paste-code flow still works.
 pub fn router() -> Router<SharedState> {
-    Router::new().route(
-        "/cline/oauth/callback",
-        axum::routing::get(cline_oauth_callback),
-    )
+    Router::new()
+        .route(
+            "/cline/oauth/callback",
+            axum::routing::get(cline_oauth_callback),
+        )
+        .method_not_allowed_fallback(|| async {
+            json_response(405, json!({"detail": "Method Not Allowed"}), &[])
+        })
 }
 
 #[cfg(test)]

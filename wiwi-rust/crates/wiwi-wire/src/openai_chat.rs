@@ -702,7 +702,7 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
             json!(turn.text)
         },
     );
-    if let Some(refusal) = &turn.refusal {
+    if let Some(refusal) = turn.refusal.as_ref().filter(|s| !s.is_empty()) {
         // Own slot, not content (AUDIT #618). The adapter mirrored the
         // refusal into text for refusal-less dialects; undo that mirror here
         // only.
@@ -777,7 +777,7 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     }
     // The matched stop sequence (AUDIT #497) rides next to the finish_reason
     // that describes it.
-    if let Some(seq) = &turn.stop_sequence {
+    if let Some(seq) = turn.stop_sequence.as_ref().filter(|s| !s.is_empty()) {
         choice.insert("stop_sequence".to_string(), json!(seq));
     }
 
@@ -1104,7 +1104,7 @@ impl ChatStreamEncoder {
             None
         };
         out.extend(self.shell(json!({}), Some(fr)));
-        if let Some(seq) = stop_seq {
+        if let Some(seq) = stop_seq.filter(|s| !s.is_empty()) {
             self.choice.insert("stop_sequence".to_string(), json!(seq));
             out.extend(self.render_choice());
         }
@@ -1526,6 +1526,62 @@ mod tests {
         assert_eq!(msg["refusal"], json!("no"));
         // text == refusal: the mirrored text is removed from content.
         assert_eq!(msg["content"], Value::Null);
+    }
+
+    #[test]
+    fn empty_refusal_and_stop_sequence_are_omitted() {
+        let turn = ir::AssistantTurn {
+            text: String::new(),
+            refusal: Some(String::new()),
+            stop_sequence: Some(String::new()),
+            ..Default::default()
+        };
+        let body = encode_response(&turn, "m", "r");
+        assert!(body["choices"][0]["message"].get("refusal").is_none());
+        assert!(body["choices"][0].get("stop_sequence").is_none());
+        assert_eq!(body["choices"][0]["message"]["content"], Value::Null);
+
+        // Empty refusal with non-empty text must not null out content.
+        let turn2 = ir::AssistantTurn {
+            text: "hi".into(),
+            refusal: Some(String::new()),
+            ..Default::default()
+        };
+        let body2 = encode_response(&turn2, "m", "r");
+        assert_eq!(body2["choices"][0]["message"]["content"], json!("hi"));
+    }
+
+    #[test]
+    fn stream_empty_stop_sequence_emits_no_extra_chunk() {
+        let count_frames = |seq: Option<&str>| {
+            let mut enc = ChatStreamEncoder::new("m", "r1", false);
+            let mut raw = Vec::new();
+            for d in [
+                start(),
+                dl::IRStreamDelta::Finish(dl::Finish {
+                    stop_reason: Some(ir::StopReason::Stop),
+                    stop_sequence: seq.map(str::to_string),
+                }),
+            ] {
+                if let Some(chunk) = enc.feed(&d) {
+                    raw.extend(chunk);
+                }
+            }
+            raw.extend(enc.final_frame(None, None));
+            events(&raw)
+        };
+        let none_frames = count_frames(None);
+        assert!(none_frames
+            .iter()
+            .all(|f| f["choices"][0].get("stop_sequence").is_none()));
+        let empty_frames = count_frames(Some(""));
+        assert_eq!(empty_frames, none_frames);
+        let named_frames = count_frames(Some("END"));
+        assert_eq!(named_frames.len(), none_frames.len() + 1);
+        assert_eq!(
+            named_frames.last().unwrap()["choices"][0]["stop_sequence"],
+            json!("END")
+        );
     }
 
     fn start() -> dl::IRStreamDelta {

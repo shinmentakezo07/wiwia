@@ -185,14 +185,13 @@ pub fn percentile_with_samples(samples: &[f64], hist: Option<&Hist>) -> f64 {
     }
     let mut merged: Vec<f64> = samples.to_vec();
     if let Some(h) = hist {
-        if !h.is_empty() {
-            for (idx, cnt) in h {
-                let edge = bin_edge(*idx);
-                merged.extend(std::iter::repeat_n(edge, *cnt as usize));
-            }
-            merged.sort_by(|a, b| a.partial_cmp(b).expect("finite sample values"));
+        for (idx, cnt) in h {
+            let edge = bin_edge(*idx);
+            merged.extend(std::iter::repeat_n(edge, *cnt as usize));
         }
     }
+    // Raw samples must be sorted even without a histogram; never panic on NaN.
+    merged.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = merged.len();
     let target = 1usize.max((n as f64 * 0.95).ceil() as usize).min(n);
     merged[target - 1]
@@ -372,6 +371,19 @@ mod tests {
         let empty = Hist::new();
         assert_eq!(percentile_with_samples(&[40.0, 80.0], Some(&empty)), 80.0);
         assert_eq!(percentile_with_samples(&[], None), 0.0);
+    }
+
+    #[test]
+    fn percentile_with_unsorted_raw_samples_and_no_hist() {
+        assert_eq!(
+            percentile_with_samples(&[100.0, 10.0, 40.0, 80.0, 20.0], None),
+            100.0
+        );
+        let unsorted: Vec<f64> = (1..=20).rev().map(|v| v as f64).collect();
+        assert_eq!(percentile_with_samples(&unsorted, None), 19.0);
+        // NaN in samples must not panic the sort.
+        let nan_sorted = percentile_with_samples(&[f64::NAN, 50.0], None);
+        assert!(nan_sorted.is_nan() || nan_sorted == 50.0);
     }
 
     #[test]

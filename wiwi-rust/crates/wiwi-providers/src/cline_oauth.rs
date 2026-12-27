@@ -70,22 +70,79 @@ fn percent_decode(s: &str) -> Result<String, std::str::Utf8Error> {
 /// (invalid for any base64 alphabet — Cline's signature produces this, so
 /// trailing characters are dropped until the length is valid).
 fn b64_decode(raw: &str) -> Result<Vec<u8>, String> {
-    use base64::Engine;
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::engine::DecodePaddingMode;
+
     let mut candidate = raw.trim().to_string();
     while candidate.len() % 4 == 1 {
-        candidate.pop();
+        if candidate.pop().is_none() {
+            break;
+        }
     }
     let pad = candidate.len() % 4;
     if pad != 0 {
         candidate.push_str(&"=".repeat(4 - pad));
     }
-    if let Ok(v) = base64::engine::general_purpose::STANDARD.decode(&candidate) {
-        return Ok(v);
+    if !candidate.is_ascii() {
+        return Err("not a base64 token blob".to_string());
     }
-    if let Ok(v) = base64::engine::general_purpose::URL_SAFE.decode(&candidate) {
-        return Ok(v);
+
+    let config = GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical)
+        .with_decode_allow_trailing_bits(true);
+    let engine = GeneralPurpose::new(&base64::alphabet::STANDARD, config);
+    for url_safe in [false, true] {
+        let mut filtered = Vec::with_capacity(candidate.len());
+        for b in candidate.bytes() {
+            let b = if url_safe {
+                match b {
+                    b'-' => b'+',
+                    b'_' => b'/',
+                    other => other,
+                }
+            } else {
+                b
+            };
+            if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=' {
+                filtered.push(b);
+            }
+        }
+        if let Some(out) = decode_binascii_relaxed(&engine, &filtered) {
+            return Ok(out);
+        }
     }
     Err("not a base64 token blob".to_string())
+}
+
+/// Equivalent of non-strict `binascii.a2b_base64` on translated alphabet:
+/// decode complete quanta, stop once a padded quantum closes, and reject an
+/// unfinished unpadded tail (CPython ignores trailing characters after `=`).
+fn decode_binascii_relaxed(
+    engine: &base64::engine::general_purpose::GeneralPurpose,
+    filtered: &[u8],
+) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let mut out = Vec::with_capacity(filtered.len() / 4 * 3);
+    let mut pos = 0;
+    while pos + 4 <= filtered.len() {
+        let quad = &filtered[pos..pos + 4];
+        if quad == b"====" {
+            return Some(out);
+        }
+        if quad.contains(&b'=') {
+            return engine.decode(quad).ok().map(|mut tail| {
+                out.append(&mut tail);
+                out
+            });
+        }
+        out.extend(engine.decode(quad).ok()?);
+        pos += 4;
+    }
+    if pos == filtered.len() || filtered[pos..].iter().all(|&b| b == b'=') {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -425,6 +482,22 @@ pub fn parse_expires_at(expires_at: Option<&str>) -> Option<f64> {
             return Some(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
         }
     }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%dT%H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+    ] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(s, fmt) {
+            return Some(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        if let Some(naive) = date.and_hms_opt(0, 0, 0) {
+            let dt = naive.and_utc();
+            return Some(dt.timestamp() as f64);
+        }
+    }
     None
 }
 
@@ -517,12 +590,31 @@ mod tests {
     }
 
     #[test]
+    fn b64_decode_matches_python_non_strict_alphabets_and_padding() {
+        let blob = "eyJhY2Nlc3NUb2tlbiI6ImF0MSIsInJlZnJlc2hUb2tlbiI6InJ0MSJ9";
+        let wrapped = format!("{} \n{}\n{}", &blob[..10], &blob[10..20], &blob[20..]);
+        assert_eq!(
+            b64_decode(&wrapped).unwrap(),
+            br#"{"accessToken":"at1","refreshToken":"rt1"}"#.to_vec()
+        );
+        // Standard pass strips '-' and '_' as non-alphabet chars before decode.
+        assert_eq!(b64_decode("ab-_cd==").unwrap(), vec![0x69, 0xb7, 0x1d]);
+        assert_eq!(b64_decode("YR==").unwrap(), b"a".to_vec());
+        assert_eq!(b64_decode("YQ").unwrap(), b"a".to_vec());
+        assert_eq!(b64_decode("a").unwrap(), b"".to_vec());
+    }
+
+    #[test]
     fn parse_expires_at_accepts_python_fromisoformat_forms() {
         let rfc = parse_expires_at(Some("2026-01-01T00:00:00.000Z")).unwrap();
         let space = parse_expires_at(Some("2026-01-01 00:00:00")).unwrap();
         assert!((rfc - space).abs() < 1e-6);
         let off = parse_expires_at(Some("2026-01-01T02:00:00+0200")).unwrap();
         assert!((rfc - off).abs() < 1e-6);
+        let date_only = parse_expires_at(Some("2026-01-01")).unwrap();
+        assert!((date_only - rfc).abs() < 1e-6);
+        let colon_off = parse_expires_at(Some("2026-01-01 02:00:00+02:00")).unwrap();
+        assert!((colon_off - rfc).abs() < 1e-6);
         assert_eq!(parse_expires_at(Some("")), None);
         assert_eq!(parse_expires_at(Some("not-a-date")), None);
     }

@@ -381,9 +381,9 @@ pub struct StreamJournal {
 
 #[derive(Debug, Default)]
 struct JournalState {
-    /// Per-journal byte cap tripped: stop appending for the rest of the
-    /// stream. Replay degrades to the first max_bytes of chunks (the done
-    /// record never lands, so tail-followers expire by TTL).
+    /// Per-journal byte cap tripped: stop appending DATA for the rest of the
+    /// stream. Replay degrades to the chunks already on disk; the terminal
+    /// done marker still lands past the cap so tail-followers terminate.
     overflow: bool,
     fh: Option<tokio::fs::File>,
     /// Buffered append path: a per-chunk write was the streaming hot path.
@@ -591,25 +591,10 @@ impl StreamJournal {
                 .unwrap_or(0),
         };
         if size + payload.len() as i64 > self.max_bytes && !terminal {
-            // The Python writes each record as it arrives, so records before
-            // the overflow stay replayable. Here the payload is a batch, so
-            // land the largest whole-record prefix that still fits (a partial
-            // line is unparseable) before latching overflow.
-            let room = (self.max_bytes - size).max(0).min(payload.len() as i64) as usize;
-            let take = payload[..room]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            if take > 0 {
-                st.fh
-                    .as_mut()
-                    .expect("fh opened above")
-                    .write_all(&payload[..take])
-                    .await?;
-                size += take as i64;
-                st.size = Some(size);
-            }
+            // Python `_write_locked`: when a batch crosses the byte cap, latch
+            // `_overflow` and drop the ENTIRE batch (no partial prefix write),
+            // leaving `_size` unchanged. Later non-terminal writes short-circuit
+            // above; only the terminal done marker bypasses the cap.
             st.overflow = true;
             return Ok(());
         }
@@ -1762,6 +1747,9 @@ mod tests {
         // record fits under the cap and the second crosses it.
         let big = vec![b'x'; 400];
         j.append(1, &big, false, None).await.unwrap();
+        // Flush record 1 first so the cap-crossing append lands in its own
+        // batch (Python drops the whole crossing batch, not a prefix).
+        j.flush().await.unwrap();
         j.append(2, &big, false, None).await.unwrap(); // pushes past 1 KiB
         j.finish(2).await.unwrap();
         // Replay degrades to the data records that fit, but the tiny terminal
@@ -1769,6 +1757,37 @@ mod tests {
         // terminates instead of waiting for the TTL (round 229).
         assert!(s.is_complete("cap"));
         assert_eq!(s.read_after("cap", 0).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn overflow_drops_whole_crossing_batch_and_all_later_data() {
+        let tmp = TempDir::new();
+        let s = store(&tmp);
+        let j = StreamJournal::new(s.path_for("batchcap"), 1024);
+        // First flush lands comfortably under the cap.
+        j.append(1, b"data: one\n\n", false, None).await.unwrap();
+        j.flush().await.unwrap();
+        let first = s.read_after("batchcap", 0);
+        assert_eq!(first.len(), 1);
+
+        // Two records in ONE flush whose combined size crosses the cap (the
+        // first record alone still fits in the remaining room): Python drops
+        // the whole payload, not the record prefix that fits.
+        j.append(2, &[b'a'; 300], false, None).await.unwrap();
+        j.append(3, &[b'c'; 600], false, None).await.unwrap();
+        j.flush().await.unwrap();
+        assert_eq!(s.read_after("batchcap", 0).len(), 1);
+
+        // Once latched, even a tiny subsequent batch is skipped...
+        j.append(4, b"x", false, None).await.unwrap();
+        j.flush().await.unwrap();
+        assert_eq!(s.read_after("batchcap", 0).len(), 1);
+
+        // ...but the terminal done marker still lands and completes the journal.
+        j.finish(4).await.unwrap();
+        assert!(s.is_complete("batchcap"));
+        let recs = s.read_after("batchcap", 0);
+        assert_eq!(recs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
     }
 
     // -- the sweeper lifecycle -------------------------------------------------

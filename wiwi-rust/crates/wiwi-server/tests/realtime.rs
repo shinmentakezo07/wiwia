@@ -217,10 +217,11 @@ async fn a_refusal_is_a_readable_json_body() {
 
 // --- the route registers and the disabled surface 404s -----------------------
 
-/// The route is registered: a plain GET (no upgrade headers) is the
-/// extractor's 400, not the SPA fallback's 404.
+/// Python's `@api.websocket("/realtime")` only matches WebSocket scopes: a
+/// plain HTTP GET (no upgrade headers) gets the API 404, not the extractor's
+/// 400, and the same response with `enabled: true` or `false`.
 #[tokio::test]
-async fn the_route_is_registered() {
+async fn plain_http_get_is_404_like_python() {
     for enabled in ["  enabled: true\n", "  enabled: false\n"] {
         let app = build_app(&config(enabled)).await;
         let resp = app
@@ -232,7 +233,19 @@ async fn the_route_is_registered() {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status().as_u16(), 400, "for realtime {enabled:?}");
+        assert_eq!(resp.status().as_u16(), 404, "for realtime {enabled:?}");
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["message"], "Not Found");
+        assert_eq!(body["error"]["type"], "not_found_error");
     }
 }
 

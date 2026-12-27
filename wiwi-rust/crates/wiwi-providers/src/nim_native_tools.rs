@@ -2,8 +2,6 @@
 //! tool markup leaked by NVIDIA NIM into ordinary IR tool-call deltas.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
@@ -491,10 +489,7 @@ fn coerce_text_inner(value: &str, schema: &Map<String, Value>) -> Option<Value> 
     let vt = schema_type(schema);
     let stripped = value.trim();
     match vt.as_deref() {
-        Some("integer") => stripped
-            .parse::<i64>()
-            .ok()
-            .map(|i| Value::Number(i.into())),
+        Some("integer") => parse_python_integer(stripped),
         Some("number") => serde_json::from_str::<Value>(stripped)
             .ok()
             .filter(|v| v.is_number()),
@@ -525,15 +520,43 @@ fn coerce_text_inner(value: &str, schema: &Map<String, Value>) -> Option<Value> 
     }
 }
 
-static CALL_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Python `int(stripped)` grammar for base 10: optional sign and single
+/// underscores between digits (no leading/trailing/doubled underscore).
+fn parse_python_integer(stripped: &str) -> Option<Value> {
+    let (negative, digits) = match stripped.as_bytes().first() {
+        Some(b'-') => (true, &stripped[1..]),
+        Some(b'+') => (false, &stripped[1..]),
+        _ => (false, stripped),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    for part in digits.split('_') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let mut normalized: String = digits.chars().filter(|c| *c != '_').collect();
+    if negative {
+        normalized.insert(0, '-');
+    }
+    if let Ok(i) = normalized.parse::<i64>() {
+        return Some(Value::Number(i.into()));
+    }
+    if !negative {
+        if let Ok(u) = normalized.parse::<u64>() {
+            return Some(Value::Number(u.into()));
+        }
+    }
+    // serde_json without arbitrary_precision stores wider integers as finite
+    // floats; still accept them rather than dropping the whole tool argument.
+    serde_json::from_str::<Value>(&normalized)
+        .ok()
+        .filter(Value::is_number)
+}
 
 fn uuid_hex() -> String {
-    let seq = CALL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{nanos:032x}{seq:08x}")
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// Port of `native_calls_to_deltas`.
@@ -622,10 +645,12 @@ pub fn detect_native_markup(text: &str) -> Option<(usize, usize, String)> {
 }
 
 fn skip_ws(text: &str, cursor: usize) -> usize {
-    let bytes = text.as_bytes();
     let mut c = cursor;
-    while c < bytes.len() && (bytes[c] as char).is_whitespace() {
-        c += 1;
+    while let Some(ch) = text.get(c..).and_then(|rest| rest.chars().next()) {
+        if !ch.is_whitespace() {
+            break;
+        }
+        c += ch.len_utf8();
     }
     c
 }
@@ -738,6 +763,51 @@ mod tests {
             calls[0].arguments["edits"][0]["old"],
             serde_json::json!("a")
         );
+    }
+
+    #[test]
+    fn integer_coercion_supports_python_signs_underscores_and_u64() {
+        let schema = serde_json::json!({"type": "integer"});
+        let schema = schema.as_object().unwrap();
+        assert_eq!(
+            coerce_text("1_000", schema).unwrap(),
+            serde_json::json!(1000)
+        );
+        assert_eq!(coerce_text(" +12 ", schema).unwrap(), serde_json::json!(12));
+        assert_eq!(
+            coerce_text("18446744073709551615", schema).unwrap(),
+            serde_json::json!(u64::MAX)
+        );
+        assert_eq!(
+            coerce_text("-9223372036854775808", schema).unwrap(),
+            serde_json::json!(i64::MIN)
+        );
+        for bad in ["_1", "1_", "1__2", "+", "1.0"] {
+            assert!(coerce_text(bad, schema).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn native_tool_call_ids_are_uuid4_hex_and_skip_ws_is_unicode_aware() {
+        let calls = vec![NativeToolCall {
+            index: 0,
+            name: "f".into(),
+            arguments: Map::new(),
+        }];
+        let out = native_calls_to_deltas(&calls, &mut HashSet::new(), &mut HashMap::new());
+        let dl::IRStreamDelta::ToolCallOpen(open) = &out[0] else {
+            panic!("expected ToolCallOpen");
+        };
+        let hex = open.id.strip_prefix("call_nim_").unwrap();
+        assert_eq!(hex.len(), 32);
+        assert!(hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(&hex[12..13], "4");
+        assert!(matches!(&hex[16..17], "8" | "9" | "a" | "b"));
+
+        let text = "\u{2003}\u{00a0}x";
+        assert_eq!(skip_ws(text, 0), text.len() - 1);
     }
 
     #[test]

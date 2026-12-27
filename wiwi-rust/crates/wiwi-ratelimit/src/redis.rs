@@ -14,7 +14,7 @@
 //! a reservation). The uid is the request id when one is given, which is
 //! what lets `record_tokens` reconcile the estimate down to actual usage.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
@@ -28,8 +28,6 @@ const WINDOW_S: f64 = 60.0;
 /// connection manager's default retry schedule.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
-/// After a connect failure, skip Redis attempts for this long.
-const FAILURE_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Sorted-set member: `{ts}:{cost}:{uid}`.
 fn member(ts: f64, cost: i64, uid: &str) -> String {
@@ -54,9 +52,6 @@ pub struct RedisRateLimiter {
     /// Serializes connection attempts only; normal requests clone the
     /// manager under a read lock and never wait for a connect.
     connect_lock: tokio::sync::Mutex<()>,
-    /// Time of the last failed connect attempt, for a short circuit-breaker
-    /// that keeps the degraded path fast when Redis is down.
-    last_failure: std::sync::Mutex<Option<Instant>>,
     /// Set by `close()`: subsequent calls serve from local windows, as Python's
     /// calls do once `self._redis.aclose()` makes every Redis command raise.
     closed: std::sync::atomic::AtomicBool,
@@ -79,7 +74,6 @@ impl RedisRateLimiter {
             client,
             conn: tokio::sync::RwLock::new(None),
             connect_lock: tokio::sync::Mutex::new(()),
-            last_failure: std::sync::Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -92,26 +86,6 @@ impl RedisRateLimiter {
         *self.conn.write().await = None;
     }
 
-    fn in_failure_cooldown(&self) -> bool {
-        self.last_failure
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
-            .is_some_and(|at| at.elapsed() < FAILURE_COOLDOWN)
-    }
-
-    fn mark_failure(&self) {
-        if let Ok(mut guard) = self.last_failure.lock() {
-            *guard = Some(Instant::now());
-        }
-    }
-
-    fn clear_failure(&self) {
-        if let Ok(mut guard) = self.last_failure.lock() {
-            *guard = None;
-        }
-    }
-
     /// The shared connection, or `None` when Redis is unusable (the caller
     /// then takes the local path).
     async fn connection(&self) -> Option<ConnectionManager> {
@@ -122,15 +96,9 @@ impl RedisRateLimiter {
         if let Some(c) = self.conn.read().await.clone() {
             return Some(c);
         }
-        if self.in_failure_cooldown() {
-            return None;
-        }
         let _connecting = self.connect_lock.lock().await;
         if let Some(c) = self.conn.read().await.clone() {
             return Some(c);
-        }
-        if self.in_failure_cooldown() {
-            return None;
         }
         let config = ConnectionManagerConfig::new()
             .set_connection_timeout(CONNECT_TIMEOUT)
@@ -140,12 +108,10 @@ impl RedisRateLimiter {
             .set_max_delay(100);
         match client.get_connection_manager_with_config(config).await {
             Ok(c) => {
-                self.clear_failure();
                 *self.conn.write().await = Some(c.clone());
                 Some(c)
             }
             Err(e) => {
-                self.mark_failure();
                 tracing::debug!(
                     error = %e,
                     "redis rate limiter unreachable; using per-process windows"
@@ -451,7 +417,6 @@ mod tests {
             client: None,
             conn: tokio::sync::RwLock::new(None),
             connect_lock: tokio::sync::Mutex::new(()),
-            last_failure: std::sync::Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
         };
         tokio::runtime::Builder::new_current_thread()
@@ -469,19 +434,34 @@ mod tests {
             });
     }
 
-    /// The failure cooldown short-circuits connection attempts, so a downed
-    /// Redis does not stall the first request of every tick.
-    #[test]
-    fn failure_cooldown_skips_connect_attempts() {
-        let l = RedisRateLimiter::new("redis://127.0.0.1:1/", None, None);
-        *l.last_failure.lock().unwrap() = Some(Instant::now());
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                assert!(l.connection().await.is_none());
-            });
+    #[tokio::test]
+    async fn failed_connect_has_no_cooldown_before_recovery() {
+        // Python has no `_disabled_until` circuit breaker: every call after a
+        // failed Redis connect retries Redis and falls back per call. Recover
+        // on the SAME address immediately (well inside the old 2s cooldown).
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let l = RedisRateLimiter::new(&format!("redis://{addr}/0"), Some(2), None);
+        assert!(l.connection().await.is_none());
+
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let state = Arc::new(Mutex::new(MockRedis::default()));
+        let server_state = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let s = Arc::clone(&server_state);
+                tokio::spawn(serve_conn(stream, s));
+            }
+        });
+        assert_eq!(l.check("k", Some(2), None, 0, "r1").await, (true, 0));
+        assert_eq!(
+            l.local.window_count(),
+            0,
+            "recovered call must reach Redis immediately, not 2s-cooldown memory"
+        );
+        assert_eq!(state.lock().await.zsets["k:rpm"].len(), 1);
+        server.abort();
     }
 
     #[tokio::test]

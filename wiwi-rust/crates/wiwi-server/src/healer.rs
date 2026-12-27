@@ -581,7 +581,8 @@ impl HealthHealer {
         let now = monotonic();
         provider.update_key(label, |k| {
             let remaining = (k.cooldown_until - now).max(0.0);
-            let ra = retry_after.unwrap_or(30.0);
+            // Python `retry_after or 30.0`: an explicit 0.0 is falsy -> 30.0.
+            let ra = retry_after.filter(|r| *r != 0.0).unwrap_or(30.0);
             let window = remaining.max(ra.clamp(1.0, 300.0));
             k.mark_cooling(window);
         });
@@ -927,6 +928,32 @@ mod tests {
         ));
         router.upsert_provider(acct.clone());
         acct
+    }
+
+    #[test]
+    fn extend_cooling_treats_zero_retry_after_as_30s_default() {
+        let router = make_router();
+        let acct = add_provider(
+            &router,
+            "p1",
+            "openai",
+            "http://127.0.0.1:1",
+            vec![ProviderKey::new("k1", "sk", 1, true)],
+        );
+        let healer = HealthHealer::from_router(router, HealerSettings::default());
+        healer.extend_cooling(&acct, "k1", Some(0.0));
+        acct.update_key("k1", |k| {
+            let remaining = k.cooldown_until - monotonic();
+            assert!(
+                remaining > 28.0 && remaining <= 30.5,
+                "retry_after=0 should cool for ~30s, got {remaining}"
+            );
+        });
+        healer.extend_cooling(&acct, "k1", Some(500.0));
+        acct.update_key("k1", |k| {
+            let remaining = k.cooldown_until - monotonic();
+            assert!(remaining > 295.0 && remaining <= 300.5, "{remaining}");
+        });
     }
 
     fn add_dep(

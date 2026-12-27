@@ -138,23 +138,26 @@ pub fn timeseries(
     }
     let size = bucket_size_for(minutes);
     let win = window_events(events, minutes, now);
+    let floor_bucket = |ts: f64| ((ts / size as f64).floor() as i64) * size;
     let (n_buckets, first_t) = if minutes > 0 {
         let n = (minutes * 60 / size).max(1);
-        ((n as usize), (now as i64 / size) * size - (n - 1) * size)
+        ((n as usize), floor_bucket(now) - (n - 1) * size)
     } else {
-        let mut starts: Vec<i64> = win.iter().map(|e| (e.ts as i64 / size) * size).collect();
+        let mut starts: Vec<i64> = win.iter().map(|e| floor_bucket(e.ts)).collect();
         starts.sort_unstable();
         starts.dedup();
         match (starts.first(), starts.last()) {
             (Some(a), Some(b)) => (((b - a) / size + 1) as usize, *a),
-            _ => (0, (now as i64 / size) * size),
+            _ => (0, floor_bucket(now)),
         }
     };
     let mut token_buckets = vec![[0i64; 5]; n_buckets];
     let mut tps_buckets: Vec<Vec<f64>> = vec![Vec::new(); n_buckets];
     let mut req_buckets = vec![0i64; n_buckets];
     for e in &win {
-        let mut idx = (e.ts as i64 - first_t) / size;
+        // Python `int((e.ts - first_t) // size)` — floor of float quotient,
+        // not integer division after truncating `e.ts`.
+        let mut idx = ((e.ts - first_t as f64) / size as f64).floor() as i64;
         if n_buckets == 0 {
             continue;
         }
@@ -202,4 +205,40 @@ pub fn timeseries(
             .collect()
     };
     Ok(json!({"bucket_seconds": size, "metric": metric, "buckets": buckets}))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event_at(ts: f64, tok_in: i64) -> LogEvent {
+        LogEvent {
+            stream: LogStream::Request,
+            ts,
+            tok_in,
+            ..LogEvent::default()
+        }
+    }
+
+    #[test]
+    fn all_time_bucket_start_uses_float_floor_for_fractional_ts() {
+        // size = 86400 for minutes == 0: Python int(-0.5 // 86400) * 86400 = -86400,
+        // whereas truncating ts first gave 0.
+        let events = vec![event_at(-0.5, 10)];
+        let out = timeseries(&events, "minute", "tokens", 0, 100.0).unwrap();
+        let buckets = out["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0]["t"], -86400);
+        assert_eq!(buckets[0]["tok_in"], 10);
+    }
+
+    #[test]
+    fn fractional_timestamps_on_bucket_edges_stay_in_their_bucket() {
+        // now = 1019.0, minutes = 5 -> size = 60, first_t = 960 - 240 = 720.
+        let events = vec![event_at(779.999, 1), event_at(780.0, 2)];
+        let out = timeseries(&events, "minute", "tokens", 5, 1019.0).unwrap();
+        let buckets = out["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 5);
+        assert_eq!(buckets[0]["tok_in"], 1);
+        assert_eq!(buckets[1]["tok_in"], 2);
+    }
 }

@@ -4,6 +4,7 @@
 //! (inline YAML) > `wiwi.yaml`. `.env` is loaded first (dotenv,
 //! `override = false`) so real environment variables win.
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -239,13 +240,25 @@ async fn run_reload_supervisor(
     }
 }
 
+fn inline_config(raw: &str) -> Result<Option<wiwi_config::WiwiConfig>, String> {
+    // Python `if config_yaml:` — any non-empty string is truthy (including
+    // whitespace-only, which yaml.safe_load parses to None -> {} defaults).
+    if raw.is_empty() {
+        Ok(None)
+    } else {
+        load_config_from_string(raw)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn build_config(cli: &Cli) -> Result<wiwi_config::WiwiConfig, String> {
     if let Some(path) = &cli.config {
         return load_config(path).map_err(|e| e.to_string());
     }
     if let Ok(raw) = std::env::var("WIWI_CONFIG") {
-        if !raw.trim().is_empty() {
-            return load_config_from_string(&raw).map_err(|e| e.to_string());
+        if let Some(cfg) = inline_config(&raw)? {
+            return Ok(cfg);
         }
     }
     load_config("wiwi.yaml").map_err(|e| e.to_string())
@@ -393,15 +406,48 @@ async fn main() {
     );
     tracing::info!(%addr, "wiwi listening");
     let shutdown_state = state.clone();
+    let (drain_start_tx, drain_start_rx) = tokio::sync::oneshot::channel::<()>();
     let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let sigterm = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    sig.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let sigterm = std::future::pending::<()>();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = sigterm => {}
+        }
         shutdown_state.shutdown().await;
-    });
-    if let Err(e) = serve.await {
+        let _ = drain_start_tx.send(());
+    })
+    .into_future();
+    // Python uvicorn `timeout_graceful_shutdown=5`: once shutdown begins,
+    // in-flight connections (e.g. unbounded SSE streams) have at most 5s to
+    // drain before the server future is dropped and the process exits.
+    tokio::pin!(serve);
+    let drain_deadline = async move {
+        let _ = drain_start_rx.await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    };
+    tokio::pin!(drain_deadline);
+    let result = tokio::select! {
+        r = &mut serve => r,
+        _ = &mut drain_deadline => Ok(()),
+    };
+    if let Err(e) = result {
         eprintln!("wiwi: server error: {e}");
         std::process::exit(1);
     }
@@ -417,6 +463,13 @@ fn _shared(state: Arc<AppState>) -> Arc<AppState> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn whitespace_only_wiwi_config_loads_defaults_like_python() {
+        assert!(inline_config("").unwrap().is_none());
+        let cfg = inline_config("   \n  ").unwrap().expect("truthy string");
+        assert!(cfg.model_list.is_empty());
+    }
 
     #[test]
     fn platform_port_matches_python_rules() {

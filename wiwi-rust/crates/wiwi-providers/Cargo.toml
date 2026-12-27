@@ -22,3 +22,4 @@ license.workspace = true
   url = { workspace = true }
   percent-encoding = { workspace = true }
   parking_lot = { workspace = true }
+  uuid = { workspace = true }

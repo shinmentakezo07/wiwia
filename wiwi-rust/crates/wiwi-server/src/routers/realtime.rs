@@ -183,20 +183,47 @@ impl IntoResponse for Refuse {
     }
 }
 
-/// The `WebSocketUpgrade` extractor rejects non-WebSocket requests (405/400);
-/// our handler runs only after it succeeded, so its `Err` case is unreachable
-/// in practice — but a rejection must still be readable, not a panic.
+/// The `WebSocketUpgrade` extractor rejects non-WebSocket requests (400/405).
+/// Python's `@api.websocket("/realtime")` only matches WebSocket scopes: plain
+/// HTTP GET falls through to the `/v1` JSON 404, while a real upgrade attempt
+/// with broken handshake headers surfaces the extractor's rejection.
 type Upgrade = Result<WebSocketUpgrade, WebSocketUpgradeRejection>;
 
 async fn realtime_endpoint(
     State(state): State<SharedState>,
+    method: axum::http::Method,
     upgrade: Upgrade,
     headers: HeaderMap,
     raw_query: RawQuery,
 ) -> axum::response::Response {
     let ws = match upgrade {
         Ok(ws) => ws,
-        Err(rej) => return rej.into_response(),
+        Err(rej) => {
+            let ws_attempt = headers
+                .get(axum::http::header::UPGRADE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+                || headers.contains_key("sec-websocket-key");
+            if ws_attempt {
+                return rej.into_response();
+            }
+            if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+                return crate::app::json_response(
+                    404,
+                    Value::Object(wiwi_wire::openai_chat::error_body(
+                        404,
+                        "not_found_error",
+                        "Not Found",
+                    )),
+                    &[("cache-control", "no-store".to_string())],
+                );
+            }
+            return crate::app::json_response(
+                405,
+                serde_json::json!({"detail": "Method Not Allowed"}),
+                &[],
+            );
+        }
     };
     let query = parse_query(raw_query.0.as_deref().unwrap_or(""));
 

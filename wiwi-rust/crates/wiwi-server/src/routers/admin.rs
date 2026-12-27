@@ -179,6 +179,11 @@ pub fn router() -> Router<SharedState> {
             "/admin/hermes/oauth/disconnect",
             delete(crate::routers::oauth::hermes_disconnect),
         )
+        .method_not_allowed_fallback(admin_method_not_allowed)
+}
+
+async fn admin_method_not_allowed() -> Response {
+    method_not_allowed_json()
 }
 
 // -- views -------------------------------------------------------------------
@@ -2825,20 +2830,8 @@ async fn admin_models(State(state): State<SharedState>, headers: HeaderMap) -> R
     )
 }
 
-fn not_found_json() -> Response {
-    json_response(
-        404,
-        json!({"detail": "Not Found"}),
-        &[("cache-control", "no-store".to_string())],
-    )
-}
-
-fn method_not_allowed_json(allow: &str) -> Response {
-    json_response(
-        405,
-        json!({"detail": "Method Not Allowed"}),
-        &[("allow", allow.to_string())],
-    )
+fn method_not_allowed_json() -> Response {
+    json_response(405, json!({"detail": "Method Not Allowed"}), &[])
 }
 
 /// Port of `_alias_name_conflict` — explain why `name` is a provider alias_id
@@ -3019,15 +3012,18 @@ async fn add_deployment(
         None,
     );
     let dep = Arc::new(dep);
-    state.router.add_deployment(dep.clone());
-    state.router.rebuild_cross_provider_pools();
     if let Some(store) = store_of(&state).await {
-        let _ = store
+        if let Err(e) = store
             .add_deployment(
                 &gname, &pname, &model_id, weight, None, None, None, None, None,
             )
-            .await;
+            .await
+        {
+            return map_db_err(e);
+        }
     }
+    state.router.add_deployment(dep.clone());
+    state.router.rebuild_cross_provider_pools();
     audit_extra(
         &state,
         &actor.username,
@@ -3091,14 +3087,16 @@ async fn delete_deployment(
             format!("no deployment {pname}/{model_id} on group '{gname}'"),
         );
     };
+    if let Some(store) = store_of(&state).await {
+        if let Err(e) = store.delete_deployment(&gname, &pname, &model_id).await {
+            return map_db_err(e);
+        }
+    }
     state
         .router
         .remove_deployments(&gname, |d| d.id == match_dep.id);
     state.router.rebuild_cross_provider_pools();
     let remaining_nonempty = !state.router.group(&gname).is_empty();
-    if let Some(store) = store_of(&state).await {
-        let _ = store.delete_deployment(&gname, &pname, &model_id).await;
-    }
     audit_extra(
         &state,
         &actor.username,
@@ -3266,9 +3264,7 @@ async fn patch_model_group_path(
     Path(rest): Path<String>,
     body: Bytes,
 ) -> Response {
-    if rest.ends_with("/deployments") {
-        return method_not_allowed_json("POST, DELETE");
-    }
+    // Python `{name:path}` matches `foo/deployments` as group `foo/deployments`.
     patch_model_group(State(state), headers, Path(rest), body).await
 }
 
@@ -3279,7 +3275,8 @@ async fn add_deployment_path(
     body: Bytes,
 ) -> Response {
     let Some(group) = rest.strip_suffix("/deployments").filter(|g| !g.is_empty()) else {
-        return not_found_json();
+        // Path matched `{name:path}` on the PATCH route with a POST method.
+        return method_not_allowed_json();
     };
     add_deployment(State(state), headers, Path(group.to_string()), body).await
 }
@@ -3291,7 +3288,7 @@ async fn delete_deployment_path(
     q: Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let Some(group) = rest.strip_suffix("/deployments").filter(|g| !g.is_empty()) else {
-        return not_found_json();
+        return method_not_allowed_json();
     };
     delete_deployment(State(state), headers, Path(group.to_string()), q).await
 }
@@ -3703,6 +3700,11 @@ async fn admin_stream(State(state): State<SharedState>, headers: HeaderMap) -> R
             last_sent = last_sent.max(seq);
         }
         loop {
+            // Python `admin_logs.py` races the SSE wait against `state.shutdown_event`
+            // so open admin streams close as soon as shutdown begins.
+            if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             let next = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
                 futures::future::select(Box::pin(req_sub.rx.recv()), Box::pin(proxy_sub.rx.recv())),
@@ -4460,12 +4462,15 @@ async fn put_alert_rules(
     let Some(rules) = body.get("rules").and_then(Value::as_array) else {
         return err(400, "invalid_request_error", "'rules' must be a list");
     };
-    *state.alert_rules.write().await = rules.clone();
     if let Some(store) = store_of(&state).await {
-        let _ = store
+        if let Err(e) = store
             .set_setting("alert_rules", &Value::Array(rules.clone()))
-            .await;
+            .await
+        {
+            return map_db_err(e);
+        }
     }
+    *state.alert_rules.write().await = rules.clone();
     audit_extra(
         &state,
         &actor.username,

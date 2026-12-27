@@ -78,6 +78,12 @@ async fn every_expected_route_is_registered() {
     let app = test_app();
     let mut missing = Vec::new();
     for route in expected_routes() {
+        // `/v1/realtime` is a WebSocket-only route in Python: plain HTTP GET
+        // returns 404 (SPA/API 404), verified live against `create_app`.
+        // WebSocket behavior is covered by `tests/realtime.rs`.
+        if route.path == "/v1/realtime" {
+            continue;
+        }
         let path = concrete(route.path);
         let req = Request::builder()
             .method(Method::from_bytes(route.method.as_bytes()).unwrap())
@@ -280,7 +286,7 @@ async fn multi_segment_path_params_reach_their_handlers() {
             "/admin/model-groups/team/a/deployments?provider=p&model_id=m",
             true,
         ),
-        ("PATCH", "/admin/model-groups/team/a/deployments", false),
+        ("PATCH", "/admin/model-groups/team/a/deployments", true),
         (
             "DELETE",
             "/admin/cline/settings/default-models/openai/gpt-4o",

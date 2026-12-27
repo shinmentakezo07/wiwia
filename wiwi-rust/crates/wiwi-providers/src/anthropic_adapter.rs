@@ -439,6 +439,7 @@ impl AnthropicAdapter {
         // Python: `if not isinstance(min_tokens, int) or min_tokens <= 0` —
         // floats (even whole floats like 2048.0) fall back to the default.
         let min_tokens = match params.get("prompt_cache_min_tokens") {
+            Some(Value::Bool(true)) => 1,
             Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n
                 .as_i64()
                 .filter(|&n| n > 0)
@@ -496,6 +497,10 @@ impl WarningChannel for AnthropicAdapter {
 impl ProviderAdapter for AnthropicAdapter {
     fn provider_type(&self) -> &'static str {
         "anthropic"
+    }
+
+    fn speaks_messages(&self, _model_id: &str) -> bool {
+        true
     }
 
     fn headers(&self, key: &ProviderKeyRef) -> HashMap<String, String> {
@@ -1941,6 +1946,18 @@ mod tests {
         let body = AnthropicAdapter::new().encode_request(&r, "m", &params);
         assert!(body.get("custom_knob").is_none());
         assert_eq!(body["metadata"], json!({"a": 1}));
+    }
+
+    #[test]
+    fn prompt_cache_min_tokens_bool_true_behaves_as_one() {
+        let r = req(vec![ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("hi")],
+        }]);
+        let mut params = Map::new();
+        params.insert("prompt_cache".into(), json!(true));
+        params.insert("prompt_cache_min_tokens".into(), json!(true));
+        assert!(AnthropicAdapter::new().should_inject(&r, &params, None));
     }
 
     #[test]

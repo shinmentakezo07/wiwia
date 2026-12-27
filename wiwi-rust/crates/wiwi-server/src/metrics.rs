@@ -164,10 +164,8 @@ pub fn render_metrics(
             format!("wiwi_semantic_cache_indexed {}", i("indexed")),
         ]);
     }
-    if total == 0 && totals.requests == 0 {
-        lines.push("# wiwi no requests in window".to_string());
-        return lines.join("\n") + "\n";
-    }
+    // Python `if total == 0 and totals is None:` — production always passes
+    // lifetime totals, so cold processes still emit the counter series at 0.
     let mut durations: Vec<f64> = events
         .iter()
         .filter(|e| e.latency_ms > 0.0)
@@ -328,5 +326,17 @@ mod cache_metrics_tests {
         let none = render_metrics(&[], 0, &RequestTotals::default(), 0, 0, 0, 0, 0, None, None);
         assert!(!none.contains("wiwi_semantic_cache_lookups_total{result="));
         assert!(!none.contains("wiwi_response_cache_backend_lookups_total{backend="));
+    }
+
+    #[test]
+    fn cold_process_with_totals_emits_zero_counters() {
+        let text = render_metrics(&[], 0, &RequestTotals::default(), 0, 0, 0, 0, 0, None, None);
+        assert!(text.contains("\nwiwi_requests_total 0\n"), "{text}");
+        assert!(text.contains("\nwiwi_cost_total 0.000000\n"), "{text}");
+        assert!(
+            text.contains("\nwiwi_tokens_total{kind=\"input\"} 0\n"),
+            "{text}"
+        );
+        assert!(!text.contains("# wiwi no requests in window"));
     }
 }

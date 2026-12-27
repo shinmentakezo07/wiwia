@@ -18,12 +18,41 @@ use tokio::sync::RwLock;
 use wiwi_auth::{AuthService, UserService};
 use wiwi_auth::{Db, SqlVal};
 use wiwi_config::models::WiwiConfig;
-use wiwi_core::gateway::{Gateway, SharedCostEngine};
+use wiwi_core::gateway::{Gateway, HttpPoolLimits, SharedCostEngine};
 use wiwi_logging::db_sink::{DBSink, LogDb};
 use wiwi_logging::subsystem::LoggingSubsystem;
 use wiwi_ratelimit::Limiter;
 use wiwi_router::key::{ProviderAccount, ProviderKey};
 use wiwi_router::Router;
+
+/// Three-state limit update for deployment upserts, mirroring Python's
+/// `_UNSET` sentinel vs an explicit `None` (`LimitPatch::Unset` keeps the
+/// stored value, `LimitPatch::Clear` writes SQL NULL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitPatch<T> {
+    Unset,
+    Clear,
+    Value(T),
+}
+
+impl<T> LimitPatch<T> {
+    fn resolve(self, stored: Option<T>) -> Option<T> {
+        match self {
+            LimitPatch::Unset => stored,
+            LimitPatch::Clear => None,
+            LimitPatch::Value(v) => Some(v),
+        }
+    }
+}
+
+const UPSERT_DEPLOYMENT_SQL: &str =
+    "INSERT INTO deployments (group_name, provider_name, model_id, weight, \
+     rpm, tpm, timeout, max_tokens, prompt_cache, detached) VALUES \
+     (:g, :p, :m, :w, :rpm, :tpm, :timeout, :max_tokens, :pc, 0) \
+     ON CONFLICT (group_name, provider_name, model_id) DO UPDATE SET \
+     weight = EXCLUDED.weight, rpm = EXCLUDED.rpm, tpm = EXCLUDED.tpm, \
+     timeout = EXCLUDED.timeout, max_tokens = EXCLUDED.max_tokens, \
+     prompt_cache = EXCLUDED.prompt_cache, detached = 0";
 
 /// Port of `ConfigStore` — the admin-managed overlay on the YAML config.
 pub struct ConfigStore {
@@ -486,11 +515,12 @@ impl ConfigStore {
         if sets.is_empty() {
             return Ok(true);
         }
-        if let Some(nn) = rename_to {
-            let tomb_owner = "provider_name IN (SELECT name FROM providers WHERE detached = 1)";
-            for tbl in ["provider_keys", "deployments"] {
-                self.db
-                    .execute(
+        let mut tx = self.db.begin().await?;
+        let res: Result<bool, sqlx::Error> = async {
+            if let Some(nn) = rename_to {
+                let tomb_owner = "provider_name IN (SELECT name FROM providers WHERE detached = 1)";
+                for tbl in ["provider_keys", "deployments"] {
+                    tx.execute(
                         &format!(
                             "DELETE FROM {tbl} WHERE provider_name = :nn \
                              AND (detached = 1 OR {tomb_owner})"
@@ -498,76 +528,97 @@ impl ConfigStore {
                         &[("nn", SqlVal::text(nn))],
                     )
                     .await?;
-            }
-            self.db
-                .execute(
+                }
+                tx.execute(
                     "DELETE FROM providers WHERE name = :nn AND detached = 1",
                     &[("nn", SqlVal::text(nn))],
                 )
                 .await?;
-            self.db
-                .execute(
+                tx.execute(
                     "UPDATE provider_keys SET provider_name = :nn WHERE provider_name = :name",
                     &[("nn", SqlVal::text(nn)), ("name", SqlVal::text(name))],
                 )
                 .await?;
-            self.db
-                .execute(
+                tx.execute(
                     "UPDATE deployments SET provider_name = :nn WHERE provider_name = :name",
                     &[("nn", SqlVal::text(nn)), ("name", SqlVal::text(name))],
                 )
                 .await?;
-            self.db
-                .execute(
+                tx.execute(
                     "DELETE FROM model_price_scopes WHERE scope = :nn AND model_id IN \
                      (SELECT model_id FROM model_price_scopes WHERE scope = :name)",
                     &[("nn", SqlVal::text(nn)), ("name", SqlVal::text(name))],
                 )
                 .await?;
-            self.db
-                .execute(
+                tx.execute(
                     "UPDATE model_price_scopes SET scope = :nn WHERE scope = :name",
                     &[("nn", SqlVal::text(nn)), ("name", SqlVal::text(name))],
                 )
                 .await?;
+            }
+            let sql = format!(
+                "UPDATE providers SET {} WHERE name = :name",
+                sets.join(", ")
+            );
+            let affected = tx.execute(&sql, &params).await?;
+            Ok(affected == 1)
         }
-        let sql = format!(
-            "UPDATE providers SET {} WHERE name = :name",
-            sets.join(", ")
-        );
-        let affected = self.db.execute(&sql, &params).await?;
-        Ok(affected == 1)
+        .await;
+        match res {
+            // Python raises ConfigStoreNotFound inside engine.begin() for affected != 1,
+            // rolling back child-table changes and tombstone deletes before returning.
+            Ok(true) => {
+                tx.commit().await?;
+                Ok(true)
+            }
+            Ok(false) => {
+                let _ = tx.rollback().await;
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// Port of `delete_provider` — removes provider row, its key and
     /// deployment rows, and `model_price_scopes` bound to this account name.
     pub async fn delete_provider(&self, name: &str) -> Result<bool, sqlx::Error> {
-        self.db
-            .execute(
+        let mut tx = self.db.begin().await?;
+        let res: Result<u64, sqlx::Error> = async {
+            tx.execute(
                 "DELETE FROM deployments WHERE provider_name = :name",
                 &[("name", SqlVal::text(name))],
             )
             .await?;
-        self.db
-            .execute(
+            tx.execute(
                 "DELETE FROM provider_keys WHERE provider_name = :name",
                 &[("name", SqlVal::text(name))],
             )
             .await?;
-        self.db
-            .execute(
+            tx.execute(
                 "DELETE FROM model_price_scopes WHERE scope = :name",
                 &[("name", SqlVal::text(name))],
             )
             .await?;
-        let affected = self
-            .db
-            .execute(
+            tx.execute(
                 "DELETE FROM providers WHERE name = :name",
                 &[("name", SqlVal::text(name))],
             )
-            .await?;
-        Ok(affected > 0)
+            .await
+        }
+        .await;
+        match res {
+            Ok(affected) => {
+                tx.commit().await?;
+                Ok(affected > 0)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// Port of `add_key` (upsert, clears `detached`).
@@ -647,23 +698,37 @@ impl ConfigStore {
             "UPDATE provider_keys SET {} WHERE provider_name = :p AND label = :l",
             sets.join(", ")
         );
-        if self.db.execute(&sql, &params).await? > 0 {
-            return Ok(true);
+        let mut tx = self.db.begin().await?;
+        let res: Result<bool, sqlx::Error> = async {
+            if tx.execute(&sql, &params).await? > 0 {
+                return Ok(true);
+            }
+            if secret.is_none() {
+                return Ok(false);
+            }
+            let conflict_set = conflict_assignments(&sets);
+            let ins_sql = format!(
+                "INSERT INTO provider_keys (provider_name, label, secret, weight, enabled, detached) \
+                 VALUES (:p, :l, :s, :w_ins, :e_ins, 0) \
+                 ON CONFLICT (provider_name, label) DO UPDATE SET {conflict_set}, detached = 0"
+            );
+            let mut ins_params = params;
+            ins_params.push(("w_ins", SqlVal::Int(Some(weight.unwrap_or(1)))));
+            ins_params.push(("e_ins", SqlVal::Int(Some(enabled.unwrap_or(true) as i64))));
+            tx.execute(&ins_sql, &ins_params).await?;
+            Ok(true)
         }
-        if secret.is_none() {
-            return Ok(false);
+        .await;
+        match res {
+            Ok(wrote) => {
+                tx.commit().await?;
+                Ok(wrote)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
         }
-        let conflict_set = conflict_assignments(&sets);
-        let ins_sql = format!(
-            "INSERT INTO provider_keys (provider_name, label, secret, weight, enabled, detached) \
-             VALUES (:p, :l, :s, :w_ins, :e_ins, 0) \
-             ON CONFLICT (provider_name, label) DO UPDATE SET {conflict_set}, detached = 0"
-        );
-        let mut ins_params = params;
-        ins_params.push(("w_ins", SqlVal::Int(Some(weight.unwrap_or(1)))));
-        ins_params.push(("e_ins", SqlVal::Int(Some(enabled.unwrap_or(true) as i64))));
-        self.db.execute(&ins_sql, &ins_params).await?;
-        Ok(true)
     }
 
     /// Port of `update_key_secret` — replace a stored key's secret (OAuth
@@ -847,7 +912,8 @@ impl ConfigStore {
 
     /// Port of `add_deployment` — upsert with `detached=0` and `_UNSET` limit
     /// preservation: a `None` limit keeps the value already stored in the DB
-    /// row so a plain weight edit cannot wipe persisted limits.
+    /// row so a plain weight edit cannot wipe persisted limits. Use
+    /// [`Self::add_deployment_patch`] to explicitly clear a stored limit.
     #[allow(clippy::too_many_arguments)]
     pub async fn add_deployment(
         &self,
@@ -861,38 +927,95 @@ impl ConfigStore {
         max_tokens: Option<i64>,
         prompt_cache: Option<bool>,
     ) -> Result<(), sqlx::Error> {
-        let row = self
-            .db
-            .fetch_optional(
-                "SELECT rpm, tpm, timeout, max_tokens, prompt_cache FROM deployments \
-                 WHERE group_name = :g AND provider_name = :p AND model_id = :m",
-                &[
-                    ("g", SqlVal::text(group)),
-                    ("p", SqlVal::text(provider)),
-                    ("m", SqlVal::text(model_id)),
-                ],
-            )
-            .await?;
-        let stored_rpm = row.as_ref().and_then(|r| r.opt_int(0).ok().flatten());
-        let stored_tpm = row.as_ref().and_then(|r| r.opt_int(1).ok().flatten());
-        let stored_timeout = row.as_ref().and_then(|r| r.opt_real(2).ok().flatten());
-        let stored_mt = row.as_ref().and_then(|r| r.opt_int(3).ok().flatten());
-        let stored_pc = row
-            .as_ref()
-            .and_then(|r| r.opt_int(4).ok().flatten())
-            .map(|v| v != 0);
-        self.upsert_deployment(
+        fn patch<T>(v: Option<T>) -> LimitPatch<T> {
+            v.map_or(LimitPatch::Unset, LimitPatch::Value)
+        }
+        self.add_deployment_patch(
             group,
             provider,
             model_id,
             weight,
-            rpm.or(stored_rpm),
-            tpm.or(stored_tpm),
-            timeout.or(stored_timeout),
-            max_tokens.or(stored_mt),
-            prompt_cache.or(stored_pc),
+            patch(rpm),
+            patch(tpm),
+            patch(timeout),
+            patch(max_tokens),
+            patch(prompt_cache),
         )
         .await
+    }
+
+    /// `add_deployment` distinguishing omitted limits (`LimitPatch::Unset`)
+    /// from an explicit SQL NULL (`LimitPatch::Clear`), like Python's `_UNSET`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_deployment_patch(
+        &self,
+        group: &str,
+        provider: &str,
+        model_id: &str,
+        weight: i64,
+        rpm: LimitPatch<i64>,
+        tpm: LimitPatch<i64>,
+        timeout: LimitPatch<f64>,
+        max_tokens: LimitPatch<i64>,
+        prompt_cache: LimitPatch<bool>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.begin().await?;
+        let res: Result<(), sqlx::Error> = async {
+            let row = tx
+                .fetch_optional(
+                    "SELECT rpm, tpm, timeout, max_tokens, prompt_cache FROM deployments \
+                     WHERE group_name = :g AND provider_name = :p AND model_id = :m",
+                    &[
+                        ("g", SqlVal::text(group)),
+                        ("p", SqlVal::text(provider)),
+                        ("m", SqlVal::text(model_id)),
+                    ],
+                )
+                .await?;
+            let stored_rpm = row.as_ref().and_then(|r| r.opt_int(0).ok().flatten());
+            let stored_tpm = row.as_ref().and_then(|r| r.opt_int(1).ok().flatten());
+            let stored_timeout = row.as_ref().and_then(|r| r.opt_real(2).ok().flatten());
+            let stored_mt = row.as_ref().and_then(|r| r.opt_int(3).ok().flatten());
+            let stored_pc = row
+                .as_ref()
+                .and_then(|r| r.opt_int(4).ok().flatten())
+                .map(|v| v != 0);
+            let rpm = rpm.resolve(stored_rpm);
+            let tpm = tpm.resolve(stored_tpm);
+            let timeout = timeout.resolve(stored_timeout);
+            let max_tokens = max_tokens.resolve(stored_mt);
+            let prompt_cache = prompt_cache.resolve(stored_pc);
+            tx.execute(
+                UPSERT_DEPLOYMENT_SQL,
+                &[
+                    ("g", SqlVal::text(group)),
+                    ("p", SqlVal::text(provider)),
+                    ("m", SqlVal::text(model_id)),
+                    ("w", SqlVal::Int(Some(weight))),
+                    ("rpm", SqlVal::Int(rpm)),
+                    ("tpm", SqlVal::Int(tpm)),
+                    ("timeout", SqlVal::Real(timeout)),
+                    ("max_tokens", SqlVal::Int(max_tokens)),
+                    (
+                        "pc",
+                        SqlVal::Int(prompt_cache.map(|b| if b { 1 } else { 0 })),
+                    ),
+                ],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// Upsert a deployment row writing the supplied columns verbatim
@@ -912,13 +1035,7 @@ impl ConfigStore {
     ) -> Result<(), sqlx::Error> {
         self.db
             .execute(
-                "INSERT INTO deployments (group_name, provider_name, model_id, weight, \
-                 rpm, tpm, timeout, max_tokens, prompt_cache, detached) VALUES \
-                 (:g, :p, :m, :w, :rpm, :tpm, :timeout, :max_tokens, :pc, 0) \
-                 ON CONFLICT (group_name, provider_name, model_id) DO UPDATE SET \
-                 weight = EXCLUDED.weight, rpm = EXCLUDED.rpm, tpm = EXCLUDED.tpm, \
-                 timeout = EXCLUDED.timeout, max_tokens = EXCLUDED.max_tokens, \
-                 prompt_cache = EXCLUDED.prompt_cache, detached = 0",
+                UPSERT_DEPLOYMENT_SQL,
                 &[
                     ("g", SqlVal::text(group)),
                     ("p", SqlVal::text(provider)),
@@ -1038,21 +1155,33 @@ impl ConfigStore {
 
     /// Port of `delete_price`: removes the base entry AND all provider scopes.
     pub async fn delete_price(&self, model_id: &str) -> Result<bool, sqlx::Error> {
-        let removed = self
-            .db
-            .execute(
-                "DELETE FROM model_prices WHERE model_id = :m",
-                &[("m", SqlVal::text(model_id))],
-            )
-            .await?
-            > 0;
-        self.db
-            .execute(
+        let mut tx = self.db.begin().await?;
+        let res: Result<bool, sqlx::Error> = async {
+            let removed = tx
+                .execute(
+                    "DELETE FROM model_prices WHERE model_id = :m",
+                    &[("m", SqlVal::text(model_id))],
+                )
+                .await?
+                > 0;
+            tx.execute(
                 "DELETE FROM model_price_scopes WHERE model_id = :m",
                 &[("m", SqlVal::text(model_id))],
             )
             .await?;
-        Ok(removed)
+            Ok(removed)
+        }
+        .await;
+        match res {
+            Ok(removed) => {
+                tx.commit().await?;
+                Ok(removed)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// Port of `delete_price_scope`: removes only one provider override.
@@ -1762,16 +1891,20 @@ impl AppState {
             );
         }
         let router = Arc::new(Router::new(&config)?);
-        let mut cost = wiwi_cost::CostEngine::new(None);
-        for entry in &config.model_list {
-            cost.register(
-                &format!("{}/{}", entry.wiwi_params.provider, entry.wiwi_params.model),
-                0.0,
-                0.0,
-            );
-        }
-        let cost = Arc::new(parking_lot::RwLock::new(cost));
-        let gateway = Gateway::new(router.clone(), cost.clone(), true);
+        // Python `CostEngine()` starts empty and loads only DB prices — seeding
+        // fake $0 rows here both mispriced usage and listed phantom /admin/pricing rows.
+        let cost = Arc::new(parking_lot::RwLock::new(wiwi_cost::CostEngine::new(None)));
+        let ws_cfg = &config.wiwi_settings;
+        let gateway = Gateway::with_http_limits(
+            router.clone(),
+            cost.clone(),
+            ws_cfg.drop_params,
+            HttpPoolLimits {
+                max_connections: ws_cfg.http_max_connections.max(1) as usize,
+                max_keepalive_connections: ws_cfg.http_max_keepalive_connections.max(0) as usize,
+                keepalive_expiry_s: ws_cfg.http_keepalive_expiry_s.max(1.0),
+            },
+        );
         let logs = Arc::new(LoggingSubsystem::new());
         {
             let logs2 = logs.clone();
@@ -2013,8 +2146,20 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .or_else(|| Some(gs.database_url.clone()).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "sqlite:wiwi.db".to_string());
-        let db = open_db(&url).await?;
-        let auth = Arc::new(AuthService::with_defaults(db.clone(), &gs.master_key));
+        let db = open_db_with_pool(
+            &url,
+            gs.db_pool_size,
+            gs.db_max_overflow,
+            gs.db_pool_recycle_s,
+        )
+        .await?;
+        let auth = Arc::new(AuthService::new(
+            db.clone(),
+            &gs.master_key,
+            gs.max_keys_per_user.max(0) as usize,
+            gs.shared_database,
+            gs.reservation_stale_s,
+        ));
         auth.startup().await.map_err(|e| e.to_string())?;
         let session_secret = std::env::var("WIWI_SESSION_SECRET")
             .ok()
@@ -2031,6 +2176,9 @@ impl AppState {
         let store = Arc::new(ConfigStore::new(db.clone()));
         store.startup().await.map_err(|e| e.to_string())?;
         let ws = self.config.read().await.wiwi_settings.clone();
+        wiwi_providers::nim_tool_schema::configure_schema_cache(
+            ws.tool_schema_cache_entries.max(0) as usize,
+        );
         let response_store = if ws.store_responses {
             Some(Arc::new(ResponseStore::new(
                 db.clone(),
@@ -2690,17 +2838,34 @@ impl AppState {
 
 /// Open the configured database (`sqlite:...` or `postgres://...`).
 pub async fn open_db(url: &str) -> Result<Db, String> {
+    open_db_with_pool(url, 10, 0, 0.0).await
+}
+
+/// Open the database with explicit Postgres pool sizing/recycle settings
+/// (Python `pool_size=max(1, ...)`, `max_overflow=max(0, ...)`,
+/// `pool_recycle=db_pool_recycle_s`). SQLite pool behavior is unchanged.
+pub async fn open_db_with_pool(
+    url: &str,
+    pool_size: i64,
+    max_overflow: i64,
+    pool_recycle_s: f64,
+) -> Result<Db, String> {
     let normalized = normalize_db_url(url);
     if normalized.starts_with("postgres") {
         let opts = pg_options(&normalized)?;
         let host = opts.get_host().to_string();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(10)
+        let mut builder = sqlx::postgres::PgPoolOptions::new()
+            .max_connections((pool_size.max(1) + max_overflow.max(0)) as u32)
             // A serverless Postgres (Neon's default is scale-to-zero) drops
             // every connection while suspended and takes a moment to wake on
             // the first one, so a handshake can outlast a tight acquire
             // budget. 60s is still far below any request timeout.
-            .acquire_timeout(std::time::Duration::from_secs(60))
+            .acquire_timeout(std::time::Duration::from_secs(60));
+        if pool_recycle_s.is_finite() && pool_recycle_s > 0.0 {
+            builder =
+                builder.max_lifetime(Some(std::time::Duration::from_secs_f64(pool_recycle_s)));
+        }
+        let pool = builder
             .connect_with(opts)
             .await
             .map_err(|e| format!("cannot connect to PostgreSQL at {host}: {e}"))?;
@@ -2969,5 +3134,145 @@ mod session_secret_guard_tests {
         let mut cfg = wiwi_config::WiwiConfig::default();
         cfg.general_settings.master_key = "sk-test-session-guard".to_string();
         assert!(AppState::new(cfg).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod parity_fix_tests {
+    use super::*;
+    use wiwi_config::load_config_from_string;
+
+    #[test]
+    fn yaml_models_are_not_seeded_with_fake_zero_prices() {
+        // Account name equals the model id (`wiwi_params.provider` == model).
+        let yaml = "providers:\n  - name: bare-model\n    provider: openai\n    keys: [{label: k, key: sk-test}]\n\
+                    model_list:\n  - model_name: bare-model\n    wiwi_params: {provider: bare-model, model: bare-model}\n";
+        let mut cfg = load_config_from_string(yaml).unwrap();
+        cfg.general_settings.master_key = "sk-master-test".to_string();
+        let state = AppState::new(cfg).unwrap();
+        assert!(state.cost.read().prices().is_empty());
+
+        // Loading a DB price on the bare model id supplies the real rate.
+        let mut entry = Map::new();
+        entry.insert("input_cost_per_token".into(), json!(0.000002));
+        entry.insert("output_cost_per_token".into(), json!(0.000006));
+        state.cost.write().insert_entry("bare-model", entry);
+        let cost = state.cost.read();
+        assert_eq!(cost.prices().len(), 1);
+        let st = cost.cost_with_status("bare-model", 100, 50, 0, 0, true, None, None);
+        assert!(!st.unpriced);
+        assert!((st.cost - (100.0 * 0.000002 + 50.0 * 0.000006)).abs() < 1e-12);
+        let missing = cost.cost_with_status(
+            "unpriced-yaml-model",
+            100,
+            50,
+            0,
+            0,
+            true,
+            Some("bare-model"),
+            Some("bare-model"),
+        );
+        assert!(missing.unpriced);
+    }
+
+    async fn temp_store() -> (ConfigStore, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "wiwi-state-tx-{}-{}.db",
+            std::process::id(),
+            wiwi_recovery::wall_clock().to_bits()
+        ));
+        let db = open_db(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let store = ConfigStore::new(db);
+        store.startup().await.unwrap();
+        (store, path)
+    }
+
+    fn cleanup_db(store: ConfigStore, path: &std::path::Path) {
+        drop(store);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn failed_rename_rolls_back_tombstone_cleanup_and_limit_clear() {
+        let (store, path) = temp_store().await;
+        store
+            .add_provider(
+                "target",
+                "openai",
+                "https://t",
+                10.0,
+                &Map::new(),
+                true,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        // Tombstone on target name gets deleted during a rename onto "target".
+        store
+            .db
+            .execute(
+                "UPDATE providers SET detached = 1 WHERE name = 'target'",
+                &[],
+            )
+            .await
+            .unwrap();
+        // Renaming non-existent source fails `affected != 1`; tombstone delete must roll back.
+        let renamed = store
+            .update_provider_renamed("ghost", &Map::new(), Some("target"))
+            .await;
+        // `sets` is non-empty due to name change.
+        assert!(!renamed.unwrap());
+        let row = store
+            .db
+            .fetch_optional("SELECT detached FROM providers WHERE name = 'target'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.int(0).unwrap(), 1, "tombstone deletion must roll back");
+
+        // LimitPatch::Clear writes NULL whereas Unset keeps stored value.
+        store
+            .add_deployment("g", "target", "m", 1, Some(50), None, None, None, None)
+            .await
+            .unwrap();
+        store
+            .add_deployment("g", "target", "m", 2, None, None, None, None, None)
+            .await
+            .unwrap();
+        let r = store
+            .db
+            .fetch_optional("SELECT rpm FROM deployments WHERE group_name='g'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.opt_int(0).unwrap(), Some(50));
+        store
+            .add_deployment_patch(
+                "g",
+                "target",
+                "m",
+                2,
+                LimitPatch::Clear,
+                LimitPatch::Unset,
+                LimitPatch::Unset,
+                LimitPatch::Unset,
+                LimitPatch::Unset,
+            )
+            .await
+            .unwrap();
+        let r = store
+            .db
+            .fetch_optional("SELECT rpm FROM deployments WHERE group_name='g'", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.opt_int(0).unwrap(), None);
+
+        cleanup_db(store, &path);
     }
 }
