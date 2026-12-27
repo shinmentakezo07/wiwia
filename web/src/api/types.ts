@@ -118,6 +118,8 @@ export interface Attempt {
   key: string;
   status: string;
   latency_ms: number;
+  /** Upstream model id tried on this attempt (present on current gateways). */
+  model_id?: string;
 }
 
 /** Authoritative per-request metrics used by the Playground footer. */

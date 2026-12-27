@@ -2,7 +2,7 @@
 // tail, a window overview band, and a slide-in detail drawer with sectioned
 // metadata + retry chain.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Activity,
@@ -11,9 +11,9 @@ import {
   Brain,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Copy,
-  Cpu,
   DollarSign,
   Gauge,
   Hash,
@@ -25,7 +25,6 @@ import {
   Timer,
   Wrench,
   X,
-  Zap,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getRequestLogs } from "@/api/client";
@@ -222,7 +221,7 @@ function distinctOptions(
  *  Full labels in `title` tooltips; the pills themselves stay short. */
 function SegmentControl(props: {
   value: string;
-  options: { value: string; label: string; title?: string }[];
+  options: { value: string; label: string; title?: string; disabled?: boolean }[];
   onChange: (v: string) => void;
   ariaLabel: string;
 }) {
@@ -233,6 +232,7 @@ function SegmentControl(props: {
           key={o.value}
           type="button"
           aria-pressed={props.value === o.value}
+          disabled={o.disabled}
           title={o.title ?? o.label}
           onClick={() => props.onChange(o.value)}
           className="admin-segment-btn"
@@ -428,36 +428,22 @@ function CacheCell(props: { l: RequestLogEntry }) {
 // Detail drawer sub-components
 // ---------------------------------------------------------------------------
 
-/** A compact metric pill with icon, label, and mono value. */
-function MetricPill(props: {
-  icon: ReactNode;
-  label: string;
-  value: string;
-  dim?: boolean;
-}) {
-  return (
-    <div className={`admin-metric-pill ${props.dim ? "opacity-50" : ""}`}>
-      <span className="admin-metric-pill-label">{props.label}</span>
-      <span className="flex items-center gap-1.5">
-        <span className="text-[var(--admin-text-dim)]" aria-hidden>
-          {props.icon}
-        </span>
-        {props.value}
-      </span>
-    </div>
-  );
+/** Cost values below $0.01 lose their precision at 2 decimals, and scientific
+ *  notation in a stat cell is unreadable — widen fixed decimals instead. */
+function fmtPreciseUsd(n: number): string {
+  const abs = Math.abs(n);
+  if (n !== 0 && abs < 0.001) return `$${n.toFixed(6)}`;
+  if (abs < 1) return `$${n.toFixed(4)}`;
+  return fmtUsd(n);
 }
 
-/** A labelled metadata row used in the "Request details" section. */
+/** A labelled metadata row — stacks on narrow screens so long values are never
+ *  squeezed into a 130px remainder. */
 function DetailRow(props: { label: string; children: ReactNode }) {
   return (
-    <div className="flex items-baseline gap-3 py-1.5">
-      <span className="w-[130px] shrink-0 text-[11px] font-medium text-[var(--admin-text-dim)]">
-        {props.label}
-      </span>
-      <span className="min-w-0 flex-1 break-words text-[13px] text-[var(--admin-text)]">
-        {props.children}
-      </span>
+    <div className="grid grid-cols-1 gap-0.5 py-2 sm:grid-cols-[120px_minmax(0,1fr)] sm:items-baseline sm:gap-3">
+      <span className="text-[11px] font-medium text-[var(--admin-text-dim)]">{props.label}</span>
+      <span className="min-w-0 break-words text-[12.5px] text-[var(--admin-text)]">{props.children}</span>
     </div>
   );
 }
@@ -471,7 +457,7 @@ function DetailSection(props: {
 }) {
   return (
     <section className="admin-detail-section">
-      <header className="admin-detail-section-head flex items-center justify-between">
+      <header className="admin-detail-section-head flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         <span className="flex items-center gap-2 text-[12px] font-semibold text-[var(--admin-text)]">
           <span className="text-[var(--admin-text-dim)]" aria-hidden>
             {props.icon}
@@ -480,185 +466,675 @@ function DetailSection(props: {
         </span>
         {props.right}
       </header>
-      <div className="px-3.5 py-2.5">{props.children}</div>
+      <div className="px-3.5 py-3">{props.children}</div>
     </section>
   );
 }
 
-/** Inline copy button — icon-only, minimal footprint inside the drawer. */
-function InlineCopy(props: { text: string }) {
-  const [copied, setCopied] = useState(false);
+/** Inline copy button with honest feedback (copied / failed) and a 44px touch floor. */
+function InlineCopy(props: { text: string; label?: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => {
+    clearTimeout(timer.current);
+  }, []);
+  const label = props.label ?? "Copy";
+  const currentLabel = state === "copied" ? "Copied" : state === "failed" ? "Copy failed" : label;
   return (
     <button
       type="button"
       onClick={async () => {
-        await navigator.clipboard.writeText(props.text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
+        try {
+          await navigator.clipboard.writeText(props.text);
+          setState("copied");
+        } catch {
+          setState("failed");
+        }
+        clearTimeout(timer.current);
+        timer.current = setTimeout(() => setState("idle"), 1500);
       }}
-      // 44px touch floor (AUDIT #261): the bare p-1 icon landed at ~30px.
-      className="inline-flex shrink-0 items-center justify-center rounded-md p-1 text-[var(--admin-text-dim)] transition-colors hover:bg-white/[0.04] hover:text-[var(--admin-text)] pointer-coarse:min-h-11 pointer-coarse:min-w-11"
-      aria-label="Copy"
+      className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50 ${
+        state === "copied"
+          ? "text-emerald-400"
+          : state === "failed"
+            ? "text-amber-300"
+            : "text-[var(--admin-text-dim)] hover:bg-white/[0.04] hover:text-[var(--admin-text)]"
+      }`}
+      aria-label={currentLabel}
+      title={currentLabel}
     >
-      {copied ? <Check size={13} /> : <Copy size={13} />}
+      {state === "copied" ? <Check size={13} /> : state === "failed" ? <AlertTriangle size={13} /> : <Copy size={13} />}
     </button>
   );
 }
 
-function RetryChain(props: { attempts: Attempt[] }) {
-  const steps = props.attempts;
-  const max = Math.max(1, ...steps.map((a) => a.latency_ms));
+/** Long prompts / thinking traces / error bodies stay skimmable until expanded. */
+function CollapsibleText(props: { text: string; className?: string; threshold?: number }) {
+  const [expanded, setExpanded] = useState(false);
+  const limit = props.threshold ?? 1600;
+  const clamped = !expanded && props.text.length > limit;
   return (
-    <div className="px-3.5 py-3">
-      {steps.length <= 1 ? (
-        <p className="text-[12px] text-[var(--admin-text-dim)]">Single attempt · no retries</p>
-      ) : (
-        <ol className="ml-1 space-y-3 border-l border-[var(--admin-border)] pl-4">
-          {steps.map((a, i) => {
-            const ok = a.status === "ok";
-            return (
-              <li key={i} className="relative">
-                <span
-                  aria-hidden
-                  className={`absolute -left-[21px] top-[5px] h-2 w-2 rounded-full ${
-                    ok ? "bg-emerald-400" : "bg-red-400"
-                  }`}
-                />
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[13px]">
-                  <span className="font-medium text-[var(--admin-text)]">{a.deployment}</span>
-                  <MonoCell className="text-[11px] text-[var(--admin-text-dim)]">
-                    {a.provider} · {a.key}
-                  </MonoCell>
-                  <Badge tone={ok ? "green" : "red"}>{a.status}</Badge>
-                  <span className="ml-auto font-mono text-[11px] tabular-nums text-[var(--admin-text-dim)]">
-                    {Math.round(a.latency_ms)}ms
-                  </span>
-                </div>
-                {/* Each attempt's latency as a share of the slowest one, so a
-                    failover chain shows where the time actually went. */}
-                <span className="mt-1.5 block w-full max-w-[220px]">
-                  <ProgressBar value={a.latency_ms / max} tone={ok ? "bg-blue-400/50" : "bg-red-400/60"} />
-                </span>
-              </li>
-            );
-          })}
-        </ol>
+    <div>
+      <p className={`whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed ${props.className ?? "text-[var(--admin-text-muted)]"}`}>
+        {clamped ? `${props.text.slice(0, limit)}…` : props.text}
+      </p>
+      {props.text.length > limit && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-1.5 inline-flex min-h-9 items-center text-[11px] font-medium text-[var(--admin-accent)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50 pointer-coarse:min-h-11"
+        >
+          {expanded ? "Show less" : `Show full text (${fmtInt(props.text.length)} chars)`}
+        </button>
       )}
     </div>
   );
 }
 
-/** Pretty-printed messages from a request body (OpenAI/Anthropic-shaped). */
-function PrettyMessages(props: { body: RequestLogEntry["request_body"] }) {
-  const body = props.body;
-  if (!body || typeof body !== "object") return null;
-  const messages = (body as Record<string, unknown>).messages;
-  if (!Array.isArray(messages)) return null;
+/** One label + mono value stat cell inside a hairline grid. */
+function StatCell(props: { label: string; value: string; sub?: string; dim?: boolean; tone?: string }) {
   return (
-    <div className="space-y-2">
-      {messages.map((msg, i) => {
-        if (typeof msg !== "object" || msg === null) return null;
-        const m = msg as Record<string, unknown>;
-        const role = String(m.role ?? "unknown");
-        let content = "";
-        const c = m.content;
-        if (typeof c === "string") {
-          content = c;
-        } else if (Array.isArray(c)) {
-          content = c
-            .map((p) => {
-              if (typeof p === "string") return p;
-              if (typeof p === "object" && p !== null) {
-                const part = p as Record<string, unknown>;
-                if (typeof part.text === "string") return part.text;
-                if (part.type === "image_url") return "[image]";
-                return `[${String(part.type ?? "part")}]`;
-              }
-              return "";
-            })
-            .join("\n");
-        }
-        const roleTone: Record<string, string> = {
-          user: "text-blue-400",
-          assistant: "text-emerald-400",
-          system: "text-amber-400",
-          tool: "text-violet-400",
-        };
-        return (
-          <div
-            key={i}
-            className="rounded-lg border border-[var(--admin-border)] bg-white/[0.02] p-2.5"
-          >
-            <div className="mb-1 flex items-center gap-1.5">
-              <span className={`text-[11px] font-semibold uppercase tracking-wide ${roleTone[role] ?? "text-zinc-400"}`}>
-                {role}
-              </span>
-            </div>
-            <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--admin-text-muted)]">
-              {content || "(empty)"}
-            </p>
-          </div>
-        );
-      })}
+    <div className="min-w-0 bg-[var(--admin-surface)] px-3 py-2.5">
+      <p className="admin-label truncate">{props.label}</p>
+      <p className={`mt-1 font-mono text-[15px] font-semibold tabular-nums ${props.dim ? "text-[var(--admin-text-dim)]" : "text-[var(--admin-text)]"}`} style={props.tone ? { color: props.tone } : undefined}>
+        {props.value}
+      </p>
+      {props.sub && <p className="mt-0.5 truncate font-mono text-[10px] text-[var(--admin-text-dim)]">{props.sub}</p>}
     </div>
   );
 }
 
-/** Pretty-printed response content (text, thinking, tool calls). */
-function PrettyResponse(props: { resp: Record<string, unknown> }) {
+/** Timing widget: headline stats plus a TTFT vs generation share bar so a slow
+ *  request immediately reads as "waited to start" or "streamed slowly". */
+function TimingWidget(props: { log: RequestLogEntry }) {
+  const l = props.log;
+  const ttft = l.ttft_ms > 0 ? l.ttft_ms : null;
+  const total = Math.max(0, l.latency_ms);
+  const gen = ttft !== null ? Math.max(0, total - ttft) : total;
+  const showSplit = ttft !== null && total > ttft && total > 0;
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--admin-border)] bg-[var(--admin-border)] sm:grid-cols-4">
+        <StatCell label="TTFT" value={ttft !== null ? fmtLatency(ttft) : "—"} dim={ttft === null} sub="first token" />
+        <StatCell label="Total time" value={fmtLatency(total)} sub="end to end" />
+        <StatCell label="Generation" value={fmtLatency(gen)} sub={ttft !== null ? "after first token" : "total duration"} />
+        <StatCell label="Throughput" value={l.tps > 0 ? l.tps.toFixed(1) : "—"} dim={l.tps <= 0} sub="tokens / sec" />
+      </div>
+      {showSplit && (
+        <div>
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-[var(--admin-text-muted)]">
+            <span className="flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: TOKEN_COLORS[0] }} aria-hidden />
+              First-token wait
+              <span className="font-mono tabular-nums text-[var(--admin-text-dim)]">
+                {fmtPct(ttft / total)}
+              </span>
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: "#22c55e" }} aria-hidden />
+              Generation
+              <span className="font-mono tabular-nums text-[var(--admin-text-dim)]">
+                {fmtPct(gen / total)}
+              </span>
+            </span>
+          </div>
+          <div
+            className="flex h-2.5 w-full overflow-hidden rounded-full bg-white/[0.04]"
+            role="img"
+            aria-label={`First-token wait ${fmtLatency(ttft)} of ${fmtLatency(total)} total; generation ${fmtLatency(gen)}`}
+          >
+            <span style={{ width: `${(ttft / total) * 100}%`, backgroundColor: TOKEN_COLORS[0] }} className="h-full" />
+            <span style={{ width: `${(gen / total) * 100}%`, backgroundColor: "#22c55e" }} className="h-full opacity-80" />
+          </div>
+          <div className="mt-1.5 flex justify-between font-mono text-[10px] tabular-nums text-[var(--admin-text-dim)]">
+            <span>0ms</span>
+            <span>{fmtLatency(total)}</span>
+          </div>
+        </div>
+      )}
+      {!l.was_stream && ttft === null && total > 0 && (
+        <p className="text-[11px] leading-relaxed text-[var(--admin-text-dim)]">
+          Non-streaming response — no first-token boundary was measured.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function TokenLine(props: { label: string; value: number; share?: number; color: string }) {
+  return (
+    <div className="flex items-center justify-between gap-2 text-[11px]">
+      <span className="flex min-w-0 items-center gap-1.5 text-[var(--admin-text-muted)]">
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: props.color }} aria-hidden />
+        <span className="truncate">{props.label}</span>
+      </span>
+      <span className="font-mono tabular-nums text-[var(--admin-text)]">
+        {fmtInt(props.value)}
+        {props.share !== undefined && (
+          <span className="ml-1.5 text-[10px] text-[var(--admin-text-dim)]">({Math.round(props.share * 100)}%)</span>
+        )}
+      </span>
+    </div>
+  );
+}
+
+/** Per-request token composition. Unlike the window mix strip, cached tokens
+ *  are shown as a SUBSET of input and reasoning as a SUBSET of output — never
+ *  summed as disjoint parts. Counts are exact (fmtInt), not abbreviated. */
+function TokenBreakdownWidget(props: { log: RequestLogEntry }) {
+  const l = props.log;
+  const tokIn = Math.max(0, l.tok_in);
+  const tokCached = Math.min(tokIn, Math.max(0, l.tok_cached || 0));
+  const tokUncached = tokIn - tokCached;
+  const tokWrite = Math.max(0, l.tok_cache_creation || 0);
+  const tokOut = Math.max(0, l.tok_out);
+  const tokReasoning = Math.min(tokOut, Math.max(0, l.tok_reasoning || 0));
+  const tokVisible = tokOut - tokReasoning;
+  const estimated = Boolean(l.usage_estimated);
+
+  if (tokIn === 0 && tokOut === 0 && tokWrite === 0) {
+    return (
+      <p className="py-1 text-[12px] text-[var(--admin-text-dim)]">
+        No token usage recorded{l.status >= 400 ? " — failed requests that never reach the model bill zero tokens" : ""}.
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-3 sm:grid-cols-2">
+        {/* Input */}
+        <div className="rounded-lg border border-[var(--admin-border)] bg-black/20 p-3">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="admin-label">Input tokens</span>
+            <span className="font-mono text-[16px] font-semibold tabular-nums text-[var(--admin-text)]">
+              {fmtInt(tokIn)}
+            </span>
+          </div>
+          <div className="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-white/[0.04]">
+            {tokIn > 0 && (
+              <>
+                <span style={{ width: `${(tokUncached / tokIn) * 100}%`, backgroundColor: TOKEN_COLORS[0] }} className="h-full" />
+                <span style={{ width: `${(tokCached / tokIn) * 100}%`, backgroundColor: TOKEN_COLORS[1] }} className="h-full" />
+              </>
+            )}
+          </div>
+          <div className="mt-2.5 space-y-1.5">
+            <TokenLine label="Uncached input" value={tokUncached} share={tokIn > 0 ? tokUncached / tokIn : undefined} color={TOKEN_COLORS[0]} />
+            <TokenLine label="Cached read" value={tokCached} share={tokIn > 0 ? tokCached / tokIn : undefined} color={TOKEN_COLORS[1]} />
+            {tokWrite > 0 && <TokenLine label="Cache write" value={tokWrite} color="#eab308" />}
+          </div>
+        </div>
+        {/* Output */}
+        <div className="rounded-lg border border-[var(--admin-border)] bg-black/20 p-3">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="admin-label">Output tokens</span>
+            <span className="font-mono text-[16px] font-semibold tabular-nums text-[var(--admin-text)]">
+              {fmtInt(tokOut)}
+            </span>
+          </div>
+          <div className="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-white/[0.04]">
+            {tokOut > 0 && (
+              <>
+                <span style={{ width: `${(tokVisible / tokOut) * 100}%`, backgroundColor: TOKEN_COLORS[3] }} className="h-full" />
+                <span style={{ width: `${(tokReasoning / tokOut) * 100}%`, backgroundColor: TOKEN_COLORS[2] }} className="h-full" />
+              </>
+            )}
+          </div>
+          <div className="mt-2.5 space-y-1.5">
+            <TokenLine label="Visible text" value={tokVisible} share={tokOut > 0 ? tokVisible / tokOut : undefined} color={TOKEN_COLORS[3]} />
+            <TokenLine label="Reasoning" value={tokReasoning} share={tokOut > 0 ? tokReasoning / tokOut : undefined} color={TOKEN_COLORS[2]} />
+          </div>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--admin-text-dim)]">
+        <span>
+          Total <span className="font-mono tabular-nums text-[var(--admin-text-muted)]">{fmtInt(tokIn + tokOut)}</span> tokens
+          {tokCached > 0 && tokIn > 0 && ` · ${Math.round((tokCached / tokIn) * 100)}% of input from cache`}
+        </span>
+        {estimated && <Badge tone="amber">estimated usage</Badge>}
+      </div>
+    </div>
+  );
+}
+
+/** Cost widget — hairline cells, precise micro-dollar values, no icon clutter. */
+function CostWidget(props: { log: RequestLogEntry }) {
+  const l = props.log;
+  const totalTokens = Math.max(0, l.tok_in) + Math.max(0, l.tok_out);
+  const blended = totalTokens > 0 && l.cost > 0 ? (l.cost / totalTokens) * 1_000_000 : null;
+  return (
+    <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-[var(--admin-border)] bg-[var(--admin-border)] sm:grid-cols-3">
+      <StatCell label="Request cost" value={fmtPreciseUsd(l.cost)} dim={l.cost === 0} />
+      <StatCell
+        label="Cache savings"
+        value={fmtPreciseUsd(l.cache_savings)}
+        tone={l.cache_savings > 0 ? "var(--admin-success)" : undefined}
+        dim={l.cache_savings === 0}
+      />
+      <div title="Blended cost per 1M input + output tokens">
+        <StatCell label="Blended $ / 1M tok" value={blended !== null ? fmtPreciseUsd(blended) : "—"} dim={blended === null} sub="input + output" />
+      </div>
+    </div>
+  );
+}
+
+/** Retry / routing chain — shows the single attempt too, and separates "0 upstream
+ *  attempts (rejected before routing)" from a real single provider call. */
+function RetryChain(props: { attempts: Attempt[]; logStatus: number }) {
+  const steps = props.attempts;
+  if (steps.length === 0) {
+    return (
+      <p className="text-[12px] leading-relaxed text-[var(--admin-text-dim)]">
+        No upstream attempts — the request never reached a provider deployment (rejected at
+        admission, e.g. by auth, budget, or rate-limit checks).
+      </p>
+    );
+  }
+  const max = Math.max(1, ...steps.map((a) => Math.max(0, a.latency_ms)));
+  const sumMs = steps.reduce((acc, a) => acc + Math.max(0, a.latency_ms), 0);
+  return (
+    <div>
+      <ol className="space-y-3">
+        {steps.map((a, i) => {
+          const ok = a.status === "ok";
+          const ms = Math.max(0, a.latency_ms);
+          return (
+            <li key={i} className="rounded-lg border border-[var(--admin-border)] bg-black/20 p-2.5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="font-mono text-[10px] font-semibold text-[var(--admin-text-dim)]">
+                  #{i + 1}
+                </span>
+                <span className="min-w-0 break-all font-mono text-[12px] font-medium text-[var(--admin-text)]">
+                  {a.deployment || a.model_id || a.provider || "deployment"}
+                </span>
+                <Badge tone={ok ? "green" : "red"}>
+                  <span className="font-mono normal-case tracking-normal">{a.status}</span>
+                </Badge>
+                <span className="ml-auto font-mono text-[11px] tabular-nums text-[var(--admin-text-muted)]">
+                  {fmtLatency(ms)}
+                </span>
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 font-mono text-[10.5px] text-[var(--admin-text-dim)]">
+                <span>
+                  {a.provider || "—"} · key {a.key || "—"}
+                </span>
+                {a.model_id && a.deployment && !a.deployment.endsWith(a.model_id) && (
+                  <span>· model {a.model_id}</span>
+                )}
+              </div>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.03]">
+                <div
+                  className={`h-full rounded-full ${ok ? "bg-emerald-400/70" : "bg-red-400/70"}`}
+                  style={{ width: `${Math.max(ms > 0 ? 2 : 0, (ms / max) * 100)}%` }}
+                  title={`${fmtLatency(ms)} (${fmtPct(ms / max)} of slowest attempt)`}
+                />
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      {steps.length > 1 && (
+        <p className="mt-2.5 text-[11px] text-[var(--admin-text-dim)]">
+          Upstream attempts total <span className="font-mono text-[var(--admin-text-muted)]">{fmtLatency(sumMs)}</span>
+          {props.logStatus >= 400 ? " · final attempt failed" : ` · ${steps.length - 1} failed before success`}.
+        </p>
+      )}
+    </div>
+  );
+}
+
+// -- JSON syntax highlighting (reuses the shared .tok-* palette) ---------------
+
+const JSON_TOKEN_RE = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+
+function jsonHighlight(code: string): ReactNode[] {
+  // Bound regex work on pathological multi-MB bodies.
+  if (code.length > 250_000) return [code];
+  const out: ReactNode[] = [];
+  let last = 0;
+  let k = 0;
+  for (const m of code.matchAll(JSON_TOKEN_RE)) {
+    const idx = m.index ?? 0;
+    if (idx > last) out.push(code.slice(last, idx));
+    if (m[1] !== undefined) {
+      out.push(
+        <span key={k++} className={m[2] ? "tok-key" : "tok-str"}>
+          {m[1]}
+        </span>,
+      );
+      if (m[2]) out.push(m[2]);
+    } else if (m[3] !== undefined) {
+      out.push(
+        <span key={k++} className="tok-bool">
+          {m[0]}
+        </span>,
+      );
+    } else {
+      out.push(
+        <span key={k++} className="tok-num">
+          {m[0]}
+        </span>,
+      );
+    }
+    last = idx + m[0].length;
+  }
+  if (last < code.length) out.push(code.slice(last));
+  return out;
+}
+
+function stringifyJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function JsonBlock(props: { value: unknown; label: string }) {
+  const text = useMemo(() => stringifyJson(props.value), [props.value]);
+  const nodes = useMemo(() => jsonHighlight(text), [text]);
+  return (
+    <pre
+      tabIndex={0}
+      role="region"
+      aria-label={props.label}
+      className="max-h-[480px] overflow-auto rounded-lg border border-[var(--admin-border)] bg-black/30 p-3 font-mono text-[11px] leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50"
+    >
+      <code className="detail-code-text">{nodes}</code>
+    </pre>
+  );
+}
+
+// -- request pretty view -------------------------------------------------------
+
+function formatToolArgs(args: unknown): string {
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2);
+      } catch {
+        // Truncated or non-JSON string arguments — show verbatim.
+      }
+    }
+    return args;
+  }
+  if (args === undefined) return "";
+  return stringifyJson(args);
+}
+
+function contentText(c: unknown): string {
+  if (typeof c === "string") return c;
+  if (!Array.isArray(c)) return "";
+  const parts: string[] = [];
+  for (const p of c) {
+    if (typeof p === "string") {
+      parts.push(p);
+    } else if (p && typeof p === "object") {
+      const part = p as Record<string, unknown>;
+      if (part.type === "image_url" || part.type === "image") parts.push("[image]");
+      else if (typeof part.text === "string") parts.push(part.text);
+      else if (part.type === "tool_result") {
+        const inner = contentText(part.content);
+        if (inner) parts.push(inner);
+      }
+    }
+  }
+  return parts.filter((s) => s !== "").join("\n");
+}
+
+interface ToolBlock {
+  name: string;
+  id?: string;
+  args: string;
+}
+
+interface NormalizedMsg {
+  role: string;
+  text: string;
+  tools: ToolBlock[];
+  callId?: string;
+}
+
+function normalizeMessage(msg: unknown): NormalizedMsg | null {
+  if (!msg || typeof msg !== "object") return null;
+  const m = msg as Record<string, unknown>;
+  const role = typeof m.role === "string" ? m.role : m.tool_call_id ? "tool" : "unknown";
+  const tools: ToolBlock[] = [];
+  if (Array.isArray(m.tool_calls)) {
+    for (const tc of m.tool_calls) {
+      if (!tc || typeof tc !== "object") continue;
+      const call = tc as Record<string, unknown>;
+      const fn = call.function && typeof call.function === "object" ? (call.function as Record<string, unknown>) : {};
+      tools.push({
+        name: String(fn.name ?? call.name ?? "tool"),
+        id: call.id ? String(call.id) : undefined,
+        args: formatToolArgs(fn.arguments ?? call.arguments),
+      });
+    }
+  }
+  if (Array.isArray(m.content)) {
+    for (const p of m.content) {
+      if (!p || typeof p !== "object") continue;
+      const part = p as Record<string, unknown>;
+      if (part.type === "tool_use") {
+        tools.push({
+          name: String(part.name ?? "tool"),
+          id: part.id ? String(part.id) : undefined,
+          args: formatToolArgs(part.input),
+        });
+      }
+    }
+  }
+  const text = contentText(m.content);
+  if (!text && tools.length === 0 && role === "unknown") return null;
+  return {
+    role,
+    text,
+    tools,
+    callId: m.tool_call_id ? String(m.tool_call_id) : undefined,
+  };
+}
+
+function ToolCallCard(props: { name: string; id?: string; args: string }) {
+  return (
+    <div className="rounded-md border border-blue-500/15 bg-blue-500/[0.04] px-2.5 py-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Wrench size={11} className="shrink-0 text-blue-400" aria-hidden />
+        <span className="font-mono text-[11px] font-semibold text-blue-300">{props.name}</span>
+        {props.id && (
+          <span className="min-w-0 truncate font-mono text-[10px] text-[var(--admin-text-dim)]" title={props.id}>
+            {props.id}
+          </span>
+        )}
+      </div>
+      {props.args && (
+        <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-[var(--admin-text-muted)]">
+          {props.args}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+const ROLE_TONE: Record<string, string> = {
+  user: "text-sky-400",
+  assistant: "text-emerald-400",
+  system: "text-amber-300",
+  developer: "text-amber-300",
+  tool: "text-violet-300",
+};
+
+function requestParamChips(body: Record<string, unknown>): string[] {
+  const chips: string[] = [];
+  const mt = body.max_tokens ?? body.max_completion_tokens;
+  if (typeof mt === "number") chips.push(`max_tokens ${fmtInt(mt)}`);
+  if (typeof body.temperature === "number") chips.push(`temp ${body.temperature}`);
+  if (typeof body.top_p === "number") chips.push(`top_p ${body.top_p}`);
+  if (typeof body.stream === "boolean") chips.push(`stream ${body.stream}`);
+  if (Array.isArray(body.tools) && body.tools.length > 0) {
+    chips.push(`${body.tools.length} tool${body.tools.length === 1 ? "" : "s"}`);
+  }
+  const reasoning = body.reasoning_effort ?? (body.reasoning && typeof body.reasoning === "object" ? (body.reasoning as Record<string, unknown>).effort : undefined);
+  if (typeof reasoning === "string") chips.push(`reasoning ${reasoning}`);
+  return chips;
+}
+
+/** Pretty-printed request body — OpenAI chat, Anthropic messages, Responses API
+ *  `input`, and a JSON fallback so non-chat payloads (embeddings etc.) never
+ *  render a blank pane. */
+function PrettyMessages(props: { body: RequestLogEntry["request_body"] }) {
+  const body = props.body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return <JsonBlock value={body} label="Request body" />;
+  }
+  const b = body as Record<string, unknown>;
+  const msgs: NormalizedMsg[] = [];
+  const sysText = contentText(b.system);
+  if (sysText) msgs.push({ role: "system", text: sysText, tools: [] });
+
+  const rawList = Array.isArray(b.messages) ? b.messages : Array.isArray(b.input) ? b.input : null;
+  if (rawList) {
+    for (const m of rawList) {
+      const n = normalizeMessage(m);
+      if (n) msgs.push(n);
+    }
+  } else if (typeof b.input === "string" && b.input) {
+    msgs.push({ role: "user", text: b.input, tools: [] });
+  }
+  if (b.instructions && typeof b.instructions === "string" && msgs.length > 0 && !sysText) {
+    msgs.unshift({ role: "developer", text: b.instructions, tools: [] });
+  }
+
+  const chips = requestParamChips(b);
+  return (
+    <div className="space-y-2.5">
+      {chips.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {chips.map((c) => (
+            <span key={c} className="rounded-md border border-[var(--admin-border)] bg-black/20 px-2 py-0.5 font-mono text-[10.5px] text-[var(--admin-text-muted)]">
+              {c}
+            </span>
+          ))}
+        </div>
+      )}
+      {msgs.length === 0 ? (
+        <JsonBlock value={body} label="Request body" />
+      ) : (
+        msgs.map((m, i) => (
+          <div key={i} className="rounded-lg border border-[var(--admin-border)] bg-black/20 p-2.5">
+            <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className={`text-[10.5px] font-semibold uppercase tracking-wider ${ROLE_TONE[m.role] ?? "text-zinc-400"}`}>
+                {m.role}
+              </span>
+              {m.callId && (
+                <span className="font-mono text-[10px] text-[var(--admin-text-dim)]" title={m.callId}>
+                  tool_call_id: {m.callId}
+                </span>
+              )}
+            </div>
+            {m.text ? (
+              <CollapsibleText text={m.text} threshold={1800} />
+            ) : m.tools.length === 0 ? (
+              <p className="font-mono text-[11px] italic text-[var(--admin-text-dim)]">(empty content)</p>
+            ) : null}
+            {m.tools.length > 0 && (
+              <div className={`space-y-1.5 ${m.text ? "mt-2" : ""}`}>
+                {m.tools.map((t, j) => (
+                  <ToolCallCard key={j} name={t.name} id={t.id} args={t.args} />
+                ))}
+              </div>
+            )}
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+/** Pretty-printed response content (thinking, text, tool calls, stop reason). */
+function PrettyResponse(props: { resp: Record<string, unknown> | string }) {
+  if (typeof props.resp === "string") {
+    return (
+      <div className="rounded-lg border border-emerald-500/15 bg-emerald-500/[0.04] p-2.5">
+        <CollapsibleText text={props.resp} className="text-[var(--admin-text)]" />
+      </div>
+    );
+  }
   const r = props.resp;
   const text = typeof r.text === "string" ? r.text : "";
-  const thinking = Array.isArray(r.thinking) ? r.thinking : [];
-  const toolCalls = Array.isArray(r.tool_calls) ? r.tool_calls : [];
+  const stopReason = typeof r.stop_reason === "string" ? r.stop_reason : "";
+  const truncated = stopReason === "length" || stopReason === "max_tokens";
+  const thinking = Array.isArray(r.thinking)
+    ? r.thinking
+        .map((t) => (typeof t === "string" ? t : t && typeof t === "object" ? String((t as Record<string, unknown>).text ?? "") : ""))
+        .filter((s) => s !== "")
+        .join("\n\n")
+    : "";
+  const toolCalls: ToolBlock[] = Array.isArray(r.tool_calls)
+    ? r.tool_calls.map((tc) => {
+        const call = tc && typeof tc === "object" ? (tc as Record<string, unknown>) : {};
+        return {
+          name: String(call.name ?? "tool"),
+          id: call.id ? String(call.id) : undefined,
+          args: formatToolArgs(call.arguments),
+        };
+      })
+    : [];
+  const hasStructured = Boolean(text || thinking || toolCalls.length > 0);
+
   return (
-    <div className="space-y-2">
-      {thinking.length > 0 && (
+    <div className="space-y-2.5">
+      {stopReason && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="admin-label">Stop reason</span>
+          <Badge tone={truncated ? "amber" : "gray"} title={truncated ? "Generation stopped by token limit — output may be truncated" : undefined}>
+            {stopReason}
+          </Badge>
+          {truncated && (
+            <span className="text-[11px] text-amber-300">Output hit the token limit and may be incomplete</span>
+          )}
+        </div>
+      )}
+      {thinking && (
         <div className="rounded-lg border border-violet-500/15 bg-violet-500/[0.04] p-2.5">
-          <div className="mb-1 flex items-center gap-1.5">
-            <Brain size={12} className="text-violet-400" />
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-violet-400">Thinking</span>
+          <div className="mb-1.5 flex items-center gap-1.5">
+            <Brain size={12} className="text-violet-400" aria-hidden />
+            <span className="text-[10.5px] font-semibold uppercase tracking-wider text-violet-300">Thinking</span>
           </div>
-          <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-violet-300/80">
-            {thinking.map((t) => (typeof t === "object" && t !== null ? String((t as Record<string, unknown>).text ?? "") : "")).join("\n")}
-          </p>
+          <CollapsibleText text={thinking} threshold={1400} className="text-violet-200/85" />
         </div>
       )}
       {text && (
         <div className="rounded-lg border border-emerald-500/15 bg-emerald-500/[0.04] p-2.5">
-          <div className="mb-1 flex items-center gap-1.5">
-            <MessageSquare size={12} className="text-emerald-400" />
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-emerald-400">Response</span>
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5">
+              <MessageSquare size={12} className="text-emerald-400" aria-hidden />
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-emerald-300">Response</span>
+            </span>
+            <InlineCopy text={text} label="Copy response text" />
           </div>
-          <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--admin-text-muted)]">
-            {text}
-          </p>
+          <CollapsibleText text={text} threshold={4000} className="text-[var(--admin-text)]" />
         </div>
       )}
       {toolCalls.length > 0 && (
         <div className="space-y-1.5">
-          {toolCalls.map((tc, i) => {
-            const call = typeof tc === "object" && tc !== null ? tc as Record<string, unknown> : {};
-            const args = call.arguments;
-            const argsStr = typeof args === "string" ? args : JSON.stringify(args, null, 2);
-            return (
-              <div key={i} className="rounded-lg border border-blue-500/15 bg-blue-500/[0.04] p-2.5">
-                <div className="mb-1 flex items-center gap-1.5">
-                  <Wrench size={12} className="text-blue-400" />
-                  <span className="font-mono text-[11px] font-semibold text-blue-400">{String(call.name ?? "tool")}</span>
-                  <span className="font-mono text-[10px] text-[var(--admin-text-dim)]">({String(call.id ?? "")})</span>
-                </div>
-                <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-[var(--admin-text-muted)]">
-                  {argsStr}
-                </pre>
-              </div>
-            );
-          })}
+          {toolCalls.map((tc, i) => (
+            <ToolCallCard key={i} name={tc.name} id={tc.id} args={tc.args} />
+          ))}
         </div>
       )}
-      {!text && thinking.length === 0 && toolCalls.length === 0 && (
-        <p className="py-3 text-center text-[12px] italic text-[var(--admin-text-dim)]">
-          No response content captured
-        </p>
+      {!hasStructured && (
+        r.response !== undefined ? (
+          <JsonBlock value={r.response} label="Raw provider response" />
+        ) : Object.keys(r).length > 0 ? (
+          <JsonBlock value={r} label="Response body" />
+        ) : (
+          <p className="py-3 text-center text-[12px] text-[var(--admin-text-dim)]">
+            No response content captured
+          </p>
+        )
       )}
     </div>
   );
@@ -667,28 +1143,30 @@ function PrettyResponse(props: { resp: Record<string, unknown> }) {
 /** Tabbed Request/Response viewer with pretty and JSON modes. */
 function PromptResponseSection(props: { log: RequestLogEntry }) {
   const { log } = props;
-  const [tab, setTab] = useState<"request" | "response">("request");
-  const [mode, setMode] = useState<"pretty" | "json">("pretty");
-
   const hasRequest = log.request_body != null;
   const hasResponse = log.response_body != null;
+  const [tab, setTab] = useState<"request" | "response">(hasRequest ? "request" : "response");
+  const [mode, setMode] = useState<"pretty" | "json">("pretty");
 
   if (!hasRequest && !hasResponse) {
     return (
       <DetailSection title="Request & Response" icon={<ArrowLeftRight size={13} />}>
-        <div className="py-4 text-center">
+        <div className="py-3 text-center">
           <p className="text-[12px] text-[var(--admin-text-muted)]">Prompt logging is off</p>
-          <p className="mt-1 text-[11px] leading-relaxed text-[var(--admin-text-dim)]">
-            Set <code className="rounded bg-white/[0.04] px-1 py-0.5 font-mono text-[10px]">store_prompts_in_spend_logs</code>{" "}
-            in wiwi.yaml to capture the request and response bodies.
+          <p className="mx-auto mt-1.5 max-w-[420px] text-[11px] leading-relaxed text-[var(--admin-text-dim)]">
+            Set{" "}
+            <code className="rounded bg-white/[0.05] px-1 py-0.5 font-mono text-[10.5px] text-[var(--admin-text-muted)]">
+              store_prompts_in_spend_logs: true
+            </code>{" "}
+            in <code className="font-mono text-[10.5px]">wiwi.yaml</code> to capture full request and response bodies.
           </p>
         </div>
       </DetailSection>
     );
   }
 
-  const activeTab = tab === "request" && !hasRequest ? "response" : tab;
-  // The JSON view is what the copy button copies — keep them on one value.
+  const activeTab: "request" | "response" =
+    tab === "request" && !hasRequest ? "response" : tab === "response" && !hasResponse ? "request" : tab;
   const raw = activeTab === "request" ? log.request_body : log.response_body;
 
   return (
@@ -696,85 +1174,38 @@ function PromptResponseSection(props: { log: RequestLogEntry }) {
       title="Request & Response"
       icon={<ArrowLeftRight size={13} />}
       right={
-        <div className="flex items-center gap-1">
-          {mode === "json" && (
-            <InlineCopy text={JSON.stringify(raw, null, 2)} />
-          )}
-          {hasRequest && hasResponse && (
-            <div className="flex rounded-md border border-[var(--admin-border)] p-0.5">
-              <button
-                type="button"
-                onClick={() => setTab("request")}
-                className={`min-h-8 rounded px-2 text-[11px] font-medium transition-colors ${
-                  activeTab === "request"
-                    ? "bg-white/[0.06] text-[var(--admin-text)]"
-                    : "text-[var(--admin-text-dim)] hover:text-[var(--admin-text-muted)]"
-                }`}
-              >
-                Request
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab("response")}
-                className={`min-h-8 rounded px-2 text-[11px] font-medium transition-colors ${
-                  activeTab === "response"
-                    ? "bg-white/[0.06] text-[var(--admin-text)]"
-                    : "text-[var(--admin-text-dim)] hover:text-[var(--admin-text-muted)]"
-                }`}
-              >
-                Response
-              </button>
-            </div>
-          )}
-          <div className="flex rounded-md border border-[var(--admin-border)] p-0.5">
-            <button
-              type="button"
-              onClick={() => setMode("pretty")}
-              className={`min-h-8 rounded px-2 text-[11px] font-medium transition-colors ${
-                mode === "pretty"
-                  ? "bg-white/[0.06] text-[var(--admin-text)]"
-                  : "text-[var(--admin-text-dim)] hover:text-[var(--admin-text-muted)]"
-              }`}
-            >
-              Pretty
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("json")}
-              className={`min-h-8 rounded px-2 text-[11px] font-medium transition-colors ${
-                mode === "json"
-                  ? "bg-white/[0.06] text-[var(--admin-text)]"
-                  : "text-[var(--admin-text-dim)] hover:text-[var(--admin-text-muted)]"
-              }`}
-            >
-              JSON
-            </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <SegmentControl
+            ariaLabel="Request or response body"
+            value={activeTab}
+            onChange={(v) => setTab(v as "request" | "response")}
+            options={[
+              { value: "request", label: "Request", disabled: !hasRequest, title: hasRequest ? "Request body" : "No request body recorded" },
+              { value: "response", label: "Response", disabled: !hasResponse, title: hasResponse ? "Response body" : "No response body recorded" },
+            ]}
+          />
+          <div className="flex items-center gap-1.5">
+            <SegmentControl
+              ariaLabel="Body view mode"
+              value={mode}
+              onChange={(v) => setMode(v as "pretty" | "json")}
+              options={[
+                { value: "pretty", label: "Pretty" },
+                { value: "json", label: "JSON" },
+              ]}
+            />
+            <InlineCopy text={stringifyJson(raw)} label={`Copy ${activeTab} JSON`} />
           </div>
         </div>
       }
     >
-      <div className="py-1">
-        {activeTab === "request" && hasRequest && (
-          mode === "pretty" ? (
-            <PrettyMessages body={log.request_body} />
-          ) : (
-            <pre className="max-h-[400px] overflow-auto rounded-lg border border-[var(--admin-border)] bg-black/30 p-3 font-mono text-[11px] leading-relaxed text-[var(--admin-text-muted)]">
-              {JSON.stringify(log.request_body, null, 2)}
-            </pre>
-          )
-        )}
-        {activeTab === "response" && hasResponse && (() => {
-          const rb = log.response_body;
-          if (mode === "pretty" && rb !== null && typeof rb === "object") {
-            return <PrettyResponse resp={rb as Record<string, unknown>} />;
-          }
-          return (
-            <pre className="max-h-[400px] overflow-auto rounded-lg border border-[var(--admin-border)] bg-black/30 p-3 font-mono text-[11px] leading-relaxed text-[var(--admin-text-muted)]">
-              {JSON.stringify(rb, null, 2)}
-            </pre>
-          );
-        })()}
-      </div>
+      {mode === "json" ? (
+        <JsonBlock value={raw} label={`${activeTab === "request" ? "Request" : "Response"} JSON body`} />
+      ) : activeTab === "request" ? (
+        <PrettyMessages body={log.request_body} />
+      ) : (
+        <PrettyResponse resp={log.response_body as Record<string, unknown> | string} />
+      )}
     </DetailSection>
   );
 }
@@ -1211,10 +1642,29 @@ export function RequestLogsPage() {
       </div>
 
       {/* ── Slide-in detail drawer ── */}
-      <Drawer open={selected !== null} onClose={() => setSelected(null)} width={620}>
-        {selected && (
-          <LogDetail log={selected} onClose={() => setSelected(null)} />
-        )}
+      <Drawer
+        open={selected !== null}
+        onClose={() => setSelected(null)}
+        width={680}
+        ariaLabelledBy="log-detail-title"
+      >
+        {selected && (() => {
+          const idx = filtered.findIndex((f) => f.request_id === selected.request_id);
+          return (
+            <LogDetail
+              key={selected.request_id}
+              log={selected}
+              onClose={() => setSelected(null)}
+              index={idx >= 0 ? idx : undefined}
+              total={filtered.length}
+              onStep={(delta) => {
+                if (idx < 0) return;
+                const next = filtered[idx + delta];
+                if (next) setSelected(next);
+              }}
+            />
+          );
+        })()}
       </Drawer>
     </div>
   );
@@ -1231,125 +1681,157 @@ function dimZero(n: number): string | undefined {
 // LogDetail — the full content of the slide-in drawer
 // ---------------------------------------------------------------------------
 
-function LogDetail(props: { log: RequestLogEntry; onClose: () => void }) {
+function LogDetail(props: {
+  log: RequestLogEntry;
+  onClose: () => void;
+  index?: number;
+  total?: number;
+  onStep?: (delta: number) => void;
+}) {
   const { log: l } = props;
   const ok = l.status < 400;
-  // Time to first token plus everything after it is the generation phase — the
-  // split is what tells a reader whether a slow request stalled before the
-  // model started talking or streamed too slowly.
-  const genMs = Math.max(0, l.latency_ms - l.ttft_ms);
-  const totalTokens = l.tok_in + l.tok_out;
+  const hasPrev = props.index !== undefined && props.index > 0;
+  const hasNext =
+    props.index !== undefined && props.total !== undefined && props.index < props.total - 1;
+  const hasWarnings = Array.isArray(l.translation_warnings) && l.translation_warnings.length > 0;
 
   return (
     <>
-      {/* Drawer header */}
-      <header className="flex items-start justify-between gap-3 border-b border-white/[0.06] px-5 py-4">
-        <div className="min-w-0">
-          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-            <StatusBadge status={l.status} errorCode={l.error_code} />
-            {l.surface && <Badge tone="gray">{l.surface}</Badge>}
-            {l.was_stream && <Badge tone="blue">stream</Badge>}
-            {l.response_cache_hit && <Badge tone="violet">response cache</Badge>}
-            {l.cache_hit && <Badge tone="green">prompt cache</Badge>}
+      {/* Drawer header — sticky navigation bar + identity */}
+      <header className="shrink-0 border-b border-white/[0.06] px-4 pb-4 pt-3 sm:px-5">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="admin-label">Request detail</span>
+            {props.index !== undefined && props.total !== undefined && (
+              <span className="font-mono text-[10.5px] tabular-nums text-[var(--admin-text-dim)]">
+                {props.index + 1} / {fmtInt(props.total)}
+              </span>
+            )}
           </div>
-          <h3 className="truncate text-[16px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
-            {l.model_group || "—"}
-          </h3>
-          <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--admin-text-dim)]">
-            {fmtDateTime(l.ts)} · {l.key_alias || "no key"} · {l.provider || "—"} /{" "}
-            {l.provider_key_label || "—"}
-          </p>
+          <div className="flex items-center gap-0.5">
+            <IconButton
+              label="Previous request"
+              onClick={() => props.onStep?.(-1)}
+              disabled={!hasPrev}
+              className="disabled:opacity-30 disabled:hover:bg-transparent"
+            >
+              <ChevronLeft size={17} />
+            </IconButton>
+            <IconButton
+              label="Next request"
+              onClick={() => props.onStep?.(1)}
+              disabled={!hasNext}
+              className="disabled:opacity-30 disabled:hover:bg-transparent"
+            >
+              <ChevronRight size={17} />
+            </IconButton>
+            <span className="mx-1 h-4 w-px bg-[var(--admin-border)]" aria-hidden />
+            <IconButton label="Close" onClick={props.onClose}>
+              <X size={16} />
+            </IconButton>
+          </div>
         </div>
-        <IconButton label="Close" onClick={props.onClose}>
-          <X size={16} />
-        </IconButton>
+        <h3
+          id="log-detail-title"
+          className="break-words text-[17px] font-semibold leading-snug tracking-[-0.01em] text-[var(--admin-text)]"
+        >
+          {l.model_group || "—"}
+        </h3>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <StatusBadge status={l.status} errorCode={l.error_code} />
+          {l.surface && <Badge tone="gray">{l.surface}</Badge>}
+          {l.was_stream && <Badge tone="blue">stream</Badge>}
+          {l.response_cache_hit && <Badge tone="violet">response cache</Badge>}
+          {l.cache_hit && <Badge tone="green">prompt cache</Badge>}
+        </div>
+        <p className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 font-mono text-[11px] text-[var(--admin-text-dim)]">
+          <span>{fmtDateTime(l.ts)}</span>
+          <span aria-hidden>·</span>
+          <span className="text-[var(--admin-text-muted)]">{l.key_alias || "master key"}</span>
+          <span aria-hidden>·</span>
+          <span>
+            {l.provider
+              ? `${l.provider}${l.provider_key_label ? ` / ${l.provider_key_label}` : ""}`
+              : "not routed"}
+          </span>
+        </p>
       </header>
 
       {/* Scrollable body */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-4">
+      <div className="flex-1 space-y-3 overflow-y-auto p-3 sm:p-4">
         {/* Request ID row */}
-        <div className="flex items-center gap-2 rounded-lg border border-[var(--admin-border)] bg-white/[0.02] px-3 py-2">
-          <Hash size={13} className="shrink-0 text-[var(--admin-text-dim)]" />
-          <span className="admin-label shrink-0">Request ID</span>
-          <MonoCell className="min-w-0 flex-1 truncate text-[12px] text-[var(--admin-text-muted)]">
+        <div className="flex items-center gap-2 rounded-lg border border-[var(--admin-border)] bg-white/[0.02] py-1.5 pl-3 pr-1.5">
+          <Hash size={13} className="shrink-0 text-[var(--admin-text-dim)]" aria-hidden />
+          <span className="admin-label shrink-0">ID</span>
+          <MonoCell className="min-w-0 flex-1 break-all text-[11.5px] text-[var(--admin-text-muted)]">
             {l.request_id}
           </MonoCell>
-          <InlineCopy text={l.request_id} />
+          <InlineCopy text={l.request_id} label="Copy request ID" />
         </div>
 
-        {/* Performance metrics */}
-        <DetailSection title="Performance" icon={<Gauge size={13} />}>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <MetricPill
-              icon={<Zap size={13} />}
-              label="TTFT"
-              value={l.ttft_ms > 0 ? fmtLatency(l.ttft_ms) : "—"}
-              dim={l.ttft_ms === 0}
-            />
-            <MetricPill
-              icon={<Timer size={13} />}
-              label="Generation"
-              value={fmtLatency(genMs)}
-              dim={l.ttft_ms === 0}
-            />
-            <MetricPill
-              icon={<Gauge size={13} />}
-              label="Total"
-              value={fmtLatency(l.latency_ms)}
-            />
-            <MetricPill
-              icon={<Cpu size={13} />}
-              label="Tokens/sec"
-              value={l.tps > 0 ? l.tps.toFixed(1) : "—"}
-              dim={l.tps === 0}
-            />
-          </div>
-          {!l.was_stream && l.ttft_ms === 0 && (
-            <p className="mt-2 text-[11px] leading-relaxed text-[var(--admin-text-dim)]">
-              Non-streaming response — there is no first-token boundary, so the whole duration sits
-              in generation time.
-            </p>
-          )}
+        {/* Failure callout — the first thing a reader wants on a failed row */}
+        {(!ok || Boolean(l.error_message)) && (
+          <section
+            aria-label="Request error"
+            className="rounded-lg border border-red-500/25 bg-red-500/[0.06] p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <AlertTriangle size={13} className="shrink-0 text-red-400" aria-hidden />
+                <span className="text-[12px] font-semibold text-red-300">
+                  Request failed · HTTP {l.status}
+                </span>
+                {l.error_code && (
+                  <code className="max-w-full break-all rounded bg-red-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-red-200">
+                    {l.error_code}
+                  </code>
+                )}
+              </div>
+              {l.error_message && <InlineCopy text={l.error_message} label="Copy error message" />}
+            </div>
+            {l.error_message && (
+              <div className="mt-2">
+                <CollapsibleText
+                  text={l.error_message}
+                  threshold={800}
+                  className="text-red-200/90"
+                />
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Translation warnings */}
+        {hasWarnings && (
+          <section
+            aria-label="Translation warnings"
+            className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] p-3"
+          >
+            <div className="flex items-center gap-1.5 text-[12px] font-semibold text-amber-300">
+              <AlertTriangle size={13} aria-hidden />
+              Translation warnings ({l.translation_warnings.length})
+            </div>
+            <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[11.5px] leading-relaxed text-amber-200/85">
+              {l.translation_warnings.map((w, i) => (
+                <li key={i} className="break-words">{w}</li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {/* Timing */}
+        <DetailSection title="Timing & throughput" icon={<Gauge size={13} />}>
+          <TimingWidget log={l} />
         </DetailSection>
 
         {/* Token usage */}
         <DetailSection title="Token usage" icon={<Layers size={13} />}>
-          <TokenRibbon
-            parts={[
-              { label: "input", value: l.tok_in, color: TOKEN_COLORS[0] },
-              { label: "cached", value: l.tok_cached, color: TOKEN_COLORS[1] },
-              { label: "reasoning", value: l.tok_reasoning, color: TOKEN_COLORS[2] },
-              { label: "output", value: l.tok_out, color: TOKEN_COLORS[3] },
-            ]}
-          />
-          {l.usage_estimated && (
-            <p className="px-4 pb-3 text-[11px] text-[var(--admin-text-dim)]">
-              Token counts are estimated — the provider did not report usage for this response.
-            </p>
-          )}
+          <TokenBreakdownWidget log={l} />
         </DetailSection>
 
         {/* Cost */}
         <DetailSection title="Cost" icon={<DollarSign size={13} />}>
-          <div className="grid grid-cols-3 gap-2">
-            <MetricPill icon={<DollarSign size={13} />} label="Request cost" value={fmtUsd(l.cost)} dim={l.cost === 0} />
-            <MetricPill
-              icon={<DollarSign size={13} />}
-              label="Cache savings"
-              value={fmtUsd(l.cache_savings)}
-              dim={l.cache_savings === 0}
-            />
-            <MetricPill
-              icon={<Layers size={13} />}
-              label="Per 1M tokens"
-              value={
-                totalTokens > 0 && l.cost > 0
-                  ? `$${((l.cost / totalTokens) * 1_000_000).toFixed(2)}`
-                  : "—"
-              }
-              dim={totalTokens === 0 || l.cost === 0}
-            />
-          </div>
+          <CostWidget log={l} />
         </DetailSection>
 
         {/* Request & Response content */}
@@ -1357,38 +1839,34 @@ function LogDetail(props: { log: RequestLogEntry; onClose: () => void }) {
 
         {/* Request details */}
         <DetailSection title="Request details" icon={<Server size={13} />}>
-          <DetailRow label="Virtual key">{l.key_alias || "—"}</DetailRow>
-          <DetailRow label="Provider">
-            {l.provider || "—"} / {l.provider_key_label || "—"}
-          </DetailRow>
-          <DetailRow label="Surface">
-            {l.surface}
-            {l.was_stream ? " (stream)" : ""}
-          </DetailRow>
-          <DetailRow label="Error code">
-            {l.error_code ? (
-              <span className="font-mono text-[12px] text-[var(--admin-danger)]">{l.error_code}</span>
-            ) : (
-              <span className="text-[var(--admin-text-dim)]">—</span>
-            )}
-          </DetailRow>
-          {l.error_message && (
-            <DetailRow label="Error message">
-              <span className="flex items-start gap-1.5">
-                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-[12px] text-[var(--admin-danger)]">
-                  {l.error_message}
-                </span>
-                <span className="mt-0.5">
-                  <InlineCopy text={l.error_message} />
-                </span>
+          <div className="divide-y divide-[var(--admin-border)]">
+            <DetailRow label="Virtual key">
+              <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span>{l.key_alias || "—"}</span>
+                {l.key_id && (
+                  <span className="font-mono text-[10.5px] text-[var(--admin-text-dim)]">{l.key_id}</span>
+                )}
               </span>
             </DetailRow>
-          )}
-          {l.translation_warnings?.length > 0 && (
-            <DetailRow label="Translation">
-              <span className="text-amber-300">{l.translation_warnings.join(" · ")}</span>
+            <DetailRow label="Provider">
+              {l.provider ? (
+                <>
+                  <span className="font-mono text-[12px]">{l.provider}</span>
+                  {l.provider_key_label && (
+                    <span className="text-[var(--admin-text-muted)]"> / {l.provider_key_label}</span>
+                  )}
+                </>
+              ) : (
+                <span className="text-[var(--admin-text-dim)]">Not routed</span>
+              )}
             </DetailRow>
-          )}
+            <DetailRow label="Surface">
+              {l.surface || "—"} · {l.was_stream ? "streaming" : "buffered"}
+            </DetailRow>
+            <DetailRow label="Timestamp">
+              <span title={new Date(l.ts * 1000).toISOString()}>{fmtDateTime(l.ts)}</span>
+            </DetailRow>
+          </div>
         </DetailSection>
 
         {/* Retry chain */}
@@ -1396,12 +1874,14 @@ function LogDetail(props: { log: RequestLogEntry; onClose: () => void }) {
           title="Retry chain"
           icon={<Repeat size={13} />}
           right={
-            l.attempts.length > 1 ? (
-              <Badge tone={ok ? "green" : "red"}>{l.attempts.length} attempts</Badge>
+            l.attempts.length > 0 ? (
+              <Badge tone={ok ? "green" : "red"}>
+                {l.attempts.length} attempt{l.attempts.length === 1 ? "" : "s"}
+              </Badge>
             ) : undefined
           }
         >
-          <RetryChain attempts={l.attempts} />
+          <RetryChain attempts={l.attempts} logStatus={l.status} />
         </DetailSection>
       </div>
     </>
