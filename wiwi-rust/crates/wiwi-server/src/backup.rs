@@ -29,10 +29,8 @@
 //!   than the public `read_requests`/`read_audit` readers, which project away
 //!   `id` and reshape rows to `public_dict`. Paging is keyset on `id` at 2000
 //!   rows, matching `_read_all`.
-//! * `model_price_scopes` is a newer table in the Rust port; the export emits
-//!   the same `providers` scope map the Python does when scope rows exist.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::response::IntoResponse;
@@ -44,7 +42,8 @@ use wiwi_config::models::{
 };
 use wiwi_router::{default_base_url, Deployment, ProviderAccount, ProviderKey};
 
-use crate::state::{AppState, ConfigStore};
+use crate::state::AppState;
+use crate::validation::{finite_float, integer, MAX_INT64};
 
 /// Bumped when a section changes shape incompatibly.
 pub const BACKUP_VERSION: i64 = 1;
@@ -147,6 +146,21 @@ const BODY_COLUMNS: &[&str] = &["request_body", "response_body"];
 
 /// Settings prefixes whose value is credential-bearing.
 const SECRET_SETTING_PREFIXES: &[&str] = &["cline_oauth:", "hermes_oauth:"];
+
+/// `extra_headers` header names (lower-cased) omitted when `include_secrets`
+/// is false. Omitted, never placeholder-filled, so a merge never writes a
+/// placeholder into live headers.
+const SECRET_HEADER_NAMES: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "private-token",
+    "cookie",
+    "set-cookie",
+];
 
 /// Field-name substrings inside an OAuth record that carry a credential.
 const SECRET_RECORD_FIELDS: &[&str] = &[
@@ -261,13 +275,18 @@ pub fn parse_sections(raw: Option<&str>, default: &[String]) -> Result<Vec<Strin
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    for s in &wanted {
-        if !SECTIONS.contains(&s.as_str()) {
-            return Err(BackupError::new(format!(
-                "unknown backup section(s): {s}; valid sections are {}",
-                SECTIONS.join(", ")
-            )));
-        }
+    let mut unknown: Vec<&str> = wanted
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !SECTIONS.contains(s))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(BackupError::new(format!(
+            "unknown backup section(s): {}; valid sections are {}",
+            unknown.join(", "),
+            SECTIONS.join(", ")
+        )));
     }
     Ok(SECTIONS
         .iter()
@@ -306,8 +325,13 @@ pub fn parse_import_sections(
 }
 
 pub fn truthy(raw: Option<&String>) -> bool {
-    raw.map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false)
+    raw.map(|v| {
+        matches!(
+            v.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +465,7 @@ pub async fn build_backup(state: &AppState, opts: BuildOptions) -> Result<Value,
     let mut truncated: Map<String, Value> = Map::new();
     for section in &opts.sections {
         let value = match section.as_str() {
-            "providers" => export_providers(state),
+            "providers" => export_providers(state, opts.include_secrets),
             "keys" => export_keys(state, opts.include_secrets),
             "deployments" => export_deployments(state),
             "aliases" => export_aliases(state).await,
@@ -520,7 +544,7 @@ fn section_counts(doc: &Map<String, Value>) -> Map<String, Value> {
     counts
 }
 
-fn export_providers(state: &AppState) -> Value {
+fn export_providers(state: &AppState, include_secrets: bool) -> Value {
     let mut accts = state.router.providers_snapshot();
     accts.sort_by(|a, b| a.name.cmp(&b.name));
     let out: Vec<Value> = accts
@@ -529,6 +553,9 @@ fn export_providers(state: &AppState) -> Value {
             let headers: Map<String, Value> = acct
                 .extra_headers
                 .iter()
+                .filter(|(k, _)| {
+                    include_secrets || !SECRET_HEADER_NAMES.contains(&k.to_lowercase().as_str())
+                })
                 .map(|(k, v)| (k.clone(), json!(v)))
                 .collect();
             json!({
@@ -593,7 +620,12 @@ fn export_deployments(state: &AppState) -> Value {
             if let Some(v) = d.max_tokens {
                 entry.insert("max_tokens".into(), json!(v));
             }
-            entry.insert("prompt_cache".into(), json!(d.prompt_cache));
+            // Emit `prompt_cache` only when true: False is the default, and
+            // exporting it as an explicit False would turn off caching a
+            // target gateway had explicitly enabled.
+            if d.prompt_cache {
+                entry.insert("prompt_cache".into(), json!(true));
+            }
             out.push(Value::Object(entry));
         }
     }
@@ -646,7 +678,7 @@ async fn export_settings(
 ) -> Result<Value, BackupError> {
     let _ = state;
     let Some(db) = db else {
-        return Ok(Value::Object(Map::new()));
+        return Err(no_engine_err());
     };
     let rows = db
         .fetch_all("SELECT key, value FROM settings ORDER BY key", &[])
@@ -708,29 +740,41 @@ async fn export_prices(state: &AppState) -> Result<Value, BackupError> {
     let Some(store) = state.config_store().await else {
         return Ok(Value::Array(Vec::new()));
     };
-    let scopes = store.load_price_scopes().await.unwrap_or_default();
     let mut scopes_by_model: HashMap<String, Map<String, Value>> = HashMap::new();
-    for (model_id, scope, rates) in scopes {
+    for (model_id, scope, rates) in store.load_price_scopes().await.map_err(db_error)? {
         scopes_by_model
             .entry(model_id)
             .or_default()
             .insert(scope, Value::Object(rates));
     }
+    let mut base_by_model: HashMap<String, Map<String, Value>> = HashMap::new();
+    for (model_id, entry) in store.load_prices().await.map_err(db_error)? {
+        base_by_model.insert(model_id, entry.as_object().cloned().unwrap_or_default());
+    }
+    // Union of base-priced and scope-only models, sorted — a model priced only
+    // per provider has no base row and must not lose its scoped rates.
+    let all_ids: BTreeSet<&String> = base_by_model.keys().chain(scopes_by_model.keys()).collect();
     let mut out = Vec::new();
-    for (model_id, entry) in store.load_prices().await.unwrap_or_default() {
-        let mut obj = entry.as_object().cloned().unwrap_or_default();
-        obj.insert("model_id".into(), json!(model_id));
-        if let Some(scoped) = scopes_by_model.remove(&model_id) {
-            obj.insert("providers".into(), Value::Object(scoped));
+    for mid in all_ids {
+        let mut obj = base_by_model.get(mid).cloned().unwrap_or_default();
+        obj.insert("model_id".into(), json!(mid));
+        if let Some(scoped) = scopes_by_model.get(mid).filter(|m| !m.is_empty()) {
+            obj.insert("providers".into(), Value::Object(scoped.clone()));
         }
-        out.push(Value::Object(obj));
+        if obj.len() > 1 {
+            out.push(Value::Object(obj));
+        }
     }
     Ok(Value::Array(out))
 }
 
+fn no_engine_err() -> BackupError {
+    BackupError::status("no database engine is initialised", 503, "api_error")
+}
+
 async fn export_users(db: Option<&Db>) -> Result<Value, BackupError> {
     let Some(db) = db else {
-        return Ok(Value::Array(Vec::new()));
+        return Err(no_engine_err());
     };
     let rows = db
         .fetch_all(
@@ -759,7 +803,7 @@ async fn export_users(db: Option<&Db>) -> Result<Value, BackupError> {
 
 async fn export_vkeys(db: Option<&Db>) -> Result<Value, BackupError> {
     let Some(db) = db else {
-        return Ok(Value::Array(Vec::new()));
+        return Err(no_engine_err());
     };
     let rows = db
         .fetch_all(
@@ -808,7 +852,7 @@ async fn export_logs(
     limit: i64,
 ) -> Result<(Vec<Value>, i64), BackupError> {
     let Some(db) = db else {
-        return Ok((Vec::new(), 0));
+        return Err(no_engine_err());
     };
     let present = table_columns(db, "request_logs").await?;
     let present_names: HashSet<&str> = present.iter().map(|(n, _)| n.as_str()).collect();
@@ -860,7 +904,9 @@ async fn export_rollups(
     db: Option<&Db>,
     ts_cutoff: Option<f64>,
 ) -> Result<Vec<Value>, BackupError> {
-    let Some(db) = db else { return Ok(Vec::new()) };
+    let Some(db) = db else {
+        return Err(no_engine_err());
+    };
     let present = table_columns(db, "request_rollups").await?;
     let present_names: HashSet<&str> = present.iter().map(|(n, _)| n.as_str()).collect();
     let wanted: Vec<&str> = ROLLUP_COLUMNS
@@ -887,7 +933,9 @@ async fn export_rollups(
 }
 
 async fn export_audit(db: Option<&Db>) -> Result<Vec<Value>, BackupError> {
-    let Some(db) = db else { return Ok(Vec::new()) };
+    let Some(db) = db else {
+        return Err(no_engine_err());
+    };
     let cols = ["id", "ts", "actor", "action", "target", "diff"];
     let present = table_columns(db, "audit_logs").await?;
     let (mut rows, _) = read_all(db, "audit_logs", &cols, &present, None, "ts", 0).await?;
@@ -960,6 +1008,7 @@ async fn read_all(
         select.push(("id", ColKind::Int));
     }
     select.extend(usable.iter().copied());
+    let id_index = select.iter().position(|(n, _)| *n == "id");
     let col_sql = select
         .iter()
         .map(|(n, _)| *n)
@@ -1014,7 +1063,6 @@ async fn read_all(
             return Ok((out, 0));
         }
         let offset_in_row = if strip_id { 1 } else { 0 };
-        let mut last_id: Option<i64> = None;
         for r in &rows {
             let mut m = Map::new();
             for (i, (name, kind)) in usable.iter().enumerate() {
@@ -1023,18 +1071,17 @@ async fn read_all(
                     row_to_json(r, i + offset_in_row, *kind),
                 );
             }
-            if strip_id {
-                last_id = r.opt_int(0).ok().flatten();
-            }
             out.push(m);
         }
         offset += rows.len() as i64;
         if rows.len() < page as usize {
             return Ok((out, 0));
         }
-        match last_id {
-            Some(id) => cursor = Some(id),
-            None => return Ok((out, 0)),
+        if has_id {
+            match id_index.and_then(|ix| rows.last().and_then(|r| r.opt_int(ix).ok().flatten())) {
+                Some(id) => cursor = Some(id),
+                None => return Ok((out, 0)),
+            }
         }
     }
 }
@@ -1150,6 +1197,20 @@ fn object_section(doc: &Map<String, Value>, key: &str) -> Result<Map<String, Val
     }
 }
 
+/// Python's bulk validators use `doc.get(key) or {}`, so an empty array or
+/// other falsy value is treated as an empty section rather than a type error.
+fn loose_object_section(
+    doc: &Map<String, Value>,
+    key: &str,
+) -> Result<Map<String, Value>, BackupError> {
+    match doc.get(key) {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Array(a)) if a.is_empty() => Ok(Map::new()),
+        Some(Value::Object(m)) => Ok(m.clone()),
+        Some(_) => Err(BackupError::new(format!("'{key}' must be a JSON object"))),
+    }
+}
+
 fn req_str(value: Option<&Value>, field: &str) -> Result<String, BackupError> {
     match value {
         None | Some(Value::Null) => Err(BackupError::new(format!("{field} is required"))),
@@ -1174,43 +1235,17 @@ fn opt_str(value: Option<&Value>, field: &str) -> Result<Option<String>, BackupE
 }
 
 fn as_int(value: &Value, field: &str) -> Result<i64, BackupError> {
-    match value {
-        Value::Bool(_) => Err(BackupError::new(format!("{field} must be a number"))),
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .ok_or_else(|| BackupError::new(format!("{field} must be an integer"))),
-        Value::String(s) => s
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| BackupError::new(format!("{field} must be an integer"))),
-        _ => Err(BackupError::new(format!("{field} must be a number"))),
-    }
+    integer(value, field, None, Some(MAX_INT64), true).map_err(BackupError::new)
 }
 
 fn as_float(value: &Value, field: &str) -> Result<f64, BackupError> {
-    match value {
-        Value::Bool(_) => Err(BackupError::new(format!("{field} must be a number"))),
-        Value::Number(n) => Ok(n.as_f64().unwrap_or(0.0)),
-        Value::String(s) => s
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| BackupError::new(format!("{field} must be a number"))),
-        _ => Err(BackupError::new(format!("{field} must be a number"))),
-    }
+    finite_float(value, field, None, false, true).map_err(BackupError::new)
 }
 
 fn opt_float(value: Option<&Value>, field: &str) -> Result<Option<f64>, BackupError> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(v) => Ok(Some(as_float(v, field)?)),
-    }
-}
-
-fn opt_int_field(value: Option<&Value>, field: &str) -> Result<Option<i64>, BackupError> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => Ok(Some(as_int(v, field)?)),
     }
 }
 
@@ -1277,35 +1312,91 @@ pub async fn validate_backup(
         )));
     }
 
-    let providers = validate_providers(state, doc)?;
-    let keys = validate_keys(state, doc, &providers)?;
-    let deployments = validate_deployments(state, doc, &providers)?;
-    let aliases = validate_aliases(doc)?;
-    let (settings, cline_default_models) = validate_settings(doc)?;
-    let prices = validate_prices(state, doc, &providers)?;
-    let users = validate_users(doc)?;
-    let vkeys = validate_vkeys(state, doc).await?;
-    let logs = validate_logs(doc)?;
-    let rollups = validate_rollups(doc)?;
-    let audit = validate_audit(doc)?;
-    let responses = validate_responses(doc)?;
+    // Validate ONLY selected sections: an unselected section's invalid rows
+    // must not reject a partial import, and unselected plan fields stay empty
+    // so apply (and cross-references against imported providers) never touches
+    // them — mirrors Python's `validate_backup` and AUDIT #510.
+    let selected: HashSet<&str> = sections.iter().map(String::as_str).collect();
+    let providers = if selected.contains("providers") {
+        validate_providers(state, doc)?
+    } else {
+        Vec::new()
+    };
+    let keys = if selected.contains("keys") {
+        validate_keys(state, doc, &providers)?
+    } else {
+        Vec::new()
+    };
+    let deployments = if selected.contains("deployments") {
+        validate_deployments(state, doc, &providers)?
+    } else {
+        Vec::new()
+    };
+    let aliases = if selected.contains("aliases") {
+        validate_aliases(state, doc)?
+    } else {
+        Map::new()
+    };
+    let (settings, cline_default_models) = if selected.contains("settings") {
+        validate_settings(doc)?
+    } else {
+        (Map::new(), None)
+    };
+    let prices = if selected.contains("prices") {
+        validate_prices(state, doc, &providers)?
+    } else {
+        Vec::new()
+    };
+    let users = if selected.contains("users") {
+        validate_users(doc)?
+    } else {
+        Vec::new()
+    };
+    let vkeys = if selected.contains("vkeys") {
+        validate_vkeys(state, doc).await?
+    } else {
+        Vec::new()
+    };
+    let logs = if selected.contains("logs") {
+        validate_logs(doc)?
+    } else {
+        Vec::new()
+    };
+    let rollups = if selected.contains("rollups") {
+        validate_rollups(doc)?
+    } else {
+        Vec::new()
+    };
+    let audit = if selected.contains("audit") {
+        validate_audit(doc)?
+    } else {
+        Vec::new()
+    };
+    let responses = if selected.contains("responses") {
+        validate_responses(doc)?
+    } else {
+        Vec::new()
+    };
 
-    let mut counts = Map::new();
-    counts.insert("providers".into(), json!(providers.len()));
-    counts.insert("keys".into(), json!(keys.len()));
-    counts.insert("deployments".into(), json!(deployments.len()));
-    counts.insert("aliases".into(), json!(aliases.len()));
-    counts.insert("settings".into(), json!(settings.len()));
-    counts.insert("prices".into(), json!(prices.len()));
-    counts.insert("users".into(), json!(users.len()));
-    counts.insert("vkeys".into(), json!(vkeys.len()));
-    counts.insert("logs".into(), json!({"request_logs": logs.len()}));
-    counts.insert("rollups".into(), json!({"request_rollups": rollups.len()}));
-    counts.insert("audit".into(), json!({"audit_logs": audit.len()}));
-    counts.insert(
-        "responses".into(),
-        json!({"stored_responses": responses.len()}),
-    );
+    let all_counts: Vec<(&str, Value)> = vec![
+        ("providers", json!(providers.len())),
+        ("keys", json!(keys.len())),
+        ("deployments", json!(deployments.len())),
+        ("aliases", json!(aliases.len())),
+        ("settings", json!(settings.len())),
+        ("prices", json!(prices.len())),
+        ("users", json!(users.len())),
+        ("vkeys", json!(vkeys.len())),
+        ("logs", json!({"request_logs": logs.len()})),
+        ("rollups", json!({"request_rollups": rollups.len()})),
+        ("audit", json!({"audit_logs": audit.len()})),
+        ("responses", json!({"stored_responses": responses.len()})),
+    ];
+    let counts: Map<String, Value> = all_counts
+        .into_iter()
+        .filter(|(k, _)| selected.contains(k))
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
 
     Ok(Plan {
         sections,
@@ -1399,12 +1490,10 @@ fn validate_providers(
         let extra_headers = match obj.get("extra_headers") {
             None | Some(Value::Null) => None,
             Some(Value::Object(m)) => {
-                for (k, v) in m {
-                    if !v.is_string() {
-                        return Err(BackupError::new(format!(
-                            "providers[{i}].extra_headers must map strings to strings ({k})"
-                        )));
-                    }
+                if m.values().any(|v| !v.is_string()) {
+                    return Err(BackupError::new(format!(
+                        "providers[{i}].extra_headers must map strings to strings"
+                    )));
                 }
                 Some(Value::Object(m.clone()))
             }
@@ -1431,6 +1520,13 @@ fn validate_providers(
                 Some(a)
             }
         };
+        if let Some(alias) = &alias_id {
+            if alias != &name && state.router.provider(alias).is_some() {
+                return Err(BackupError::new(format!(
+                    "alias_id {alias:?} is the name of an existing provider — pick a different alias"
+                )));
+            }
+        }
         let mut parsed = Map::new();
         parsed.insert("name".into(), json!(name));
         parsed.insert("provider_type".into(), json!(ptype));
@@ -1458,15 +1554,32 @@ fn validate_providers(
 
     // Alias claims are checked against the registry as it will look *after*
     // the import, so an alias may legitimately move between two accounts.
-    let imported: HashSet<String> = seen.clone();
+    // Only accounts that actually set `alias_id` release their old claim.
+    let released: HashSet<String> = out
+        .iter()
+        .filter(|p| {
+            p.get("alias_id_set")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
     let future: HashMap<String, String> = state
         .router
         .alias_map()
         .into_iter()
-        .filter(|(_, provider)| !imported.contains(provider))
+        .filter(|(_, provider)| !released.contains(provider))
         .collect();
     let mut claimed: HashMap<String, String> = HashMap::new();
     for p in &out {
+        let p_name = p.get("name").and_then(Value::as_str).unwrap_or("");
+        if let Some(alias) = p.get("alias_id").and_then(Value::as_str) {
+            if alias != p_name && seen.contains(alias) {
+                return Err(BackupError::new(format!(
+                    "alias_id {alias:?} is the name of another provider in this backup — pick a different alias"
+                )));
+            }
+        }
         if !p
             .get("alias_id_set")
             .and_then(Value::as_bool)
@@ -1622,29 +1735,39 @@ fn validate_deployments(
         parsed.insert("weight".into(), json!(weight));
         for field in ["rpm", "tpm", "max_tokens"] {
             if obj.contains_key(field) {
-                parsed.insert(
-                    field.into(),
-                    opt_int_field(obj.get(field), &format!("deployments[{i}].{field}"))?
-                        .map(|v| json!(v))
-                        .unwrap_or(Value::Null),
-                );
+                let v = match obj.get(field) {
+                    None | Some(Value::Null) => Value::Null,
+                    Some(v) => json!(integer(
+                        v,
+                        &format!("deployments[{i}].{field}"),
+                        Some(1),
+                        Some(MAX_INT64),
+                        true,
+                    )
+                    .map_err(BackupError::new)?),
+                };
+                parsed.insert(field.into(), v);
             }
         }
         if obj.contains_key("timeout") {
-            parsed.insert(
-                "timeout".into(),
-                opt_float(obj.get("timeout"), &format!("deployments[{i}].timeout"))?
-                    .map(|v| json!(v))
-                    .unwrap_or(Value::Null),
-            );
+            let v = match obj.get("timeout") {
+                None | Some(Value::Null) => Value::Null,
+                Some(v) => json!(finite_float(
+                    v,
+                    &format!("deployments[{i}].timeout"),
+                    Some(0.0),
+                    true,
+                    true,
+                )
+                .map_err(BackupError::new)?),
+            };
+            parsed.insert("timeout".into(), v);
         }
-        if obj.contains_key("prompt_cache") {
-            let cache = bool_field(
-                obj.get("prompt_cache"),
-                &format!("deployments[{i}].prompt_cache"),
-                false,
-            )?;
-            parsed.insert("prompt_cache".into(), json!(cache));
+        if let Some(cache) = obj.get("prompt_cache").filter(|v| !v.is_null()) {
+            let b = cache.as_bool().ok_or_else(|| {
+                BackupError::new(format!("deployments[{i}].prompt_cache must be a boolean"))
+            })?;
+            parsed.insert("prompt_cache".into(), json!(b));
         }
         let detached = bool_field(
             obj.get("detached"),
@@ -1657,26 +1780,119 @@ fn validate_deployments(
     Ok(out)
 }
 
-fn validate_aliases(doc: &Map<String, Value>) -> Result<Map<String, Value>, BackupError> {
+fn alias_target_of(v: &wiwi_config::models::AliasValue) -> Option<&str> {
+    match v {
+        wiwi_config::models::AliasValue::Str(s) => Some(s.as_str()),
+        wiwi_config::models::AliasValue::Entry(e) => Some(e.target.as_str()),
+    }
+}
+
+fn validate_aliases(
+    state: &AppState,
+    doc: &Map<String, Value>,
+) -> Result<Map<String, Value>, BackupError> {
     let raw = object_section(doc, "aliases")?;
+    let groups: HashSet<String> = state.router.group_names().into_iter().collect();
+    let provider_aliases = state.router.alias_map();
     let mut out = Map::new();
-    for (name, value) in raw {
+    let mut merged = state.router.effective_aliases();
+    for (name, value) in &raw {
         if name.trim().is_empty() {
             return Err(BackupError::new("alias names must be non-empty strings"));
         }
         if value.is_null() {
-            out.insert(name, Value::Null);
+            out.insert(name.clone(), Value::Null);
+            merged.shift_remove(name);
+        }
+    }
+    for (name, value) in &raw {
+        if value.is_null() {
             continue;
         }
-        match coerce_alias_value(&value) {
-            Some(coerced) => {
-                out.insert(name, alias_value_to_json(&coerced));
-            }
-            None => {
+        if groups.contains(name) {
+            return Err(BackupError::new(format!(
+                "alias '{name}' shadows model group '{name}' — pick a different alias name"
+            )));
+        }
+        if let Some(owner) = provider_aliases.get(name) {
+            return Err(BackupError::new(format!(
+                "alias '{name}' collides with provider alias_id '{owner}' — provider aliases win in resolve_group, so this entry would be dead"
+            )));
+        }
+        if let Some(obj) = value.as_object() {
+            if !obj.contains_key("target") {
                 return Err(BackupError::new(format!(
-                    "aliases[{name:?}] is not a valid alias entry"
-                )))
+                    "alias '{name}' is missing required 'target'"
+                )));
             }
+            if let Some(fm) = obj.get("force_mapping") {
+                if !fm.is_boolean() {
+                    return Err(BackupError::new(format!(
+                        "alias '{name}'.force_mapping must be a boolean"
+                    )));
+                }
+            }
+            if let Some(dn) = obj.get("display_name") {
+                if !dn.is_null() && !dn.is_string() {
+                    return Err(BackupError::new(format!(
+                        "alias '{name}'.display_name must be a string or null"
+                    )));
+                }
+            }
+            if let Some(fork) = obj.get("fork") {
+                if !fork.is_boolean() {
+                    return Err(BackupError::new(format!(
+                        "alias '{name}'.fork must be a boolean"
+                    )));
+                }
+            }
+        }
+        let coerced = coerce_alias_value(value).ok_or_else(|| {
+            BackupError::new(format!("aliases[{name:?}] is not a valid alias entry"))
+        })?;
+        let target = match &coerced {
+            wiwi_config::models::AliasValue::Str(s) => s.as_str(),
+            wiwi_config::models::AliasValue::Entry(e) => e.target.as_str(),
+        };
+        if target.trim().is_empty() {
+            return Err(BackupError::new(format!(
+                "alias '{name}' has an empty target"
+            )));
+        }
+        if target == name.as_str() {
+            return Err(BackupError::new(format!("alias '{name}' points to itself")));
+        }
+        if matches!(&coerced, wiwi_config::models::AliasValue::Entry(e) if e.fork) {
+            return Err(BackupError::new(format!(
+                "alias '{name}' uses fork=true, which is not implemented yet"
+            )));
+        }
+        out.insert(name.clone(), alias_value_to_json(&coerced));
+        merged.insert(name.clone(), coerced);
+    }
+    // Cycle check with no hop budget (AUDIT #304), walking the merged map.
+    for (name, value) in &out {
+        if value.is_null() {
+            continue;
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut current = name.clone();
+        loop {
+            if !seen.insert(current.clone()) {
+                return Err(BackupError::new(format!(
+                    "alias cycle detected starting at '{name}'"
+                )));
+            }
+            let Some(entry) = merged.get(&current) else {
+                break;
+            };
+            let Some(nxt) = alias_target_of(entry) else {
+                break;
+            };
+            if nxt == current {
+                break;
+            }
+            current = nxt.to_string();
         }
     }
     Ok(out)
@@ -1778,23 +1994,35 @@ fn validate_prices(
                 continue;
             }
             if *field == "mode" {
-                // The Python's `_PRICE_FIELDS` parses `mode` as a float, which
-                // rejects the string modes LiteLLM actually uses. Carry it
-                // through as a string (a deliberate, safe divergence).
-                if let Some(s) = value.as_str() {
-                    parsed.insert((*field).to_string(), json!(s));
-                }
+                let s = value.as_str().ok_or_else(|| {
+                    BackupError::new(format!("prices[{i}].mode must be a string"))
+                })?;
+                parsed.insert((*field).to_string(), json!(s));
                 continue;
             }
             if *field == "max_input_tokens" || *field == "max_output_tokens" {
                 parsed.insert(
                     (*field).to_string(),
-                    json!(as_int(value, &format!("prices[{i}].{field}"))?),
+                    json!(integer(
+                        value,
+                        &format!("prices[{i}].{field}"),
+                        Some(1),
+                        Some(MAX_INT64),
+                        true,
+                    )
+                    .map_err(BackupError::new)?),
                 );
             } else {
                 parsed.insert(
                     (*field).to_string(),
-                    json!(as_float(value, &format!("prices[{i}].{field}"))?),
+                    json!(finite_float(
+                        value,
+                        &format!("prices[{i}].{field}"),
+                        Some(0.0),
+                        false,
+                        true,
+                    )
+                    .map_err(BackupError::new)?),
                 );
             }
         }
@@ -1809,12 +2037,12 @@ fn validate_prices(
                 for (scope, rates) in scopes_map {
                     if !scopes.contains(scope) {
                         return Err(BackupError::new(format!(
-                            "prices[{i}]: unknown price scope {scope:?}"
+                            "prices[{i}]: unknown price scope '{scope}'"
                         )));
                     }
                     let rates_obj = rates.as_object().ok_or_else(|| {
                         BackupError::new(format!(
-                            "prices[{i}].providers[{scope:?}] must be an object"
+                            "prices[{i}].providers['{scope}'] must be an object"
                         ))
                     })?;
                     let mut clean_rates = Map::new();
@@ -1830,10 +2058,14 @@ fn validate_prices(
                             }
                             clean_rates.insert(
                                 f.to_string(),
-                                json!(as_float(
+                                json!(finite_float(
                                     v,
-                                    &format!("prices[{i}].providers[{scope:?}].{f}")
-                                )?),
+                                    &format!("prices[{i}].providers['{scope}'].{f}"),
+                                    Some(0.0),
+                                    false,
+                                    true,
+                                )
+                                .map_err(BackupError::new)?),
                             );
                         }
                     }
@@ -1861,16 +2093,15 @@ fn validate_users(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, B
                 "duplicate user {username:?} in backup"
             )));
         }
-        let role = obj
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("user")
-            .to_string();
-        if role != "user" && role != "admin" {
-            return Err(BackupError::new(format!(
-                "users[{i}].role must be 'user' or 'admin'"
-            )));
-        }
+        let role = match obj.get("role") {
+            None => "user".to_string(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => {
+                return Err(BackupError::new(format!(
+                    "users[{i}].role must be 'user' or 'admin'"
+                )))
+            }
+        };
         let disabled = bool_field(obj.get("disabled"), &format!("users[{i}].disabled"), false)?;
         let password_hash = opt_str(
             obj.get("password_hash"),
@@ -1992,7 +2223,7 @@ async fn validate_vkeys(
 }
 
 fn validate_logs(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, BackupError> {
-    let raw = object_section(doc, "logs")?;
+    let raw = loose_object_section(doc, "logs")?;
     let rows = match raw.get("request_logs") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a.clone(),
@@ -2016,6 +2247,8 @@ fn validate_logs(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, Ba
             )));
         }
         let mut entry = obj.clone();
+        // Never insert a source `id` — let the target assign a fresh one.
+        entry.remove("id");
         entry.insert("request_id".into(), json!(request_id));
         for field in LOG_NUMERIC {
             if let Some(v) = entry.get(*field).cloned() {
@@ -2033,7 +2266,7 @@ fn validate_logs(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, Ba
 }
 
 fn validate_rollups(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, BackupError> {
-    let raw = object_section(doc, "rollups")?;
+    let raw = loose_object_section(doc, "rollups")?;
     let rows = match raw.get("request_rollups") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a.clone(),
@@ -2079,7 +2312,7 @@ fn validate_rollups(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>,
 }
 
 fn validate_audit(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, BackupError> {
-    let raw = object_section(doc, "audit")?;
+    let raw = loose_object_section(doc, "audit")?;
     let rows = match raw.get("audit_logs") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a.clone(),
@@ -2099,7 +2332,7 @@ fn validate_audit(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, B
 }
 
 fn validate_responses(doc: &Map<String, Value>) -> Result<Vec<Map<String, Value>>, BackupError> {
-    let raw = object_section(doc, "responses")?;
+    let raw = loose_object_section(doc, "responses")?;
     let rows = match raw.get("stored_responses") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a.clone(),
@@ -2154,7 +2387,7 @@ pub async fn apply_backup(
     if selected.contains("providers") {
         result.insert(
             "providers".into(),
-            json!(apply_providers(state, &plan.providers).await),
+            json!(apply_providers(state, &plan.providers).await?),
         );
     }
     if selected.contains("keys") {
@@ -2190,9 +2423,9 @@ pub async fn apply_backup(
             json!(apply_prices(state, &plan.prices).await),
         );
     }
-    // Users are applied when selected, and also when only `vkeys` is: a
-    // vkey's owner_id must resolve, or the auth check fails CLOSED.
-    let user_id_map = if selected.contains("users") || selected.contains("vkeys") {
+    // Users are applied only when selected; a vkeys-only import resolves
+    // `owner_id` against users already on this gateway via `_user_exists`.
+    let user_id_map = if selected.contains("users") {
         apply_users(state, &plan.users).await?
     } else {
         HashMap::new()
@@ -2209,16 +2442,9 @@ pub async fn apply_backup(
     if selected.contains("audit") {
         result.insert("audit_skipped".into(), json!(plan.audit.len()));
     }
-    if let Some(models) = &plan.cline_default_models {
-        result.insert(
-            "cline_default_models".into(),
-            Value::Array(models.iter().map(|m| json!(m)).collect()),
-        );
-    }
-    result.insert(
-        "sections".into(),
-        Value::Array(plan.sections.iter().map(|s| json!(s)).collect()),
-    );
+    // `cline_default_models` is not part of the HTTP response: Python's route
+    // pops it to run the Cline reconciler before serializing `result`, and the
+    // Rust route returns `apply_backup`'s map verbatim.
     Ok(result)
 }
 
@@ -2515,7 +2741,10 @@ async fn apply_responses(
 
 // -- configuration section apply --------------------------------------------
 
-async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
+async fn apply_providers(
+    state: &AppState,
+    entries: &[Map<String, Value>],
+) -> Result<i64, BackupError> {
     let mut applied = 0;
     for p in entries {
         let name = p.get("name").and_then(Value::as_str).unwrap_or("");
@@ -2535,16 +2764,20 @@ async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i6
             .and_then(Value::as_f64)
             .or_else(|| existing.as_ref().map(|a| a.timeout_s))
             .unwrap_or(120.0);
-        let headers: HashMap<String, String> = match p.get("extra_headers") {
-            Some(Value::Object(m)) => m
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect(),
-            _ => existing
-                .as_ref()
-                .map(|a| a.extra_headers.clone())
-                .unwrap_or_default(),
-        };
+        // Merge extra_headers over the target's existing headers: a
+        // secret-less export omits credential headers, and importing it must
+        // not wipe the secret headers this gateway already holds.
+        let mut headers: HashMap<String, String> = existing
+            .as_ref()
+            .map(|a| a.extra_headers.clone())
+            .unwrap_or_default();
+        if let Some(Value::Object(m)) = p.get("extra_headers") {
+            for (k, v) in m {
+                if let Some(s) = v.as_str() {
+                    headers.insert(k.clone(), s.to_string());
+                }
+            }
+        }
         let round_robin = p
             .get("round_robin")
             .and_then(Value::as_bool)
@@ -2555,17 +2788,9 @@ async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i6
             .and_then(Value::as_bool)
             .or_else(|| existing.as_ref().map(|a| a.enabled))
             .unwrap_or(true);
-        let alias_id = if p
-            .get("alias_id_set")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            p.get("alias_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        } else {
-            existing.as_ref().and_then(|a| a.alias_id.lock().clone())
-        };
+        // Build without alias_id first; claims are released and re-applied in
+        // two passes below so an alias can move between accounts regardless
+        // of document order.
         let acct = Arc::new(ProviderAccount::new(
             name,
             ptype,
@@ -2575,89 +2800,79 @@ async fn apply_providers(state: &AppState, entries: &[Map<String, Value>]) -> i6
             round_robin,
             enabled,
             keys,
-            alias_id.clone(),
+            None,
         ));
         state.router.upsert_provider(acct);
-        // `upsert_provider` only *adds* an alias mapping; a moved or cleared
-        // alias needs the registry's own swap so the old owner stops claiming
-        // it (parity with the Python's `set_provider_alias` call).
+        applied += 1;
+    }
+
+    // Release old claims before applying new ones so an alias can move from
+    // one imported provider to another regardless of document order.
+    for p in entries {
         if p.get("alias_id_set")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            if let Err(e) = state.router.set_provider_alias(name, alias_id.as_deref()) {
-                tracing::warn!(provider = name, error = %e, "backup_alias_rejected");
+            if let Some(name) = p.get("name").and_then(Value::as_str) {
+                let _ = state.router.set_provider_alias(name, None);
             }
         }
-
-        if let Some(store) = state.config_store().await {
-            let header_map: Map<String, Value> =
-                headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-            let mut fields = Map::new();
-            fields.insert("provider_type".into(), json!(ptype));
-            fields.insert("base_url".into(), json!(base_url));
-            fields.insert("timeout_s".into(), json!(timeout));
-            fields.insert("extra_headers".into(), Value::Object(header_map));
-            fields.insert("round_robin".into(), json!(round_robin));
-            fields.insert("enabled".into(), json!(enabled));
-            if p.get("alias_id_set")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                fields.insert(
-                    "alias_id".into(),
-                    alias_id.clone().map(|a| json!(a)).unwrap_or(Value::Null),
-                );
-            }
-            let updated = store.update_provider(name, &fields).await.unwrap_or(false);
-            if !updated {
-                let empty = Map::new();
-                let extra = fields
-                    .get("extra_headers")
-                    .and_then(Value::as_object)
-                    .unwrap_or(&empty);
-                let _ = store
-                    .add_provider(
-                        name,
-                        ptype,
-                        &base_url,
-                        timeout,
-                        extra,
-                        round_robin,
-                        enabled,
-                        alias_id.as_deref(),
-                    )
-                    .await;
-            }
+    }
+    for p in entries {
+        if !p
+            .get("alias_id_set")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
         }
-        applied += 1;
+        let Some(name) = p.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(alias) = p.get("alias_id").and_then(Value::as_str) {
+            state
+                .router
+                .set_provider_alias(name, Some(alias.to_string()))
+                .map_err(|e| BackupError::status(e, 409, "invalid_request_error"))?;
+        }
     }
-    applied
-}
 
-async fn persist_key(
-    store: &ConfigStore,
-    provider: &str,
-    label: &str,
-    secret: Option<&str>,
-    weight: i64,
-    enabled: bool,
-) {
-    let exists = store
-        .get_key_secret(provider, label)
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    if exists {
-        let _ = store
-            .update_key(provider, label, secret, Some(weight), Some(enabled))
-            .await;
-    } else {
-        let _ = store
-            .add_key(provider, label, secret.unwrap_or(""), weight, enabled)
-            .await;
+    let store = state.config_store().await;
+    for p in entries {
+        let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+        let ptype = p.get("provider_type").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() || ptype.is_empty() {
+            continue;
+        }
+        let Some(acct) = state.router.provider(name) else {
+            continue;
+        };
+        if let Some(store) = &store {
+            // `add_provider` is a full upsert and cannot raise NotFound on a
+            // YAML-defined account. Persist the resulting merged headers and
+            // resulting `acct.alias_id`.
+            let final_alias = acct.alias_id.lock().clone();
+            let header_map: Map<String, Value> = acct
+                .extra_headers
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(v)))
+                .collect();
+            store
+                .add_provider(
+                    name,
+                    ptype,
+                    &acct.base_url,
+                    acct.timeout_s,
+                    &header_map,
+                    acct.round_robin,
+                    acct.enabled,
+                    final_alias.as_deref(),
+                )
+                .await
+                .map_err(db_error)?;
+        }
     }
+    Ok(applied)
 }
 
 async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, Vec<String>) {
@@ -2682,15 +2897,18 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
                 }
             });
             if let Some(store) = &store {
-                persist_key(
-                    store,
-                    provider,
-                    label,
-                    doc_secret.as_deref(),
-                    weight,
-                    enabled,
-                )
-                .await;
+                if let Some(secret) = &doc_secret {
+                    let _ = store
+                        .add_key(provider, label, secret, weight, enabled)
+                        .await;
+                } else {
+                    // Secret-less document, existing key: update routing fields
+                    // only so the stored credential is preserved (and a
+                    // tombstone for this key is cleared so it survives restart).
+                    let _ = store
+                        .upsert_key_routing(provider, label, weight, enabled, false)
+                        .await;
+                }
             }
         } else {
             let mut secret = doc_secret.clone().unwrap_or_default().trim().to_string();
@@ -2712,12 +2930,15 @@ async fn apply_keys(state: &AppState, entries: &[Map<String, Value>]) -> (i64, V
             keys.push(ProviderKey::new(label, secret.clone(), weight, enabled));
             acct.set_keys(keys);
             if let Some(store) = &store {
-                let persisted = if secret.is_empty() {
-                    None
+                if secret.is_empty() {
+                    let _ = store
+                        .upsert_key_routing(provider, label, weight, enabled, false)
+                        .await;
                 } else {
-                    Some(secret.as_str())
-                };
-                persist_key(store, provider, label, persisted, weight, enabled).await;
+                    let _ = store
+                        .add_key(provider, label, &secret, weight, enabled)
+                        .await;
+                }
             }
         }
         applied += 1;
@@ -2784,57 +3005,110 @@ async fn apply_deployments(state: &AppState, entries: &[Map<String, Value>]) -> 
             Some(v) if v.is_null() => None,
             Some(v) => v.as_f64(),
         };
-        let prompt_cache = match d.get("prompt_cache") {
+        let prompt_cache = match d.get("prompt_cache").and_then(Value::as_bool) {
+            Some(b) => b,
             None => existing.as_ref().map(|e| e.prompt_cache).unwrap_or(false),
-            Some(v) => v.as_bool().unwrap_or(false),
-        };
-        // A rebuild must not discard routing config the backup format does not
-        // carry (`extra_headers`, `extra_body`, the cache/cloak knobs): the
-        // Python mutates the existing deployment in place, so those survive.
-        let (extra_headers, extra_body, pc_min, cloak, max_inflight) = match &existing {
-            Some(e) => (
-                e.extra_headers.clone(),
-                e.extra_body.clone(),
-                e.prompt_cache_min_tokens,
-                e.opencode_free_tier_cloak,
-                e.max_inflight,
-            ),
-            None => (StringMap::new(), Map::new(), None, false, None),
         };
         if existing.is_some() {
-            state.router.remove_deployments(group, |x| {
-                x.provider.name == provider && x.model_id == model
-            });
+            // Update in place: preserves id, list position and DepState (health,
+            // inflight, cooldowns) exactly as Python's field mutation does.
+            state
+                .router
+                .update_deployment_weight(group, provider, model, weight);
+            state.router.update_deployment_limits(
+                group,
+                provider,
+                model,
+                rpm,
+                tpm,
+                timeout,
+                max_tokens,
+                prompt_cache,
+            );
+        } else {
+            let dep = Deployment::new(
+                group,
+                acct,
+                model,
+                weight,
+                rpm,
+                tpm,
+                timeout,
+                max_tokens,
+                StringMap::new(),
+                Map::new(),
+                prompt_cache,
+                None,
+                false,
+                None,
+            );
+            state.router.add_deployment(Arc::new(dep));
         }
-        let dep = Deployment::new(
-            group,
-            acct,
-            model,
-            weight,
-            rpm,
-            tpm,
-            timeout,
-            max_tokens,
-            extra_headers,
-            extra_body,
-            prompt_cache,
-            pc_min,
-            cloak,
-            max_inflight,
-        );
-        state.router.add_deployment(Arc::new(dep));
         if let Some(store) = &store {
+            // Python's `add_deployment` keeps the STORED DB value for an omitted
+            // limit (`_UNSET`) and writes NULL for an explicit `null`. Fetch the
+            // stored row and pass stored values for omitted keys to
+            // `upsert_deployment` (which writes columns verbatim).
+            let stored_row = match state.db().await {
+                Some(db) => db
+                    .fetch_optional(
+                        "SELECT rpm, tpm, timeout, max_tokens, prompt_cache FROM deployments \
+                         WHERE group_name = :g AND provider_name = :p AND model_id = :m",
+                        &[
+                            ("g", SqlVal::text(group)),
+                            ("p", SqlVal::text(provider)),
+                            ("m", SqlVal::text(model)),
+                        ],
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let stored_rpm = stored_row
+                .as_ref()
+                .and_then(|r| r.opt_int(0).ok().flatten());
+            let stored_tpm = stored_row
+                .as_ref()
+                .and_then(|r| r.opt_int(1).ok().flatten());
+            let stored_timeout = stored_row
+                .as_ref()
+                .and_then(|r| r.opt_real(2).ok().flatten());
+            let stored_mt = stored_row
+                .as_ref()
+                .and_then(|r| r.opt_int(3).ok().flatten());
+            let stored_pc = stored_row
+                .as_ref()
+                .and_then(|r| r.opt_int(4).ok().flatten())
+                .map(|v| v != 0);
+            let db_rpm = if d.contains_key("rpm") {
+                rpm
+            } else {
+                stored_rpm
+            };
+            let db_tpm = if d.contains_key("tpm") {
+                tpm
+            } else {
+                stored_tpm
+            };
+            let db_timeout = if d.contains_key("timeout") {
+                timeout
+            } else {
+                stored_timeout
+            };
+            let db_mt = if d.contains_key("max_tokens") {
+                max_tokens
+            } else {
+                stored_mt
+            };
+            let db_pc = if d.get("prompt_cache").and_then(Value::as_bool).is_some() {
+                Some(prompt_cache)
+            } else {
+                stored_pc
+            };
             let _ = store
                 .upsert_deployment(
-                    group,
-                    provider,
-                    model,
-                    weight,
-                    rpm,
-                    tpm,
-                    timeout,
-                    max_tokens,
-                    Some(prompt_cache),
+                    group, provider, model, weight, db_rpm, db_tpm, db_timeout, db_mt, db_pc,
                 )
                 .await;
         }
@@ -2917,6 +3191,16 @@ async fn apply_settings(state: &AppState, entries: &Map<String, Value>) -> (i64,
 
 async fn apply_prices(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
     let store = state.config_store().await;
+    let existing_db: HashSet<String> = match &store {
+        Some(s) => s
+            .load_prices()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect(),
+        None => HashSet::new(),
+    };
     let mut applied = 0;
     for p in entries {
         let mid = p.get("model_id").and_then(Value::as_str).unwrap_or("");
@@ -2926,16 +3210,25 @@ async fn apply_prices(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
         let mut base = p.clone();
         base.remove("model_id");
         base.remove("providers");
-        if let Some(store) = &store {
-            let _ = store.upsert_price(mid, &Value::Object(base.clone())).await;
+        // Merge over the live base entry rather than handing `upsert_price` a
+        // partial dict (which 0-defaults omitted base rates and wipes columns).
+        let mut merged = {
+            let cost = state.cost.read();
+            cost.prices().get(mid).cloned().unwrap_or_default()
+        };
+        for (k, v) in &base {
+            merged.insert(k.clone(), v.clone());
         }
-        // Keep the live cost engine's flat rates in step.
-        if let (Some(input), Some(output)) = (
-            base.get("input_cost_per_token").and_then(Value::as_f64),
-            base.get("output_cost_per_token").and_then(Value::as_f64),
-        ) {
-            let mut cost = state.cost.write();
-            cost.register(mid, input, output);
+        let mut write_base = merged.clone();
+        write_base.remove("providers");
+        let has_base = write_base.contains_key("input_cost_per_token")
+            || write_base.contains_key("output_cost_per_token");
+        // A pure scoped entry with no base rates and no existing base row must
+        // not invent a 0-rate base row.
+        if let Some(store) = &store {
+            if existing_db.contains(mid) || has_base {
+                let _ = store.upsert_price(mid, &Value::Object(write_base)).await;
+            }
         }
         if let Some(Value::Object(scopes)) = p.get("providers") {
             for (scope, rates) in scopes {
@@ -2945,8 +3238,26 @@ async fn apply_prices(state: &AppState, entries: &[Map<String, Value>]) -> i64 {
                 if let Some(store) = &store {
                     let _ = store.upsert_price_scope(mid, scope, rates_map).await;
                 }
+                let mut scope_entry = merged
+                    .get("providers")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(scope))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (rk, rv) in rates_map {
+                    scope_entry.insert(rk.clone(), rv.clone());
+                }
+                let mut scopes_m = merged
+                    .get("providers")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                scopes_m.insert(scope.clone(), Value::Object(scope_entry));
+                merged.insert("providers".into(), Value::Object(scopes_m));
             }
         }
+        state.cost.write().insert_entry(mid, merged);
         applied += 1;
     }
     applied
@@ -2994,11 +3305,42 @@ async fn apply_users(
             db.execute(&sql, &params).await.map_err(db_error)?;
             id_map.insert(source_id.to_string(), existing_id);
         } else {
-            let uid = if source_id.is_empty() {
+            let mut uid = if source_id.is_empty() {
                 format!("bk{username}")
             } else {
                 source_id.to_string()
             };
+            // A source `id` already taken by a DIFFERENT username on this
+            // gateway is re-keyed rather than raising a PK IntegrityError or
+            // clobbering the existing user (mirrors `_apply_users`).
+            let id_taken = db
+                .fetch_optional(
+                    "SELECT id FROM users WHERE id = :i",
+                    &[("i", SqlVal::text(uid.as_str()))],
+                )
+                .await
+                .map_err(db_error)?
+                .is_some();
+            if id_taken {
+                let base = format!("bk{username}");
+                uid = base.clone();
+                let mut n = 0;
+                loop {
+                    let taken = db
+                        .fetch_optional(
+                            "SELECT id FROM users WHERE id = :i",
+                            &[("i", SqlVal::text(uid.as_str()))],
+                        )
+                        .await
+                        .map_err(db_error)?
+                        .is_some();
+                    if !taken {
+                        break;
+                    }
+                    n += 1;
+                    uid = format!("{base}-{n}");
+                }
+            }
             db.execute(
                 "INSERT INTO users (id, username, password_hash, role, disabled, \
                  created_at, updated_at) VALUES (:i,:u,:h,:r,:d,:c,:t)",

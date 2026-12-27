@@ -49,13 +49,23 @@ pub fn resolve_static_dir() -> Option<PathBuf> {
 pub struct SpaStatic {
     dir: PathBuf,
     serve: ServeDir,
+    metrics_path: String,
 }
 
 impl SpaStatic {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let dir: PathBuf = dir.into();
         let serve = ServeDir::new(dir.clone());
-        SpaStatic { dir, serve }
+        SpaStatic {
+            dir,
+            serve,
+            metrics_path: "/metrics".to_string(),
+        }
+    }
+
+    pub fn with_metrics_path(mut self, path: String) -> Self {
+        self.metrics_path = path;
+        self
     }
 
     pub async fn serve(&self, req: Request) -> Response {
@@ -87,6 +97,74 @@ impl SpaStatic {
                 .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))
                 .body(Body::from("Static asset not found"))
                 .unwrap();
+        }
+
+        // 2.5 Port of `_api_404`: API prefixes that fell through every router
+        // (or fell through with a non-matching method) must return a JSON 404,
+        // never the SPA's `index.html` with a 200 (AUDIT #349).
+        let trimmed = path.trim_end_matches('/');
+        let norm = if trimmed.is_empty() { "/" } else { trimmed };
+        if !(norm == "/admin/ui" || norm.starts_with("/admin/ui/")) {
+            let is_v1 = norm == "/v1" || norm.starts_with("/v1/");
+            let mp_raw = self.metrics_path.trim_end_matches('/');
+            let mp = if mp_raw.is_empty() {
+                "/__none__"
+            } else {
+                mp_raw
+            };
+            let extra = ["/admin", "/auth", "/public", mp];
+            let in_api = is_v1
+                || norm == "/health"
+                || norm.starts_with("/health/")
+                || extra
+                    .iter()
+                    .any(|p| norm == *p || norm.starts_with(&format!("{}/", p)));
+            if in_api {
+                let rid = req
+                    .headers()
+                    .get("x-wiwi-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let payload = if is_v1 {
+                    if norm.starts_with("/v1/messages") {
+                        serde_json::Value::Object(wiwi_wire::anthropic_messages::error_body(
+                            404,
+                            "not_found_error",
+                            "Not Found",
+                            rid,
+                        ))
+                    } else if norm.starts_with("/v1/responses") {
+                        serde_json::Value::Object(wiwi_wire::openai_responses::error_body(
+                            404,
+                            "not_found_error",
+                            "Not Found",
+                        ))
+                    } else {
+                        serde_json::Value::Object(wiwi_wire::openai_chat::error_body(
+                            404,
+                            "not_found_error",
+                            "Not Found",
+                        ))
+                    }
+                } else {
+                    serde_json::json!({"detail": "Not Found"})
+                };
+                let mut builder = Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+                    .header(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                if !rid.is_empty() {
+                    if let Ok(hv) = HeaderValue::from_str(rid) {
+                        builder = builder.header("x-wiwi-request-id", hv);
+                    }
+                }
+                return builder
+                    .body(Body::from(payload.to_string()))
+                    .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response());
+            }
         }
 
         // 3. SPA history fallback: index.html, no-cache.
@@ -193,9 +271,61 @@ mod tests {
     }
 
     fn tempdir_for_test() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("wiwi-spa-test-{}", std::process::id()));
+        static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wiwi-spa-test-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn api_prefixes_return_json_404_not_spa_html() {
+        let dir = tempdir_for_test();
+        write(&dir, "index.html", b"<html>spa</html>");
+        let metrics_path = "/custom-metrics".to_string();
+        let spa = SpaStatic::new(&dir).with_metrics_path(metrics_path);
+
+        for (method, path) in [
+            ("GET", "/v1/nonexistent"),
+            ("POST", "/admin/nonexistent"),
+            ("GET", "/auth/nope"),
+            ("GET", "/health/nope"),
+            ("GET", "/custom-metrics/sub"),
+            ("GET", "/admin/model-groups"),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let resp = spa.serve(req).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json"),
+                "{method} {path}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            let _ = body;
+        }
+
+        // Real group-like SPA client routes still fall back to index.html.
+        let req = Request::builder()
+            .uri("/dashboard/models")
+            .body(Body::empty())
+            .unwrap();
+        let resp = spa.serve(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

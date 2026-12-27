@@ -13,10 +13,28 @@ use serde_json::json;
 
 use crate::app::{json_response, require_admin, SharedState};
 
-pub fn router() -> Router<SharedState> {
+pub fn router(metrics_path: &str) -> Router<SharedState> {
     Router::new()
         .route("/health", get(health))
-        .route("/metrics", get(metrics))
+        .route(metrics_path, get(metrics))
+}
+
+fn response_cache_health(state: &SharedState) -> serde_json::Value {
+    match state.response_cache.as_ref() {
+        None => json!({"enabled": false}),
+        Some(rc) => {
+            let snap = rc.stats_snapshot();
+            json!({
+                "enabled": true,
+                "backend": snap.get("backend").and_then(|v| v.as_str()).unwrap_or("unknown"),
+                "degraded": snap.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false),
+                "hits": snap.get("hits").and_then(|v| v.as_i64()).unwrap_or(0),
+                "stale_hits": snap.get("stale_hits").and_then(|v| v.as_i64()).unwrap_or(0),
+                "misses": snap.get("misses").and_then(|v| v.as_i64()).unwrap_or(0),
+                "entries": snap.get("entries").and_then(|v| v.as_i64()).unwrap_or(0),
+            })
+        }
+    }
 }
 
 async fn health(State(state): State<SharedState>) -> Response {
@@ -42,9 +60,16 @@ async fn health(State(state): State<SharedState>) -> Response {
             "failed_audit_log_writes": logs.failed_audit_log_writes.load(Ordering::Relaxed),
             "dropped_log_events": logs.dropped_log_events(),
             "spend_charge_failures": state.spend_charge_failures.load(Ordering::Relaxed),
-            "spend_flush_failures": 0,
+            "spend_flush_failures": state
+                .spend
+                .read()
+                .await
+                .as_ref()
+                .map(|b| b.flush_failures.load(Ordering::Relaxed))
+                .unwrap_or(0),
             "realtime_usage_missing": crate::routers::realtime::REALTIME_USAGE_MISSING
                 .load(Ordering::Relaxed),
+            "response_cache": response_cache_health(&state),
         }),
         &[],
     )
@@ -81,6 +106,16 @@ async fn metrics(State(state): State<SharedState>, headers: HeaderMap) -> Respon
         state.logs.failed_audit_log_writes.load(Ordering::Relaxed),
         state.spend_charge_failures.load(Ordering::Relaxed),
         crate::routers::realtime::REALTIME_USAGE_MISSING.load(Ordering::Relaxed),
+        state
+            .response_cache
+            .as_ref()
+            .map(|c| c.stats_snapshot())
+            .as_ref(),
+        state
+            .semantic_cache
+            .as_ref()
+            .map(|sc| sc.stats_snapshot())
+            .as_ref(),
     );
     Response::builder()
         .status(200)

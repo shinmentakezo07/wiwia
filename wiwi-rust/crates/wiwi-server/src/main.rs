@@ -87,6 +87,74 @@ async fn main() {
         eprintln!("wiwi: database startup failed: {e}");
         std::process::exit(1);
     }
+    // Lifespan startup sequence (`wiwi/server/app.py` `lifespan`): journal
+    // sweep/writability probe/TTL loop, OAuth auto-refreshers + 401 hooks,
+    // version refreshers, and Cline default-model reconciliation.
+    {
+        let journals = state.journals.clone();
+        journals.sweep_async(None).await;
+        let rs = state.config.read().await.router_settings.clone();
+        if rs.stream_journal_enabled {
+            let dir = journals.dir().to_path_buf();
+            let probe_dir = dir.clone();
+            let probe = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                std::fs::create_dir_all(&probe_dir)?;
+                let p = probe_dir.join(".writable");
+                std::fs::write(&p, b"")?;
+                std::fs::remove_file(&p)?;
+                Ok(())
+            })
+            .await;
+            match probe {
+                Ok(Ok(())) => {}
+                other => {
+                    let msg = match other {
+                        Ok(Err(e)) => e.to_string(),
+                        Ok(_) => String::new(),
+                        Err(e) => e.to_string(),
+                    };
+                    tracing::error!(
+                        dir = %dir.display(),
+                        error = %msg,
+                        "stream_journal_dir_unwritable"
+                    );
+                }
+            }
+            journals.start((rs.stream_journal_ttl_s / 4.0).clamp(1.0, 60.0));
+        }
+    }
+    state.start_oauth_refreshers().await;
+    {
+        let mut ov = wiwi_providers::opencode_version::OpencodeVersionRefresh::new();
+        ov.start();
+        *state.opencode_version_refresh.lock() = Some(ov);
+        let mut cv = wiwi_providers::cline_version::ClineVersionRefresh::new();
+        cv.start();
+        *state.cline_version_refresh.lock() = Some(cv);
+    }
+    state.apply_stored_cline_defaults().await;
+    {
+        let healer_settings = state.config.read().await.healer.clone();
+        let logs = state.logs.clone();
+        let proxy: wiwi_server::healer::HealerLogProxy =
+            std::sync::Arc::new(move |level, message| {
+                let lvl = match level {
+                    "debug" => wiwi_logging::events::ProxyLevel::Debug,
+                    "warning" | "warn" => wiwi_logging::events::ProxyLevel::Warn,
+                    "error" => wiwi_logging::events::ProxyLevel::Error,
+                    _ => wiwi_logging::events::ProxyLevel::Info,
+                };
+                logs.log_proxy(lvl, message, "");
+            });
+        let healer = std::sync::Arc::new(wiwi_server::healer::HealthHealer::new(
+            state.router.clone(),
+            healer_settings,
+            Some(proxy),
+        ));
+        healer.start();
+        *state.health_healer.lock() = Some(healer);
+    }
+
     let app = create_app(state.clone());
     let addr: SocketAddr = match format!("{}:{}", cli.host, cli.port).parse() {
         Ok(a) => a,

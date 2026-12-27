@@ -41,9 +41,7 @@ use crate::common::{str_or_empty, DialectError};
 /// dropped, keeping the most recent content — what the model is saying now is
 /// what the client still needs.
 ///
-/// NB: Python counts `len()` in chars; this port counts UTF-8 bytes — the
-/// memory-bounded quantity, and the more conservative cap for multibyte
-/// content. The cap is a guard, not a wire contract.
+/// Counted in chars (`len()`), matching the Python's `_deferred_chars`.
 pub const MAX_DEFERRED_CHARS: usize = 256 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -99,7 +97,12 @@ fn coerce_int_ladder(raw: &Value) -> Option<i64> {
         Value::String(s) => {
             let t = s.trim();
             if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
-                t.parse::<i64>().ok()
+                // Python int() is arbitrary-precision: a digit string past
+                // i64::MAX is still a huge positive int (so check_output_cap
+                // rejects it for max_tokens, and thinking_budget_to_effort
+                // maps it to "xhigh" and leaves thinking_type="enabled").
+                // Saturating to i64::MAX preserves both outcomes on an i64 IR.
+                Some(t.parse::<i64>().unwrap_or(i64::MAX))
             } else {
                 None
             }
@@ -108,15 +111,189 @@ fn coerce_int_ladder(raw: &Value) -> Option<i64> {
     }
 }
 
-/// The last `keep` units of `s`, walked forward to a UTF-8 char boundary so
-/// eviction never splits a multibyte character (the cap trims content, it
-/// must not corrupt it).
-fn tail_bytes(s: &str, keep: usize) -> String {
-    let mut start = s.len().saturating_sub(keep);
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
+/// Canonical builtin for an Anthropic wire tool type — wraps
+/// `bt::canonical_for` with the exact family-stem match of
+/// `builtin_tools.py:canonical_for` (AUDIT #691, UPDATE.md Round 235:
+/// `tool_search_tool_bm25` / `tool_search_tool_regex` without the version
+/// suffix are stems, not `stem_` prefixes). Same local guard in
+/// `openai_responses.rs`; the shared `wiwi-ir` helper itself is untouched.
+fn canonical_anthropic(wire_type: &str) -> Option<&'static str> {
+    if let Some(c) = bt::canonical_for("anthropic", wire_type) {
+        return Some(c);
     }
-    s[start..].to_string()
+    for (canonical, row) in bt::builtin_tool_types() {
+        if let Some(Some(family)) = row.get("anthropic") {
+            if let Some((stem, _)) = family.rsplit_once('_') {
+                if wire_type == stem {
+                    return Some(*canonical);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The last `keep` chars of `s` (Python `t[-room:]`).
+fn tail_chars(s: &str, keep: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let start = chars.len().saturating_sub(keep);
+    chars[start..].iter().collect()
+}
+
+/// Python stdlib `json.dumps` with default options: `", "` / `": "` separators
+/// and `ensure_ascii=True` (escapes non-ASCII, DEL, and control chars, with
+/// UTF-16 surrogate pairs for astral code points). The Messages decoder uses
+/// stdlib `json.dumps` (not orjson) when rendering `tool_reference` /
+/// `search_result` / `container_upload` blocks and non-text `tool_result`
+/// payloads to text, so the IR text must match character-for-character.
+fn py_json_dumps(v: &Value) -> String {
+    let mut out = String::new();
+    write_py_json(v, &mut out);
+    out
+}
+
+fn write_py_json(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if n.is_f64() {
+                out.push_str(&py_float_repr(n.as_f64().unwrap_or(0.0)));
+            } else {
+                out.push_str(&n.to_string());
+            }
+        }
+        Value::String(s) => write_py_json_str(s, out),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, item) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(m) => {
+            out.push('{');
+            for (i, (k, val)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json_str(k, out);
+                out.push_str(": ");
+                write_py_json(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Format an f64 the way CPython's `repr`/`json.dumps` does: shortest round-
+/// trip digits (ryu already computes those), fixed notation when the decimal
+/// point position `decpt` is in `-3..=16`, scientific otherwise with at
+/// least two exponent digits (`1e-07`, not `1e-7`).
+fn py_float_repr(f: f64) -> String {
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
+    }
+    let raw = serde_json::Number::from_f64(f)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| format!("{f}"));
+    let (neg, body) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, raw),
+    };
+    let (mant, exp): (&str, i32) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+        None => (body.as_str(), 0),
+    };
+    let mut point_pos: i32 = match mant.find('.') {
+        Some(dot) => dot as i32,
+        None => mant.len() as i32,
+    } + exp;
+    let all_digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let trimmed_lead = all_digits.trim_start_matches('0');
+    point_pos -= (all_digits.len() - trimmed_lead.len()) as i32;
+    let digits = trimmed_lead.trim_end_matches('0');
+    if digits.is_empty() {
+        return if neg { "-0.0" } else { "0.0" }.to_string();
+    }
+    let nd = digits.len() as i32;
+    let decpt = point_pos;
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if decpt <= -4 || decpt > 16 {
+        out.push(digits.as_bytes()[0] as char);
+        if nd > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let exp10 = decpt - 1;
+        out.push('e');
+        out.push(if exp10 < 0 { '-' } else { '+' });
+        let mag = exp10.unsigned_abs();
+        if mag < 10 {
+            out.push('0');
+        }
+        out.push_str(&mag.to_string());
+    } else if decpt <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-decpt) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    } else if decpt >= nd {
+        out.push_str(digits);
+        for _ in 0..(decpt - nd) {
+            out.push('0');
+        }
+        out.push_str(".0");
+    } else {
+        out.push_str(&digits[..decpt as usize]);
+        out.push('.');
+        out.push_str(&digits[decpt as usize..]);
+    }
+    out
+}
+
+fn write_py_json_str(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (' '..='~').contains(&c) => out.push(c),
+            c => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    out.push_str("\\u");
+                    for shift in [12, 8, 4, 0] {
+                        out.push(HEX[(code >> shift) as usize & 0xF] as char);
+                    }
+                } else {
+                    let v = code - 0x10000;
+                    let hi = 0xD800 + (v >> 10);
+                    let lo = 0xDC00 + (v & 0x3FF);
+                    for unit in [hi, lo] {
+                        out.push_str("\\u");
+                        for shift in [12, 8, 4, 0] {
+                            out.push(HEX[(unit >> shift) as usize & 0xF] as char);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push('"');
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +355,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
 
     let raw_messages = body.get("messages");
     if let Some(v) = raw_messages {
-        if !v.is_array() {
+        if !v.is_null() && !v.is_array() {
             // Mirror of the chat codec's guard: a non-list `messages` is not
             // iterable the way this loop needs, and the TypeError escaped as
             // a 500.
@@ -254,7 +431,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     let mut tools: Vec<ir::Tool> = Vec::new();
     let raw_tools = body.get("tools");
     if let Some(v) = raw_tools {
-        if !v.is_array() {
+        if !v.is_null() && !v.is_array() {
             return Err(DialectError::new("'tools' must be a list")); // non-iterable -> 500
         }
     }
@@ -266,12 +443,12 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         match t.get("type") {
             // A non-string type (a list, a dict) is unhashable: the tuple
             // membership and `canonical_for` lookups raise TypeError -> 500.
-            // Only an absent type means "function tool with the type
-            // omitted"; anything else non-string is junk, so skip it.
-            Some(v) if !v.is_string() => continue,
+            // Only an absent or null type means "function tool with the
+            // type omitted" (`ttype is None` in Python); any other
+            // non-string is junk, so skip it.
+            Some(v) if !v.is_string() && !v.is_null() => continue,
             _ => {}
         }
-        let ttype = ttype.filter(|_| t.get("type").map(|v| v.is_string()).unwrap_or(true));
         match ttype {
             None | Some("custom") | Some("function") => {
                 // Plain function tool (Anthropic function tools may omit "type").
@@ -329,7 +506,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 });
             }
             Some(ttype) => {
-                if let Some(canonical) = bt::canonical_for("anthropic", ttype) {
+                if let Some(canonical) = canonical_anthropic(ttype) {
                     // Provider-hosted builtin (web_search family): keep the
                     // canonical name + config subset; never emit it as a
                     // function tool.
@@ -595,25 +772,13 @@ fn decode_content_block(
             }));
         }
         "image" => {
-            // `source or {}` only rescues falsy values; a truthy non-dict
-            // has no source to read, so skip it rather than 500.
-            let src_obj = match b.get("source") {
-                Some(v) if py_truthy(v) => v.as_object(),
-                _ => Some(&Map::new()), // unreachable-ish; empty map below
-            };
-            let empty = Map::new();
-            let src = match src_obj {
-                Some(o) => o,
-                None => &empty,
-            };
-            let empty_ref: &Map<String, Value> = &empty;
-            let src = if src.is_empty() && !src_obj.map(|o| !o.is_empty()).unwrap_or(false) {
-                // Handle the `or {}` fallback path cleanly.
-                src_obj.unwrap_or(empty_ref)
-            } else {
-                src
-            };
-            decode_image_block(b, src, parts);
+            // `source or {}` only rescues falsy values; a falsy source yields
+            // an empty dict (which matches no source type) and a truthy
+            // non-dict source is skipped. Either way only an object source
+            // can emit an ImagePart.
+            if let Some(src) = b.get("source").and_then(|v| v.as_object()) {
+                decode_image_block(b, src, parts);
+            }
         }
         "document" => {
             let empty = Map::new();
@@ -802,7 +967,7 @@ fn decode_content_block(
                 }
             }
             parts.push(ir::Part::Text(ir::TextPart {
-                text: serde_json::to_string(&Value::Object(rendered)).unwrap_or_default(),
+                text: py_json_dumps(&Value::Object(rendered)),
                 cache_control: None,
             }));
         }
@@ -850,16 +1015,10 @@ fn decode_content_block(
                                 })
                             })
                             .collect();
-                        // NB: the Python renders with stdlib `json.dumps`
-                        // (", " / ": " separators); serde_json is compact.
-                        // Fallback text only — no consumer parses it.
                         if others.is_empty() {
                             String::new()
                         } else {
-                            serde_json::to_string(&Value::Array(
-                                others.into_iter().cloned().collect(),
-                            ))
-                            .unwrap_or_default()
+                            py_json_dumps(&Value::Array(others.into_iter().cloned().collect()))
                         }
                     }
                     // images/extra collected below (the Python's second
@@ -869,7 +1028,7 @@ fn decode_content_block(
                 // null arrives here as Some(Value::Null), not None, and used
                 // to stringify to the literal "null".
                 None | Some(Value::Null) => String::new(),
-                Some(other) => serde_json::to_string(other).unwrap_or_default(),
+                Some(other) => py_json_dumps(other),
             };
             if let Some(Value::Array(items)) = b.get("content") {
                 for blk in items {
@@ -1164,23 +1323,12 @@ fn note_unmodelled_params(body: &Map<String, Value>, extras: &Map<String, Value>
         return;
     }
     if set.len() < UNMODELLED_LOGGED_CAP {
-        let _ = std::mem::take(&mut new);
-        // (retain already filtered; insert the survivors)
-    }
-    // Insert first, then log — the Python logs even past the cap (only the
-    // dedup stops), so keep that order.
-    let mut to_log = new.clone();
-    if set.len() < UNMODELLED_LOGGED_CAP {
         for k in &new {
-            if !set.contains(k) {
-                set.insert(k.clone());
-            }
+            set.insert(k.clone());
         }
     }
-    to_log.sort();
-    if !to_log.is_empty() {
-        tracing::debug!(dropped = ?to_log, "anthropic_params_unmodelled");
-    }
+    new.sort();
+    tracing::debug!(dropped = ?new, "anthropic_params_unmodelled");
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,7 +1400,8 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
         let mut tb = Map::new();
         tb.insert("type".to_string(), json!("thinking"));
         tb.insert("thinking".to_string(), json!(t.text));
-        if let Some(sig) = &t.signature {
+        // Python `if t.signature:` — an empty-string signature is omitted.
+        if let Some(sig) = t.signature.as_deref().filter(|s| !s.is_empty()) {
             tb.insert("signature".to_string(), json!(sig));
         }
         content.push(Value::Object(tb));
@@ -1260,6 +1409,11 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     if !turn.text.is_empty() {
         content.push(json!({"type": "text", "text": turn.text}));
     }
+    // Python snapshots `_result_ids = set(_blocks_by_call)` BEFORE the loop:
+    // membership is tested against the original id set while blocks are
+    // popped one call at a time (a repeated call id still emits its call
+    // block, just with no remaining result blocks to append).
+    let result_ids: HashSet<String> = blocks_by_call.iter().map(|(k, _)| k.clone()).collect();
     for t in &turn.tool_calls {
         // A1: a provider-hosted call with NO result block to pair it with is
         // suppressed — the client would try to execute a phantom function,
@@ -1271,14 +1425,14 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
         // `web_search`, and a name match deleted that real call from the
         // response entirely (AUDIT #156).
         if t.builtin.is_some() {
-            if !t.id.is_empty() {
+            if !t.id.is_empty() && result_ids.contains(t.id.as_str()) {
+                content.push(json!({
+                    "type": t.block_type.as_str(),
+                    "id": t.id,
+                    "name": t.name,
+                    "input": t.args,
+                }));
                 if let Some(pos) = blocks_by_call.iter().position(|(k, _)| k == &t.id) {
-                    content.push(json!({
-                        "type": t.block_type.as_str(),
-                        "id": t.id,
-                        "name": t.name,
-                        "input": t.args,
-                    }));
                     let (_, blocks) = blocks_by_call.remove(pos);
                     content.extend(blocks);
                 }
@@ -1424,10 +1578,10 @@ pub struct AnthropicStreamEncoder {
     open_block: Option<&'static str>,
     /// Map from IR tool index to Anthropic content block index, so
     /// interleaved parallel tool calls route args to the right block.
-    /// BTreeMap: the Python dict's "first remaining" (`next(iter(...))`)
-    /// becomes the lowest IR index, which agrees with it for the
-    /// open-in-order streams the adapters produce.
     tool_blocks: BTreeMap<i64, i64>,
+    /// Insertion order of keys currently in `tool_blocks` — Python's dict
+    /// iteration order for `next(iter(self._tool_blocks))` (`_open_tool`).
+    tool_order: Vec<i64>,
     open_tool: Option<i64>,
     /// Tool-turn validity: tracks what this turn actually emitted, so the
     /// Finish arm can ask `tool_call_finish_is_valid` whether a `tool_use`
@@ -1486,6 +1640,7 @@ impl AnthropicStreamEncoder {
             block_idx: 0,
             open_block: None,
             tool_blocks: BTreeMap::new(),
+            tool_order: Vec::new(),
             open_tool: None,
             saw_tool_use: false,
             saw_server_call: false,
@@ -1525,6 +1680,7 @@ impl AnthropicStreamEncoder {
                     .copied()
                     .unwrap_or(self.block_idx - 1);
                 self.tool_blocks.remove(&ot);
+                self.tool_order.retain(|k| *k != ot);
                 self.open_tool = None;
             }
         }
@@ -1532,7 +1688,7 @@ impl AnthropicStreamEncoder {
         let mut out = Vec::new();
         if kind == "thinking" {
             self.last_think_idx = Some(idx);
-            if let Some(sig) = self.pending_sig.take() {
+            if let Some(sig) = self.pending_sig.take().filter(|s| !s.is_empty()) {
                 out.extend(self.evt(
                     "content_block_delta",
                     json!({
@@ -1556,17 +1712,19 @@ impl AnthropicStreamEncoder {
         let Some(idx) = self.tool_blocks.remove(&tool_index) else {
             return Vec::new();
         };
+        self.tool_order.retain(|k| *k != tool_index);
         if self.open_tool == Some(tool_index) {
             // A sibling may still be open. Keep the shared state in tool
             // mode so text/thinking defers until the LAST tool closes
             // (AUDIT #589). The remaining index identifies the tool whose
-            // block the no-argument close must close next.
+            // block the no-argument close must close next (Python dict
+            // insertion order: `next(iter(self._tool_blocks), None)`).
             self.open_block = if self.tool_blocks.is_empty() {
                 None
             } else {
                 Some("tool")
             };
-            self.open_tool = self.tool_blocks.keys().next().copied();
+            self.open_tool = self.tool_order.iter().copied().next();
         }
         self.evt(
             "content_block_stop",
@@ -1642,7 +1800,7 @@ impl AnthropicStreamEncoder {
                         "delta": {"type": "thinking_delta", "thinking": e.text}
                     }),
                 ));
-                if let Some(sig) = e.sig {
+                if let Some(sig) = e.sig.filter(|s| !s.is_empty()) {
                     self.pending_sig = Some(sig);
                     self.signed_open_think = true;
                 }
@@ -1706,19 +1864,20 @@ impl AnthropicStreamEncoder {
         if text.is_empty() && sig.as_deref().unwrap_or("").is_empty() {
             return;
         }
-        let text_len = text.len();
-        let sig_len = sig.as_ref().map_or(0, |s| s.len());
+        let text_len = text.chars().count();
+        let sig_len = sig.as_ref().map_or(0, |s| s.chars().count());
         self.deferred.push_back(DeferredEntry { kind, text, sig });
         // Charge the signature too: it is carried in memory like the text and
         // an unbounded run of signature-only entries would otherwise bypass
-        // the cap entirely (the AUDIT #219 growth class).
+        // the cap entirely (the AUDIT #219 growth class). Counted in chars
+        // like Python's `len()`.
         let mut total = self.deferred_chars + text_len + sig_len;
         while total > MAX_DEFERRED_CHARS && !self.deferred.is_empty() {
             let Some(popped) = self.deferred.pop_front() else {
                 break;
             };
-            let popped_sig_len = popped.sig.as_ref().map_or(0, |s| s.len());
-            total -= popped.text.len() + popped_sig_len;
+            let popped_sig_len = popped.sig.as_ref().map_or(0, |s| s.chars().count());
+            total -= popped.text.chars().count() + popped_sig_len;
             if total < MAX_DEFERRED_CHARS {
                 // This pop overshot the cap: put back the entry's TAIL (the
                 // newest part of it) so the buffer lands within the cap
@@ -1727,20 +1886,21 @@ impl AnthropicStreamEncoder {
                 let mut room = MAX_DEFERRED_CHARS - total;
                 let mut keep_sig = popped.sig;
                 if let Some(s) = &keep_sig {
-                    if s.len() > room {
+                    let slen = s.chars().count();
+                    if slen > room {
                         keep_sig = None;
                     } else {
-                        room -= s.len();
+                        room -= slen;
                     }
                 }
                 let tail = if room > 0 && !popped.text.is_empty() {
-                    tail_bytes(&popped.text, room)
+                    tail_chars(&popped.text, room)
                 } else {
                     String::new()
                 };
-                let kept_sig_len = keep_sig.as_ref().map_or(0, |s| s.len());
+                let kept_sig_len = keep_sig.as_ref().map_or(0, |s| s.chars().count());
                 if !tail.is_empty() || keep_sig.is_some() {
-                    total += tail.len() + kept_sig_len;
+                    total += tail.chars().count() + kept_sig_len;
                     self.deferred.push_front(DeferredEntry {
                         kind: popped.kind,
                         text: tail,
@@ -1826,7 +1986,7 @@ impl AnthropicStreamEncoder {
     /// beats dropping the signature, which hard-400s the next turn's
     /// thinking replay.
     fn flush_pending_sig(&mut self) -> Vec<u8> {
-        if self.pending_sig.is_none() || self.last_think_idx.is_none() {
+        if self.pending_sig.as_deref().is_none_or(str::is_empty) || self.last_think_idx.is_none() {
             return Vec::new();
         }
         let sig = self.pending_sig.take().expect("checked above");
@@ -1973,7 +2133,7 @@ impl AnthropicStreamEncoder {
                     self.defer(DeferredKind::Thinking, t.text.clone(), t.signature.clone());
                     return None;
                 }
-                if t.text.is_empty() && t.signature.is_some() {
+                if t.text.is_empty() && t.signature.as_deref().is_some_and(|s| !s.is_empty()) {
                     let sig = t.signature.clone().expect("checked above");
                     if self.open_block == Some("thinking") {
                         let frame = self.evt(
@@ -2042,8 +2202,9 @@ impl AnthropicStreamEncoder {
                 // together. A delta carrying both opens AND signs its block,
                 // so the next thinking text starts a new one (OpenRouter's
                 // per-part shape).
-                if let Some(sig) = &t.signature {
-                    self.pending_sig = Some(sig.clone());
+                // Python `if d.signature:` — truthiness, so `""` does not sign.
+                if let Some(sig) = t.signature.as_deref().filter(|s| !s.is_empty()) {
+                    self.pending_sig = Some(sig.to_string());
                     self.signed_open_think = true;
                 }
                 Some(out)
@@ -2103,6 +2264,8 @@ impl AnthropicStreamEncoder {
                 ));
                 self.saw_tool_use = true;
                 self.tool_blocks.insert(t.index, self.block_idx);
+                self.tool_order.retain(|k| *k != t.index);
+                self.tool_order.push(t.index);
                 self.open_tool = Some(t.index);
                 self.open_block = Some("tool");
                 self.block_idx += 1;
@@ -3096,10 +3259,11 @@ mod tests {
             ir::Part::ToolResult(t) => {
                 // Python: `others` keeps the block (only image/input_image are
                 // excluded) and stands in as the fallback text for dialects
-                // with no block form. The rendering is serde_json-compact
-                // here, whereas the Python uses stdlib json.dumps — the
-                // payload is the same.
-                assert_eq!(t.content, r#"[{"type":"tool_reference","tool_name":"x"}]"#);
+                // with no block form, rendered with stdlib `json.dumps`.
+                assert_eq!(
+                    t.content,
+                    r#"[{"type": "tool_reference", "tool_name": "x"}]"#
+                );
                 assert_eq!(t.extra_blocks.len(), 1);
             }
             other => panic!("{other:?}"),
@@ -5348,5 +5512,273 @@ mod tests {
         }
         assert!(enc.deferred_chars <= MAX_DEFERRED_CHARS);
         assert!(enc.deferred.len() <= MAX_DEFERRED_CHARS / big.len() + 1);
+    }
+
+    #[test]
+    fn decode_null_messages_and_tools_are_treated_as_absent() {
+        // Python `if raw_messages is not None and not isinstance(...)` —
+        // an explicit JSON null is the same as a missing key.
+        let req = decode(json!({"model": "m", "messages": null, "tools": null})).unwrap();
+        assert!(req.messages.is_empty());
+        assert!(req.tools.is_empty());
+        assert!(decode(json!({"model": "m", "messages": "x"})).is_err());
+        assert!(decode(json!({"model": "m", "tools": {}})).is_err());
+    }
+
+    #[test]
+    fn decode_tool_with_null_type_decodes_as_function_tool() {
+        // anthropic_messages.py `ttype = t.get("type")` is None for explicit
+        // null; `ttype is not None` is False so the function branch runs.
+        let req = decode(json!({
+            "model": "m",
+            "tools": [
+                {"type": null, "name": "f", "input_schema": {"type": "object"}},
+                {"type": [], "name": "junk"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(req.tools.len(), 1);
+        assert_eq!(req.tools[0].name, "f");
+        assert!(req.tools[0].builtin.is_none());
+    }
+
+    #[test]
+    fn decode_max_tokens_huge_digit_string_is_refused_not_dropped() {
+        // Python int() is arbitrary-precision: an oversized digit string
+        // still reaches check_output_cap and 400s rather than dropping the cap.
+        let err = decode(json!({"model": "m", "max_tokens": "999999999999999999999999"}));
+        assert!(err.is_err());
+        assert!(err.unwrap_err().to_string().contains("max_tokens"));
+        assert!(decode(json!({"model": "m", "max_tokens": "2147483648"})).is_err());
+        let ok = decode(json!({"model": "m", "max_tokens": "2147483647"})).unwrap();
+        assert_eq!(ok.gen_params.max_tokens, Some(2147483647));
+    }
+
+    #[test]
+    fn decode_huge_budget_string_keeps_enabled_mode_and_xhigh_effort() {
+        let digits = "9".repeat(401);
+        let req = decode(json!({
+            "model": "m",
+            "thinking": {"type": "enabled", "budget_tokens": digits}
+        }))
+        .unwrap();
+        assert_eq!(req.gen_params.thinking_type.as_deref(), Some("enabled"));
+        assert_eq!(req.gen_params.thinking_budget, Some(i64::MAX));
+        assert_eq!(
+            req.gen_params.effective_reasoning_effort().as_deref(),
+            Some("xhigh")
+        );
+    }
+
+    #[test]
+    fn decode_anthropic_tool_family_bare_stems_canonicalize() {
+        let req = decode(json!({
+            "model": "m",
+            "tools": [
+                {"type": "tool_search_tool_bm25"},
+                {"type": "tool_search_tool_regex"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(req.tools[0].builtin.as_deref(), Some("tool_search_bm25"));
+        assert_eq!(req.tools[1].builtin.as_deref(), Some("tool_search_regex"));
+        assert!(req.tools[0]
+            .builtin_config
+            .as_ref()
+            .is_none_or(|c| c.get(bt::WIRE_TYPE_KEY).is_none()));
+    }
+
+    #[test]
+    fn decode_block_text_fallbacks_use_stdlib_json_dumps_format() {
+        let req = decode(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "tool_reference", "tool_name": "é😀"},
+                {"type": "tool_result", "tool_use_id": "u1", "content": [
+                    {"type": "tool_reference", "name": "x"}
+                ]},
+                {"type": "tool_result", "tool_use_id": "u2", "content": {
+                    "a": 1, "b": [1e-7, 2.0, true]
+                }}
+            ]}]
+        }))
+        .unwrap();
+        let texts: Vec<&str> = req.messages[0]
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ir::Part::Text(t) => Some(t.text.as_str()),
+                ir::Part::ToolResult(t) => Some(t.content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                r#"{"tool_name": "\u00e9\ud83d\ude00"}"#,
+                r#"[{"type": "tool_reference", "name": "x"}]"#,
+                r#"{"a": 1, "b": [1e-07, 2.0, true]}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_response_omits_empty_string_thinking_signature() {
+        let mut turn = ir::AssistantTurn::default();
+        turn.thinking.push(ir::ThinkingPart {
+            text: "t".into(),
+            signature: Some(String::new()),
+            ..Default::default()
+        });
+        let out = encode_response(&turn, "m", "r");
+        let block = &out["content"][0];
+        assert_eq!(block["type"], json!("thinking"));
+        assert!(block.get("signature").is_none());
+    }
+
+    #[test]
+    fn encode_response_repeated_builtin_call_id_still_emits_second_call() {
+        // Python snapshots `_result_ids` before popping `_blocks_by_call`.
+        let mut turn = ir::AssistantTurn {
+            stop_reason: ir::StopReason::ToolCall,
+            ..Default::default()
+        };
+        for bt in [
+            ir::ToolUseBlockType::ServerToolUse,
+            ir::ToolUseBlockType::ServerToolUse,
+        ] {
+            turn.tool_calls.push(ir::ToolUsePart {
+                id: "t0".into(),
+                name: "web_search".into(),
+                builtin: Some("web_search".into()),
+                block_type: bt,
+                ..Default::default()
+            });
+        }
+        turn.server_blocks.push(json!({
+            "type": "web_search_tool_result", "tool_use_id": "t0"
+        }));
+        let out = encode_response(&turn, "m", "r");
+        let types: Vec<&str> = out["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "server_tool_use",
+                "web_search_tool_result",
+                "server_tool_use"
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_empty_string_signature_never_emits_or_splits_thinking() {
+        let th = |text: &str, sig: Option<&str>| {
+            dl::IRStreamDelta::ThinkingDelta(dl::ThinkingDelta {
+                text: text.into(),
+                signature: sig.map(String::from),
+                ..Default::default()
+            })
+        };
+        let frames = run_stream(&[
+            th("a", Some("")),
+            th("b", None),
+            // A deferred thinking entry carrying sig="" behind a tool also
+            // must not stamp an empty signature_delta on flush.
+            open(0, "t0", "f"),
+            th("c", Some("")),
+            dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose { index: 0 }),
+        ]);
+        assert!(
+            !frames.iter().any(|(ev, d)| ev == "content_block_delta"
+                && d["delta"]["type"] == json!("signature_delta")),
+            "unexpected signature_delta: {frames:?}"
+        );
+        assert_eq!(
+            block_trace(&frames),
+            vec![
+                "OPEN 0 thinking",
+                "DELTA 0 thinking_delta",
+                "DELTA 0 thinking_delta",
+                "CLOSE 0",
+                "OPEN 1 tool_use",
+                "CLOSE 1",
+                "OPEN 2 thinking",
+                "DELTA 2 thinking_delta",
+                "CLOSE 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_open_tool_sibling_selection_uses_insertion_order() {
+        // Python `next(iter(self._tool_blocks))` after closing tool 8 from
+        // insertion-ordered {5, 2, 8} picks 5 (not the smallest key, 2).
+        let mut enc = AnthropicStreamEncoder::new("m", "r");
+        let mut raw = Vec::new();
+        for idx in [5, 2, 8] {
+            raw.extend(
+                enc.feed(&open(idx, &format!("t{idx}"), "f"))
+                    .unwrap_or_default(),
+            );
+        }
+        raw.extend(
+            enc.feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                index: 8,
+            }))
+            .unwrap_or_default(),
+        );
+        assert_eq!(enc.open_tool, Some(5));
+        raw.extend(
+            enc.feed(&dl::IRStreamDelta::StreamError(dl::StreamError {
+                message: "boom".into(),
+                status: Some(500),
+                ..Default::default()
+            }))
+            .unwrap_or_default(),
+        );
+        let evs = events(&raw);
+        let stops: Vec<i64> = evs
+            .iter()
+            .filter(|(e, _)| e == "content_block_stop")
+            .map(|(_, d)| d["index"].as_i64().unwrap())
+            .collect();
+        // Last 3 stops: closed tool 8 (idx 2), then tool 5 (block idx 0),
+        // then remaining tool 2 (block idx 1).
+        assert_eq!(&stops[stops.len() - 3..], &[2, 0, 1]);
+    }
+
+    #[test]
+    fn deferred_cap_counts_chars_and_trims_char_tail() {
+        let mut enc = AnthropicStreamEncoder::new("m", "r");
+        let _ = enc.feed(&open(0, "t0", "f"));
+        let n = 270_000;
+        let _ = enc.feed(&dl::IRStreamDelta::TextDelta(dl::TextDelta {
+            text: "😀".repeat(n),
+        }));
+        assert_eq!(enc.deferred_chars, MAX_DEFERRED_CHARS);
+        assert_eq!(enc.explain(), format!("open=tool tool_calls=1 open_tools=[0] deferred=1item/{MAX_DEFERRED_CHARS}ch usage=none"));
+        let out = enc
+            .feed(&dl::IRStreamDelta::ToolCallClose(dl::ToolCallClose {
+                index: 0,
+            }))
+            .unwrap();
+        let evs = events(&out);
+        let text_deltas: Vec<&Value> = evs
+            .iter()
+            .filter(|(e, d)| {
+                e == "content_block_delta" && d["delta"]["type"] == json!("text_delta")
+            })
+            .map(|(_, d)| &d["delta"]["text"])
+            .collect();
+        assert_eq!(text_deltas.len(), 1);
+        assert_eq!(
+            text_deltas[0].as_str().unwrap().chars().count(),
+            MAX_DEFERRED_CHARS
+        );
     }
 }

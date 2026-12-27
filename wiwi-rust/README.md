@@ -83,9 +83,13 @@ The `rust` CI job is not on `main` yet; run these three gates locally before shi
   `response_cache_hit` accounting, reservation refund on hits, storage only
   after the budget decision, SWR stale-while-revalidate with single background
   refresh, XFetch early revalidation, tag/model/all invalidation with audit
-  logging, and lifetime counters in `/admin/cache/stats`. The **semantic cache**
-  (`cache_settings.semantic_enabled`) is parsed but not ported: startup logs a
-  warning and it stays off.
+  logging, and lifetime counters in `/admin/cache/stats`. The opt-in **semantic
+  cache** (`cache_settings.semantic_enabled`, requiring an OpenAI-compatible
+  `/embeddings` endpoint's `base_url`/`api_key`/`model` plus `enabled: true`) is
+  ported: key/namespace-scoped paraphrase lookup serves `x-wiwi-cache: SEMANTIC`,
+  stores new fill vectors under the exact cache key, clears its vector index on
+  invalidate, reports in `/admin/cache/stats` and `/metrics`, and is skipped by
+  the bypass header.
 * **Prompt-prefix affinity** (`router_settings.prefix_affinity`) pins the
   cumulative longest-prefix chain (base system+tools, then each message) via
   `PrefixAffinityIndex`, looked up longest-prefix first after health/cap/lane
@@ -95,13 +99,39 @@ The `rust` CI job is not on `main` yet; run these three gates locally before shi
   and the derived state helpers. `ResponseStore` fires `RESPONSE` on put,
   read-expiry and delete, honours `store_responses` / `response_store_ttl_s`,
   and lets the master key read/delete any key's stored response.
-* **Backup** exports/imports providers, keys, deployments, aliases, settings,
-  prices, users, vkeys, logs and audit. `rollups` and `responses` sections are
-  not yet carried.
+* **Backup** exports/imports all 12 Python sections: providers, keys,
+  deployments, aliases, settings, prices, users, vkeys, logs, rollups, audit and
+  responses. Bulk sections (`logs`, `rollups`, `audit`, `responses`) are
+  excluded from the default export (opt in with `?sections=...`), matching
+  Python. `ResponseStore` TTL expiry is enforced on read and by the background
+  sweeper (`response_store_sweep_interval_s`, 0 disables); `/health` and
+  `/metrics` expose the cache backend and semantic cache status.
 * **Redis** rate limiting uses the configured `redis_url` / `REDIS_URL`
   (caps shared across workers) and degrades to the in-memory windows
   with a bounded connect timeout and short failure cooldown when Redis is
   unreachable — the Python fallback behaviour.
-* The stub crate `wiwi/` at the repo root is unused: the workspace manifest is
-  fixed and does not include it. The real binary lives in `wiwi-server`
-  (`src/main.rs`).
+* `ResponseStore` TTL expiry is enforced on read and by the background
+  sweeper (`response_store_sweep_interval_s`, 0 disables). Sweeps skip SQL
+  until either the oldest pending write's TTL or the per-TTL maintenance
+  threshold is due, keeping an idle scale-to-zero Postgres asleep.
+* **Background lifespan workers** started by `src/main.rs` and stopped on
+  graceful shutdown mirror Python's `lifespan`/`init_db`:
+  - `ClineAutoRefresh` and `HermesAutoRefresh` (started via
+    `start_oauth_refreshers` and wired to the gateway's on-demand 401 refresh
+    hooks, sharing locks and circuits so single-use grants aren't reused).
+  - `OpencodeVersionRefresh` and `ClineVersionRefresh` npm fingerprint workers.
+  - `LogRetention` periodic `request_logs`/`audit_logs` rollup+prune into
+    `request_rollups` under the cross-process sweep lock (`log_retention_days`,
+    `log_max_rows`, `log_prune_interval_s`).
+  - `SpendBuffer` batched spend settlement under
+    `wiwi_settings.spend_batching_enabled` with live `spend_flush_failures`.
+  - Stream journal startup sweep + writability probe + TTL loop, and startup
+    reconciliation of stored `cline_settings:default_models` across every
+    Cline account.
+  - `HealthHealer` (`src/healer.rs`) under `healer.enabled` (off by default):
+    probes cooling/invalid keys and cooled deployments with 1-token requests
+    and restores them into probation.
+* Prometheus metrics are served on `router_settings.prometheus_path` (admin
+  auth required; plain-text 404 when `prometheus_enabled` is false).
+* The unused stub crate directory `wiwi-rust/wiwi/` is not in the workspace
+  manifest. The real binary is `wiwi-server` (`src/main.rs`).

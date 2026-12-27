@@ -262,14 +262,43 @@ pub fn parse_retry_after(value: Option<&str>) -> Option<f64> {
         return None;
     }
     if let Ok(secs) = value.parse::<f64>() {
-        return Some(secs);
+        // Python: `max(0.0, seconds) if math.isfinite(seconds) else None` —
+        // non-finite values return None WITHOUT falling through to date parsing.
+        return if secs.is_finite() {
+            Some(secs.max(0.0))
+        } else {
+            None
+        };
     }
     // RFC 7231 also allows an HTTP-date (e.g. "Wed, 21 Oct 2026 07:28:00
-    // GMT"): parse it and compute seconds from now; clamp to >= 0.
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(value) {
-        let now = wall_clock();
-        let ts = dt.timestamp() as f64;
-        return Some((ts - now).max(0.0));
+    // GMT"): parse it and compute seconds from now; clamp to >= 0. Python's
+    // `email.utils.parsedate_to_datetime` ignores the weekday and also accepts
+    // RFC 850 / asctime / numeric-offset forms, whereas chrono's rfc2822 parser
+    // rejects a mismatched weekday.
+    let mut s = value;
+    let b = value.as_bytes();
+    let asctime_prefix =
+        b.len() > 4 && b[3] == b' ' && b[..3].iter().all(|c| c.is_ascii_alphabetic());
+    if let Some((wd, rest)) = s.split_once(", ") {
+        if wd.len() >= 3 && wd.bytes().all(|b| b.is_ascii_alphabetic()) {
+            s = rest.trim_start();
+        }
+    } else if asctime_prefix {
+        s = s[4..].trim_start();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_str(s, "%d %b %Y %H:%M:%S %z") {
+        let ts = dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9;
+        return Some((ts - wall_clock()).max(0.0));
+    }
+    for fmt in [
+        "%d %b %Y %H:%M:%S %Z",
+        "%d-%b-%y %H:%M:%S %Z",
+        "%b %e %H:%M:%S %Y",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            let ts = naive.and_utc().timestamp() as f64;
+            return Some((ts - wall_clock()).max(0.0));
+        }
     }
     None
 }
@@ -301,6 +330,24 @@ pub fn probe_request(stream: bool, model_id: &str) -> wiwi_ir::Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_matches_python_finite_clamp_and_dates() {
+        assert_eq!(parse_retry_after(Some("nan")), None);
+        assert_eq!(parse_retry_after(Some("inf")), None);
+        assert_eq!(parse_retry_after(Some("-inf")), None);
+        assert_eq!(parse_retry_after(Some("Infinity")), None);
+        assert_eq!(parse_retry_after(Some("-5")), Some(0.0));
+        assert_eq!(parse_retry_after(Some(" 2.5 ")), Some(2.5));
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("garbage")), None);
+        // Past HTTP-date clamps to 0.
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 1992 07:28:00 GMT")),
+            Some(0.0)
+        );
+        assert!(parse_retry_after(Some("Sun, 06 Nov 2094 08:49:37 GMT")).is_some());
+    }
 
     #[test]
     fn backoff_math() {

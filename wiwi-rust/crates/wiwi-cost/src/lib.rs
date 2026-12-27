@@ -66,6 +66,24 @@ impl CostEngine {
         self.prices.remove(model_id);
     }
 
+    /// Replace (or insert) a model's full pricing entry verbatim (base fields
+    /// plus optional `providers` scope map). Used by startup load, backup
+    /// import and admin upserts that merge full entries.
+    pub fn insert_entry(&mut self, model_id: &str, entry: Map<String, Value>) {
+        self.prices.insert(model_id.to_string(), entry);
+    }
+
+    /// Remove one provider scope override from a model, leaving base rates
+    /// and other scopes intact. Removing the last scope removes an otherwise
+    /// rateless scope-only entry (matching `CostEngine.merge_scoped`).
+    pub fn remove_scope(&mut self, model_id: &str, scope: &str) {
+        if let Some(entry) = self.prices.get_mut(model_id) {
+            if let Some(scopes) = entry.get_mut("providers").and_then(Value::as_object_mut) {
+                scopes.remove(scope);
+            }
+        }
+    }
+
     pub fn register(&mut self, model_id: &str, input_per_token: f64, output_per_token: f64) {
         let mut entry = Map::new();
         entry.insert(
@@ -144,7 +162,7 @@ impl CostEngine {
         let input_rate = rate_of(&p, "input_cost_per_token").unwrap_or(0.0);
         let cache_rate = rate_of(&p, "cache_read_input_cost_per_token").unwrap_or(input_rate);
         let v = cached_tokens as f64 * (input_rate - cache_rate).max(0.0);
-        (v * 1e8).round() / 1e8
+        py_round(v, 8)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,9 +201,8 @@ impl CostEngine {
             + (cached_tokens as f64) * cached_rate
             + (cache_creation_tokens as f64) * cache_creation_rate
             + (completion_tokens as f64) * output_rate;
-        // `round(total, 8)`
         CostState {
-            cost: (total * 1e8).round() / 1e8,
+            cost: py_round(total, 8),
             unpriced: false,
         }
     }
@@ -249,18 +266,22 @@ impl CostEngine {
         provider_name: Option<&str>,
     ) -> Option<Map<String, Value>> {
         let scopes = entry.get("providers").and_then(Value::as_object);
+        // Python: `if provider_name and provider_name in scopes: ... elif
+        // provider_type in scopes: ...` — presence of the account key (even
+        // with an empty override) suppresses the provider-type fallback, and
+        // `if scoped:` only overlays a non-empty override dict.
         let mut scoped: Option<&Map<String, Value>> = None;
-        // Account beats type. They share one namespace, so an account named
-        // exactly like its type resolves to the account.
-        if let (Some(name), Some(scopes)) = (provider_name, scopes) {
-            if let Some(v) = scopes.get(name).and_then(Value::as_object) {
-                scoped = Some(v);
+        let mut account_key_present = false;
+        if let (Some(name), Some(scopes)) = (provider_name.filter(|s| !s.is_empty()), scopes) {
+            if let Some(raw) = scopes.get(name) {
+                account_key_present = true;
+                scoped = raw.as_object().filter(|m| !m.is_empty());
             }
         }
-        if scoped.is_none() {
-            if let (Some(t), Some(scopes)) = (provider_type, scopes) {
-                if let Some(v) = scopes.get(t).and_then(Value::as_object) {
-                    scoped = Some(v);
+        if !account_key_present {
+            if let (Some(t), Some(scopes)) = (provider_type.filter(|s| !s.is_empty()), scopes) {
+                if let Some(raw) = scopes.get(t) {
+                    scoped = raw.as_object().filter(|m| !m.is_empty());
                 }
             }
         }
@@ -281,6 +302,19 @@ impl CostEngine {
         }
         Some(base)
     }
+}
+
+/// Python `round(x, n)` — exact round-half-to-even on the binary float's
+/// shortest decimal value (Rust's fixed-precision formatter is exact decimal
+/// with half-even rounding, unlike `(x * 10^n).round()` which is half-away
+/// and multiplies rounding error).
+pub fn py_round(x: f64, ndigits: usize) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    format!("{x:.prec$}", prec = ndigits)
+        .parse::<f64>()
+        .unwrap_or(x)
 }
 
 fn rate_of(p: &Map<String, Value>, key: &str) -> Option<f64> {
@@ -430,7 +464,7 @@ mod tests {
         assert!(!st.unpriced);
         // uncached 800*3e-6 + 200*1.5e-6 + 100*3.75e-6 + 500*15e-6
         let want: f64 = 800.0 * 3e-6 + 200.0 * 1.5e-6 + 100.0 * 3.75e-6 + 500.0 * 15e-6;
-        assert!(close(st.cost, (want * 1e8).round() / 1e8));
+        assert!(close(st.cost, py_round(want, 8)));
     }
 
     #[test]
@@ -591,5 +625,40 @@ mod tests {
         );
         assert_eq!(model_to_encoding("claude-sonnet-4"), Some("cl100k_base"));
         assert_eq!(model_to_encoding("llama-3"), None);
+    }
+
+    #[test]
+    fn py_round_is_half_even_not_half_away() {
+        assert_eq!(py_round(0.125, 2), 0.12);
+        assert_eq!(py_round(0.375, 2), 0.38);
+        assert_eq!(py_round(2.675, 2), 2.67);
+        assert_eq!(py_round(0.5 * 1e-8, 8), py_round(5e-9, 8));
+    }
+
+    #[test]
+    fn empty_account_scope_suppresses_type_fallback() {
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "m".to_string(),
+            obj(serde_json::json!({
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 1e-6,
+                "providers": {
+                    "acct": {},
+                    "acme": {"input_cost_per_token": 7e-6},
+                },
+            })),
+        );
+        let e = CostEngine::new(Some(overrides));
+        // Python `scoped = {}` -> falsy -> base rate 1e-6, NOT type's 7e-6.
+        assert!(close(
+            e.cost("m", 1000, 0, 0, 0, true, Some("acme"), Some("acct")),
+            0.001
+        ));
+        // Missing account key still resolves provider type scope.
+        assert!(close(
+            e.cost("m", 1000, 0, 0, 0, true, Some("acme"), Some("other-acct")),
+            0.007
+        ));
     }
 }

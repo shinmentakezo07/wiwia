@@ -276,12 +276,29 @@ fn cline_http_client() -> Result<reqwest::Client, ()> {
 /// Extract Cline's error `code` field from a non-200 response body.
 /// Port of `_extract_error_code` — tolerant of a non-JSON or shapeless body.
 fn extract_error_code(body_text: &str) -> Option<String> {
+    // Python `_extract_error_code` (cline_oauth.py:303-311):
+    // `err = data.get("error")`; if dict `err = err.get("code") or err.get("type")`;
+    // return `str(err)` only when final `err` is a string (top-level `"code"` ignored).
     let data: Value = serde_json::from_str(body_text).ok()?;
     let obj = data.as_object()?;
-    obj.get("code")
-        .or_else(|| obj.get("error"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    let mut err = obj.get("error")?.clone();
+    if let Value::Object(err_obj) = &err {
+        let code = err_obj.get("code").cloned().unwrap_or(Value::Null);
+        let is_truthy = match &code {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(m) => !m.is_empty(),
+        };
+        err = if is_truthy {
+            code
+        } else {
+            err_obj.get("type").cloned().unwrap_or(Value::Null)
+        };
+    }
+    err.as_str().map(str::to_string)
 }
 
 /// POST the refresh token to Cline's refresh endpoint.
@@ -341,9 +358,9 @@ pub async fn refresh_token(refresh_token_value: &str) -> RefreshOutcome {
     let mut expires_in = None;
     let mut expires_at = None;
     if let Some(exp_str) = data.get("expiresAt").and_then(Value::as_str) {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp_str) {
+        if let Some(epoch) = parse_expires_at(Some(exp_str)) {
             let now = wiwi_recovery::wall_clock();
-            let secs = (dt.timestamp() as f64 - now).max(1.0) as i64;
+            let secs = (epoch - now) as i64;
             expires_in = Some(secs.max(1));
             expires_at = Some(exp_str.to_string());
         }
@@ -375,9 +392,40 @@ pub fn expires_within_lead(expires_at_epoch: f64, now: Option<f64>) -> bool {
 /// ISO-8601 Cline `expiresAt` -> epoch seconds; `None` when absent/unparseable.
 pub fn parse_expires_at(expires_at: Option<&str>) -> Option<f64> {
     let expires_at = expires_at?;
-    chrono::DateTime::parse_from_rfc3339(expires_at)
-        .ok()
-        .map(|dt| dt.timestamp() as f64)
+    if expires_at.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(expires_at) {
+        return Some(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
+    }
+    // Python `datetime.fromisoformat` also accepts space-separated dates and
+    // offsets without a colon (`+0000`) plus fractional seconds; naive values
+    // are treated as UTC (deployment containers run UTC).
+    let s = expires_at;
+    let b = s.as_bytes();
+    if b.len() > 5 {
+        let tz = &b[b.len() - 5..];
+        if (tz[0] == b'+' || tz[0] == b'-')
+            && tz[3] != b':'
+            && tz[1..].iter().all(|c| c.is_ascii_digit())
+            && s.len() >= 10
+        {
+            let mut norm = String::with_capacity(s.len() + 1);
+            norm.push_str(&s[..s.len() - 2]);
+            norm.push(':');
+            norm.push_str(&s[s.len() - 2..]);
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&norm) {
+                return Some(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
+            }
+        }
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            let dt = naive.and_utc();
+            return Some(dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9);
+        }
+    }
+    None
 }
 
 /// Absolute ISO-8601 `expires_at` for an access token, resolving a missing
@@ -443,5 +491,39 @@ mod tests {
     fn resolves_missing_expiry_forward() {
         let s = resolve_expires_at(&Value::Null, Some(100.0));
         assert!(s.ends_with(".000Z"));
+    }
+
+    #[test]
+    fn extract_error_code_matches_python_nested_rules() {
+        assert_eq!(
+            extract_error_code(r#"{"error": "invalid_grant"}"#).as_deref(),
+            Some("invalid_grant")
+        );
+        assert_eq!(
+            extract_error_code(r#"{"error": {"code": "invalid_client", "type": "x"}}"#).as_deref(),
+            Some("invalid_client")
+        );
+        assert_eq!(
+            extract_error_code(r#"{"error": {"code": "", "type": "invalid_request_error"}}"#)
+                .as_deref(),
+            Some("invalid_request_error")
+        );
+        assert_eq!(
+            extract_error_code(r#"{"error": {"code": 123, "type": "x"}}"#),
+            None
+        );
+        assert_eq!(extract_error_code(r#"{"code": "invalid_grant"}"#), None);
+        assert_eq!(extract_error_code("not json"), None);
+    }
+
+    #[test]
+    fn parse_expires_at_accepts_python_fromisoformat_forms() {
+        let rfc = parse_expires_at(Some("2026-01-01T00:00:00.000Z")).unwrap();
+        let space = parse_expires_at(Some("2026-01-01 00:00:00")).unwrap();
+        assert!((rfc - space).abs() < 1e-6);
+        let off = parse_expires_at(Some("2026-01-01T02:00:00+0200")).unwrap();
+        assert!((rfc - off).abs() < 1e-6);
+        assert_eq!(parse_expires_at(Some("")), None);
+        assert_eq!(parse_expires_at(Some("not-a-date")), None);
     }
 }

@@ -10,15 +10,13 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::Router;
 use serde_json::{json, Value};
 
-use wiwi_auth::UserInfo;
 use wiwi_context::Surface;
 
 use crate::app::{authenticate, json_body, json_response, run_chat_like, SharedState};
 use crate::errors::APIError;
-use crate::state::AppState;
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -60,6 +58,10 @@ async fn playground_completions(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
+    if state.auth.read().await.is_none() {
+        return APIError::new(500, "api_error", "gateway not initialized", Surface::Chat)
+            .into_response();
+    }
     let len = body.len();
     let body = match json_body(&state, &headers, "/v1/playground/completions", body, None).await {
         Ok(b) => b,
@@ -109,7 +111,13 @@ async fn responses_get(
         Err(e) => return e.into_response(),
     };
     let row = match state.response_store().await {
-        Some(st) => st.get(&response_id, &info.key_id).await.ok().flatten(),
+        Some(st) => match st.get(&response_id, &info.key_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                return APIError::new(500, "api_error", e.to_string(), Surface::Responses)
+                    .into_response()
+            }
+        },
         None => None,
     };
     match row {
@@ -134,7 +142,13 @@ async fn responses_delete(
         Err(e) => return e.into_response(),
     };
     let deleted = match state.response_store().await {
-        Some(st) => st.delete(&response_id, &info.key_id).await.unwrap_or(false),
+        Some(st) => match st.delete(&response_id, &info.key_id).await {
+            Ok(d) => d,
+            Err(e) => {
+                return APIError::new(500, "api_error", e.to_string(), Surface::Responses)
+                    .into_response()
+            }
+        },
         None => false,
     };
     if !deleted {
@@ -220,8 +234,3 @@ async fn list_models(State(state): State<SharedState>, headers: HeaderMap) -> Re
         .collect();
     json_response(200, json!({"object": "list", "data": data}), &[])
 }
-
-// Keep unused imports honest: the module-level handler set above is the
-// complete surface, and `delete`/`post`/`get` are used in `router()`.
-#[allow(dead_code)]
-fn _t(_: &AppState, _: UserInfo, _: Json<Value>, _: Bytes) {}

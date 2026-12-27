@@ -165,3 +165,62 @@ async fn init_db_honours_store_responses_and_configured_ttl() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_sweeper_deletes_expired_rows_and_stops_cleanly() {
+    let db_path = unique_db("sweeper");
+    let url = format!("sqlite:{db_path}");
+    let raw = format!(
+        "general_settings:\n  master_key: 'sk-master-sm'\n  database_url: '{db_path}'\nwiwi_settings:\n  response_store_ttl_s: 60\n  response_store_sweep_interval_s: 0.1\n"
+    );
+    let cfg = wiwi_config::load_config_from_string(&raw).unwrap();
+    let state = AppState::new(cfg).unwrap();
+    state.init_db().await.unwrap();
+
+    let st = state.response_store().await.unwrap();
+    st.put("resp_sweep_old", "master", "m", &[], &json!({"ok": 1}))
+        .await
+        .unwrap();
+    st.put("resp_sweep_fresh", "master", "m", &[], &json!({"ok": 2}))
+        .await
+        .unwrap();
+
+    // Backdate only the first row past the 60s TTL.
+    let db: Db = open_db(&url).await.unwrap();
+    db.execute(
+        "UPDATE stored_responses SET created_at = created_at - 3600 WHERE id = :id",
+        &[("id", SqlVal::text("resp_sweep_old"))],
+    )
+    .await
+    .unwrap();
+
+    // Within ~400 ms (4 ticks of the 0.1s sweeper) the expired row is gone.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut gone = false;
+    while tokio::time::Instant::now() < deadline {
+        let row = db
+            .fetch_optional(
+                "SELECT COUNT(*) FROM stored_responses WHERE id = :id",
+                &[("id", SqlVal::text("resp_sweep_old"))],
+            )
+            .await
+            .unwrap()
+            .expect("count row");
+        let cnt = row.opt_int(0).unwrap().unwrap_or(1);
+        if cnt == 0 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        gone,
+        "background sweeper must physically delete expired rows"
+    );
+    // Fresh row survives.
+    let still = st.get("resp_sweep_fresh", "master").await.unwrap();
+    assert!(still.is_some());
+
+    state.shutdown().await;
+    assert!(state.response_sweep_task.lock().is_none());
+}

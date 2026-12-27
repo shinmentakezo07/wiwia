@@ -73,7 +73,10 @@ impl DeltaCoalescer {
             if self.buf.is_empty() {
                 self.buf_start = Some(Instant::now());
             }
-            self.buf_bytes += t.text.len();
+            // Python increments `_buf_bytes` by `len(delta.text)` — the
+            // Unicode character count, despite the field's name — not UTF-8
+            // byte length.
+            self.buf_bytes += t.text.chars().count();
             self.buf.push(t.text.clone());
             // Check flush conditions.
             let deadline_due = self
@@ -270,5 +273,17 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(matches!(&out[0], IRStreamDelta::TextDelta(t) if t.text == "a"));
         assert!(matches!(&out[1], IRStreamDelta::TextDelta(t) if t.text == "b"));
+    }
+
+    #[test]
+    fn max_bytes_counts_characters_like_python_len() {
+        // Python coalesce.py increments `_buf_bytes` by `len(delta.text)`
+        // (Unicode character count): 5 x "é" is 5 < 8 in Python even though
+        // it is 10 UTF-8 bytes; 5 + 3 = 8 reaches the threshold.
+        let mut c = DeltaCoalescer::new(8, 1e9, 10);
+        assert!(c.feed(text("ééééé"), 20).is_empty());
+        let out = c.feed(text("ééé"), 20);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], IRStreamDelta::TextDelta(t) if t.text == "éééééééé"));
     }
 }

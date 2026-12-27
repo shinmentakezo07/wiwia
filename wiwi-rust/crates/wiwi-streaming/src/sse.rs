@@ -146,47 +146,45 @@ impl IncrementalUtf8 {
         let mut bytes = std::mem::take(&mut self.pending);
         bytes.extend_from_slice(chunk);
         let mut out = String::new();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            let need = if b < 0x80 {
-                1
-            } else if (0xC2..=0xDF).contains(&b) {
-                2
-            } else if (0xE0..=0xEF).contains(&b) {
-                3
-            } else if (0xF0..=0xF4).contains(&b) {
-                4
-            } else {
-                // Continuation byte or invalid lead byte: U+FFFD.
-                out.push('\u{FFFD}');
-                i += 1;
-                continue;
-            };
-            if i + need > bytes.len() {
-                // Plausible partial sequence at the end of this chunk.
-                if final_ {
-                    out.push('\u{FFFD}');
-                    i += 1;
-                } else {
-                    self.pending = bytes[i..].to_vec();
-                    return out;
-                }
-                continue;
-            }
-            let seq = &bytes[i..i + need];
-            match std::str::from_utf8(seq) {
+        let mut rest: &[u8] = &bytes;
+        // Python's incremental decoder (errors="replace") replaces each
+        // maximal ill-formed subpart with ONE U+FFFD and holds a valid but
+        // incomplete tail sequence until the next chunk (or EOF, where the
+        // whole incomplete sequence yields a single U+FFFD). std's
+        // `Utf8Error` (`valid_up_to` / `error_len`) implements exactly that
+        // maximal-subpart segmentation.
+        loop {
+            match std::str::from_utf8(rest) {
                 Ok(s) => {
                     out.push_str(s);
-                    i += need;
+                    rest = &[];
+                    break;
                 }
-                Err(_) => {
-                    // Overlong/surrogate/invalid continuation: one replacement
-                    // char for the lead byte, resync on the next byte.
-                    out.push('\u{FFFD}');
-                    i += 1;
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if let Ok(valid) = std::str::from_utf8(&rest[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                    match e.error_len() {
+                        Some(error_len) => {
+                            out.push('\u{FFFD}');
+                            rest = &rest[valid_up_to + error_len..];
+                        }
+                        None => {
+                            // Incomplete valid prefix of a multi-byte char.
+                            rest = &rest[valid_up_to..];
+                            break;
+                        }
+                    }
                 }
             }
+        }
+        if final_ {
+            if !rest.is_empty() {
+                out.push('\u{FFFD}');
+            }
+        } else {
+            self.pending = rest.to_vec();
         }
         out
     }
@@ -224,11 +222,19 @@ where
     }
 }
 
+/// Python `str.isspace()` — Unicode White_Space plus the four ASCII
+/// information separators (`0x1c..=0x1f`).
+pub(crate) fn py_isspace(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{1c}'..='\u{1f}')
+}
+
 /// Port of `_looks_like_payload` — True when a line is a self-contained
 /// payload rather than an SSE field (the unframed mode for envelope
 /// providers; AUDIT #502).
 fn looks_like_payload(line: &str) -> bool {
-    let stripped = line.trim_start_matches([' ', '\t']);
+    // Python `line.lstrip()` strips all Unicode whitespace (including NBSP,
+    // form-feed and file separators), not just space and tab.
+    let stripped = line.trim_start_matches(py_isspace);
     stripped.starts_with('{') || stripped.starts_with('[')
 }
 
@@ -578,5 +584,50 @@ mod tests {
         }
         lines.extend(s.feed("\n"));
         assert_eq!(lines, vec!["x".repeat(1000)]);
+    }
+
+    #[test]
+    fn incremental_utf8_replaces_maximal_subparts_like_python() {
+        // Verified against codecs.getincrementaldecoder("utf-8")(errors="replace").
+        let mut d = IncrementalUtf8::new();
+        assert_eq!(d.decode(&[0xE2, 0x82], true), "\u{FFFD}"); // 1 FFFD, not 2
+
+        let mut d = IncrementalUtf8::new();
+        assert_eq!(d.decode(&[0xF0, 0x9F, 0x92], true), "\u{FFFD}"); // 1 FFFD
+
+        let mut d = IncrementalUtf8::new();
+        assert_eq!(d.decode(&[0xEF, 0x80], false), ""); // held incomplete prefix
+        assert_eq!(d.decode(&[0x00], false), "\u{FFFD}\0"); // 1 FFFD for 2-byte prefix
+
+        let mut d = IncrementalUtf8::new();
+        assert_eq!(
+            d.decode(&[0xED, 0xA0, 0x80], false),
+            "\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+
+        // Valid multi-byte split across chunks still reassembles.
+        let mut d = IncrementalUtf8::new();
+        let euro = "\u{20ac}".as_bytes();
+        assert_eq!(d.decode(&euro[..1], false), "");
+        assert_eq!(d.decode(&euro[1..], false), "\u{20ac}");
+    }
+
+    #[test]
+    fn unframed_payload_check_uses_python_lstrip() {
+        // Python `_looks_like_payload` calls `line.lstrip()` (all Unicode
+        // whitespace, including NBSP, vertical tab and U+001C); the emitted
+        // event data is the ORIGINAL line.
+        for prefix in ["\u{a0}", "\u{b}", "\u{1c}", "\u{c}", "\u{2028}"] {
+            let mut p = LineSSEParser::new(true);
+            let line = format!("{prefix}{{\"a\":1}}");
+            assert_eq!(
+                p.feed_line(&line),
+                Some(SSEEvent {
+                    event: String::new(),
+                    data: line.clone(),
+                }),
+                "prefix {prefix:?} must still look like a payload"
+            );
+        }
     }
 }

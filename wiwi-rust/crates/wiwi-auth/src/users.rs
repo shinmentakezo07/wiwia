@@ -11,7 +11,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::{ct_eq, epoch_now, hex_decode, hex_encode, AuthError, Db, SqlVal};
+use crate::service::parse_py_float;
+use crate::{ct_eq, epoch_now, hex_decode, hex_encode, py_strip, AuthError, Db, SqlVal};
 
 pub const PBKDF2_ITERS: u32 = 200_000;
 pub const SESSION_TTL: f64 = 7.0 * 24.0 * 3600.0; // 7 days, seconds
@@ -169,12 +170,48 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
         Some(h) => h,
         None => return false,
     };
-    let iters = match iters.parse::<u32>() {
-        Ok(i) => i,
-        Err(_) => return false,
+    let iters = match parse_py_iters(iters) {
+        Some(i) => i,
+        None => return false,
     };
     let computed = pbkdf2_sha256(password.as_bytes(), &salt, iters);
     ct_eq(&computed, &expected)
+}
+
+/// Python `int(iters)` bounded to OpenSSL `pbkdf2_hmac`'s `int` range:
+/// accepts surrounding Python whitespace, a leading `+` and single
+/// underscores between digits, and rejects `0`/negative counts (which
+/// OpenSSL rejects with ValueError — previously `iters = 0` fell into
+/// `for _ in 1..iters` and computed a 1-iteration hash) and values above
+/// `i32::MAX` (which OpenSSL rejects with OverflowError).
+fn parse_py_iters(s: &str) -> Option<u32> {
+    let t = py_strip(s);
+    let digits = t.strip_prefix('+').unwrap_or(t);
+    let bytes = digits.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'_' {
+            if i == 0
+                || !bytes[i - 1].is_ascii_digit()
+                || !bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            {
+                return None;
+            }
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        cleaned.push(b as char);
+    }
+    let n: u32 = cleaned.parse().ok()?;
+    if n == 0 || n > i32::MAX as u32 {
+        return None;
+    }
+    Some(n)
 }
 
 /// A real PBKDF2 record at the production cost, used to burn the same work
@@ -248,11 +285,17 @@ pub fn verify_session(secret: &str, token: &str) -> Option<(String, String, f64)
         .chain_update(format!("{uid}.{role}.{exp}").as_bytes())
         .finalize()
         .into_bytes();
-    let sig_bytes = hex_decode(sig)?;
-    if !ct_eq(&sig_bytes, &expected) {
+    // Python: `hmac.compare_digest(sig, expected)` where `expected` is
+    // `hexdigest()` — a case-sensitive comparison of the *hex strings*, so an
+    // uppercase-hex signature must NOT verify even though it decodes to the
+    // same bytes. Comparing hex strings also sidesteps non-hex input cleanly.
+    let expected_hex = hex_encode(&expected);
+    if !ct_eq(sig.as_bytes(), expected_hex.as_bytes()) {
         return None;
     }
-    let expires = exp.parse::<f64>().ok()?;
+    // Python `float(exp)` strips Python whitespace and allows `_` between
+    // digits; `str::parse::<f64>` accepts neither.
+    let expires = parse_py_float(exp)?;
     if expires <= epoch_now() {
         return None;
     }
@@ -265,7 +308,7 @@ pub fn verify_session(secret: &str, token: &str) -> Option<(String, String, f64)
 ///
 /// Python's isinstance check (AUDIT #80) is enforced by the parameter type.
 fn validate_username(username: &str) -> Result<String, AuthError> {
-    let u = username.trim().to_lowercase();
+    let u = py_strip(username).to_lowercase();
     let len = u.chars().count();
     if !(3..=32).contains(&len) {
         return Err(AuthError::Invalid(
@@ -567,6 +610,78 @@ mod tests {
     }
 
     #[test]
+    fn verify_password_matches_python_pbkdf2_reference_vector() {
+        // Python: hashlib.pbkdf2_hmac("sha256", b"password", b"salt", 200_000).hex()
+        let stored = "pbkdf2_sha256$200000$73616c74$\
+                      ca64cfe28ca5559c62fba4afcb19f26889a67d5b135e571bffb087647e01becd";
+        assert!(verify_password("password", stored));
+        assert!(!verify_password("Password", stored));
+    }
+
+    #[test]
+    fn verify_password_iteration_and_hex_parity_edges() {
+        let salt_hex = hex_encode(b"salt");
+        // Python pbkdf2_hmac rejects iterations=0 with ValueError; it must
+        // never verify as a 1-iteration hash (the old `1..iters` loop bug).
+        let one_iter = hex_encode(&pbkdf2_sha256(b"pw", b"salt", 1));
+        assert!(!verify_password(
+            "pw",
+            &format!("pbkdf2_sha256$0${salt_hex}${one_iter}")
+        ));
+        assert!(!verify_password(
+            "pw",
+            &format!("pbkdf2_sha256$-1${salt_hex}${one_iter}")
+        ));
+        assert!(!verify_password(
+            "pw",
+            &format!("pbkdf2_sha256$2147483648${salt_hex}${one_iter}")
+        ));
+
+        // Python `int()` accepts whitespace, `+`, and `_` between digits, and
+        // `bytes.fromhex` accepts ASCII whitespace between byte pairs.
+        let expected = hex_encode(&pbkdf2_sha256(b"password", b"salt", 200_000));
+        let flex = format!("pbkdf2_sha256$ +200_000 $ 73 61\n6c 74 ${expected}");
+        assert!(verify_password("password", &flex));
+        // Space inside a byte pair and non-ASCII whitespace are ValueError in fromhex.
+        assert!(!verify_password(
+            "password",
+            &format!("pbkdf2_sha256$200000$7 3616c74${expected}")
+        ));
+        assert!(!verify_password(
+            "password",
+            &format!("pbkdf2_sha256$200000$73\u{00a0}61${expected}")
+        ));
+    }
+
+    #[test]
+    fn verify_session_rejects_uppercase_hex_and_accepts_python_float_exp() {
+        let secret = "s3cret";
+        let tok = sign_session(secret, "u1", "user", 2_000_000_000.0);
+        let dot = tok.rfind('.').unwrap();
+        let upper = format!("{}{}", &tok[..dot + 1], tok[dot + 1..].to_uppercase());
+        assert!(
+            verify_session(secret, &upper).is_none(),
+            "hmac.compare_digest on hexdigest strings rejects uppercase hex"
+        );
+
+        // exp strings like " 2_000_000_000 " pass Python float() and contain
+        // no '.', so the 4-field cookie shape is preserved.
+        let exp = " 2_000_000_000 ";
+        let payload = format!("u1.user.{exp}");
+        let key = hkdf(secret);
+        let sig = <Hmac<Sha256> as Mac>::new_from_slice(&key)
+            .unwrap()
+            .chain_update(payload.as_bytes())
+            .finalize()
+            .into_bytes();
+        let cookie = format!("{payload}.{}", hex_encode(&sig));
+        assert_eq!(
+            verify_session(secret, &cookie),
+            Some(("u1".to_string(), "user".to_string(), 2_000_000_000.0))
+        );
+    }
+
+    #[test]
     fn burn_dummy_verify_costs_without_authenticating() {
         // must be False-shaped (never matches) and must not panic
         burn_dummy_verify("anything");
@@ -615,6 +730,7 @@ mod tests {
     #[test]
     fn username_validation_normalizes_and_bounds() {
         assert_eq!(validate_username("  Alice_1  ").unwrap(), "alice_1");
+        assert_eq!(validate_username("\x1c Alice_1 \x1f").unwrap(), "alice_1");
         for bad in ["ab", "x".repeat(33).as_str(), "bad name", "naïve"] {
             assert!(validate_username(bad).is_err(), "{bad:?} must be rejected");
         }

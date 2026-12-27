@@ -160,13 +160,13 @@ pub fn canonical_for(surface: &str, wire_type: &str) -> Option<&'static str> {
     if surface == "anthropic" {
         for (canonical, row) in builtin_tool_types() {
             if let Some(family) = row.get("anthropic").and_then(|v| *v) {
-                // Python: family.rsplit("_", 1)[0] + "_" — drop the LAST
-                // underscore segment (the date/version suffix).
-                let prefix = match family.rfind('_') {
-                    Some(idx) => format!("{}_", &family[..idx]),
-                    None => format!("{}_", family),
+                // Python: `stem = family.rsplit("_", 1)[0]`; matches
+                // `wire_type == stem or wire_type.startswith(stem + "_")`.
+                let stem = match family.rfind('_') {
+                    Some(idx) => &family[..idx],
+                    None => family,
                 };
-                if wire_type.starts_with(&prefix) {
+                if wire_type == stem || wire_type.starts_with(&format!("{stem}_")) {
                     return Some(canonical);
                 }
             }
@@ -237,6 +237,14 @@ mod tests {
         );
         assert_eq!(
             canonical_for("anthropic", "tool_search_tool_regex_20251119"),
+            Some("tool_search_regex")
+        );
+        assert_eq!(
+            canonical_for("anthropic", "tool_search_tool_bm25"),
+            Some("tool_search_bm25")
+        );
+        assert_eq!(
+            canonical_for("anthropic", "tool_search_tool_regex"),
             Some("tool_search_regex")
         );
         // Legacy alias decodes.

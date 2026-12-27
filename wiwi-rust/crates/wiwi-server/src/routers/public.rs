@@ -27,10 +27,12 @@ async fn public_models(State(state): State<SharedState>) -> Response {
             })).collect::<Vec<_>>(),
         }));
     }
-    let aliases: serde_json::Map<String, Value> = state
-        .router
-        .settings
-        .model_group_alias
+    // `effective_aliases` is the live merged map (YAML base + admin overlay),
+    // matching Python's `router.settings.model_group_alias` which admin alias
+    // updates and backup import mutate in place. Reading the YAML-only
+    // `settings.model_group_alias` would omit admin-created aliases.
+    let live_aliases = state.router.effective_aliases();
+    let aliases: serde_json::Map<String, Value> = live_aliases
         .iter()
         .map(|(k, v)| (k.clone(), wiwi_config::models::alias_value_to_json(v)))
         .collect();

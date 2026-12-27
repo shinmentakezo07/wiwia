@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::sse::py_isspace;
+
 /// Pairs that need closing when truncated.
 fn closer_for(open: char) -> Option<char> {
     match open {
@@ -121,13 +123,13 @@ fn scan_into(st: &mut ScanState, text: &str) {
             continue;
         }
         if st.root_done {
-            if !ch.is_whitespace() {
+            if !py_isspace(ch) {
                 st.malformed = true;
             }
             continue;
         }
         if st.in_bare {
-            if !ch.is_whitespace() && ch >= ' ' && !is_bare_break(ch) {
+            if !py_isspace(ch) && ch >= ' ' && !is_bare_break(ch) {
                 st.prev_sig = ch;
                 continue;
             }
@@ -135,7 +137,7 @@ fn scan_into(st: &mut ScanState, text: &str) {
             st.value_end = true;
             if st.stack.is_empty() {
                 st.root_done = true;
-                if !ch.is_whitespace() {
+                if !py_isspace(ch) {
                     st.malformed = true;
                 }
                 continue;
@@ -143,7 +145,7 @@ fn scan_into(st: &mut ScanState, text: &str) {
         }
         // A completed value immediately followed by a new value/key with no
         // comma is the common missing-comma malformation.
-        if st.value_end && !st.stack.is_empty() && !ch.is_whitespace() {
+        if st.value_end && !st.stack.is_empty() && !py_isspace(ch) {
             let top = *st.stack.last().unwrap();
             if top == ']' {
                 if matches!(ch, '"' | '\'' | '{' | '[' | '-')
@@ -185,7 +187,9 @@ fn scan_into(st: &mut ScanState, text: &str) {
             st.malformed = true;
             st.prev_sig = ch;
         } else if ch == ',' {
-            if matches!(st.prev_sig, '{' | '[' | ',' | ':') {
+            // In Python `prev_sig` starts as `""` and `"" in "{[,:"` is True,
+            // so a leading comma before any token is also a leading comma.
+            if st.prev_sig == '\0' || matches!(st.prev_sig, '{' | '[' | ',' | ':') {
                 st.malformed = true; // duplicate / leading / post-colon comma
             }
             st.prev_sig = ch;
@@ -205,7 +209,7 @@ fn scan_into(st: &mut ScanState, text: &str) {
             st.value_end = false;
         } else if ch < ' ' && !matches!(ch, ' ' | '\t' | '\n' | '\r') {
             st.malformed = true;
-        } else if !ch.is_whitespace() {
+        } else if !py_isspace(ch) {
             st.in_bare = true;
             st.prev_sig = ch;
             st.value_end = false;
@@ -350,7 +354,7 @@ fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
         // Drop trailing whitespace and separator/sign characters in one scan.
         let mut end = text.len();
         while let Some(ch) = text[..end].chars().next_back() {
-            if ch.is_whitespace() || matches!(ch, ',' | ':' | '+' | '-') {
+            if py_isspace(ch) || matches!(ch, ',' | ':' | '+' | '-') {
                 end -= ch.len_utf8();
             } else {
                 break;
@@ -380,7 +384,7 @@ fn trim_incomplete_value(mut text: String, stack: &[char]) -> String {
         }
         if text.ends_with(QUOTE) {
             if let Some(ts) = trailing_string_start(&text) {
-                let before = text[..ts].trim_end();
+                let before = text[..ts].trim_end_matches(py_isspace);
                 // A complete string with nothing after it and no colon in
                 // front is a KEY whose value never arrived. Only inside an
                 // object: the same string inside an array is a finished value.
@@ -656,7 +660,7 @@ fn heal_json_text(text: &str) -> String {
             }
             continue;
         }
-        if ch.is_whitespace() {
+        if py_isspace(ch) {
             if matches!(ch, ' ' | '\t' | '\n' | '\r') {
                 out.push(ch);
             } else {
@@ -724,7 +728,7 @@ fn heal_json_text(text: &str) -> String {
             let mut j = i + 1;
             while j < n {
                 let c = text[j..].chars().next().unwrap();
-                if c.is_whitespace() {
+                if py_isspace(c) {
                     j += c.len_utf8();
                 } else if text[j..].starts_with("//") {
                     if let Some(pos) = text[j + 2..].find('\n') {
@@ -751,7 +755,9 @@ fn heal_json_text(text: &str) -> String {
                 Some(c) => c == '}' || c == ']',
                 None => true,
             };
-            let prev_bad = matches!(prev_sig, Some('{') | Some('[') | Some(',') | Some(':'));
+            // Python `prev_sig` starts as `""`, and `"" in "{[,:"` is True.
+            let prev_bad = prev_sig.is_none()
+                || matches!(prev_sig, Some('{') | Some('[') | Some(',') | Some(':'));
             if trailing || prev_bad {
                 i += 1; // trailing / duplicate / leading comma
             } else {
@@ -789,7 +795,7 @@ fn heal_json_text(text: &str) -> String {
             let mut j = i;
             while j < n {
                 let c = text[j..].chars().next().unwrap();
-                if c.is_whitespace() || c < ' ' || is_bare_break(c) {
+                if py_isspace(c) || c < ' ' || is_bare_break(c) {
                     break;
                 }
                 j += c.len_utf8();
@@ -828,7 +834,10 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
     let (base, scanned_val) = match scanned {
         Some(s) => (text, s),
         None => {
-            let t = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+            let t = match text.strip_prefix('\u{feff}') {
+                Some(rest) => rest.trim_start_matches(py_isspace),
+                None => text,
+            };
             (t, scan_json(t))
         }
     };
@@ -840,7 +849,7 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
     while in_string && open_is_key {
         let cut = (open_idx.max(0) as usize).min(text.len());
         text.truncate(cut);
-        let trimmed = text.trim_end().len();
+        let trimmed = text.trim_end_matches(py_isspace).len();
         text.truncate(trimmed);
         // No rescan needed: the text before the key's opening quote ends
         // outside a string, and string contents never touch the stack
@@ -931,7 +940,7 @@ pub fn repair_truncated_json(text: &str, scanned: Option<Scanned>) -> String {
 /// Port of `parse_repaired_json` — repair/heal *text* and parse it into any
 /// JSON value. Returns `None` when even the healed text is unparseable.
 pub fn parse_repaired_json(text: &str) -> Option<Value> {
-    if text.trim().is_empty() {
+    if text.trim_matches(py_isspace).is_empty() {
         return None;
     }
     let repaired = repair_truncated_json(text, None);
@@ -952,18 +961,18 @@ pub fn repair_to_object(text: &str) -> Option<serde_json::Map<String, Value>> {
 /// returns `({}, false)` as the ultimate fallback.
 pub fn parse_partial(text: &str, scanned: Option<Scanned>) -> (Value, bool) {
     let empty = serde_json::Map::new();
-    if text.trim().is_empty() {
+    if text.trim_matches(py_isspace).is_empty() {
         return (Value::Object(empty), false);
     }
     // Strip LEADING whitespace only: trailing whitespace inside an
     // unterminated string is content, and stripping it lost those spaces from
     // the streamed partial view and `finalize()`.
-    let mut text = text.trim_start();
+    let mut text = text.trim_start_matches(py_isspace);
     let scanned_val = match scanned {
         Some(s) => s,
         None => {
             if let Some(rest) = text.strip_prefix('\u{feff}') {
-                text = rest.trim_start();
+                text = rest.trim_start_matches(py_isspace);
                 if text.is_empty() {
                     return (Value::Object(serde_json::Map::new()), false);
                 }
@@ -1035,7 +1044,7 @@ impl PartialJSONParser {
     /// buffer on every feed — quadratic in the argument size).
     fn scanned(&mut self) -> Scanned {
         scan_into(&mut self.scan, &self.buf);
-        let lead = self.buf.len() - self.buf.trim_start().len();
+        let lead = self.buf.len() - self.buf.trim_start_matches(py_isspace).len();
         let idx = if self.scan.open_idx >= 0 {
             self.scan.open_idx - lead as isize
         } else {
@@ -1070,7 +1079,7 @@ impl PartialJSONParser {
     /// the buffer rather than appending.
     pub fn feed(&mut self, fragment: &str) -> Value {
         let mut frag = fragment;
-        if frag.starts_with('\u{feff}') && self.buf.trim().is_empty() {
+        if frag.starts_with('\u{feff}') && self.buf.trim_matches(py_isspace).is_empty() {
             frag = frag.trim_start_matches('\u{feff}');
         }
         if frag.is_empty() {
@@ -1110,11 +1119,12 @@ impl PartialJSONParser {
 
     /// Repair and parse the accumulated buffer. Always returns an object.
     pub fn finalize(&mut self) -> Value {
-        if self.buf.trim().is_empty() {
+        if self.buf.trim_matches(py_isspace).is_empty() {
             return Value::Object(serde_json::Map::new());
         }
         let scanned = self.scanned();
-        let repaired = repair_truncated_json(self.buf.trim_start(), Some(scanned));
+        let repaired =
+            repair_truncated_json(self.buf.trim_start_matches(py_isspace), Some(scanned));
         match serde_json::from_str::<Value>(&repaired) {
             Ok(v) if v.is_object() => v,
             Ok(v) => serde_json::json!({"value": v}),
@@ -1318,6 +1328,41 @@ mod tests {
         assert_eq!(
             parse_repaired_json(r#"{"a": "\ud83d\ude00"}"#).unwrap()["a"],
             "\u{1F600}"
+        );
+    }
+
+    #[test]
+    fn py_isspace_info_separators_match_python_scan_and_heal() {
+        // Python `str.isspace()` includes U+001C..U+001F; before the fix they
+        // entered `in_bare` and corrupted key detection or comma lookahead.
+        assert_eq!(
+            parse_repaired_json("{\"name\": \"test\", \"args\": {\u{1c}\"x\": 1.25e-"),
+            Some(serde_json::json!({"name": "test", "args": {}}))
+        );
+        assert_eq!(
+            parse_repaired_json("{\"a\": [1,; 2,\u{1c} ], \"b\": {\"c\": true, \"d\": null"),
+            Some(serde_json::json!({"a": [1, 2], "b": {"c": true, "d": null}}))
+        );
+        assert_eq!(
+            parse_repaired_json("'667E1:\u{1c}\r\n"),
+            Some(serde_json::json!("667E1"))
+        );
+        assert_eq!(
+            parse_repaired_json("{\"name\": \"test\", \u{1c}}}\"args\": {\"x\": 1.25e-3, \"y\": [false, tru, nul]}}"),
+            Some(serde_json::json!({"name": "test"}))
+        );
+    }
+
+    #[test]
+    fn leading_comma_matches_python_empty_prev_sig_membership() {
+        // In Python `prev_sig` starts as `""`, and `"" in "{[,:"` is True:
+        // a leading comma at offset 0 sets `malformed` and is dropped by heal.
+        assert!(scan_json(",1").4);
+        assert_eq!(parse_repaired_json(",0'7"), Some(serde_json::json!(0)));
+        assert_eq!(parse_partial(",0'7", None), (serde_json::json!(0), false));
+        assert_eq!(
+            parse_repaired_json(",\"a\": [.,' 2, 3]"),
+            Some(serde_json::json!("a"))
         );
     }
 }

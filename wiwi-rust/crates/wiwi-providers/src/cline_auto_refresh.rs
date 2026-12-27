@@ -66,8 +66,11 @@ pub struct ClineRefreshDeps {
     pub get_setting:
         Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> + Send + Sync>,
     /// Write the `cline_oauth:<name>` settings record.
-    pub set_setting:
-        Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    pub set_setting: Arc<
+        dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+            + Send
+            + Sync,
+    >,
     /// `(provider_name, provider_type)` for every configured provider.
     pub provider_types: Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>,
     /// Pool-key credentials for a provider, as `(label, credential_value)`.
@@ -127,7 +130,7 @@ impl ClineAutoRefresh {
             Ok(g) => g,
             Err(_) => return,
         };
-        if guard.is_some() {
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
             return;
         }
         self.stopped.store(false, Ordering::SeqCst);
@@ -221,7 +224,12 @@ impl ClineAutoRefresh {
     /// in memory for the next attempt rather than being dropped).
     async fn persist_pending(&self, name: &str) -> Option<Value> {
         let pending = self.pending.lock().await.get(name).cloned()?;
-        (self.deps.set_setting)(cline_setting_key(name), pending.record.clone()).await;
+        if let Err(e) =
+            (self.deps.set_setting)(cline_setting_key(name), pending.record.clone()).await
+        {
+            tracing::error!(provider = %name, error = %e, "cline_auto_refresh_record_persist_retry_failed");
+            return None;
+        }
         // Durable now: drop the pending entry before the pool-key write,
         // which a later refresh can redo from the record.
         self.pending.lock().await.remove(name);
@@ -303,10 +311,20 @@ impl ClineAutoRefresh {
     /// Port of `_dead_message` -- say *why* a re-login is needed.
     async fn dead_message(&self, name: &str) -> String {
         let code = self.dead_code(name).await;
-        format!(
-            "Cline refresh token rejected (code: {}) — re-login required",
-            code.as_deref().unwrap_or("invalid_grant")
-        )
+        // Python: `code or 'invalid_grant'` — an empty stored code also falls back.
+        let code = code
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .unwrap_or("invalid_grant");
+        format!("Cline refresh token rejected (code: {code}) — re-login required")
+    }
+
+    /// Python `cline_auto_refresh._do_refresh`: always record
+    /// `resolve_expires_at(result.get("expires_in"))` (formatted `.000Z` and
+    /// guarded against an expiry inside the lead window), never the raw
+    /// `expires_at` string verbatim.
+    fn resolve_record_expires_at(expires_in: Option<i64>) -> String {
+        cline_oauth::resolve_expires_at(&expires_in.map(|v| json!(v)).unwrap_or(Value::Null), None)
     }
 
     async fn refresh_locked(&self, name: &str, require_due: bool, force: bool) -> bool {
@@ -394,7 +412,7 @@ impl ClineAutoRefresh {
                 access_token,
                 refresh_token,
                 expires_in,
-                expires_at,
+                ..
             } => {
                 // Success -- the grant is consumed and the replacement lives
                 // only in memory now, so the two writes below are ordered
@@ -415,14 +433,7 @@ impl ClineAutoRefresh {
                     .map(str::to_string);
                 let obj = record.as_object_mut().unwrap();
                 obj.insert("refresh_token".to_string(), json!(refresh_token));
-                let resolved_expires_at = if let Some(at) = expires_at {
-                    at
-                } else {
-                    cline_oauth::resolve_expires_at(
-                        &expires_in.map(|v| json!(v)).unwrap_or(Value::Null),
-                        None,
-                    )
-                };
+                let resolved_expires_at = Self::resolve_record_expires_at(expires_in);
                 obj.insert("expires_at".to_string(), json!(resolved_expires_at));
                 obj.insert(
                     "access_fingerprint".to_string(),
@@ -434,21 +445,26 @@ impl ClineAutoRefresh {
                 // error would turn an upstream 401 into a gateway 500
                 // instead of surfacing the upstream error. This fn returns
                 // bool, not Result, specifically to keep that contract.
-                (self.deps.set_setting)(cline_setting_key(name), record.clone()).await;
-                // Keep the replacement grant in memory regardless of write
-                // outcome below: re-checking is cheap, and the alternative
-                // (no in-memory copy) risks presenting the dead grant again.
-                self.pending.lock().await.insert(
-                    name.to_string(),
-                    Pending {
-                        record: record.clone(),
-                        access_token: access_token.clone(),
-                        owned: owned.clone(),
-                    },
-                );
+                if let Err(e) =
+                    (self.deps.set_setting)(cline_setting_key(name), record.clone()).await
+                {
+                    // AUDIT #462: upstream already consumed the old grant, so this
+                    // in-memory copy is the only surviving proof of the login. Leave
+                    // pool keys alone (their fingerprints belong to the last durable
+                    // record) and flush both on the next tick / 401 hook.
+                    tracing::error!(provider = %name, error = %e, "cline_auto_refresh_record_persist_failed");
+                    self.pending.lock().await.insert(
+                        name.to_string(),
+                        Pending {
+                            record,
+                            access_token,
+                            owned,
+                        },
+                    );
+                    return false;
+                }
                 self.store_access_token(name, &access_token, owned.as_deref())
                     .await;
-                self.pending.lock().await.remove(name);
                 self.bump_generation(name).await;
                 self.circuit.lock().await.clear(name);
                 tracing::info!(provider = %name, "cline_auto_refreshed");
@@ -476,7 +492,8 @@ impl ClineAutoRefresh {
         if keys.is_empty() {
             return vec![];
         }
-        let Some(owned) = owned else {
+        // Python `if not owned:` treats an empty fingerprint as absent.
+        let Some(owned) = owned.filter(|o| !o.is_empty()) else {
             return keys.into_iter().map(|(label, _)| label).collect();
         };
         let matches: Vec<String> = keys
@@ -570,4 +587,235 @@ pub fn refresh_for_provider(
         let worker = worker.clone();
         Box::pin(async move { worker.refresh_now(&provider_name).await })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    fn make_worker(
+        ptypes: Vec<(String, String)>,
+        keys: HashMap<String, Vec<(String, String)>>,
+        settings: HashMap<String, Value>,
+        writes: Arc<StdMutex<Vec<(String, String, String)>>>,
+    ) -> Arc<ClineAutoRefresh> {
+        let settings_c = Arc::new(settings);
+        let settings_get = settings_c.clone();
+        let keys_c = Arc::new(keys);
+        let keys_get = keys_c.clone();
+        let writes_c = writes.clone();
+        let deps = ClineRefreshDeps {
+            get_setting: Arc::new(move |k| {
+                let v = settings_get.get(&k).cloned();
+                Box::pin(async move { v })
+            }),
+            set_setting: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            provider_types: Arc::new(move || ptypes.clone()),
+            provider_keys: Arc::new(move |p| keys_get.get(&p).cloned().unwrap_or_default()),
+            store_key_credential: Arc::new(move |p, l, s| {
+                let w = writes_c.clone();
+                Box::pin(async move {
+                    w.lock().unwrap().push((p, l, s));
+                })
+            }),
+        };
+        ClineAutoRefresh::new(deps)
+    }
+
+    fn future_iso() -> String {
+        let ts = (wiwi_recovery::wall_clock() + 3600.0) as i64;
+        chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S.000Z")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn sweep_checks_only_cline_with_refresh_token_and_skips_not_due() {
+        let mut settings = HashMap::new();
+        settings.insert(
+            "cline_oauth:p1".into(),
+            json!({"refresh_token": "rt1", "expires_at": future_iso()}),
+        );
+        settings.insert("cline_oauth:p2".into(), json!({"access_token": "a"}));
+        settings.insert("cline_oauth:other".into(), json!({"refresh_token": "rt2"}));
+        let w = make_worker(
+            vec![
+                ("p1".into(), "cline".into()),
+                ("p2".into(), "cline".into()),
+                ("p3".into(), "cline".into()),
+                ("other".into(), "openai".into()),
+            ],
+            HashMap::new(),
+            settings,
+            Arc::new(StdMutex::new(Vec::new())),
+        );
+        assert_eq!(w.sweep().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn owned_keys_honors_fingerprints_and_empty_owned() {
+        let fp_a = cline_oauth::access_fingerprint("secret-a");
+        let mut keys = HashMap::new();
+        keys.insert(
+            "p".to_string(),
+            vec![
+                ("k1".into(), "secret-a".into()),
+                ("k2".into(), "raw-b".into()),
+            ],
+        );
+        let mut keys2 = HashMap::new();
+        keys2.insert(
+            "p".to_string(),
+            vec![
+                ("k1".into(), "secret-a".into()),
+                ("k2".into(), "raw-b".into()),
+            ],
+        );
+        let w = make_worker(
+            vec![],
+            keys,
+            HashMap::new(),
+            Arc::new(StdMutex::new(Vec::new())),
+        );
+
+        assert_eq!(w.owned_keys("p", None).await, vec!["k1", "k2"]);
+        assert_eq!(w.owned_keys("p", Some("")).await, vec!["k1", "k2"]);
+        assert_eq!(w.owned_keys("p", Some(&fp_a)).await, vec!["k1"]);
+        assert_eq!(w.owned_keys("p", Some("unmatched")).await, vec!["k1"]);
+        assert!(w.owned_keys("missing", None).await.is_empty());
+
+        let writes = Arc::new(StdMutex::new(Vec::new()));
+        let w2 = make_worker(vec![], keys2, HashMap::new(), writes.clone());
+        assert_eq!(w2.store_access_token("p", "new-at", Some(&fp_a)).await, 1);
+        assert_eq!(
+            writes.lock().unwrap().as_slice(),
+            &[("p".into(), "k1".into(), "new-at".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_message_empty_code_falls_back_and_key_now_messages_match() {
+        let w = make_worker(
+            vec![],
+            HashMap::new(),
+            HashMap::new(),
+            Arc::new(StdMutex::new(Vec::new())),
+        );
+        assert!(w.dead_code("p").await.is_none());
+        assert_eq!(
+            w.dead_message("p").await,
+            "Cline refresh token rejected (code: invalid_grant) — re-login required"
+        );
+        w.dead_codes.lock().await.insert("p".into(), String::new());
+        assert_eq!(
+            w.dead_message("p").await,
+            "Cline refresh token rejected (code: invalid_grant) — re-login required"
+        );
+        w.dead_codes
+            .lock()
+            .await
+            .insert("p".into(), "invalid_request".into());
+        assert_eq!(
+            w.dead_message("p").await,
+            "Cline refresh token rejected (code: invalid_request) — re-login required"
+        );
+
+        // Dead circuit short-circuits refresh_key_now before any network call.
+        w.circuit.lock().await.mark_dead("p");
+        let out = w.refresh_key_now("p").await;
+        assert!(!out.ok && out.relogin_required);
+        assert_eq!(
+            out.error,
+            "Cline refresh token rejected (code: invalid_request) — re-login required"
+        );
+
+        // forget() on an idle provider clears dead circuit, code and pending.
+        w.forget("p").await;
+        assert!(!w.circuit.lock().await.dead("p"));
+        assert!(w.dead_code("p").await.is_none());
+
+        // Missing record -> exact Python connect-first error.
+        let out2 = w.refresh_key_now("p").await;
+        assert!(!out2.ok && !out2.relogin_required);
+        assert_eq!(
+            out2.error,
+            "provider 'p' has no stored Cline tokens; connect first"
+        );
+
+        // In-flight lock keeps state on forget().
+        w.dead_codes
+            .lock()
+            .await
+            .insert("p".into(), "invalid_grant".into());
+        let st = w.state_for("p").await;
+        let _g = st.lock.lock().await;
+        w.forget("p").await;
+        drop(_g);
+        assert_eq!(w.dead_code("p").await.as_deref(), Some("invalid_grant"));
+    }
+
+    #[tokio::test]
+    async fn pending_record_db_failure_keeps_grant_and_skips_pool_writes_until_retry() {
+        use std::sync::atomic::AtomicBool;
+        let fail = Arc::new(AtomicBool::new(true));
+        let fail_set = fail.clone();
+        let writes: Arc<StdMutex<Vec<(String, String, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let writes_c = writes.clone();
+        let deps = ClineRefreshDeps {
+            get_setting: Arc::new(|_| Box::pin(async { None })),
+            set_setting: Arc::new(move |_, _| {
+                let fail = fail_set.clone();
+                Box::pin(async move {
+                    if fail.load(Ordering::SeqCst) {
+                        Err("disk full".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }),
+            provider_types: Arc::new(Vec::new),
+            provider_keys: Arc::new(|_| vec![("k1".into(), "old".into())]),
+            store_key_credential: Arc::new(move |p, l, s| {
+                let w = writes_c.clone();
+                Box::pin(async move {
+                    w.lock().unwrap().push((p, l, s));
+                })
+            }),
+        };
+        let w = ClineAutoRefresh::new(deps);
+        w.pending.lock().await.insert(
+            "p1".into(),
+            Pending {
+                record: json!({"refresh_token": "rt-new"}),
+                access_token: "at-new".into(),
+                owned: None,
+            },
+        );
+        assert!(!w.flush_pending("p1").await);
+        assert!(w.pending.lock().await.contains_key("p1"));
+        assert!(writes.lock().unwrap().is_empty());
+        assert_eq!(w.state_for("p1").await.generation.load(Ordering::SeqCst), 0);
+
+        fail.store(false, Ordering::SeqCst);
+        assert!(w.flush_pending("p1").await);
+        assert!(!w.pending.lock().await.contains_key("p1"));
+        assert_eq!(
+            writes.lock().unwrap().as_slice(),
+            &[("p1".to_string(), "k1".to_string(), "at-new".to_string())]
+        );
+        assert_eq!(w.state_for("p1").await.generation.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn record_expiry_resolves_missing_or_in_lead_forward() {
+        for v in [None, Some(10), Some(0)] {
+            let s = ClineAutoRefresh::resolve_record_expires_at(v);
+            assert!(s.ends_with(".000Z"), "{s}");
+            let epoch = cline_oauth::parse_expires_at(Some(&s)).unwrap();
+            assert!(epoch - wiwi_recovery::wall_clock() > cline_oauth::REFRESH_LEAD_S as f64);
+        }
+    }
 }

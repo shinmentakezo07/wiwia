@@ -484,6 +484,18 @@ impl Router {
         *self.strategy_override.lock() = Some(strategy);
     }
 
+    /// The routing strategy currently in effect (live override, else settings).
+    pub fn current_strategy(&self) -> wiwi_config::models::RoutingStrategy {
+        self.strategy_override
+            .lock()
+            .unwrap_or(self.settings.routing_strategy)
+    }
+
+    /// The model-group alias table currently in effect (live overlay, else settings).
+    pub fn effective_aliases(&self) -> IndexMap<String, wiwi_config::models::AliasValue> {
+        self.aliases_snapshot()
+    }
+
     pub fn provider_names(&self) -> Vec<String> {
         self.providers.lock().keys().cloned().collect()
     }
@@ -513,19 +525,105 @@ impl Router {
         self.groups.lock().get(name).cloned().unwrap_or_default()
     }
 
-    /// Insert or replace a provider account (admin writes).
+    /// Insert or replace a provider account (admin writes), rebinding existing
+    /// deployments so live gateway traffic sees the new account fields while
+    /// keeping each deployment's identity and mutable state.
     pub fn upsert_provider(&self, acct: Arc<ProviderAccount>) {
-        let alias = acct.alias_id.lock().clone();
-        self.providers
+        let alias = acct.alias_id.lock().clone().filter(|a| !a.is_empty());
+        let old = self
+            .providers
             .lock()
             .insert(acct.name.clone(), acct.clone());
-        if let Some(alias) = alias {
-            self.alias_to_provider
-                .lock()
-                .entry(alias)
-                .or_insert_with(|| acct.name.clone());
+        {
+            let mut groups = self.groups.lock();
+            for deps in groups.values_mut() {
+                for slot in deps.iter_mut() {
+                    if slot.provider.name == acct.name
+                        || old.as_ref().is_some_and(|o| Arc::ptr_eq(&slot.provider, o))
+                    {
+                        *slot = slot.with_provider(acct.clone());
+                    }
+                }
+            }
+        }
+        {
+            let mut aliases = self.alias_to_provider.lock();
+            aliases.retain(|k, v| v != &acct.name || alias.as_deref().is_some_and(|a| k == a));
+            if let Some(a) = alias {
+                aliases.entry(a).or_insert_with(|| acct.name.clone());
+            }
         }
         self.rebuild_cross_provider_pools();
+    }
+
+    /// Atomically rename a provider account, rebinding deployments and
+    /// rewriting `alias_to_provider` values that point at it.
+    pub fn rename_provider(&self, old_name: &str, new_name: &str) -> Result<(), String> {
+        if new_name.is_empty() {
+            return Err("new provider name must not be empty".to_string());
+        }
+        {
+            let providers = self.providers.lock();
+            if !providers.contains_key(old_name) {
+                return Err(format!("unknown provider '{old_name}'"));
+            }
+            if providers.contains_key(new_name) && old_name != new_name {
+                return Err(format!("provider '{new_name}' already exists"));
+            }
+        }
+        if old_name == new_name {
+            return Ok(());
+        }
+        {
+            let aliases = self.alias_to_provider.lock();
+            if let Some(owner) = aliases.get(new_name) {
+                if owner != old_name {
+                    return Err(format!(
+                        "alias_id '{new_name}' already used by provider '{owner}'"
+                    ));
+                }
+            }
+        }
+
+        let (new_acct, old_acct) = {
+            let mut providers = self.providers.lock();
+            let old_acct = providers
+                .get(old_name)
+                .cloned()
+                .expect("provider existence checked above");
+            let new_acct = Arc::new(old_acct.clone_renamed(new_name));
+            match providers.get_index_of(old_name) {
+                Some(idx) => {
+                    providers.shift_remove(old_name);
+                    providers.shift_insert(idx, new_name.to_string(), new_acct.clone());
+                }
+                None => {
+                    providers.insert(new_name.to_string(), new_acct.clone());
+                }
+            }
+            (new_acct, old_acct)
+        };
+
+        {
+            let mut groups = self.groups.lock();
+            for deps in groups.values_mut() {
+                for slot in deps.iter_mut() {
+                    if slot.provider.name == old_name || Arc::ptr_eq(&slot.provider, &old_acct) {
+                        *slot = slot.with_provider(new_acct.clone());
+                    }
+                }
+            }
+        }
+        {
+            let mut aliases = self.alias_to_provider.lock();
+            for v in aliases.values_mut() {
+                if v == old_name {
+                    *v = new_name.to_string();
+                }
+            }
+        }
+        self.rebuild_cross_provider_pools();
+        Ok(())
     }
 
     /// Remove a provider (admin delete). Detached deployments go with it.
@@ -575,6 +673,94 @@ impl Router {
         drop(groups);
         self.rebuild_cross_provider_pools();
         removed
+    }
+
+    /// Remove matching deployments from a group and return the removed Arcs
+    /// (so callers can inspect provider/model before deleting DB rows).
+    pub fn take_deployments_matching(
+        &self,
+        group: &str,
+        predicate: &dyn Fn(&Deployment) -> bool,
+    ) -> Vec<Arc<Deployment>> {
+        let mut groups = self.groups.lock();
+        let Some(deps) = groups.get_mut(group) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(deps.len());
+        for d in deps.drain(..) {
+            if predicate(&d) {
+                removed.push(d);
+            } else {
+                kept.push(d);
+            }
+        }
+        *deps = kept;
+        if deps.is_empty() {
+            groups.shift_remove(group);
+        }
+        drop(groups);
+        if !removed.is_empty() {
+            self.rebuild_cross_provider_pools();
+        }
+        removed
+    }
+
+    /// Update one deployment's weight in place, preserving its `id`, list
+    /// position, and `DepState`.
+    pub fn update_deployment_weight(
+        &self,
+        group: &str,
+        provider_name: &str,
+        model_id: &str,
+        weight: i64,
+    ) -> bool {
+        let updated = {
+            let mut groups = self.groups.lock();
+            let Some(deps) = groups.get_mut(group) else {
+                return false;
+            };
+            let Some(idx) = deps
+                .iter()
+                .position(|d| d.provider.name == provider_name && d.model_id == model_id)
+            else {
+                return false;
+            };
+            deps[idx] = deps[idx].with_weight(weight);
+            true
+        };
+        if updated {
+            self.rebuild_cross_provider_pools();
+        }
+        updated
+    }
+
+    /// Update one deployment's limits in place, preserving its `id`, list
+    /// position, and `DepState`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_deployment_limits(
+        &self,
+        group: &str,
+        provider_name: &str,
+        model_id: &str,
+        rpm: Option<i64>,
+        tpm: Option<i64>,
+        timeout: Option<f64>,
+        max_tokens: Option<i64>,
+        prompt_cache: bool,
+    ) -> bool {
+        let mut groups = self.groups.lock();
+        let Some(deps) = groups.get_mut(group) else {
+            return false;
+        };
+        let Some(idx) = deps
+            .iter()
+            .position(|d| d.provider.name == provider_name && d.model_id == model_id)
+        else {
+            return false;
+        };
+        deps[idx] = deps[idx].with_limits(rpm, tpm, timeout, max_tokens, prompt_cache);
+        true
     }
 
     /// Replace a group's deployment list wholesale.
@@ -902,25 +1088,33 @@ impl Router {
         map.get(failed_group).cloned().unwrap_or_default()
     }
 
-    /// Port of `set_provider_alias`.
-    pub fn set_provider_alias(&self, name: &str, alias_id: Option<&str>) -> Result<(), String> {
+    /// Port of `set_provider_alias` — validate first, then swap atomically.
+    pub fn set_provider_alias(&self, name: &str, alias_id: Option<String>) -> Result<(), String> {
         let acct = self
             .provider(name)
-            .ok_or_else(|| format!("unknown provider {name:?}"))?;
-        let mut aliases = self.alias_to_provider.lock();
-        // Remove any prior mapping pointing at this provider so a rename of
-        // just the alias is a clean swap.
-        aliases.retain(|_, v| v != name);
-        if let Some(alias_id) = alias_id.filter(|a| !a.is_empty()) {
-            if let Some(prior) = aliases.get(alias_id) {
-                if prior != name {
-                    return Err(format!(
-                        "alias_id {alias_id:?} already used by provider {prior:?}"
-                    ));
+            .ok_or_else(|| format!("unknown provider '{name}'"))?;
+        let alias = alias_id.filter(|a| !a.is_empty());
+        if let Some(a) = alias.as_deref() {
+            {
+                let aliases = self.alias_to_provider.lock();
+                if let Some(prior) = aliases.get(a) {
+                    if prior != name {
+                        return Err(format!("alias_id '{a}' already used by provider '{prior}'"));
+                    }
                 }
             }
-            aliases.insert(alias_id.to_string(), name.to_string());
-            *acct.alias_id.lock() = Some(alias_id.to_string());
+            if a != name && self.providers.lock().contains_key(a) {
+                return Err(format!(
+                    "alias_id '{a}' is the name of an existing provider — pick a different alias"
+                ));
+            }
+        }
+
+        let mut aliases = self.alias_to_provider.lock();
+        aliases.retain(|_, v| v != name);
+        if let Some(a) = alias {
+            aliases.insert(a.clone(), name.to_string());
+            *acct.alias_id.lock() = Some(a);
         } else {
             *acct.alias_id.lock() = None;
         }
@@ -1467,11 +1661,19 @@ mod tests {
             vec![("g", "p1", "m")],
         );
         let router = Router::new(&cfg).unwrap();
-        router.set_provider_alias("p1", Some("shared")).unwrap();
-        assert!(router.set_provider_alias("p2", Some("shared")).is_err());
+        router
+            .set_provider_alias("p1", Some("shared".to_string()))
+            .unwrap();
+        assert!(router
+            .set_provider_alias("p2", Some("shared".to_string()))
+            .is_err());
         router.set_provider_alias("p1", None).unwrap();
-        assert!(router.set_provider_alias("p2", Some("shared")).is_ok());
-        assert!(router.set_provider_alias("nope", Some("x")).is_err());
+        assert!(router
+            .set_provider_alias("p2", Some("shared".to_string()))
+            .is_ok());
+        assert!(router
+            .set_provider_alias("nope", Some("x".to_string()))
+            .is_err());
     }
 
     #[test]
@@ -1507,5 +1709,229 @@ mod tests {
         assert!(router.remove_provider("p1"));
         assert!(router.group("g").is_empty());
         assert!(!router.remove_provider("p1"));
+    }
+
+    #[test]
+    fn upsert_provider_rebinds_live_deployments_and_preserves_state() {
+        let cfg = config(
+            vec![
+                provider("p1", "openai", "https://old", vec![key_def("k", 1)]),
+                provider("p2", "openai", "https://p2", vec![key_def("k", 1)]),
+            ],
+            vec![("g", "p1", "m1"), ("g", "p2", "m2")],
+        );
+        let router = Router::new(&cfg).unwrap();
+        let before = router.group("g");
+        before[0].increment_inflight();
+        before[0].record_latency(0.25);
+
+        let updated = Arc::new(ProviderAccount::new(
+            "p1",
+            "openai",
+            "https://new",
+            120.0,
+            Default::default(),
+            true,
+            false,
+            vec![ProviderKey::new("k", "sk2", 1, true)],
+            Some("al-new".to_string()),
+        ));
+        router
+            .set_provider_alias("p1", Some("al-old".to_string()))
+            .unwrap();
+        router.upsert_provider(updated.clone());
+
+        let after = router.group("g");
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].id, before[0].id);
+        assert_eq!(after[1].provider.name, "p2");
+        assert!(Arc::ptr_eq(&after[0].provider, &updated));
+        assert_eq!(after[0].provider.base_url, "https://new");
+        assert!(!after[0].provider.enabled);
+        assert_eq!(after[0].inflight(), 1);
+        assert!((after[0].p95_latency() - 0.25).abs() < 1e-9);
+        after[0].decrement_inflight();
+
+        let aliases = router.alias_map();
+        assert!(!aliases.contains_key("al-old"));
+        assert_eq!(aliases.get("al-new").map(String::as_str), Some("p1"));
+
+        // Clearing alias_id on upsert drops the old mapping too.
+        let cleared = Arc::new(ProviderAccount::new(
+            "p1",
+            "openai",
+            "https://newer",
+            120.0,
+            Default::default(),
+            true,
+            true,
+            vec![ProviderKey::new("k", "sk3", 1, true)],
+            None,
+        ));
+        router.upsert_provider(cleared);
+        assert!(!router.alias_map().contains_key("al-new"));
+        assert_eq!(router.group("g")[0].provider.base_url, "https://newer");
+    }
+
+    #[test]
+    fn set_provider_alias_validates_before_mutating() {
+        let cfg = config(
+            vec![
+                provider("p1", "openai", "", vec![key_def("k", 1)]),
+                provider("p2", "openai", "", vec![key_def("k", 1)]),
+            ],
+            vec![("g", "p1", "m")],
+        );
+        let router = Router::new(&cfg).unwrap();
+        router.set_provider_alias("p1", Some("a".into())).unwrap();
+        router.set_provider_alias("p1", Some("b".into())).unwrap();
+        assert_eq!(router.alias_map().get("b").map(String::as_str), Some("p1"));
+        assert!(!router.alias_map().contains_key("a"));
+        assert_eq!(
+            router.provider("p1").unwrap().alias_id.lock().clone(),
+            Some("b".to_string())
+        );
+
+        // Conflict with another provider's alias: old mapping must survive.
+        router
+            .set_provider_alias("p2", Some("taken".into()))
+            .unwrap();
+        assert!(router
+            .set_provider_alias("p1", Some("taken".into()))
+            .is_err());
+        assert_eq!(router.alias_map().get("b").map(String::as_str), Some("p1"));
+
+        // Conflict with another provider's name: old mapping must survive.
+        let err = router
+            .set_provider_alias("p1", Some("p2".into()))
+            .unwrap_err();
+        assert!(err.contains("is the name of an existing provider"));
+        assert_eq!(router.alias_map().get("b").map(String::as_str), Some("p1"));
+        assert_eq!(
+            router.provider("p1").unwrap().alias_id.lock().clone(),
+            Some("b".to_string())
+        );
+
+        router.set_provider_alias("p1", None).unwrap();
+        assert!(!router.alias_map().contains_key("b"));
+        assert_eq!(router.provider("p1").unwrap().alias_id.lock().clone(), None);
+    }
+
+    #[test]
+    fn rename_provider_shares_pool_and_rebinds_deployments() {
+        let mut cfg_p = provider("p1", "openai", "https://p1", vec![key_def("k1", 1)]);
+        cfg_p.alias_id = Some("al1".to_string());
+        let cfg = config(
+            vec![
+                cfg_p,
+                provider("p2", "openai", "https://p2", vec![key_def("k", 1)]),
+            ],
+            vec![("g", "p1", "m")],
+        );
+        let router = Router::new(&cfg).unwrap();
+        router
+            .provider("p1")
+            .unwrap()
+            .update_key("k1", |k| k.mark_cooling(60.0));
+        let dep_id = router.group("g")[0].id;
+
+        assert!(router.rename_provider("p1", "").is_err());
+        assert!(router.rename_provider("p1", "p2").is_err());
+        assert!(router.rename_provider("nope", "p3").is_err());
+
+        router.rename_provider("p1", "p1-new").unwrap();
+        assert!(router.provider("p1").is_none());
+        let renamed = router.provider("p1-new").unwrap();
+        assert!(renamed.get_key("k1").unwrap().cooldown_until > 0.0);
+        let deps = router.group("g");
+        assert_eq!(deps[0].id, dep_id);
+        assert_eq!(deps[0].provider.name, "p1-new");
+        assert!(Arc::ptr_eq(&deps[0].provider, &renamed));
+        assert_eq!(
+            router.alias_map().get("al1").map(String::as_str),
+            Some("p1-new")
+        );
+        assert!(router.resolve_group("al1").1.len() == 1);
+    }
+
+    #[test]
+    fn update_deployment_weight_and_limits_preserve_identity_and_state() {
+        let cfg = config(
+            vec![
+                provider("p1", "openai", "", vec![key_def("k", 1)]),
+                provider("p2", "openai", "", vec![key_def("k", 1)]),
+            ],
+            vec![("g", "p1", "m1"), ("g", "p2", "m2")],
+        );
+        let router = Router::new(&cfg).unwrap();
+        let orig = router.group("g");
+        orig[1].record_latency(0.5);
+        orig[1].record_fail(1, 30.0);
+        orig[1].increment_inflight();
+
+        assert!(router.update_deployment_weight("g", "p2", "m2", 42));
+        assert!(!router.update_deployment_weight("g", "p2", "missing", 1));
+        assert!(router.update_deployment_limits(
+            "g",
+            "p2",
+            "m2",
+            Some(10),
+            Some(100),
+            Some(5.0),
+            Some(512),
+            true
+        ));
+        assert!(!router.update_deployment_limits("g", "p1", "m2", None, None, None, None, false));
+
+        let deps = router.group("g");
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].weight, orig[0].weight);
+        assert_eq!(deps[1].weight, 42);
+        assert_eq!(deps[1].id, orig[1].id);
+        assert_eq!(deps[1].inflight(), 1);
+        assert!(deps[1].cooldown_until() > 0.0);
+        assert!((deps[1].p95_latency() - 0.5).abs() < 1e-9);
+        assert_eq!(deps[1].rpm, Some(10));
+        assert_eq!(deps[1].tpm, Some(100));
+        assert_eq!(deps[1].timeout, Some(5.0));
+        assert_eq!(deps[1].max_tokens, Some(512));
+        assert!(deps[1].prompt_cache);
+        deps[1].decrement_inflight();
+
+        let removed = router.take_deployments_matching("g", &|d| d.weight == 42);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].provider.name, "p2");
+        assert_eq!(router.group("g").len(), 1);
+        let rest = router.take_deployments_matching("g", &|_| true);
+        assert_eq!(rest.len(), 1);
+        assert!(router.group_names().is_empty());
+    }
+
+    #[test]
+    fn strategy_and_alias_overrides_reflect_immediately() {
+        let mut cfg = config(
+            vec![provider("p1", "openai", "", vec![key_def("k", 1)])],
+            vec![("g", "p1", "m")],
+        );
+        cfg.router_settings
+            .model_group_alias
+            .insert("yaml-alias".into(), AliasValue::Str("g".into()));
+        let router = Router::new(&cfg).unwrap();
+
+        assert_eq!(router.current_strategy(), router.settings.routing_strategy);
+        assert_eq!(
+            router.effective_aliases(),
+            cfg.router_settings.model_group_alias
+        );
+
+        router.set_strategy(RoutingStrategy::LeastBusy);
+        assert_eq!(router.current_strategy(), RoutingStrategy::LeastBusy);
+
+        let mut live = IndexMap::new();
+        live.insert("live-alias".to_string(), AliasValue::Str("g".to_string()));
+        router.set_aliases(live.clone());
+        assert_eq!(router.effective_aliases(), live);
+        assert_eq!(router.resolve_group("live-alias").0.as_deref(), Some("g"));
+        assert_eq!(router.resolve_group("yaml-alias").0, None);
     }
 }

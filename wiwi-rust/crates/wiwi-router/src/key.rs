@@ -4,6 +4,7 @@
 
 use parking_lot::Mutex;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::clock::{monotonic, sleep_ms};
 use crate::retries::deployment_scoped_failure;
@@ -221,7 +222,7 @@ pub struct ProviderAccount {
     pub enabled: bool,
     /// Optional caller-facing alias id, mirrored from `ProviderDef.alias_id`.
     pub alias_id: Mutex<Option<String>>,
-    pool: Mutex<KeyPool>,
+    pool: Arc<Mutex<KeyPool>>,
 }
 
 impl ProviderAccount {
@@ -246,7 +247,23 @@ impl ProviderAccount {
             round_robin,
             enabled,
             alias_id: Mutex::new(alias_id),
-            pool: Mutex::new(KeyPool { keys, seq_idx: 0 }),
+            pool: Arc::new(Mutex::new(KeyPool { keys, seq_idx: 0 })),
+        }
+    }
+
+    /// Clone this account under a new name, sharing the live key pool so key
+    /// health, cooldowns, and rotation cursors survive the rename.
+    pub fn clone_renamed(&self, new_name: &str) -> Self {
+        ProviderAccount {
+            name: new_name.to_string(),
+            provider_type: self.provider_type.clone(),
+            base_url: self.base_url.clone(),
+            timeout_s: self.timeout_s,
+            extra_headers: self.extra_headers.clone(),
+            round_robin: self.round_robin,
+            enabled: self.enabled,
+            alias_id: Mutex::new(self.alias_id.lock().clone()),
+            pool: self.pool.clone(),
         }
     }
 

@@ -276,11 +276,9 @@ async fn admit(
     };
     let now = wiwi_recovery::wall_clock();
     if info.disabled || info.expires_at.is_some_and(|e| now > e) {
-        return Err(refuse(
-            401,
-            "authentication_error",
-            "key disabled or expired",
-        ));
+        // Python realtime.py folds disabled/expired into "invalid API key"
+        // rather than the HTTP surface's distinct message.
+        return Err(refuse(401, "authentication_error", "invalid API key"));
     }
     if info.over_budget() {
         return Err(refuse(
@@ -348,6 +346,12 @@ async fn admit(
     }
 
     let mut ctx = RequestContext::new(Surface::Chat, wiwi_ir::Request::new(model.clone()));
+    // Python sets `auth=info` and `group=group_name` on the session's
+    // RequestContext: `pick_deployment` reads `ctx.auth` for key-scoped routing
+    // decisions, and `build_log_event` reads `key_id`/`key_alias` from
+    // `ctx.auth` and `model_group` from `ctx.group`.
+    ctx.auth = Some(Arc::new(info.clone()));
+    ctx.group = Some(group.clone());
     // `session_id` from the query, else the `x-wiwi-session-id` header — a
     // routing hint the client controls, never an authorization input.
     let session_id = if query.session_id.is_empty() {
@@ -462,19 +466,16 @@ fn model_group_is_unpriced(state: &AppState, group: &str) -> bool {
     let cost = state.cost.read();
     for dep in &deps {
         let model_key = format!("{}/{}", dep.provider.provider_type, dep.model_id);
-        let priced = cost
-            .cost_with_status(
+        // Python checks `cost._lookup(...)` directly (presence of a pricing
+        // row), not the priced amount.
+        if cost
+            .resolve(
                 &model_key,
-                0,
-                0,
-                0,
-                0,
-                true,
                 Some(dep.provider.provider_type.as_str()),
                 Some(dep.provider.name.as_str()),
             )
-            .unpriced;
-        if !priced {
+            .is_some()
+        {
             return false;
         }
     }
@@ -505,35 +506,36 @@ async fn realtime_session(socket: WebSocket, state: SharedState, admission: Admi
     let mut usage: Option<(i64, i64)> = None;
     let mut status: u16 = 200;
     let mut stop_reason = "realtime_session";
-    let relay = async {
+    // `open_timeout=10.0` in Python's `websockets.connect` bounds ONLY the
+    // upstream handshake — never the relay. Wrapping the relay in that 10 s
+    // deadline killed every session longer than 10 s as a phantom 502 and
+    // discarded its accumulated peak usage. The relay's own duration bound is
+    // `max_session_s` inside `realtime_relay`.
+    let dialed = async {
         let request = build_upstream_request(&url, &secret).map_err(|e| e.to_string())?;
         // Python's websockets.connect: max_size=16 MiB.
         let config = WebSocketConfig::default().max_message_size(Some(16 * 1024 * 1024));
-        let (upstream, _resp) = connect_async_tls_with_config(request, Some(config), false, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok::<Option<(i64, i64)>, String>(realtime_relay(socket, upstream, &settings).await)
-    };
-    // open_timeout=10.0 in the Python.
-    match tokio::time::timeout(Duration::from_secs(10), relay).await {
-        Ok(Ok(u)) => usage = u,
-        Ok(Err(e)) => {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_tls_with_config(request, Some(config), false, None),
+        )
+        .await
+        .map_err(|_| "open timeout".to_string())?
+        .map(|(upstream, _resp)| upstream)
+        .map_err(|e| e.to_string())
+    }
+    .await;
+    match dialed {
+        Ok(upstream) => {
+            usage = realtime_relay(socket, upstream, &settings).await;
+        }
+        Err(e) => {
             // The session was admitted and then never served. Recorded as a
             // failed session instead of vanishing (AUDIT #347).
             tracing::warn!(
                 request_id = %ctx.request_id,
                 provider = %dep.provider.name,
                 error = %e,
-                "realtime upstream connection failed"
-            );
-            status = 502;
-            stop_reason = "realtime_upstream_error";
-        }
-        Err(_) => {
-            tracing::warn!(
-                request_id = %ctx.request_id,
-                provider = %dep.provider.name,
-                error = "open timeout",
                 "realtime upstream connection failed"
             );
             status = 502;
@@ -736,33 +738,41 @@ async fn realtime_relay(
 pub fn realtime_usage(text: &str) -> Option<(i64, i64)> {
     let event: Value = serde_json::from_str(text).ok()?;
     let obj = event.as_object()?;
-    let usage = obj.get("usage").or_else(|| {
+    // Python: `if not isinstance(usage, dict) and isinstance(response, dict):`
+    // — a present-but-non-object top-level `usage` still falls back to
+    // `response.usage`.
+    let usage = obj.get("usage").and_then(Value::as_object).or_else(|| {
         obj.get("response")
             .and_then(Value::as_object)
             .and_then(|r| r.get("usage"))
+            .and_then(Value::as_object)
     })?;
-    let usage = usage.as_object()?;
-    let input = usage.get("input_tokens");
-    let output = usage.get("output_tokens");
-    match (input, output) {
-        // `null` counts as 0 (the Python `usage.get(...) or 0`); a string or
-        // other type that `int()` would reject yields None.
-        (Some(i), Some(o)) => {
-            let i = int_or_zero(i)?;
-            let o = int_or_zero(o)?;
-            Some((i, o))
-        }
-        _ => None,
-    }
+    let i = usage
+        .get("input_tokens")
+        .map(int_or_zero)
+        .unwrap_or(Some(0))?;
+    let o = usage
+        .get("output_tokens")
+        .map(int_or_zero)
+        .unwrap_or(Some(0))?;
+    Some((i, o))
 }
 
-/// Python's `int(x or 0)`: null/absent → 0; a bool is an int in Python; a
-/// float truncates; a non-numeric raises (→ None here).
+/// Python's `int(x or 0)`: null/absent/empty-string → 0; a bool is an int in
+/// Python; a float truncates; a numeric string parses; other types yield None.
 fn int_or_zero(v: &Value) -> Option<i64> {
     match v {
         Value::Null => Some(0),
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
         Value::Bool(b) => Some(*b as i64),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Some(0)
+            } else {
+                t.parse::<i64>().ok()
+            }
+        }
         _ => None,
     }
 }

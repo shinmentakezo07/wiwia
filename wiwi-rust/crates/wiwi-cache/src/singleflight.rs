@@ -50,8 +50,8 @@ pub struct SingleFlight<E> {
     max_waiters: usize,
     flights: Mutex<HashMap<String, Flight<E>>>,
     pub leaders: AtomicU64,
-    /// Present for parity with the Python counter surface; the Python never
-    /// bumps it (the `(result, joined)` return is the live signal).
+    /// Completed successful joins: bumped only when a waiter receives the
+    /// leader's result (never on leader error/death or waiter drop).
     pub joined: AtomicU64,
     pub bypassed: AtomicU64,
 }
@@ -117,7 +117,12 @@ impl<E: Clone> SingleFlight<E> {
                     // drop (the Python's `finally`).
                     let _guard = WaiterGuard { sf: self, key };
                     match rx.await {
-                        Ok(result) => return result.map(|r| (r, true)),
+                        Ok(result) => {
+                            if result.is_ok() {
+                                self.joined.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return result.map(|r| (r, true));
+                        }
                         // Both the leader's sender and the flight are gone:
                         // the leader died. Retry — possibly as the leader.
                         Err(_) => continue,
@@ -215,7 +220,12 @@ impl<E: Clone> SingleFlight<E> {
                 Slot::Wait(rx) => {
                     let _guard = WaiterGuard { sf: self, key };
                     match rx.await {
-                        Ok(result) => return (result, true, state.take().unwrap()),
+                        Ok(result) => {
+                            if result.is_ok() {
+                                self.joined.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return (result, true, state.take().unwrap());
+                        }
                         // The leader died; state is untouched — retry.
                         Err(_) => continue,
                     }
@@ -403,6 +413,7 @@ mod tests {
         assert!(jj, "the waiter reports joined");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "factory ran exactly once");
         assert_eq!(sf.leaders.load(Ordering::Relaxed), 1);
+        assert_eq!(sf.joined.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -431,6 +442,11 @@ mod tests {
         gate.notify_one();
         assert_eq!(leader.await.unwrap().unwrap_err(), "boom");
         assert_eq!(joiner.await.unwrap().unwrap_err(), "boom");
+        assert_eq!(
+            sf.joined.load(Ordering::Relaxed),
+            0,
+            "shared error is not a completed join"
+        );
     }
 
     #[tokio::test]

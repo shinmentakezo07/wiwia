@@ -9,6 +9,7 @@ license.workspace = true
   serde_json = { workspace = true }
   tokio = { workspace = true }
   tracing = { workspace = true }
+  reqwest = { workspace = true }
   async-trait = { workspace = true }
   indexmap = { workspace = true }
   parking_lot = { workspace = true }
@@ -20,3 +21,6 @@ license.workspace = true
   rand = { workspace = true }
   wiwi-ir = { workspace = true }
   wiwi-config = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }

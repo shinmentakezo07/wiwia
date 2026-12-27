@@ -11,6 +11,7 @@
 pub mod app;
 pub mod backup;
 pub mod errors;
+pub mod healer;
 pub mod metrics;
 pub mod playground;
 pub mod route_inventory;
@@ -18,3 +19,4 @@ pub mod routers;
 pub mod spa_static;
 pub mod state;
 pub mod stats;
+pub mod validation;

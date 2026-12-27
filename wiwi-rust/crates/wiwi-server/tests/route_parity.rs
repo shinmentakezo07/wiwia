@@ -262,3 +262,70 @@ async fn responses_empty_id_is_a_lookup_and_null_is_absent() {
     // answering 400/404.
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
 }
+
+/// FastAPI `{param:path}` routes accept slashes inside the parameter (model
+/// ids like `openai/gpt-4o`, group names like `team/a`). Axum `{param}` only
+/// matches one segment, so these routes use catch-alls.
+#[tokio::test]
+async fn multi_segment_path_params_reach_their_handlers() {
+    let app = test_app();
+    let master = "sk-master-route-parity";
+    for (method, path, want_ok) in [
+        ("PUT", "/admin/pricing/openai/gpt-4o", true),
+        ("DELETE", "/admin/pricing/openai/gpt-4o", true),
+        ("PATCH", "/admin/model-groups/team/a", true),
+        ("POST", "/admin/model-groups/team/a/deployments", true),
+        (
+            "DELETE",
+            "/admin/model-groups/team/a/deployments?provider=p&model_id=m",
+            true,
+        ),
+        ("PATCH", "/admin/model-groups/team/a/deployments", false),
+        (
+            "DELETE",
+            "/admin/cline/settings/default-models/openai/gpt-4o",
+            true,
+        ),
+    ] {
+        let req = Request::builder()
+            .method(Method::from_bytes(method.as_bytes()).unwrap())
+            .uri(path)
+            .header("authorization", format!("Bearer {master}"))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+        let fallback_404 = status == StatusCode::NOT_FOUND
+            && (ct.starts_with("text/html")
+                || json
+                    .as_ref()
+                    .and_then(|j| j.get("detail"))
+                    .and_then(|d| d.as_str())
+                    == Some("Not Found")
+                || bytes.is_empty());
+        if want_ok {
+            assert!(
+                !fallback_404,
+                "{method} {path} fell through to 404/HTML fallback"
+            );
+            assert_ne!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path} got 405"
+            );
+        } else {
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+        }
+    }
+}

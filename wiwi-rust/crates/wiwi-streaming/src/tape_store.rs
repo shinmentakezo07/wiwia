@@ -1147,6 +1147,14 @@ impl JournalStore {
     /// (The Python wraps each pass in `try/except Exception` because "the
     /// sweeper must never die"; the Rust sweep is infallible — I/O errors
     /// degrade to an empty unlinked-set inside — so the catch is subsumed.)
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn ttl_s(&self) -> f64 {
+        self.ttl_s
+    }
+
     pub async fn sweep_forever(&self, interval_s: f64) {
         loop {
             tokio::time::sleep(Duration::from_secs_f64(interval_s)).await;

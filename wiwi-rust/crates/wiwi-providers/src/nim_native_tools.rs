@@ -308,7 +308,7 @@ fn parse_arguments(
         elements.push(element);
         cursor = next;
     }
-    Ok(elements_to_object(&elements, schema))
+    elements_to_object(&elements, schema)
 }
 
 fn parse_element(
@@ -365,7 +365,10 @@ fn parse_element(
     ))
 }
 
-fn elements_to_object(elements: &[Element], schema: &Map<String, Value>) -> Map<String, Value> {
+fn elements_to_object(
+    elements: &[Element],
+    schema: &Map<String, Value>,
+) -> Result<Map<String, Value>, NimToolProtocolError> {
     let prop_schemas = match schema.get("properties") {
         Some(Value::Object(p)) => p.clone(),
         _ => Map::new(),
@@ -380,12 +383,15 @@ fn elements_to_object(elements: &[Element], schema: &Map<String, Value>) -> Map<
             Some(Value::Object(p)) => p.clone(),
             _ => additional.clone(),
         };
-        out.insert(el.name.clone(), element_value(el, &ps));
+        out.insert(el.name.clone(), element_value(el, &ps)?);
     }
-    out
+    Ok(out)
 }
 
-fn element_value(element: &Element, schema: &Map<String, Value>) -> Value {
+fn element_value(
+    element: &Element,
+    schema: &Map<String, Value>,
+) -> Result<Value, NimToolProtocolError> {
     let declared = schema_type(schema);
     if !element.children.is_empty() {
         if declared.as_deref() == Some("array") {
@@ -393,15 +399,14 @@ fn element_value(element: &Element, schema: &Map<String, Value>) -> Value {
                 Some(Value::Object(i)) => i.clone(),
                 _ => Map::new(),
             };
-            return Value::Array(
-                element
-                    .children
-                    .iter()
-                    .map(|child| element_value(child, &item_schema))
-                    .collect(),
-            );
+            let items: Result<Vec<Value>, NimToolProtocolError> = element
+                .children
+                .iter()
+                .map(|child| element_value(child, &item_schema))
+                .collect();
+            return Ok(Value::Array(items?));
         }
-        let mut result = elements_to_object(&element.children, schema);
+        let mut result = elements_to_object(&element.children, schema)?;
         if !element.text.trim().is_empty() {
             let mut mixed = MIXED_TEXT_FIELD.to_string();
             while result.contains_key(&mixed) {
@@ -409,7 +414,7 @@ fn element_value(element: &Element, schema: &Map<String, Value>) -> Value {
             }
             result.insert(mixed, Value::String(element.text.clone()));
         }
-        return Value::Object(result);
+        return Ok(Value::Object(result));
     }
     coerce_text(&element.text, schema)
 }
@@ -427,7 +432,6 @@ fn schema_type(schema: &Map<String, Value>) -> Option<String> {
             if non_null.len() == 1 {
                 return Some(non_null[0].to_string());
             }
-            return None;
         }
         _ => {}
     }
@@ -452,32 +456,35 @@ fn schema_type(schema: &Map<String, Value>) -> Option<String> {
     None
 }
 
-/// Port of `_coerce_text` — decode a textual argument per its JSON type.
-fn coerce_text(value: &str, schema: &Map<String, Value>) -> Value {
-    match coerce_text_inner(value, schema) {
-        Some(v) => v,
-        None => Value::String(value.to_string()),
+/// Python `str(ev)` rendering used by the `enum`/`const` comparison.
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Null => "None".to_string(),
+        other => other.to_string(),
     }
+}
+
+/// Port of `_coerce_text` — decode a textual argument per its JSON type,
+/// raising `NimToolProtocolError` on conversion failure (Python wraps
+/// `ValueError` from `_coerce_text_inner`).
+fn coerce_text(value: &str, schema: &Map<String, Value>) -> Result<Value, NimToolProtocolError> {
+    coerce_text_inner(value, schema)
+        .ok_or_else(|| NimToolProtocolError::new(format!("invalid tool argument value: {value:?}")))
 }
 
 fn coerce_text_inner(value: &str, schema: &Map<String, Value>) -> Option<Value> {
     if let Some(Value::Array(enum_vals)) = schema.get("enum") {
         for ev in enum_vals {
-            let rendered = match ev {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            if rendered == value {
+            if py_str(ev) == value {
                 return Some(ev.clone());
             }
         }
     }
     if let Some(const_val) = schema.get("const") {
-        let rendered = match const_val {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        if rendered == value {
+        if py_str(const_val) == value {
             return Some(const_val.clone());
         }
     }
@@ -763,6 +770,58 @@ mod tests {
         // The pre-existing structured index is untouched (the native calls
         // were assigned fresh ones, which are discarded at once).
         assert_eq!(open, [0i64].into_iter().collect());
+    }
+
+    #[test]
+    fn invalid_typed_argument_raises_protocol_error() {
+        for (ty, bad) in [
+            ("integer", "abc"),
+            ("number", "not-a-num"),
+            ("number", "true"),
+            ("boolean", "yes"),
+            ("null", "nil"),
+            ("array", "{}"),
+            ("object", "[1]"),
+        ] {
+            let b = inner_block("f", &el("x", bad));
+            let mut props = Map::new();
+            props.insert("x".to_string(), serde_json::json!({"type": ty}));
+            let schema = serde_json::json!({"type": "object", "properties": props})
+                .as_object()
+                .unwrap()
+                .clone();
+            let schemas = [("f".to_string(), schema)].into_iter().collect();
+            assert!(
+                parse_tool_block(&b, &schemas, &HashMap::new()).is_err(),
+                "{ty} with {bad:?} must fail like Python ValueError -> NimToolProtocolError"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_type_array_falls_through_to_anyof() {
+        let schema = serde_json::json!({
+            "type": ["string", "integer"],
+            "anyOf": [{"type": "integer"}, {"type": "integer"}]
+        });
+        assert_eq!(
+            schema_type(schema.as_object().unwrap()).as_deref(),
+            Some("integer")
+        );
+    }
+
+    #[test]
+    fn enum_bool_uses_python_str_rendering() {
+        let schema = serde_json::json!({"enum": [true, false]})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(coerce_text("True", &schema).unwrap(), Value::Bool(true));
+        // "true" != str(True) ("True"); falls through to untyped raw string.
+        assert_eq!(
+            coerce_text("true", &schema).unwrap(),
+            Value::String("true".into())
+        );
     }
 
     #[test]

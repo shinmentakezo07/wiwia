@@ -165,7 +165,9 @@ fn check_object_schema(
         }
     }
     if !missing.is_empty() {
-        let list = serde_json::to_string(&missing).unwrap_or_default();
+        let list = py_value_repr(&Value::Array(
+            missing.iter().map(|v| (*v).clone()).collect(),
+        ));
         let msg = format!("tool '{tool_name}': missing required properties: {list}");
         tracing::warn!(tool = tool_name, missing = %list, "tool_args_missing_required");
         return Some((false, msg));
@@ -246,12 +248,64 @@ fn python_type_name(value: &Value) -> &'static str {
 }
 
 /// Render an `expected` value into a message: a bare string for the string
-/// form (Python's f-string interpolation of a str), JSON for anything else.
+/// form (Python's f-string interpolation of a str), Python `repr` for
+/// anything else (lists render as `['object', 'null']`, matching Python's
+/// f-string `{expected_type}`).
 fn render_expected(expected: &Value) -> String {
     match expected {
         Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
+        other => py_value_repr(other),
     }
+}
+
+/// Python `str(value)` for JSON values appearing in Python list/dict reprs.
+fn py_value_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_string(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => py_str_repr(s),
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(py_value_repr).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Value::Object(map) => {
+            let inner: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}: {}", py_str_repr(k), py_value_repr(v)))
+                .collect();
+            format!("{{{}}}", inner.join(", "))
+        }
+    }
+}
+
+/// Python `repr(str)` for the common string shapes in schema property names.
+fn py_str_repr(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 /// Python truthiness for a JSON value (`None`, `false`, `0`, `""`, `[]`,
@@ -547,6 +601,45 @@ mod tests {
         let s = schema(json!({"type": "string"}));
         let (valid, _msg) = validate_tool_args("t", r#""hi""#, s.as_ref());
         assert!(valid);
+    }
+
+    #[test]
+    fn python_repr_messages_match_ground_truth() {
+        // Exact strings verified against wiwi.streaming.validation.validate_tool_args.
+        let s1 = schema(json!({"type": "object", "required": ["a", "b"]})).unwrap();
+        assert_eq!(
+            validate_tool_args("t", "{\"x\":1}", Some(&s1)),
+            (
+                false,
+                "tool 't': missing required properties: ['a', 'b']".to_string()
+            )
+        );
+        let s2 = schema(json!({"type": "object", "required": [null, true, "a", 1.5]})).unwrap();
+        assert_eq!(
+            validate_tool_args("t", "{\"x\":1}", Some(&s2)),
+            (
+                false,
+                "tool 't': missing required properties: [None, True, 'a', 1.5]".to_string()
+            )
+        );
+        let s3 =
+            schema(json!({"type": "object", "properties": {"a": {"type": ["string", "null"]}}}))
+                .unwrap();
+        assert_eq!(
+            validate_tool_args("t", "{\"a\":true}", Some(&s3)),
+            (
+                false,
+                "tool 't': property 'a' expected ['string', 'null'], got boolean".to_string()
+            )
+        );
+        let s4 = schema(json!({"type": ["object", "null"]})).unwrap();
+        assert_eq!(
+            validate_tool_args("t", "123", Some(&s4)),
+            (
+                false,
+                "tool 't': expected ['object', 'null'], got int".to_string()
+            )
+        );
     }
 
     #[test]

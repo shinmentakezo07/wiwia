@@ -314,7 +314,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     };
     // `n` may be absent (null) or 1; anything else is unsupported.
     if let Some(n) = body.get("n") {
-        if !(n.is_null() || ir::coerce_int(n) == Some(1)) {
+        if !(n.is_null() || n.as_f64() == Some(1.0) || *n == Value::Bool(true)) {
             return Err(DialectError::new(
                 "'n' must be 1 (multiple choices unsupported)",
             ));

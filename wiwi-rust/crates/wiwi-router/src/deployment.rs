@@ -136,7 +136,7 @@ pub struct Deployment {
     pub prompt_cache_min_tokens: Option<i64>,
     pub opencode_free_tier_cloak: bool,
     pub max_inflight: Option<i64>,
-    state: Mutex<DepState>,
+    state: Arc<Mutex<DepState>>,
 }
 
 impl std::fmt::Debug for Deployment {
@@ -185,11 +185,89 @@ impl Deployment {
             prompt_cache_min_tokens,
             opencode_free_tier_cloak,
             max_inflight,
-            state: Mutex::new(DepState {
+            state: Arc::new(Mutex::new(DepState {
                 latencies: VecDeque::new(),
                 ..Default::default()
-            }),
+            })),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_with(
+        &self,
+        provider: Arc<ProviderAccount>,
+        weight: i64,
+        rpm: Option<i64>,
+        tpm: Option<i64>,
+        timeout: Option<f64>,
+        max_tokens: Option<i64>,
+        prompt_cache: bool,
+    ) -> Arc<Deployment> {
+        Arc::new(Deployment {
+            id: self.id,
+            group: self.group.clone(),
+            provider,
+            model_id: self.model_id.clone(),
+            weight,
+            rpm,
+            tpm,
+            timeout,
+            max_tokens,
+            extra_headers: self.extra_headers.clone(),
+            extra_body: self.extra_body.clone(),
+            prompt_cache,
+            prompt_cache_min_tokens: self.prompt_cache_min_tokens,
+            opencode_free_tier_cloak: self.opencode_free_tier_cloak,
+            max_inflight: self.max_inflight,
+            state: self.state.clone(),
+        })
+    }
+
+    /// Same deployment identity and shared mutable state, bound to a new
+    /// provider account instance (e.g. after a provider edit replaces the Arc).
+    pub fn with_provider(&self, provider: Arc<ProviderAccount>) -> Arc<Deployment> {
+        self.copy_with(
+            provider,
+            self.weight,
+            self.rpm,
+            self.tpm,
+            self.timeout,
+            self.max_tokens,
+            self.prompt_cache,
+        )
+    }
+
+    /// Same deployment identity and shared mutable state, with a new weight.
+    pub fn with_weight(&self, weight: i64) -> Arc<Deployment> {
+        self.copy_with(
+            self.provider.clone(),
+            weight,
+            self.rpm,
+            self.tpm,
+            self.timeout,
+            self.max_tokens,
+            self.prompt_cache,
+        )
+    }
+
+    /// Same deployment identity and shared mutable state, with updated limits.
+    pub fn with_limits(
+        &self,
+        rpm: Option<i64>,
+        tpm: Option<i64>,
+        timeout: Option<f64>,
+        max_tokens: Option<i64>,
+        prompt_cache: bool,
+    ) -> Arc<Deployment> {
+        self.copy_with(
+            self.provider.clone(),
+            self.weight,
+            rpm,
+            tpm,
+            timeout,
+            max_tokens,
+            prompt_cache,
+        )
     }
 
     /// Whether this deployment declares any per-deployment cap.

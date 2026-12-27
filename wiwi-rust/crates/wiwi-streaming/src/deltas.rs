@@ -124,33 +124,36 @@ pub struct LogprobsDelta {
 
 /// Port of `merge_logprobs` — accumulate per-token logprobs across successive
 /// `LogprobsDelta` frames: concatenate the list-valued members (`content`,
-/// `refusal`), keep the first value of scalar members. None in, None out.
+/// `refusal`), keep the first value of scalar members. `None` (or empty)
+/// `new` returns `acc`; empty/`None` `acc` initializes from `new`.
 pub fn merge_logprobs(
     acc: Option<Map<String, Value>>,
     new: Option<&Map<String, Value>>,
 ) -> Option<Map<String, Value>> {
-    let new = new?;
-    if new.is_empty() {
+    // Python `if not new: return acc` / `if not acc: return new` — an
+    // empty/None accumulator initializes from `new` (NOT None out when `new`
+    // is non-empty), and `cur is None` overwrites an explicit JSON `null`
+    // member just like a missing one.
+    let Some(new) = new.filter(|m| !m.is_empty()) else {
         return acc;
-    }
-    let mut acc = acc?;
-    if acc.is_empty() {
+    };
+    let Some(mut out) = acc.filter(|a| !a.is_empty()) else {
         return Some(new.clone());
-    }
+    };
     for (key, val) in new {
-        match (acc.get(key), val) {
+        match (out.get(key), val) {
             (Some(Value::Array(cur)), Value::Array(v)) => {
                 let mut merged = cur.clone();
                 merged.extend(v.iter().cloned());
-                acc.insert(key.clone(), Value::Array(merged));
+                out.insert(key.clone(), Value::Array(merged));
             }
-            (None, v) => {
-                acc.insert(key.clone(), v.clone());
+            (None | Some(Value::Null), v) => {
+                out.insert(key.clone(), v.clone());
             }
             _ => {}
         }
     }
-    Some(acc)
+    Some(out)
 }
 
 /// Port of `UsageFinal`.
@@ -219,8 +222,9 @@ fn default_error_kind() -> String {
 /// `providers::base::error_from_provider_status` puts on `WiwiError.etype`,
 /// so a streamed failure and a non-streamed one are classified the same way.
 pub fn stream_error_type(d: &StreamError) -> String {
-    if let Some(etype) = &d.etype {
-        return etype.clone();
+    // Python `if d.etype:` is a truthiness check: an empty `etype` is skipped.
+    if let Some(etype) = d.etype.as_deref().filter(|s| !s.is_empty()) {
+        return etype.to_string();
     }
     match d.status {
         Some(529) => "overloaded_error".to_string(),
@@ -324,9 +328,38 @@ mod tests {
         assert_eq!(content.len(), 2);
         assert_eq!(merged.get("other"), Some(&json!(1)));
 
-        // None in, None out.
-        assert!(merge_logprobs(None, Some(&b)).is_none());
-        assert!(merge_logprobs(Some(b.clone()), None).is_none());
+        // Empty accumulator initializes from `new`; None/empty `new` returns `acc`.
+        assert_eq!(merge_logprobs(None, Some(&b)), Some(b.clone()));
+        assert!(merge_logprobs(None, None).is_none());
+        assert_eq!(merge_logprobs(Some(b.clone()), None), Some(b.clone()));
+        let empty = Map::new();
+        assert_eq!(merge_logprobs(Some(b.clone()), Some(&empty)), Some(b));
+    }
+
+    #[test]
+    fn merge_logprobs_overwrites_explicit_null_and_initializes_from_none() {
+        // Verified against wiwi.streaming.deltas.merge_logprobs.
+        let new = serde_json::from_value::<Map<String, Value>>(json!({"content": [1]})).unwrap();
+        assert_eq!(merge_logprobs(None, Some(&new)), Some(new.clone()));
+
+        let acc = serde_json::from_value::<Map<String, Value>>(json!({"a": null})).unwrap();
+        let upd = serde_json::from_value::<Map<String, Value>>(json!({"a": 5})).unwrap();
+        assert_eq!(
+            merge_logprobs(Some(acc), Some(&upd)),
+            Some(serde_json::from_value(json!({"a": 5})).unwrap())
+        );
+    }
+
+    #[test]
+    fn stream_error_type_skips_empty_etype_like_python_truthiness() {
+        // Python `if d.etype:` is falsy for `""` (deltas.py `stream_error_type`).
+        let d = StreamError {
+            message: "x".into(),
+            kind: "unknown".into(),
+            status: Some(429),
+            etype: Some(String::new()),
+        };
+        assert_eq!(stream_error_type(&d), "rate_limit_error");
     }
 
     #[test]

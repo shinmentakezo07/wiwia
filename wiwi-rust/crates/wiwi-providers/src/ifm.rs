@@ -7,9 +7,9 @@
 //! string-only message content, `reasoning_effort` inside
 //! `chat_template_kwargs`, and a stable `X-Session-ID`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const IFM_BASE_URL: &str = "https://api.ifm.ai/v1";
@@ -76,9 +76,15 @@ pub fn flatten_content(content: &Value) -> (String, BTreeSet<String>) {
                             }
                             continue;
                         }
-                        match ptype.and_then(Value::as_str) {
-                            Some(t) if !t.is_empty() => {
-                                dropped.insert(t.to_string());
+                        match ptype {
+                            Some(Value::String(t)) if !t.is_empty() => {
+                                dropped.insert(t.clone());
+                            }
+                            Some(Value::Bool(true)) => {
+                                dropped.insert("True".to_string());
+                            }
+                            Some(Value::Number(n)) if n.as_f64() != Some(0.0) => {
+                                dropped.insert(n.to_string());
                             }
                             _ => {
                                 dropped.insert("non-text".to_string());
@@ -171,15 +177,24 @@ pub fn conversation_session_id(
     format!("conv_{}", &hex[..24])
 }
 
-/// Silence the unused-import warning for HashSet when the module is compiled
-/// without its tests.
-#[allow(dead_code)]
-fn _keep_imports(_: Option<HashSet<u8>>, _: Option<Map<String, Value>>) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dropped_uses_python_str_for_truthy_non_string_types() {
+        let (_t, dropped) = flatten_content(&json!([
+            {"type": 5, "text": "x"},
+            {"type": true},
+            {"type": 0},
+            {"type": false},
+            {"type": null},
+            {"type": ""}
+        ]));
+        let names: Vec<&str> = dropped.iter().map(String::as_str).collect();
+        assert_eq!(names, vec!["5", "True", "non-text"]);
+    }
 
     #[test]
     fn efforts_are_folded_onto_three_levels() {

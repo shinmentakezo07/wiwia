@@ -2413,8 +2413,8 @@ impl DBSink {
     pub async fn reprice_unpriced_history(
         &self,
         match_tail: &str,
-        rate_for: &dyn Fn(&str) -> Option<RateEntry>,
-        includes_cached: &dyn Fn(&str, &str) -> bool,
+        rate_for: &(dyn Fn(&str) -> Option<RateEntry> + Sync),
+        includes_cached: &(dyn Fn(&str, &str) -> bool + Sync),
     ) -> Result<HashMap<String, f64>, sqlx::Error> {
         let mut key_deltas: HashMap<String, f64> = HashMap::new();
         let batch: i64 = 500;
@@ -2516,7 +2516,7 @@ impl DBSink {
     async fn reprice_rolled_up(
         &self,
         match_tail: &str,
-        rate_for: &dyn Fn(&str) -> Option<RateEntry>,
+        rate_for: &(dyn Fn(&str) -> Option<RateEntry> + Sync),
     ) -> Result<HashMap<String, f64>, sqlx::Error> {
         let mut key_deltas: HashMap<String, f64> = HashMap::new();
         // SQL narrows candidates on slash-tails (LIKE cannot express the

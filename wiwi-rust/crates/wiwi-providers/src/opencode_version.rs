@@ -2,7 +2,7 @@
 //! CLI version used for the `User-Agent: opencode/<version>` header.
 
 use parking_lot::Mutex;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const NPM_LATEST_URL: &str = "https://registry.npmjs.org/opencode-ai/latest";
@@ -19,7 +19,13 @@ const MAX_HEADER_LEN: usize = 256;
 #[derive(Debug, Default)]
 struct Cache {
     version: Option<String>,
-    fetched_at: Option<Instant>,
+    /// Monotonic seconds (mirrors Python's `_fetched_at: float = 0.0`).
+    fetched_at: f64,
+}
+
+fn monotonic_s() -> f64 {
+    static BOOT: LazyLock<Instant> = LazyLock::new(Instant::now);
+    BOOT.elapsed().as_secs_f64()
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -33,16 +39,16 @@ pub fn get_cached_version() -> String {
         .lock()
         .version
         .clone()
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| FALLBACK_VERSION.to_string())
 }
 
 /// True when the cached version has reached the five-minute TTL.
-pub fn is_stale(_now: Option<f64>) -> bool {
-    let cache = cache().lock();
-    match cache.fetched_at {
-        Some(t) => t.elapsed().as_secs_f64() >= TTL_S,
-        None => true,
-    }
+/// Mirrors Python `(now_or_monotonic() - _fetched_at) >= TTL_S` with
+/// `_fetched_at` defaulting to `0.0`.
+pub fn is_stale(now: Option<f64>) -> bool {
+    let now = now.unwrap_or_else(monotonic_s);
+    (now - cache().lock().fetched_at) >= TTL_S
 }
 
 /// Read the registry's `version` field, sanitized for a header value.
@@ -86,7 +92,7 @@ pub async fn refresh_version() -> Option<String> {
     let version = fetch_npm_version(&client).await?;
     let mut c = cache().lock();
     c.version = Some(version.clone());
-    c.fetched_at = Some(Instant::now());
+    c.fetched_at = monotonic_s();
     Some(version)
 }
 
@@ -96,10 +102,10 @@ pub fn build_user_agent() -> String {
 }
 
 /// Test seam: seed/reset the module cache without network.
-pub fn set_cached_for_tests(version: Option<&str>, fetched_at: Option<Instant>) {
+pub fn set_cached_for_tests(version: Option<&str>, fetched_at: Option<f64>) {
     let mut c = cache().lock();
     c.version = version.map(String::from);
-    c.fetched_at = fetched_at;
+    c.fetched_at = fetched_at.unwrap_or(0.0);
 }
 
 /// Background task refreshing the cached version every 5 min.
@@ -141,7 +147,9 @@ impl OpencodeVersionRefresh {
     }
 
     pub async fn stop(&mut self) {
-        self.stop.notify_waiters();
+        // `notify_one` stores a permit if the loop is mid-fetch rather than
+        // awaiting `notified()` right now (Python's Event stays set).
+        self.stop.notify_one();
         if let Some(task) = self.task.take() {
             task.abort();
             let _ = task.await;
@@ -162,13 +170,15 @@ mod tests {
         set_cached_for_tests(None, None);
         assert_eq!(get_cached_version(), "1.19.0");
         assert_eq!(build_user_agent(), "opencode/1.19.0");
-        assert!(is_stale(None));
+        // Python `_fetched_at = 0.0`: staleness compares against the supplied
+        // monotonic timestamp (`time.monotonic()` on real calls).
+        assert!(is_stale(Some(TTL_S)));
     }
 
     #[test]
     fn seeded_version_is_used() {
         let _guard = CACHE_LOCK.lock();
-        set_cached_for_tests(Some("1.42.0"), Some(Instant::now()));
+        set_cached_for_tests(Some("1.42.0"), Some(monotonic_s()));
         assert_eq!(build_user_agent(), "opencode/1.42.0");
         assert!(!is_stale(None));
         set_cached_for_tests(None, None);
@@ -187,5 +197,34 @@ mod tests {
         assert_eq!(parse_version(Some(&serde_json::json!(7))), None);
         assert_eq!(parse_version(Some(&serde_json::json!("   "))), None);
         assert_eq!(parse_version(None), None);
+    }
+
+    #[test]
+    fn is_stale_uses_supplied_monotonic_now_and_default_zero_fetch() {
+        let _guard = CACHE_LOCK.lock();
+        // Python `_fetched_at` starts at 0.0: at now=100 age is 100 (<300 TTL),
+        // at now=300 it reaches TTL.
+        set_cached_for_tests(None, None);
+        assert!(!is_stale(Some(100.0)));
+        assert!(is_stale(Some(300.0)));
+        set_cached_for_tests(Some("1.40.0"), Some(1_000.0));
+        assert!(!is_stale(Some(1_299.9)));
+        assert!(is_stale(Some(1_300.0)));
+        // Empty cached string falls back (`_cached_version or FALLBACK_VERSION`).
+        set_cached_for_tests(Some(""), Some(1_000.0));
+        assert_eq!(get_cached_version(), FALLBACK_VERSION);
+        set_cached_for_tests(None, None);
+    }
+
+    #[tokio::test]
+    async fn version_worker_start_stop_are_idempotent() {
+        let mut w = OpencodeVersionRefresh::new();
+        w.start();
+        w.start();
+        // Still inside FIRST_SWEEP_DELAY_S: stop must cancel promptly without network.
+        w.stop().await;
+        assert!(w.task.is_none());
+        w.start();
+        w.stop().await;
     }
 }

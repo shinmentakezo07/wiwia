@@ -306,7 +306,7 @@ Multi-pass audit over `wiwi/ir/` and `wiwi/server/` (cross-checked against `wiwi
 
 ---
 
-## 🟠 Open — Rust-port parity sweep: cache wiring, config knobs, prefix affinity, realtime, state machines (2026-12-25)
+## ✅ Fixed — Rust-port parity sweep: cache wiring, config knobs, prefix affinity, realtime, state machines (2026-12-25)
 
 Module-by-module comparison of the Python backend against `wiwi-rust/` (baseline:
 cargo test --workspace 807 passed / 0 failed / 1 ignored on the WIP tree). Five gaps
@@ -324,10 +324,11 @@ where the port accepts the same config but diverges in behaviour. Entries #728�
 
 ### 729. Rust port: `CacheSettings` silently drops 12 cache config fields (semantic, SWR, XFetch, byte caps)
 
-**Severity:** 🟠 High · **Status:** open**
+**Severity:** 🟠 High · **Status:** fixed**
 **Files:** `wiwi-rust/crates/wiwi-config/src/models.rs:815` (`CacheSettings` — 4 fields; `#[serde(default)]` with no `deny_unknown_fields`); Python `wiwi/config.py` (`CacheSettings` — 16 fields).
 **Trigger:** any `wiwi.yaml` carrying `stale_grace_s`, `xfetch_enabled`, `xfetch_beta`, `max_bytes`, `compress_min_bytes`, `semantic_enabled`, `semantic_threshold`, `semantic_max_entries`, `semantic_base_url`, `semantic_api_key`, `semantic_embedding_model`, or `semantic_timeout_s` parses cleanly in Rust and the knobs silently do nothing. An operator switching backends gets different cache behaviour with no warning. (`redis_cache.rs` correspondingly has no zlib-compression path.)
 **Fix sketch:** extend the struct with the missing fields (defaults from the Python twin), add `deny_unknown_fields` so future divergence fails loudly, port `compress_min_bytes` zlib compression into `redis_cache.rs`, and port `wiwi/cache/policy.py` (45 lines: `classify_entry_age`, `should_xfetch_recompute`) as the freshness authority for both backends.
+**Fix (2026-12-25):** all 16 Python `CacheSettings` fields now exist on Rust `CacheSettings` (`crates/wiwi-config/src/models.rs:823`) with identical defaults (`max_bytes`, `stale_grace_s`, `xfetch_enabled`, `xfetch_beta`, `compress_min_bytes`, and the seven `semantic_*` fields). `compress_min_bytes` zlib compression and legacy uncompressed decode live in `redis_cache.rs`; `policy.rs` (`classify_entry_age`, `should_xfetch_recompute`) is the single freshness authority for memory and Redis; `app.rs` applies SWR (`STALE` + single background refresh) and XFetch revalidation; the seven `semantic_*` fields now drive `build_semantic_cache` and the request-path semantic lookup/store (`wiwi-cache/src/semantic.rs`). `deny_unknown_fields` was deliberately not added: Python's Pydantic `BaseModel` defaults to `extra='ignore'`, so rejecting extra keys would diverge from Python in the opposite direction. **Verification:** `semantic.rs` unit tests + `wiwi-server/tests/semantic_cache_wiring.rs` (2 E2E tests), plus existing cache unit tests.
 
 ### 730. Rust port: prefix affinity is the legacy single-key pin, not the longest-prefix index
 
@@ -351,6 +352,7 @@ where the port accepts the same config but diverges in behaviour. Entries #728�
 **Files:** `wiwi/state_machines.py` (319 lines, no Rust counterpart); inventory doc `docs/STATE_MACHINES.md`.
 **Trigger:** purely observational gap — illegal lifecycle transitions in the Rust backend are not recorded anywhere, so parity bugs between the backends ship silently. No serving behaviour depends on it.
 **Fix sketch:** port as a `wiwi-server` module (or `wiwi-logging` extension) — `Transition`, `StateMachine::fire` (record + log illegal, never raise), `explain`, `snapshot`; declare the same machines Python declares and wire the response-store one to the existing `ResponseStore`.
+**Fix (2026-12-25):** ported `wiwi/state_machines.py` into `wiwi-rust/crates/wiwi-core/src/state_machines.rs`: `StateMachine` (`state`, `fire`, `fire_with`, `explain`, `snapshot`, `illegal_count`, 8-entry per-instance history, `max_instances` eviction), all nine declarations (`DEPLOYMENT`, `KEY`, `BUDGET`, `OAUTH`, `RESPONSE`, `JOURNAL`, `HEALER`, `SESSION`, `CONFIG_OVERLAY`), `MACHINES`, `snapshot_all`, and the four derived state helpers (`deployment_state`, `budget_state`, `oauth_state`, `response_state`). Wired `RESPONSE` into `ResponseStore` (`state.rs`): `put` fires `put`, read-time expiry uses `response_state` and fires `expire`, a successful `delete` fires `delete`. Aligned `ResponseStore` with Python at the same time: `init_db` builds it only when `wiwi_settings.store_responses` is true with `response_store_ttl_s` (was hardcoded 3600s regardless of config); non-positive TTL never expires; `get`/`delete` let the master key (`key_id == "master"`) read/delete any key's response while other keys get `None` (404); corrupt non-array/non-object JSON is logged and treated as a miss. **Verification:** 4 unit tests in `state_machines.rs` + `wiwi-server/tests/response_store_sm.rs` (4 tests).
 
 ---
 
@@ -847,6 +849,363 @@ complete parse returning `None` is still a sentinel leak and still fails.
 **Fix sketch:** move the Messages-route predicate behind the generic contract — e.g. a `speaks_messages(dep)` method on the adapter base dispatched via `registry`, so `core/` asks the registry instead of importing the concrete adapter; `_speaks_messages`/`prompt_includes_cached` then delegate to it.
 
 **Fix:** as sketched (round 219): `ProviderAdapter.speaks_messages(model_id)` is declared on the protocol and stated explicitly on every adapter — Anthropic answers True, opencode consults its own `route_for_model` route table, the OpenAI-shaped rest answer False (BAI/Hermes/IFM inherit OpenAIAdapter's). `providers.registry.speaks_messages(provider_type, model_id)` dispatches it, total over unknown types so db_sink's re-pricing of persisted rows keeps the historical default. `tests/test_fix_round219.py` AST-walks the ruled packages for wire/concrete-adapter imports at any nesting depth, pins the predicate's truth table, and requires every adapter to state its answer.
+
+## ✅ Fixed — Rust cache parity follow-ups: singleflight counter, cache metrics/health, response sweeper (2026-12-25)
+
+### 733. Rust `SingleFlight.joined` counter was never incremented
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-cache/src/singleflight.rs`
+**Trigger:** `/admin/cache/stats` reported `singleflight.joined: 0` forever on the Rust backend even when callers coalesced onto a leader. A stale comment in `singleflight.rs` claimed Python never bumped it; Python `wiwi/cache/singleflight.py` increments `self.joined += 1` after `asyncio.shield(fut)` returns (and never on a leader exception, leader cancellation or waiter cancellation).
+**Fix:** `run` and `run_owned` increment `joined` on a successful shared `Ok` result only (never on a shared leader error or leader death). Regression: `singleflight::tests` (`joined == 1` on success, `0` on shared error) and `wiwi-server/tests/cache_wiring.rs::singleflight_coalesces_concurrent_identical_requests`.
+
+---
+
+### 734. Rust `/health` and `/metrics` omitted response-cache and semantic-cache metrics
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/system.rs`, `wiwi-rust/crates/wiwi-server/src/metrics.rs`
+**Trigger:** `/health` had no `response_cache` object and `/metrics` exported neither `wiwi_response_cache_backend_*` nor `wiwi_semantic_cache_*` series, diverging from `wiwi/server/routers/system.py` and `wiwi/server/metrics.py`.
+**Fix:** added `_response_cache_health` equivalent in `system.rs`; `render_metrics` takes `cache_backend_stats` and `semantic_cache_stats` and emits the backend label series (hits, stale_hit, miss, stores, invalidations, errors, degraded, entries, bytes, avg_fill_seconds) and semantic series (hit/miss lookups, embed errors, indexed gauge) before the empty-window early return, with matching HELP/TYPE header lines. Regression: `metrics::cache_metrics_tests` and `wiwi-server/tests/semantic_cache_wiring.rs`.
+
+---
+
+### 735. Rust `ResponseStore` TTL sweeper was never scheduled
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/state.rs` (`init_db`, `shutdown`)
+**Trigger:** `wiwi_settings.response_store_sweep_interval_s` was parsed and validated but `ResponseStore::sweep` had zero callers. Expired `stored_responses` rows were hidden on read (`get`) yet never physically deleted from SQLite/Postgres, growing the table without bound; Python starts `response_store.start(interval_s=...)` in lifespan.
+**Fix:** `init_db` spawns a background sweeper when `store_responses` is enabled and `response_store_sweep_interval_s > 0`: sleeps the interval, runs `sweep()` (a single TTL-bounded DELETE; skipped for non-positive TTL), logs failures without dying. The task handle lives on `AppState.response_sweep_task` and is aborted in `shutdown()`. Regression: `wiwi-server/tests/response_store_sm.rs::background_sweeper_deletes_expired_rows_and_stops_cleanly` (verifies physical deletion of backdated rows while fresh rows survive, and handle cleanup on shutdown).
+
+---
+
+## ✅ Fixed — Rust Python-to-Rust small-logic parity batch (2026-12-27)
+
+**Section status:** fixed — #736–#771. Cargo test and clippy evidence noted per entry.
+
+### 736. Rust Hermes `poll_token(single_poll=true)` looped and slept past `slow_down`/5xx instead of returning `None`
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-providers/src/hermes_oauth.rs` (`poll_token`)
+**Trigger:** In Python `hermes_oauth.py`, a single-shot poll (`single_poll=True`) returns `None` immediately on `slow_down` and HTTP 408/429/5xx so the caller can decide retry policy. Rust guarded its deadline break with `!single_poll` while still sleeping `interval` (6s+) and looping on `slow_down` and transient 4xx/5xx — a browser poll for a logged-in session hung for the full timeout or indefinitely on repeated `slow_down` responses.
+**Fix:** `poll_token` (refactored to `poll_token_at` seam) returns `Ok(None)` immediately on `slow_down` and HTTP 408/429/5xx when `single_poll` is set, with no sleep or deadline loop. Regression: `hermes_oauth::tests::single_poll_returns_none_immediately_on_slow_down_and_503` (`wiwi-providers` lib tests pass, clippy clean).
+
+---
+
+### 737. Rust Hermes device-code route leaked a placeholder provider account on upstream failure and skipped device-response validation
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/oauth.rs` (`hermes_device_code`, `validate_hermes_device`)
+**Trigger:** Python `hermes_oauth.py` validates an existing account's type/keys, calls `request_device_code` on the upstream, strictly validates the returned `device_code`/`user_code`/`verification_uri` fields, and only then bootstraps an in-memory placeholder account if none existed. Rust bootstrapped the placeholder provider into the live router (and persisted it) *before* calling upstream and never validated the device-code response fields — an upstream 4xx/5xx or malformed payload left a broken `hermes` provider behind and failed later at poll time instead of returning a clean 502 `"Invalid Nous Portal device-code response: …"`.
+**Fix:** Reordered `hermes_device_code` to match Python: existing account validation → `request_device_code` (timeout `120s` on bootstrap) → strict field validation with Python's exact error messages (`502` on invalid payload) → placeholder bootstrap only after all checks pass. Regression: `routers::oauth::hermes_validation_tests`.
+
+---
+
+### 738. Rust `hermes_poll` popped pending sessions on network/transport errors and ignored stored `ttl_s`/`kind`
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/oauth.rs` (`hermes_poll`, `hermes_status`, `hermes_refresh`, `hermes_disconnect`)
+**Trigger:** Python `hermes_poll` keeps the pending device session alive on transport/network failures (returns 502 `"Nous Portal token poll failed: …"` so the user can keep polling within `ttl_s`) and only pops on upstream OAuth rejections (401/400); it checks session `kind == "hermes_device_code"` and expires against the session's stored `ttl_s`. Rust popped the session on any non-relogin error (including network timeouts), ignored stored `ttl_s` and checked an imprecise kind. `hermes_status` did not trim `provider`, and `key_label` trim/null audit parity diverged on `refresh`/`disconnect`.
+**Fix:** Transport errors (`e.code.is_none()` and not relogin) now return 502 without popping `oauth_pending`; OAuth rejections pop and return 401/400. Session expiry uses stored `ttl_s`, `kind == "hermes_device_code"` is enforced, `provider`/`key_label` trimming and audit `null`-when-empty match Python. Regression: `routers::oauth::hermes_validation_tests`.
+
+---
+
+### 739. Rust `ConfigStore::update_key_secret` overwrote stored key `weight`/`enabled`
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/state.rs` (`ConfigStore::update_key_secret`)
+**Trigger:** Updating an OAuth key's rotated secret passed caller/default `weight` and `enabled` values into the `ON CONFLICT` update arm, wiping an admin-configured weight or disabled state on every token rotation.
+**Fix:** Both the update path and `ON CONFLICT` arm now touch only `secret` and `detached = 0`, preserving stored `weight` and `enabled` exactly as Python's secret-only update does.
+
+---
+
+### 740. Rust `CostEngine` merged provider-type prices over empty account scopes and rounded half-away from zero
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-cost/src/lib.rs` (`merge_scoped`, `py_round`, `cost_with_status`, `cache_savings`)
+**Trigger:** Python `_merge_scoped` uses an `elif` chain: when `provider_name` is non-empty and present in `scopes` (even mapped to `{}`), `account_key_present` is set so the provider-type scope is NOT also merged, while `if scoped:` only overlays non-empty maps. Rust's boolean check fell through to the provider-type scope for `{}` account scopes. Separately `(x * 1e8).round() / 1e8` rounded binary-float products half-away from zero rather than Python's decimal half-even `round(x, 8)`.
+**Fix:** Ported the exact `elif` presence flag + `if scoped:` non-empty overlay semantics; added `py_round` using Rust's exact binary-float decimal formatter (`format!("{x:.prec$}")`, ties-to-even like CPython `round`) and used it in `cost_with_status` and `cache_savings`. Regression: `wiwi-cost` lib tests (14 passed, clippy clean).
+
+---
+
+### 741. Rust `ConfigStore` lacked Python `_migrate` schema upgrades and `idx_stored_responses_created` index
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/state.rs` (`ConfigStore::startup`, `migrate`, `widen_pg_floats`)
+**Trigger:** Starting the Rust backend against a SQLite or Postgres database created by an older wiwi release left `providers` missing `extra_headers`/`round_robin`/`enabled`/`alias_id`/`detached`, `provider_keys.detached`, `deployments` missing `detached`/`rpm`/`tpm`/`timeout`/`max_tokens`/`prompt_cache`, `model_prices.cache_creation_input_cost_per_token`, PG `real` price/timeout columns, and foreign-key/response-created indexes — causing column-not-found SQL errors or wrong REAL precision. `stored_responses` also never got `idx_stored_responses_created`.
+**Fix:** Ported `ConfigStore._migrate` (`migrate()`, `table_columns()`, `widen_pg_floats()`) invoked after legacy price-json migration inside `startup`, plus the three FK index DDLs and `idx_stored_responses_created` in the DDL list. Regression: `wiwi-server` startup/DB integration tests (`route_parity`, `backup`, `response_store_sm`).
+
+---
+
+### 742. Rust `SpendBuffer` was never wired and `record_spend` mis-handled `budget_reserved` and true-up failures
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/state.rs` (`init_db`, `shutdown`, `AppState.spend`), `wiwi-rust/crates/wiwi-server/src/app.rs` (`record_spend`), `wiwi-rust/crates/wiwi-server/src/routers/system.rs` (`/health`)
+**Trigger:** `wiwi_settings.spend_batching_enabled` parsed cleanly but `AppState` never constructed an `AuthService` `SpendBuffer` (and `/health` hardcoded `spend_flush_failures: 0`), so batched settlement never ran. On the direct path `record_spend` mishandled reservation release and `update_spend` failure: an `update_spend` DB error did not run `apply_spend_trueup` / report success correctly, and reservation release errors silently cleared `budget_reserved`.
+**Fix:** `init_db` builds and starts `SpendBuffer` when `spend_batching_enabled` (`auth.set_spend_buffer`, stores on `AppState.spend`) and `shutdown` stops it (final flush). `record_spend` ports Python: batched `spend.charge` + `budget_reserved = 0.0` + `maybe_flush_near_cap`; non-batched `update_spend` `Err` runs `apply_spend_trueup` and treats successful true-up as recorded; over-cap `Ok(false)` true-up failure increments `spend_charge_failures`; reservation release error increments `spend_charge_failures` and preserves `ctx.budget_reserved`. `/health` reads live `SpendBuffer.flush_failures`.
+
+---
+
+### 743. Rust SPA catch-all served `index.html` with HTTP 200 on unmatched API paths and ignored `prometheus_path`
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/spa_static.rs`, `wiwi-rust/crates/wiwi-server/src/app.rs`, `wiwi-rust/crates/wiwi-server/src/routers/system.rs`, `wiwi-rust/crates/wiwi-server/src/state.rs`
+**Trigger:** Unmatched `/v1/...` or `/admin/...` paths fell through to the SPA handler and got `200` HTML (scrapers/monitors read green on a broken route; clients failed JSON parsing on HTML). `/metrics` was hardcoded even when `router_settings.prometheus_path` configured a different route. Python `_api_404` answers JSON 404 in the caller's dialect.
+**Fix:** `SpaStatic` gained `metrics_path` and an `_api_404` port (exempts `/admin/ui` and `/admin/ui/`): `/v1/messages*` gets Anthropic `error_body`, `/v1/responses*` Responses `error_body`, other `/v1*` Chat `error_body` (with `rid`), other API prefixes `{"detail":"Not Found"}`, all with `Cache-Control: no-store` and `x-wiwi-request-id`; no-static-dir fallback also returns JSON 404. `system::router(&metrics_path)` registers the configured `prometheus_path` and `SpaStatic` skips it. Regression: `spa_static::tests::api_prefixes_return_json_404_not_spa_html`, `route_parity`.
+
+---
+
+### 744. Rust admin model-group, alias, deployment, `:path` routes and `ConfigStore` CRUD diverged from Python
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs` (model-group/alias slice), `wiwi-rust/crates/wiwi-server/src/state.rs` (`ConfigStore` CRUD and `apply_stored_config`)
+**Trigger:** (a) FastAPI `:path` parameters (`/admin/model-groups/{name:path}`, `.../deployments`, `/admin/pricing/{model_id:path}`, `/admin/cline/settings/default-models/{model_id:path}`) only matched single segments in Rust so slash-containing names/model ids (`openai/gpt-5`) 404'd at the router. (b) `PATCH /admin/model-groups/{name}` weights mutated router state non-atomically / rebuilt deployments losing cooldown/limits/pool state, and group strategy changes didn't validate or call `set_strategy`. (c) Alias batch validation missed Python's `_validate_alias_batch` validation order, exact messages and cycle detection, and persisted diffs didn't emit null tombstones against the YAML base. (d) `ConfigStore` CRUD diverged on `detached` tombstones vs hard deletes, rename cleanup, `update_key`/`upsert_key_routing`/`add_deployment` preserving unspecified limits/secrets, and `_load_db_config` applying tombstones/limits/weights/aliases in place.
+**Fix:** Added `{*rest}` catch-all routes with suffix parsing returning Python's 405 (`allow: POST, DELETE`) / 404 bodies; `patch_model_group` validates all weights then persists then updates weights in place (`router.update_deployment_weight`) and calls `router.set_strategy` with `current_strategy()`/`effective_aliases()` in views; ported `_validate_alias_batch` (exact messages, order, cycle check, `live` `IndexMap`) and `overlay` diff against `alias_yaml_base` with null tombstones (`alias_yaml_base` snapshot initialized at startup); ported `ConfigStore` `_load_db_config` (`apply_stored_config`) and Python-exact `add_provider`/`upsert_provider_row`/`update_provider_renamed`/`delete_provider`/`add_key`/`update_key`/`update_key_secret`/`upsert_key_routing`/`delete_key_with_hard`/`add_deployment`/`upsert_deployment`/`delete_deployment`. Regression: `admin::alias_batch_tests`, `route_parity::multi_segment_path_params_reach_their_handlers`.
+
+---
+
+### 745. Rust admin `validation.rs` numeric parsing rejected Python-valid floats and overflowed before range checks
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/validation.rs` (`finite_float`, `integer`)
+**Trigger:** String floats with Python underscores (`"1_0"`) failed `parse::<f64>`; string integers (`"+1_000"`) failed plain integer parse or overflowed `i64` and fell into generic parse errors instead of Python's `"must be at most …"` / `"must be at least …"` messages (Python arbitrary-precision ints compare against min/max first).
+**Fix:** `finite_float` uses `parse_py_float_str` with underscore validation; `integer` uses `parse_py_int_str` to `i128` and checks `minimum`/`maximum` before narrowing to `i64`. Regression: `validation` unit tests.
+
+---
+
+### 746. Rust wire `n` and `logprobs`/`echo` validation diverged from Python `in (None, 1)` / `in (None, False)` equality
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-wire/src/openai_chat.rs`, `openai_completions.rs`
+**Trigger:** Python checks `body.get("n") not in (None, 1)` (so `1.0` and `true` pass via Python equality while `0` fails) and `logprobs`/`echo` `not in (None, False)` (so numeric `0` and `0.0` pass via `0 == False`). Rust originally rejected `1.0`/`true` for `n` (fixed earlier in session) and rejected numeric `0` for `logprobs`/`echo`.
+**Fix:** `n` checks `is_null || as_f64 == Some(1.0) || == Bool(true)` in both OpenAI codecs; `logprobs`/`echo` also accept `Value::Number` with `as_f64() == Some(0.0)`. Regression: `openai_completions::tests::logprobs_and_echo_accept_false_zero_and_null_only` (`wiwi-wire` 215 lib tests pass, clippy clean).
+
+---
+
+### 747. Rust gateway attempt/stream execution diverged from `gateway.py` decode, latency, 401-retry and `StreamError` rules
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-core/src/gateway.rs`
+**Trigger:** (a) Latency and price were computed before response decode succeeded, and decode failures lacked Python's `decode_error` outcome and exception suffix (`JSONDecodeError`/`AttributeError`) and non-200 latency recording. (b) 401 token-refresh retry could rebuild/misuse the request body and mapped a transport error on the retry to the wrong error type instead of `502 api_connection_error`. (c) `complete_via_stream` drained the stream channel sequentially so a buffered stream exceeding the 4096-slot channel deadlocked. (d) Leftover tool calls at stream end were not flushed sorted/repaired with advisory validation; `StreamError` didn't map partial billing; success price wasn't unconditionally refreshed from `self.price`; `flatten_request_text` missed Python `or` fallbacks for empty strings.
+**Fix:** Ported all of the above in `gateway.rs` (`decode_attempt`/`_call_once` ordering, decode error outcome naming, non-200 latency timing, 401 retry body reuse and 502 mapping, concurrent channel drain in `complete_via_stream`, sorted/repaired leftover tool flush + advisory validation, `StreamError` partial billing, unconditional `self.price` on success, empty-string `or` fallbacks). Regression: `wiwi-core` lib tests (25 passed, clippy clean).
+
+---
+
+### 748. Rust router retry `last_err`, deployment rebuild detachment, pool sharing and rename helpers diverged
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-router/src/retries.rs`, `deployment.rs`, `key.rs`, `router.rs`
+**Trigger:** The `Err(e)` retry arm in `retries.rs` didn't store `last_err = Some(e.clone())`, losing the final upstream error on exhaustion. `Deployment::with_provider`/`with_weight`/`with_limits` didn't preserve shared deployment state/`id` cleanly; cloning a `ProviderAccount` for rename detached its smooth-WRR key pool cursor; `upsert_provider` replaced deployments instead of rebinding in place; and tombstone-aware rename/alias/weight/limit helpers (`rename_provider`, `take_deployments_matching`, `set_provider_alias` returning `Result`) were missing for admin/provider persistence.
+**Fix:** Set `last_err` on `Err(e)`; Arc-shared deployment state across `with_*` builders preserving `id`; Arc-shared `ProviderAccount` pool plus `clone_renamed(new_name)`; `upsert_provider` rebinds deployments in place; added `rename_provider`, `take_deployments_matching`, `update_deployment_weight`, `update_deployment_limits`, `current_strategy`, `effective_aliases`, and `set_provider_alias(&str, Option<String>) -> Result<(), String>`. Regression: `wiwi-router` lib tests (46 passed, clippy clean).
+
+---
+
+### 749. Rust `AuthService` limit parsing/binding and spend-buffer hooks diverged from Python
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-auth/src/lib.rs`, `service.rs`, `spend_buffer.rs`
+**Trigger:** `coerce_limit` used Rust float parsing (rejecting Python underscore digit strings and failing the exact `"… must be a finite number"` check on `nan`/`inf`); `rpm`/`tpm` were bound as floats into integer columns (SQLite float affinity / Postgres integer bind mismatch); `SpendBuffer` lacked the `AuthService` wiring accessors and public `flush_failures` needed by the server.
+**Fix:** Made `ct_eq` public; `coerce_limit` parses Python float strings and enforces finiteness with Python's message; `rpm`/`tpm` bound as `SqlVal::Int` via `num_bind`; added `spend_buffer()`, `set_spend_buffer(...)`, `spend_flush_failures()`, and public `SpendBuffer.flush_failures`. Regression: `wiwi-auth` lib tests (70 passed pre-followup, 77 after followup in #756, clippy clean).
+
+---
+
+### 750. Rust `ResponseStore::sweep` queried SQLite/Postgres every tick instead of gating on pending-write/maintenance due time
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/state.rs` (`ResponseStore`)
+**Trigger:** Python `ResponseStore` tracks `_pending` write timestamps and `_next_maintenance` so a tick before the oldest write's TTL (and before the maintenance threshold) issues NO SQL — keeping a scale-to-zero database (Neon) asleep (AUDIT #604). Rust ran `DELETE FROM stored_responses` on every sweeper interval.
+**Fix:** Added interior-locked `pending: VecDeque<f64>` (pushed in `put`) and `next_maintenance` (initially `0.0`, so the first pass always sweeps). `sweep()` returns `Ok(0)` without SQL unless due, then runs the TTL-bounded DELETE, drops `pending < cutoff` timestamps and sets `next_maintenance = now + ttl_s`. `sweep` signature unchanged. Regression: `wiwi-server` `response_store_sm` tests.
+
+---
+
+### 751. Rust `LogRetention` worker existed in `wiwi-logging` but was never started by the server
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/state.rs` (`AppState::init_db`, `AppState::shutdown`)
+**Trigger:** Python `app.py` creates and starts `LogRetention(self)` in `init_db` after attaching `DBSink` so `request_logs` and `audit_logs` roll into `request_rollups` and prune by `log_retention_days`/`log_max_rows` on `log_prune_interval_s`. Rust `LogRetention` was fully implemented in `wiwi-logging` but had zero callers in `wiwi-server`, so the tables grew without bound.
+**Fix:** `AppState` gained `log_retention`; `init_db` constructs it right after `self.logs.set_db_sink(...)` with a `Weak<AppState>` live-config closure (no reference cycle, non-blocking `try_read`) and starts it; `shutdown` takes and `.stop().await`s it.
+
+---
+
+### 752. Rust `main.rs` skipped Python `lifespan` background workers (OAuth refresh + 401 hooks, version refreshers, journal TTL loop, Cline defaults)
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/main.rs`, `wiwi-rust/crates/wiwi-server/src/state.rs`, `wiwi-rust/crates/wiwi-streaming/src/tape_store.rs`
+**Trigger:** Python `lifespan` starts `ClineAutoRefresh` and `HermesAutoRefresh` AND registers their on-demand gateway 401 refresh hooks, runs `OpencodeVersionRefresh` and `ClineVersionRefresh`, sweeps stale stream journals at boot, probes the journal dir's writability (logging `stream_journal_dir_unwritable` non-fatally), starts the journal TTL sweeper (`min(60, max(1, ttl/4))`), and reconciles stored `cline_settings:default_models` across all Cline accounts. Rust `main.rs` called only `init_db` and `create_app` — tokens expired mid-session with no 401 rotation, user agents/fingerprints went stale, and journal sweeper `start()` was never called. `shutdown` also left version-refresh tasks running.
+**Fix:** `main.rs` now runs the journal startup sweep + `.writable` writability probe + `journals.start(...)` (when `stream_journal_enabled`), calls `state.start_oauth_refreshers().await` (which wires the gateway 401 hooks), starts and stores `OpencodeVersionRefresh`/`ClineVersionRefresh` on `AppState`, and runs `apply_stored_cline_defaults()` (one deployment per Cline account under `cline:<model_id>`, persisted via `ConfigStore::add_deployment`). Added `JournalStore::dir()`/`ttl_s()` getters; `shutdown` stops journal sweeper and both version refreshers. Also closes `RedisRateLimiter` on shutdown.
+
+---
+
+### 753. Rust `parse_retry_after` accepted `NaN`/`inf`/negative delays and rejected valid HTTP-dates Python accepts
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-recovery/src/lib.rs` (`parse_retry_after`)
+**Trigger:** Python `parse_retry_after` returns `None` for non-finite float strings (`nan`, `inf`) and clamps negative floats to `max(0.0, seconds)` — a `Retry-After: inf` in Rust produced `Some(inf)`, making cooldowns never expire (`now >= inf` always false), and `Some(NaN)` poisoned backoff math. For HTTP-dates Rust used `chrono::DateTime::parse_from_rfc2822`, which rejects dates whose weekday doesn't match the calendar date and rejects RFC 850/asctime/numeric-offset variants that Python's `email.utils.parsedate_to_datetime` accepts.
+**Fix:** Float branch returns `None` for non-finite and `Some(secs.max(0.0))` otherwise (without falling through to date parsing, matching Python). Date branch strips any leading weekday token and parses IMF-fixdate (`GMT`/`UTC` or numeric `%z` offsets), RFC 850 (`%d-%b-%y`) and asctime (`%b %e`) formats without weekday cross-checking. Regression: `wiwi-recovery` lib test `retry_after_matches_python_finite_clamp_and_dates` (7 lib tests pass, clippy `-D warnings` clean).
+
+---
+
+### 754. Rust `bai` provider type resolved to `OpenAIAdapter` and NIM tool helpers swallowed/rendered values wrongly
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-providers/src/registry.rs`, `nim_native_tools.rs`, `nim_tool_schema.rs`
+**Trigger:** Python `registry.py` registers `bai` in `_SINGLETONS` (`BAIAdapter`) and `fresh_adapter` checks `provider_type == "bai"` BEFORE `_OPENAI_WIRE_TYPES`, but Rust checked `OPENAI_WIRE_TYPES` (which contains `bai`) first — so every `bai` deployment ran the generic `OpenAIAdapter` and never used `BAIAdapter`. Also in `nim_native_tools.rs`: `coerce_text` silently returned `Value::String` on invalid typed argument text instead of raising `NimToolProtocolError("invalid tool argument value: …")`; `_schema_type` early-returned on multi-type `type` lists instead of falling through to `oneOf`/`anyOf`; `enum`/`const` stringified booleans/null as JSON `"true"`/`"null"` instead of Python `str()` `"True"`/`"False"`/`"None"`. `nim_tool_schema.rs` cache hits didn't move entries to MRU end (`move_to_end`), evicting FIFO instead of LRU. `registry.rs` also lacked `UNFRAMED_STREAM_PROVIDERS`.
+**Fix:** `fresh_adapter` checks `bai` before `OPENAI_WIRE_TYPES` and `get_adapter` delegates to `fresh_adapter` + `reset()`; added `UNFRAMED_STREAM_PROVIDERS`; propagated `NimToolProtocolError` from NIM argument coercion with Python `str()` rendering and `oneOf`/`anyOf` fallback; made schema sanitize cache hits MRU-recency updates. Regression: `wiwi-providers` lib tests (154 passed, clippy clean).
+
+---
+
+### 755. Rust rate limiter diverged from Python on Redis member costs/fallback, window pre-creation and first-sweep suppression
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-ratelimit/src/lib.rs`, `wiwi-rust/crates/wiwi-ratelimit/src/redis.rs`
+**Trigger:** (a) Redis token reservation clamped `est_tokens` at 0 in member cost strings (`cost = est_tokens if is_token else 1` unclamped in Python `redis.py`). (b) Unparseable ZRANGE member costs were silently `filter_map`d and decode errors `unwrap_or_default`ed, continuing admission with partial sums instead of Python's `except Exception` fallback to `self._memory.check(...)` *without* undoing reservations. (c) `record_tokens` matched `splitn(3, ':').nth(2)` instead of `m.split(":")[2]` (diverges for `request_id` containing `:`) and continued after per-scope ZRANGE errors where Python's outer `try/except: pass` breaks the scope loop. (d) Memory `check` created windows lazily inside the admission loop so an early refusal skipped creating later windows (`_window` materializes all before checking in Python). (e) `last_sweep` started at `0.0` while `clock::monotonic()` starts near 0, suppressing the first 5s over-cap sweep (`window_count` > 10,000).
+**Fix:** All five fixed in `wiwi-ratelimit` plus `RedisRateLimiter::close()` added (mirrors `redis.py` `close()` — later Redis calls fail and fall back to local memory, wired into `AppState::shutdown`). Public limiter signatures unchanged. Regression: `wiwi-ratelimit` tests including an in-process RESP2 mock Redis server (23 passed, clippy `-D warnings` clean).
+
+---
+
+### 756. Rust virtual-key format, session HMAC case sensitivity and PBKDF2 `iters=0` verification diverged from `wiwi/auth`
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-auth/src/keys.rs`, `users.rs`, `service.rs`, `lib.rs`
+**Trigger:** (a) Generated virtual keys were `sk-wiwi-` + 64 lowercase hex chars instead of Python `PREFIX_VIRTUAL + secrets.token_urlsafe(32)` (43 unpadded base64url chars, 51 total). (b) Session cookie signatures were hex-decoded before comparing, accepting uppercase/mixed-case hex that Python's case-sensitive `hmac.compare_digest(sig, expected_hexdigest)` rejects. (c) `iters = "0"` in a stored password hash ran `for _ in 1..iters` — i.e. 1 PBKDF2 iteration — which could verify a hash OpenSSL's `pbkdf2_hmac` rejects (`ValueError` for `iters <= 0`, `OverflowError` for `>= 2^31`), and `int(iters)`/`bytes.fromhex()` Python string syntax (whitespace, `+`, `_`, between-pair ASCII spaces) was mishandled. (d) Session `exp` and limit strings rejected Python `float()` whitespace/underscore syntax, and `str.strip()` equivalents missed Python's extra whitespace codepoints U+001C..=U+001F (`py_strip`). (e) `_sweep_cache` retained `> cutoff` (`o >= cutoff` needed) evicting `len//2 + 1` entries instead of Python's `len(self._cache) // 2`.
+**Fix:** Keys now encode 32 random bytes as unpadded base64url; cookie HMAC compares `sig.as_bytes()` against lowercase hex string with `ct_eq`; password `iters` parsed with Python `int()` rules restricted to `1..=i32::MAX` and `hex_decode` skips ASCII whitespace only between byte pairs; `exp`/`coerce_limit`/lane/username parsing use Python `float()`/`str.strip()` rules (`py_strip`); `_sweep_cache` uses `>= cutoff`. Public API signatures unchanged. Regression: `wiwi-auth` tests incl. CPython reference vectors (77 passed, clippy `-D warnings` clean).
+
+---
+
+### 757. Rust `/auth/login`, `/auth/signup`, `/auth/logout` and `/auth/playground-key` returned wrong codes/types on edge cases
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/auth.rs`
+**Trigger:** Non-string `login` `username` was coerced to `""` and consumed a brute-force throttle slot before returning 401 (Python returns 401 `"invalid credentials"` before throttle reservation); `password` absent vs non-string handling diverged; DB failures from `users.verify` were swallowed into `401 invalid credentials` and `create_user` DB errors into `409 already taken` (Python lets DB errors surface as 500 `api_error` while only validation/conflict errors map to 401/409/400); `master_key` branch coerced non-string config values differently and didn't use Python truthiness + `ct_eq` uniformly; anonymous `/auth/playground-key` returned `"not authenticated"` instead of the `CurrentUser` guard body `"authentication required"`; `logout` cookie clear included `HttpOnly` unlike Starlette `delete_cookie`.
+**Fix:** All handlers aligned with `wiwi/server/routers/auth.py` (throttle scope sharing case-insensitively, exact cookie attributes `wiwi_session=; Max-Age=0; Path=/; SameSite=Lax` on logout and full attributes on login/signup, dropping cached playground bearer on logout). Regression: `wiwi-server/tests/auth_router_parity.rs` (4 integration tests driving `create_app` via `oneshot`, all passing).
+
+---
+
+### 758. Rust request guards, cookie parsing, unpriced policy and admission reserve diverged from `app.py`/`dependencies.py`
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/app.rs`
+**Trigger:** `bearer_token` slicing panicked on short/non-ASCII auth headers; `session_cookie` picked the first duplicate `wiwi_session` and ignored Starlette `http.cookies` unquoting (quotes, backslash, octal escapes, latin-1); `resolve_current_user` minted master synthetic sessions without constant-time compare or when master key was unconfigured; `require_user`/`require_admin` emitted wrong messages (`"not authenticated"` vs `"authentication required"`, `"admin role required"`); over-budget 402 formatted `10.0` as `10` instead of Python `str(float)`; `unpriced_model_policy=reject` ran after the model allowlist instead of before (and `warn` lacked `x-wiwi-unpriced-model` on SSE/success); admission budget reservations were not priced from first priced deployment rates (`_admission_reserve`, 256 output-token default) and reservation-store errors produced spurious 402s instead of degrading to post-hoc settlement.
+**Fix:** All ported in `app.rs` (`bearer_token`, `session_cookie` last-wins across multiple `Cookie` headers + unquote, constant-time `ct_eq`, exact guard bodies/messages, `str(float)` budget message, unpriced policy ordering and sanitized header tag, priced admission reserve + `max(1, est)` sizing, reservation-store error degrade-to-post-hoc with `spend_charge_failures` log and limiter-slot release on 402, merged-history estimate sizing, `perf_timings` `x-wiwi-timings` stage deltas, consistent `success_headers` on cache-hit/singleflight/normal paths). Regression: `tests/pipeline_parity.rs` (6 tests) and full `wiwi-server` suite green.
+
+---
+
+### 759. Rust request body 413 cap, `/V1` path handling, request-id/latency headers and sliding session cookie diverged
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/app.rs` (`create_app`, `json_body`, `json_response`)
+**Trigger:** Python middleware enforces early `Content-Length` > `max_body_mb * MiB` 413 with dialect-correct body and `x-wiwi-request-id` (exempting `/admin/backup/import` and leaving non-digit `Content-Length` alone), and also caps streamed/chunked bodies; Rust relied on axum's default `Json` extractor rejection (422/415 or wrong body type). Python normalizes uppercase `/V1` / `/V1/...` to `/v1` before routing; Rust 404'd or served SPA HTML. Python emits `x-wiwi-request-id` (16 lowercase hex) and `x-wiwi-latency-ms` and renews `wiwi_session` cookies at half-TTL sliding windows; Rust omitted these.
+**Fix:** Added outer middleware/service wrapper around the router (`/V1` rewrite runs pre-match), digit `Content-Length` cap with exact dialect 413 bodies (incl. `/v1/completions` chat envelope), bounded stream body reader in `json_body` agreeing with the cap, `Content-Length` on `json_response`, `x-wiwi-request-id` echo/generation + request-header seed (matching Anthropic `request_id`), `x-wiwi-latency-ms` (not on early 413), and half-TTL sliding `wiwi_session` cookie renewal middleware without stacking cookies. Regression: `route_parity::oversized_body_is_a_dialect_413_not_the_extractor_default` and `pipeline_parity` tests.
+
+---
+
+### 760. Rust admin virtual-key handlers and `PATCH /admin/users/{id}` diverged from Python schemas and `key_admin.py`
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs`
+**Trigger:** `POST /admin/keys/generate` validated fields in wrong order, mis-handled blank/non-string `priority` and non-admin 403 vs 400, emitted Python-repr lane errors wrongly, coerced `rpm`/`tpm` loosely, used wrong `alias` default (`name or alias`) and omitted `note` and `custom_key` audit source. `POST /admin/keys/{id}/disable` with empty body failed instead of defaulting `disabled=true` and checked ownership before strict-bool validation. `PATCH /admin/keys/{id}` returned 400 instead of `403 "field '<f>' may only be set by an admin"` for non-admin fields, didn't `exclude_unset` project `UPDATABLE_FIELDS`, serialized `rpm`/`tpm` as ints instead of `VirtualKeyResponse` floats, and `/admin/keys` `priority_lanes` was a map instead of a list. `patch_user` lacked the `user_mutation_lock` atomic read-modify-write guard, `AuthError::Invalid` vs DB 500 split, and disable-time `expire_keys(0)` + cached playground bearer drop.
+**Fix:** Ported schema-order validation and messages, strict bool handling, `integer` coercion with `MAX_INT64`/`allow_string`, Python projection, lane/role 403s, float `rpm`/`tpm` serialization, `priority_lanes` list, `user_mutation_lock` covering check+write, `disabled` strict bool (null allowed), `expire_keys(..., 0)` + `pg_bearers.drop_key` on disable. Regression: `tests/admin_rest_parity.rs` (8 tests) and `cache_wiring` (6 tests) green.
+
+---
+
+### 761. Rust admin pricing/provider/provider-key CRUD and Cline default deployment helpers diverged from Python
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs` (pricing, providers, keys sub-routes, Cline defaults)
+**Trigger:** Pricing rounding helpers used non-banker's rounding (`round1/3/6/12` now use `wiwi_cost::py_round`, verified against Python `round` on 5,000 random cases with 0 mismatches); scope validation error listed account names instead of `sorted(PROVIDER_TYPES)`. Provider POST ignored `provider_create_lock`, wrong default `timeout_s=120.0`/`round_robin=true` and returned wrong status/shape. PATCH renamed providers without updating live price-scope keys and tombstones consistently or preserving `alias_id` when omitted; DELETE didn't delete `cline_oauth:<name>` settings and left un-tombstoned deployments/price scopes. Provider keys `patch` partially mutated state before failing later validation. `export`/`import` missed secret-bearing `extra_headers` export, `?provider=` filter/audit order, whole-batch per-index validation messages and alias future-map claims. Provider `test`/`models` lacked `_parse_models_response` (Gemini `models[].name` tail handling, malformed JSON → `[]`, sorted ids), 30s/15s timeouts with 5s connect timeout, integer `latency_ms`, redacted URLs and Python error etypes/statuses. `apply_cline_defaults` only deployed to the FIRST Cline account, skipped DB persistence and forced `prompt_cache=true`; `delete_cline_default` deleted bogus `-{i}` rows.
+**Fix:** Full Python parity ports for pricing, provider POST/PATCH/DELETE (including `update_provider_renamed` + YAML `ConfigStoreNotFound` fallback + rename tombstones, live `router.rename_provider`, per-deployment tombstones, `detached=1` tombstone on delete, `{"deleted":true,"name":...,"detached_deployments":[...]}` response), key add/patch/delete (`upsert_key_routing` secret preservation on routing edits), `export`/`import`, `test`/`models`, and `apply_cline_defaults` looping every Cline account with `store.add_deployment`, `prompt_cache: false` and proper `delete_cline_default` tombstones. Regression: `tests/admin_rest_parity.rs` and existing `backup` tests all pass.
+
+---
+
+### 762. Rust admin logs/stats/cache/backup HTTP parameter validation silently coerced bad inputs instead of 400
+
+**Severity:** 🟡 Medium · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs`
+**Trigger:** Non-integer `minutes`/`limit`/`hours` query params silently fell back to defaults instead of Python's 400 error body; `timeseries` checked `bucket`/`metric` after choosing the DB branch so invalid buckets queried the DB; `cache_invalidate` accepted arbitrary truthy strings for `all` instead of Pydantic's strict bool set (`true`/`false`/`1`/`0`/bool); backup import `log_days`/`log_limit` error text didn't match Python `int()` `invalid literal for int()`; import body size cap wasn't raised to `max(200, 4*max_request_body_mb)`; import applied `cline_default_models` even when `settings` was not a selected section and left it in the result body.
+**Fix:** Ported exact query/body parsing and 400 messages, `timeseries` validation order, Pydantic bool set for `all`, backup `log_days`/`log_limit` messages, import body limit `max(200, 4*max_request_body_mb)`, sorted unknown-section error message, and `cline_default_models` pop + apply only when `settings` selected. Regression: `admin_rest_parity`, `backup` and `route_parity` tests green.
+
+---
+
+### 763. Rust realtime route applied `open_timeout` to the whole session and logged rows with empty `key_id`; `/public/models` missed live aliases
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/realtime.rs`, `public.rs`, `v1.rs`
+**Trigger:** Rust applied `open_timeout = 10.0` as a timeout over the *entire* realtime relay session rather than just `connect_async_tls_with_config` — every realtime session longer than 10s was cut off and misreported as a 502 with missing usage. Realtime session `RequestContext` never set `ctx.auth` or `ctx.group`, so log rows had empty `key_id`/`key_alias` and `pick_deployment` missed `ctx.auth`. Disabled/expired keys were refused with `"key disabled or expired"` instead of Python's `"invalid API key"`; unpriced gate didn't consult `cost.resolve(...)` row presence; `realtime_usage` didn't fall back to `response.usage` when top-level `usage` was non-object or coerce numeric strings/`int(x or 0)` defaults. `/public/models` read YAML-only `config.model_group_alias` so admin-created/changed aliases never appeared. `GET`/`DELETE /v1/responses/{id}` swallowed DB errors as 404, and playground route lacked Python's `state.auth is None` → 500 `"gateway not initialized"` guard.
+**Fix:** Scoped timeout to the upstream connect only; set `ctx.auth`/`ctx.group` on realtime context; aligned disabled-key message, unpriced `cost.resolve` gate, usage extraction/fallback rules, live `effective_aliases()` in `/public/models`, `api_error` 500 on stored-response DB errors, and playground auth guard 500. Regression: `tests/v1_backup_parity.rs` (8 tests), `realtime` suite (16 tests) and `response_store_sm` (5 tests) green.
+
+---
+
+### 764. Rust backup export/validate/apply diverged from Python on secrets, scopes, selected sections and secret-less merge
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/backup.rs`
+**Trigger:** Export leaked credential-bearing `extra_headers` (`authorization`, `x-api-key`, `cookie`, case-insensitive) even with `include_secrets=false`; emitted explicit `prompt_cache: false` (Python emits only when `true`); omitted scope-only-priced models from `prices` export; returned wrong error when DB uninitialized (Python 503 `api_error` `"no database engine is initialised"`); `read_all` OFFSET pagination stopped after page 1 whenever caller requested `id` (e.g. `audit`); validated/counted unselected sections (violating AUDIT #510); skipped Python numeric bounds (`rpm`/`tpm`/`max_tokens` ≥ 1, `timeout` > 0, rates ≥ 0) and treated `prompt_cache: null` as `false` instead of leaving target untouched. Apply replaced target `extra_headers` (losing target secret headers), applied provider alias claims order-dependently, overwrote secrets or skipped routing updates on secret-less key merges, removed+re-added deployments losing live health/inflight state, wrote 0-rate base price rows for pure scoped prices (and replaced whole scope objects instead of merging fields), failed user PK collisions instead of re-keying `bk<username>`, and returned extra/wrong response keys (`sections`, `cline_default_models` in result map, `users` count when unselected).
+**Fix:** Ported Python export redaction/shapes/pagination, selected-only validation/counts with shared `validation` bounds (`allow_string=True`, `MAX_INT64`), full `validate_aliases` checks on merged live map (`fork=true` rejection, cycles, group/provider-alias shadowing), two-pass order-independent `set_provider_alias` release/re-apply (409 `BackupError` on conflicts) with `extra_headers` merge, `apply_keys` via `upsert_key_routing` (secret-less) vs `add_key` (with secret), `apply_deployments` in-place `update_deployment_weight`/`update_deployment_limits` + `upsert_deployment` verbatim null/absent semantics, `apply_prices` merging scope fields without 0-default base rows, `apply_users` collision re-keying, and exact HTTP result map keys. Regression: `tests/backup.rs` (6 tests) and `tests/v1_backup_parity.rs` (8 tests) green.
+
+---
+
+### 765. Rust `HealthHealer` was absent while `healer:` settings and router probation hooks existed
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-server/src/healer.rs` (new), `src/lib.rs`, `src/main.rs`, `src/state.rs`
+**Trigger:** Python `lifespan` creates `HealthHealer(state.router, state.config.healer, log_proxy=...)` and starts it (no-op unless `healer.enabled`). Rust parsed all `HealerSettings` fields and implemented router/deployment/key `probation`/`mark_recovered` hooks, but had no `HealthHealer` worker anywhere — cooling/invalid keys and cooled deployments never recovered early into probation when `healer.enabled: true`.
+**Fix:** Ported full `HealthHealer` into `wiwi-server/src/healer.rs` on monotonic clock: sick-key/cooled-dep pair collection with `enabled`/status/cooldown expiry filtering, dedup, circuit `blocked` and `min_probe_interval_s` gating and `max_probes_per_sweep` blast-radius cap; concurrent group probes under `Semaphore(PROBE_CONCURRENCY=4)`; 1-token probes via `fresh_adapter` + `probe_request` (`force_stream` aware, `build_request_url` Gemini key/`build_url_for_key`, extra headers merged, 5s connect / `probe_timeout_s` per-request timeout); 200-body error-envelope detection via `probe_verdict` (incl. `UNFRAMED_STREAM_PROVIDERS`), exact verdict table for `Healthy`/`AliveThrottled`/`CredsRejected`/`CredsValidModelBad`/`Unreachable` (`MODEL_BAD_DEAD_STREAK` logs error and never marks key dead per AUDIT #537), key/dep circuit breakers, live pool mutation via `ProviderAccount::update_key`, exact `log_proxy` announcement strings. Wired into `AppState.health_healer` started in `main.rs` with `logs.log_proxy` forwarding and stopped in `shutdown`. Regression: 5 unit tests in `healer::tests` (probation restoration, circuits, 429 `Retry-After` cooling extension, blast radius, model-bad recovery after backoff) — all pass.
+
+---
+
+### 766. Rust SSE UTF-8 recovery, partial JSON repair, coalescing size and `merge_logprobs` diverged from Python
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-streaming/src/sse.rs`, `partial_json.rs`, `coalesce.rs`, `deltas.rs`, `validation.rs`
+**Trigger:** `IncrementalUtf8::decode` emitted one `U+FFFD` per byte on truncated UTF-8 sequences at EOF (e.g. `E2 82` produced two replacements instead of one) and resynced mid-subpart, diverging from Python `codecs.getincrementaldecoder("utf-8")(errors="replace")` maximal-subpart semantics. `looks_like_payload` stripped only space/tab instead of Python `lstrip()` whitespace (`\x0b`, `\x0c`, NBSP, U+001C..=U+001F). `partial_json` used Rust `char::is_whitespace` (which excludes U+001C..=U+001F while Python `str.isspace()` includes them), missed Python's `prev_sig = ""` empty-substring membership quirk (`"" in "{[, :"` is True in Python, flagging a leading offset-0 comma malformed), and stripped BOM text unconditionally. `DeltaCoalescer` counted UTF-8 bytes toward `max_bytes` where Python `_buf_bytes` counts Unicode characters (`len(delta.text)`). `merge_logprobs` returned `None` when `acc` was empty/`None` instead of `new` and failed to overwrite explicit `null` entries in `acc`; `stream_error_type` returned `Some("")` for empty `etype` where Python `if d.etype:` is falsy. `validation.rs` formatted `missing`/expected lists with JSON syntax (`["a"]`, `null`) instead of Python `repr` (`['a']`, `None`).
+**Fix:** Rewrote incremental UTF-8 decoding on `std::str::from_utf8` `valid_up_to`/`error_len` maximal-subpart boundaries holding incomplete tails; added `py_isspace` matching Python `str.isspace()` and Python whitespace trimming in `partial_json`; matched `prev_sig` empty-string membership and BOM branch `.lstrip()` behavior; coalescer buffers by Unicode character count; fixed `merge_logprobs` and `stream_error_type`; added `py_value_repr`/`py_str_repr` in `validation.rs`. No public signatures changed. Regression: `wiwi-streaming` 136 lib tests pass and clippy `--all-targets -D warnings` clean; 20,000+ differential fuzz cases against `wiwi.streaming.*` showed 0 divergences (beyond documented `serde_json` `-0`/`1e400` number representation limits).
+
+---
+
+### 767. Rust BAI realtime URL was `None`, IFM dropped `top_k` despite advertising support, and base `max_tokens` fallback coerced values
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-providers/src/bai_adapter.rs`, `ifm_adapter.rs`, `ifm.rs`, `openai_adapter.rs`
+**Trigger:** (a) `BAIAdapter::realtime_url` returned `None` ("Chat Completions only" invented restriction), whereas Python `bai_adapter.py` inherits `OpenAIAdapter.realtime_url` (`wss://...` derived from base URL — listed in `with_realtime` in `tests/test_realtime.py:400`), so BAI `/v1/realtime` was refused. (b) `IFMAdapter::supports_top_k()` returned `true` but its inner `OpenAIAdapter` struct kept `supports_top_k = false` (checked by `inner.encode_request`), so `top_k` was dropped with a warning; `#[derive(Default)]` also bypassed `new()`. (c) `ifm.rs` `flatten_content` reported non-string truthy `type` values (e.g. `5`) as `"non-text"` instead of Python `str(ptype)` (`"5"`). (d) `OpenAIAdapter` deployment `max_tokens` fallback coerced `deployment_params["max_tokens"]` via `ir::coerce_int` and dropped non-integers, whereas Python uses `deployment_params.get("max_tokens")` verbatim when `g.max_tokens is None`.
+**Fix:** `BAIAdapter::realtime_url` delegates to `self.inner.realtime_url(base_url)`; `IFMAdapter` manual `Default` calls `new()` which sets `inner.supports_top_k = true`, plus explicit `realtime_url` `None` matching Python; `flatten_content` renders truthy non-string types via Python `str` (`True`, number strings); removed dead `_keep_imports`; `openai_adapter` fallback passes raw non-null `deployment_params.get("max_tokens")` value verbatim. Regression: `wiwi-providers` 180 lib tests pass and clippy `-D warnings` clean.
+
+---
+
+### 768. Rust Cline/Hermes auto-refresh and OpenCode/Cline version refreshers diverged from Python worker logic
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-providers/src/cline_auto_refresh.rs`, `hermes_auto_refresh.rs`, `opencode_version.rs`, `cline_version.rs`
+**Trigger:** Now that `main.rs` starts these workers (previously never started, AUDIT #752), their internal bugs mattered: (a) Cline `do_refresh` stored the raw `expires_at` string from the refresh response verbatim when present instead of `resolve_expires_at(expires_in)` — keeping tokens expiring inside the lead window perpetually due so they re-rotated on every sweep. (b) Cline `_owned_keys` treated `owned = Some("")` as a real fingerprint (matching no keys → rotating only `keys[0]`) instead of Python's falsy `if not owned` (all keys); empty dead error codes rendered `code: ` instead of `invalid_grant`; `start()` refused to restart after a finished task. (c) Hermes `do_refresh` accepted empty `access_token` (writing an empty bearer credential), overwrote a valid stored `refresh_token` with an empty rotated `refresh_token` instead of `result.get("refresh_token") or cred.get("refresh_token")`, and treated numeric-string `expires_at` (`"9999999999"`) as unparseable → due, causing needless single-use grant rotation. (d) `opencode_version`/`cline_version` `is_stale(now)` ignored or mixed `Instant` elapsed with the passed `now` argument instead of Python `(now - fetched_at) >= TTL_S` with `_fetched_at` default `0.0`; `get_cached_*` returned `""` instead of the fallback version on empty cached strings; `stop()` used `notify_waiters()` (lost wakeups when the loop was mid-fetch, hanging `stop`) instead of `notify_one()` (sticky permit like `asyncio.Event`).
+**Fix:** All four files aligned with Python (expiry always resolved via `resolve_expires_at`, empty-fingerprint falsy handling, non-empty `access_token` and refresh-token fallback, numeric-string `expires_at` parse, `start()` restart when finished handle, `f64` monotonic staleness timestamps honoring `now`, `or FALLBACK` on empty cached versions, `notify_one()` stop signal). Test-only `set_cached_for_tests` timestamp param changed from `Option<Instant>` to `Option<f64>` (zero external callers). Regression: `wiwi-providers` 180 lib tests pass and clippy clean.
+
+---
+
+### 769. Rust Cline OAuth rotation persistence swallowed DB errors and re-enabled disabled keys; error-code/ISO helpers mismatched Python
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-providers/src/cline_auto_refresh.rs`, `cline_oauth.rs`, `wiwi-rust/crates/wiwi-server/src/state.rs` (`cline_refresh_deps`)
+**Trigger:** (a) `ClineRefreshDeps::set_setting` returned `()` and its `state.rs` closure discarded `store.set_setting` `Err`, so when the DB write of a fresh rotated grant failed, `do_refresh` still wrote the pool keys, bumped the generation and cleared the circuit instead of taking Python's AUDIT #462 path: retain `_pending` in memory, leave pool keys alone (their fingerprints belong to the last durable record), return `False`, and re-persist on the next tick. `persist_pending` likewise ignored write failures. (b) `store_key_credential` in `state.rs` forced `k.enabled = true` in memory and `enabled=Some(true)` in `update_key` — a background token refresh silently re-enabled a Cline key an admin had disabled. Python `store_access_token` only sets `k.secret`, calls `k.recover(force=True)` and calls `update_key_secret(..., weight=k.weight, enabled=k.enabled)` preserving `enabled`. (c) `cline_oauth::extract_error_code` checked top-level `"code"` (which Python ignores) and failed on nested `{"error": {"code": ..., "type": ...}}` envelopes (Python: `err = err.get("code") or err.get("type")`, returning `str(err)` only if final `err` is a string), misclassifying Cline refresh `invalid_grant` vs transient failures. `parse_expires_at` only accepted strict RFC 3339 (`DateTime::parse_from_rfc3339`) and dropped fractional seconds, missing Python `datetime.fromisoformat` space-separated naive dates and `+0200` offsets.
+**Fix:** `ClineRefreshDeps.set_setting` now returns `Future<Output = Result<(), String>>`; `state.rs` closure maps `store.set_setting` `Err` to `Err(String)`; `persist_pending` returns `None` (retaining `_pending` without touching pool keys/generation/circuit) on `Err` and `do_refresh` stores `Pending { record, access_token, owned }` and returns `false` on `Err` (both with Python log event names). `store_key_credential` preserves `k.enabled`/`k.weight` via `update_key_secret` (no `enabled = true`). `extract_error_code` ports exact Python truthiness/nested rules; `parse_expires_at` (and `refresh_token` `expiresAt` handling) accepts RFC 3339 plus space/T-separated naive ISO with fractional seconds (UTC) and `+HHMM` offsets with sub-second precision. Regression: new unit tests `pending_record_db_failure_keeps_grant_and_skips_pool_writes_until_retry`, `extract_error_code_matches_python_nested_rules`, `parse_expires_at_accepts_python_fromisoformat_forms` — all pass in the 180-test `wiwi-providers` run.
+
+---
+
+### 770. Rust Anthropic Messages wire codec diverged from `anthropic_messages.py` on null inputs, big ints, stems, signatures and JSON dumps
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-wire/src/anthropic_messages.rs`
+**Trigger:** Twelve verified divergences found by differential fuzzing (~15k cases) against Python: (1) explicit `"messages": null` / `"tools": null` rejected with 400 instead of treated like absent (`is not None` check in Python); (2) tool `"type": null` dropped instead of decoded as a function tool; (3) oversized digit-string `max_tokens` overflowed `i64` and was silently dropped (uncapped request) instead of reaching `check_output_cap` and 400ing; (4) huge digit-string `thinking.budget_tokens` lost `"enabled"` mode and `"xhigh"` effort mapping (UPDATE.md Round 235 / AUDIT #692) by overflowing `i64` to `None`; (5) bare family stems (`tool_search_tool_bm25`, `tool_search_tool_regex`) not canonicalized; (6) `tool_reference`/`search_result`/`container_upload` fallback text used compact JSON instead of Python `json.dumps` (`", "`/`": "` separators, `ensure_ascii=True`, CPython float repr `1e-07`); (7) sync encode emitted `"signature": ""` when Python `if t.signature:` omits empty strings; (8) repeated builtin `tool_call` `id` dropped its second emission because suppression keyed on mutable `blocks_by_call` instead of a pre-pop snapshot of `_result_ids`; (9) empty-string `signature` on `ThinkingDelta` and pending/deferred signatures emitted `signature_delta: ""` and split thinking blocks where Python truthiness skips them; (10) `open_tool` sibling fallback for `close_block()` followed lowest numeric IR index instead of insertion order (`next(iter(self._tool_blocks))`); (11) deferred signature/text buffer cap counted UTF-8 bytes and sliced mid-codepoint instead of counting characters `len(text)`; (12) `note_unmodelled_params` `std::mem::take` wiped its dedup set update.
+**Fix:** All twelve ported in `anthropic_messages.rs` (saturating `coerce_int_ladder` for `max_tokens`/`budget_tokens` digit strings, exact `is not None`/`type` rules, local `canonical_anthropic` stem matching, `py_json_dumps`/`py_float_repr` matching stdlib separators/`ensure_ascii`/float repr, truthiness checks on signatures, `_result_ids` pre-pop snapshot set, insertion-ordered `tool_order`, char-counted deferred buffer and `chars` slicing, non-destructive unmodelled-params set update). Public signatures called by `wiwi-server` unchanged. Regression: 15 new/updated unit tests in `anthropic_messages.rs` (`wiwi-wire` 230 lib tests pass, clippy `-D warnings` clean; 19k+ differential cases and 4,115 float-formatting cases matched Python).
+
+---
+
+### 771. Rust OpenAI Responses codec missed tool-search `pattern` fallback and hosted tool schema default; `wiwi-ir` `canonical_for` missed bare stems
+
+**Severity:** 🟠 High · **Status:** fixed
+**Files:** `wiwi-rust/crates/wiwi-wire/src/openai_responses.rs`, `wiwi-rust/crates/wiwi-ir/src/builtin_tools.rs`
+**Trigger:** (a) Hosted tool search query extraction (`_query_from_args`/`_builtin_query` in Python, UPDATE.md Round 235 / AUDIT #691) falls back to `args["pattern"]` when `tool_search=True` and `query` is missing or non-string — in both sync `encode_response` and stream `close_tool`. Rust only read `query`, emitting wrong tool-search item queries. (b) `builtin_is_tool_search("tool_search_tool_regex")` returned `false` in Rust (emitting `web_search_call` instead of `tool_search_call`) because `wiwi-ir` `canonical_for` only checked `stem + "_"` prefixes and not Python's `wire_type == stem` exact match (`builtin_tools.py:139`), affecting ALL callers of `wiwi_ir::builtin_tools::canonical_for`. (c) Hosted tools decoded into `parameters_json_schema: {}` via `Tool::default()` where Python's `ir.Tool` default factory is `{"type": "object"}` (`wiwi/ir/types.py:219`). (d) `defer_loading` used loose boolean conversion instead of `wire_bool_opt`.
+**Fix:** Ported `query_from_args`/`builtin_query_for` `pattern` fallback for `tool_search=True` in both sync and stream paths (`builtin_query` signature preserved); fixed `wiwi-ir` `canonical_for` to `wire_type == stem || wire_type.starts_with(format!("{stem}_"))` (and kept local codec guard consistent); switched hosted `Tool` decoding to `Tool::new(...)` (which defaults `parameters_json_schema` to `{"type":"object"}`) and `defer_loading` to `wire_bool_opt`. Regression: `openai_responses` unit tests + `builtin_tools::tests::canonical_roundtrip` bare-stem assertions (`wiwi-wire` 230 lib tests and `wiwi-ir` tests pass, clippy `-D warnings` clean).
+
+---
 
 ## Archive index (fixed, newest first)
 
@@ -2693,5 +3052,3 @@ expired cache entries alive past their TTL.
 (preserving backdated-`stored_at` insertion semantics); deadlines are removed
 on every eviction/delete/clear path. Regression:
 `tests/test_fix_round236.py::test_memory_cache_ttl_survives_backward_wall_clock_jump`.
-**Fix (2026-12-25):** ported `wiwi/state_machines.py` into `wiwi-rust/crates/wiwi-core/src/state_machines.rs`: `StateMachine` (`state`, `fire`, `fire_with`, `explain`, `snapshot`, `illegal_count`, 8-entry per-instance history, `max_instances` eviction), all nine declarations (`DEPLOYMENT`, `KEY`, `BUDGET`, `OAUTH`, `RESPONSE`, `JOURNAL`, `HEALER`, `SESSION`, `CONFIG_OVERLAY`), `MACHINES`, `snapshot_all`, and the four derived state helpers (`deployment_state`, `budget_state`, `oauth_state`, `response_state`). Wired `RESPONSE` into `ResponseStore` (`state.rs`): `put` fires `put`, read-time expiry uses `response_state` and fires `expire`, a successful `delete` fires `delete`. Aligned `ResponseStore` with Python at the same time: `init_db` builds it only when `wiwi_settings.store_responses` is true with `response_store_ttl_s` (was hardcoded 3600s regardless of config); non-positive TTL never expires; `get`/`delete` let the master key (`key_id == "master"`) read/delete any key's response while other keys get `None` (404); corrupt non-array/non-object JSON is logged and treated as a miss. **Verification:** 4 unit tests in `state_machines.rs` + `wiwi-server/tests/response_store_sm.rs` (4 tests).
-

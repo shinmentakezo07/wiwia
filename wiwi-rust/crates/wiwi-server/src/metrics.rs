@@ -41,6 +41,28 @@ const HEADER: &str = r#"# HELP wiwi_requests_total Total number of requests.
 # TYPE wiwi_spend_charge_failures_total counter
 # HELP wiwi_realtime_usage_missing_total Realtime sessions that ended without a usage event (served but not priced).
 # TYPE wiwi_realtime_usage_missing_total counter
+# HELP wiwi_response_cache_backend_lookups_total Response-cache lookups by result (hit, stale_hit, miss).
+# TYPE wiwi_response_cache_backend_lookups_total counter
+# HELP wiwi_response_cache_backend_stores_total Response entries stored in the backend.
+# TYPE wiwi_response_cache_backend_stores_total counter
+# HELP wiwi_response_cache_backend_invalidations_total Response entries removed by invalidation or clear.
+# TYPE wiwi_response_cache_backend_invalidations_total counter
+# HELP wiwi_response_cache_backend_errors_total Redis backend operation failures.
+# TYPE wiwi_response_cache_backend_errors_total counter
+# HELP wiwi_response_cache_backend_degraded 1 when the response-cache backend is degraded (e.g. Redis unreachable).
+# TYPE wiwi_response_cache_backend_degraded gauge
+# HELP wiwi_response_cache_backend_entries Entries currently held by the memory response cache.
+# TYPE wiwi_response_cache_backend_entries gauge
+# HELP wiwi_response_cache_backend_bytes Payload bytes currently held by the memory response cache.
+# TYPE wiwi_response_cache_backend_bytes gauge
+# HELP wiwi_response_cache_avg_fill_seconds EWMA of upstream response fill latency in seconds (used by XFetch).
+# TYPE wiwi_response_cache_avg_fill_seconds gauge
+# HELP wiwi_semantic_cache_lookups_total Semantic response-cache lookups by result.
+# TYPE wiwi_semantic_cache_lookups_total counter
+# HELP wiwi_semantic_cache_embed_errors_total Embedding calls that failed during semantic-cache lookups.
+# TYPE wiwi_semantic_cache_embed_errors_total counter
+# HELP wiwi_semantic_cache_indexed Vectors currently in the semantic-cache index.
+# TYPE wiwi_semantic_cache_indexed gauge
 # HELP wiwi_request_duration_ms Request latency in milliseconds (scrape-time quantiles).
 # TYPE wiwi_request_duration_ms summary
 # HELP wiwi_ttft_ms Time to first token in milliseconds (scrape-time quantiles).
@@ -71,6 +93,8 @@ pub fn render_metrics(
     failed_audit_log_writes: i64,
     spend_charge_failures: i64,
     realtime_usage_missing: i64,
+    cache_backend_stats: Option<&serde_json::Value>,
+    semantic_cache_stats: Option<&serde_json::Value>,
 ) -> String {
     let total = events.len();
     let lost = dropped_request_logs
@@ -87,6 +111,59 @@ pub fn render_metrics(
         format!("wiwi_spend_charge_failures_total {spend_charge_failures}"),
         format!("wiwi_realtime_usage_missing_total {realtime_usage_missing}"),
     ];
+    // Response-cache backend counters/gauges come from the backend's lifetime
+    // stats (never the ring), so they are exported even before the first request.
+    if let Some(cb) = cache_backend_stats {
+        let backend = escape_label(
+            cb.get("backend")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown"),
+        );
+        let i = |k: &str| cb.get(k).and_then(serde_json::Value::as_i64).unwrap_or(0);
+        let degraded = if cb
+            .get("degraded")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            1
+        } else {
+            0
+        };
+        let avg_fill = cb
+            .get("avg_fill_s")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        lines.extend([
+            format!("wiwi_response_cache_backend_lookups_total{{backend=\"{backend}\",result=\"hit\"}} {}", i("hits")),
+            format!("wiwi_response_cache_backend_lookups_total{{backend=\"{backend}\",result=\"stale_hit\"}} {}", i("stale_hits")),
+            format!("wiwi_response_cache_backend_lookups_total{{backend=\"{backend}\",result=\"miss\"}} {}", i("misses")),
+            format!("wiwi_response_cache_backend_stores_total{{backend=\"{backend}\"}} {}", i("stores")),
+            format!("wiwi_response_cache_backend_invalidations_total{{backend=\"{backend}\"}} {}", i("invalidations")),
+            format!("wiwi_response_cache_backend_errors_total{{backend=\"{backend}\"}} {}", i("errors")),
+            format!("wiwi_response_cache_backend_degraded{{backend=\"{backend}\"}} {degraded}"),
+            format!("wiwi_response_cache_backend_entries{{backend=\"{backend}\"}} {}", i("entries")),
+            format!("wiwi_response_cache_backend_bytes{{backend=\"{backend}\"}} {}", i("bytes")),
+            format!("wiwi_response_cache_avg_fill_seconds{{backend=\"{backend}\"}} {avg_fill:.4}"),
+        ]);
+    }
+    if let Some(ss) = semantic_cache_stats {
+        let i = |k: &str| ss.get(k).and_then(serde_json::Value::as_i64).unwrap_or(0);
+        lines.extend([
+            format!(
+                "wiwi_semantic_cache_lookups_total{{result=\"hit\"}} {}",
+                i("hits")
+            ),
+            format!(
+                "wiwi_semantic_cache_lookups_total{{result=\"miss\"}} {}",
+                i("misses")
+            ),
+            format!(
+                "wiwi_semantic_cache_embed_errors_total {}",
+                i("embed_errors")
+            ),
+            format!("wiwi_semantic_cache_indexed {}", i("indexed")),
+        ]);
+    }
     if total == 0 && totals.requests == 0 {
         lines.push("# wiwi no requests in window".to_string());
         return lines.join("\n") + "\n";
@@ -154,7 +231,7 @@ pub fn render_metrics(
         .filter(|e| e.cache_hit || e.tok_cached > 0)
         .count();
     let rate = if total > 0 {
-        (window_cache_hits as f64 / total as f64 * 10000.0).round() / 10000.0
+        wiwi_logging::stats::round_to(window_cache_hits as f64 / total as f64, 4)
     } else {
         0.0
     };
@@ -209,4 +286,47 @@ pub fn render_metrics(
     ));
     lines.push(format!("# ts {}", wiwi_recovery::wall_clock()));
     lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod cache_metrics_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cache_and_semantic_metrics_render_on_an_empty_ring() {
+        let cb = json!({
+            "backend": "memory", "hits": 3, "stale_hits": 1, "misses": 2,
+            "stores": 4, "invalidations": 1, "errors": 0, "degraded": false,
+            "entries": 2, "bytes": 128, "avg_fill_s": 0.123456,
+        });
+        let ss = json!({"hits": 5, "misses": 1, "embed_errors": 2, "indexed": 7});
+        let text = render_metrics(
+            &[],
+            0,
+            &RequestTotals::default(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(&cb),
+            Some(&ss),
+        );
+        assert!(text.contains("# TYPE wiwi_response_cache_backend_degraded gauge"));
+        assert!(text.contains(
+            "wiwi_response_cache_backend_lookups_total{backend=\"memory\",result=\"hit\"} 3"
+        ));
+        assert!(text.contains(
+            "wiwi_response_cache_backend_lookups_total{backend=\"memory\",result=\"stale_hit\"} 1"
+        ));
+        assert!(text.contains("wiwi_response_cache_avg_fill_seconds{backend=\"memory\"} 0.1235"));
+        assert!(text.contains("wiwi_semantic_cache_lookups_total{result=\"hit\"} 5"));
+        assert!(text.contains("wiwi_semantic_cache_embed_errors_total 2"));
+        assert!(text.contains("wiwi_semantic_cache_indexed 7"));
+
+        let none = render_metrics(&[], 0, &RequestTotals::default(), 0, 0, 0, 0, 0, None, None);
+        assert!(!none.contains("wiwi_semantic_cache_lookups_total{result="));
+        assert!(!none.contains("wiwi_response_cache_backend_lookups_total{backend="));
+    }
 }

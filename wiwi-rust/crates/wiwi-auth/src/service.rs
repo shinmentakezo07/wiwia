@@ -49,7 +49,7 @@ pub fn coerce_limit(value: Option<&Value>, name: &str) -> Result<Option<f64>, Au
             )))
         }
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.parse::<f64>().ok(),
+        Value::String(s) => parse_py_float(s),
         _ => None,
     }
     .ok_or_else(|| AuthError::Invalid(format!("{name} must be a number")))?;
@@ -78,6 +78,34 @@ pub fn coerce_limit(value: Option<&Value>, name: &str) -> Result<Option<f64>, Au
     Ok(Some(num))
 }
 
+/// Python `float(str)` for string inputs to `_coerce_limit`: strips Unicode
+/// whitespace and allows single `_` separators strictly between ASCII digits
+/// (`"1_0"` → 10.0). Python's `float()` also accepts `nan`/`inf`/`infinity`
+/// spellings, which `parse` handles; the caller's finite check then rejects
+/// them with `"<name> must be a finite number"`.
+pub(crate) fn parse_py_float(s: &str) -> Option<f64> {
+    let t = crate::py_strip(s);
+    if t.is_empty() {
+        return None;
+    }
+    if t.contains('_') {
+        let bytes = t.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'_'
+                && (i == 0
+                    || !bytes[i - 1].is_ascii_digit()
+                    || !bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+            {
+                return None;
+            }
+        }
+        let cleaned: String = t.chars().filter(|c| *c != '_').collect();
+        cleaned.parse::<f64>().ok()
+    } else {
+        t.parse::<f64>().ok()
+    }
+}
+
 /// Port of `_coerce_lane` — validate a virtual key's concurrency-lane name.
 ///
 /// ``priority`` is the one [`UPDATABLE_FIELDS`] entry that is not a limit: it
@@ -99,7 +127,7 @@ pub fn coerce_lane(value: Option<&Value>) -> Result<Option<String>, AuthError> {
             "priority must be a lane name string".to_string(),
         ));
     };
-    let name = s.trim();
+    let name = crate::py_strip(s);
     if name.is_empty() {
         return Err(AuthError::Invalid(
             "priority must be a non-empty lane name".to_string(),
@@ -437,11 +465,13 @@ impl AuthService {
         if cache.len() < self.max_cache_entries {
             return;
         }
-        // Still full: everything is fresh, so evict by write age.
+        // Still full: everything is fresh, so evict by write age — the
+        // oldest `len // 2` entries, matching Python's
+        // `list(self._cache)[:len(self._cache) // 2]`.
         let mut orders: Vec<u64> = cache.values().map(|(_, _, o)| *o).collect();
         orders.sort_unstable();
         let cutoff = orders[orders.len() / 2];
-        cache.retain(|_, (_, _, o)| *o > cutoff);
+        cache.retain(|_, (_, _, o)| *o >= cutoff);
     }
 
     /// Port of `startup` — DDL + additive migrations + reservation reconcile.
@@ -1505,6 +1535,14 @@ impl AuthService {
     pub fn spend_buffer(&self) -> Option<Arc<SpendBuffer>> {
         self.spend_buffer.lock().clone()
     }
+
+    /// `state.spend.flush_failures` on `/health` — process-lifetime count of
+    /// failed spend-buffer flush cycles (0 when batching is off).
+    pub fn spend_flush_failures(&self) -> i64 {
+        self.spend_buffer()
+            .map(|buf| buf.flush_failures.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
 }
 
 /// Python dict-assignment semantics for the dynamic SET list: assigning to
@@ -1525,15 +1563,17 @@ fn parse_models(text: &str) -> Vec<String> {
     serde_json::from_str(text).unwrap_or_default()
 }
 
-/// Bind a numeric limit with the column's integer affinity when the value is
-/// integral — the port of SQLite's REAL/INTEGER column affinity, which
-/// converts a whole float to an integer at rest so `rpm: 2.0` reads back as
-/// `2`. (Postgres needs the typed bind anyway; a fractional value stays REAL
-/// exactly as SQLite's affinity would leave it.)
+/// Bind `rpm`/`tpm` as INTEGER for whole values — the port of Python passing
+/// integer rpm/tpm and SQLite's INTEGER column affinity converting a whole
+/// float at rest, so `rpm: 60.0` is stored as `60` (not `60.0` REAL) and a
+/// Postgres `INTEGER` bind is never handed a `DOUBLE PRECISION` parameter.
+/// Only used for the `rpm` and `tpm` columns (`max_budget`, `spend_to_date`,
+/// `expires_at` bind `SqlVal::Real` directly). A fractional value stays REAL
+/// exactly as SQLite's affinity would leave it.
 fn num_bind(v: Option<f64>) -> SqlVal {
     match v {
         None => SqlVal::Int(None),
-        Some(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => SqlVal::Int(Some(f as i64)),
+        Some(f) if f.fract() == 0.0 && f.abs() <= i64::MAX as f64 => SqlVal::Int(Some(f as i64)),
         Some(f) => SqlVal::Real(Some(f)),
     }
 }
@@ -1635,6 +1675,115 @@ mod tests {
     }
 
     // -- basics ------------------------------------------------------------
+
+    #[test]
+    fn coerce_limit_string_whitespace_and_underscores() {
+        for (input, expected) in [
+            (" 5 ", 5.0),
+            ("\u{00a0}5\u{2003}", 5.0),
+            ("1_0", 10.0),
+            ("1_000.5_0", 1000.5),
+            ("1e1_0", 10_000_000_000.0),
+        ] {
+            let v = json!(input);
+            assert_eq!(
+                coerce_limit(Some(&v), "rpm").unwrap(),
+                Some(expected),
+                "{input:?}"
+            );
+        }
+        for input in [
+            "_1", "1_", "1__0", "1_.0", "1._0", "1_e2", "1e_2", "+_1", "_", "  ", "abc",
+        ] {
+            let v = json!(input);
+            let err = coerce_limit(Some(&v), "max_budget").unwrap_err();
+            assert_eq!(err.to_string(), "max_budget must be a number", "{input:?}");
+        }
+        for input in ["nan", "inf", "-inf", "infinity", " NaN "] {
+            let v = json!(input);
+            let err = coerce_limit(Some(&v), "rpm").unwrap_err();
+            assert_eq!(err.to_string(), "rpm must be a finite number", "{input:?}");
+        }
+        let neg = json!("-5");
+        assert_eq!(
+            coerce_limit(Some(&neg), "max_budget")
+                .unwrap_err()
+                .to_string(),
+            "max_budget must be >= 0"
+        );
+        let zero = json!("0");
+        assert_eq!(
+            coerce_limit(Some(&zero), "rpm").unwrap_err().to_string(),
+            "rpm must be > 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn whole_rpm_and_tpm_store_as_integer() {
+        let s = svc().await;
+        assert_eq!(s.spend_flush_failures(), 0);
+        let (_, kid) = s
+            .create_key(CreateKeyParams {
+                alias: "int-limits".into(),
+                rpm: Some(json!(60.0)),
+                tpm: Some(json!("1_0")),
+                max_budget: Some(json!(5)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let row =
+            s.db.fetch_optional(
+                "SELECT typeof(rpm), typeof(tpm), typeof(max_budget) FROM vkeys WHERE id = :id",
+                &[("id", SqlVal::text(&kid))],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.text(0).unwrap(), "integer");
+        assert_eq!(row.text(1).unwrap(), "integer");
+        assert_eq!(row.text(2).unwrap(), "real");
+
+        let rec = s.get_key(&kid).await.unwrap().unwrap();
+        assert_eq!(rec.rpm, Some(60));
+        assert_eq!(rec.tpm, Some(10));
+        assert_eq!(rec.max_budget, Some(5.0));
+        let listed = s
+            .list_keys()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|k| k.id == kid)
+            .unwrap();
+        assert_eq!(listed.rpm, Some(60));
+        assert_eq!(listed.tpm, Some(10));
+    }
+
+    #[tokio::test]
+    async fn sweep_drops_exactly_the_oldest_half_when_fresh() {
+        let mut s = svc().await;
+        s.max_cache_entries = 10;
+        for i in 0..10 {
+            assert!(s
+                .authenticate(&format!("bogus-{i}"))
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(s.cache.lock().len(), 10);
+        // The 11th distinct key triggers a sweep: all 10 entries are fresh,
+        // so Python's `[:len(self._cache) // 2]` evicts indices 0..5 (5 keys),
+        // then the 11th is inserted, leaving 6 cached entries.
+        assert!(s.authenticate("bogus-10").await.unwrap().is_none());
+        let cache = s.cache.lock();
+        assert_eq!(cache.len(), 6, "sweep must drop len//2 = 5, not 6, entries");
+        for i in 0..5 {
+            assert!(!cache.contains_key(&hash_key(&format!("bogus-{i}"))));
+        }
+        for i in 5..=10 {
+            assert!(cache.contains_key(&hash_key(&format!("bogus-{i}"))));
+        }
+    }
 
     #[tokio::test]
     async fn master_key_authenticates() {

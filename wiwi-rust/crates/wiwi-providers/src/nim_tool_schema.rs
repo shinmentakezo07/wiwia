@@ -130,13 +130,16 @@ pub fn sanitize_and_declare(tools: &[Value]) -> (Vec<Value>, HashMap<String, Has
         return (Vec::new(), HashMap::new());
     }
     let key = cache_key(tools);
-    if let Some(hit) = sanitize_cache()
-        .lock()
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| v.clone())
     {
-        return hit;
+        let mut cache = sanitize_cache().lock();
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            // LRU: move hit to the back (most recently used), matching
+            // Python's `move_to_end(key)`; clone so callers get an owned copy.
+            let entry = cache.remove(pos);
+            let hit = entry.1.clone();
+            cache.push(entry);
+            return hit;
+        }
     }
     let declared = declared_props(tools);
     let clean = sanitize_nim_tool_schemas(tools);

@@ -419,23 +419,38 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// `bytes.fromhex()` — None on malformed input, mirroring the ValueError the
-/// Python catches in `verify_password`.
+/// Python catches in `verify_password`. Python skips ASCII whitespace
+/// (`0x09..=0x0d` and space) *between* byte pairs, never inside a pair and
+/// never non-ASCII whitespace.
 pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.as_bytes();
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for chunk in s.chunks(2) {
-        let hi = (chunk[0] as char).to_digit(16)?;
-        let lo = (chunk[1] as char).to_digit(16)?;
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut i = 0;
+    while i < b.len() {
+        if matches!(b[i], b' ' | 0x09..=0x0d) {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= b.len() {
+            return None;
+        }
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
         out.push((hi * 16 + lo) as u8);
+        i += 2;
     }
     Some(out)
 }
 
+/// Python `str.strip()` — Unicode White_Space plus U+001C..=U+001F, which
+/// Python's `str.isspace()` (and therefore `strip()`) treats as whitespace
+/// while Rust's `char::is_whitespace` does not.
+pub(crate) fn py_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+}
+
 /// `hmac.compare_digest` — constant-time equality.
-pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -482,6 +497,21 @@ mod tests {
         assert_eq!(hex_decode("00ff10").unwrap(), vec![0x00, 0xff, 0x10]);
         assert!(hex_decode("0").is_none());
         assert!(hex_decode("zz").is_none());
+        // Python `bytes.fromhex` skips ASCII whitespace between pairs only
+        assert_eq!(hex_decode(" ab  cd\n").unwrap(), vec![0xab, 0xcd]);
+        assert_eq!(hex_decode("ab\x0bcd").unwrap(), vec![0xab, 0xcd]);
+        assert!(hex_decode("a bc").is_none(), "no space inside a byte pair");
+        assert!(
+            hex_decode("ab\u{00a0}cd").is_none(),
+            "no NBSP in bytes.fromhex"
+        );
+        assert!(hex_decode("ab ").is_some());
+        assert!(hex_decode("a b").is_none());
+    }
+
+    #[test]
+    fn py_strip_matches_python_strip() {
+        assert_eq!(py_strip("\x1c\x1f\u{00a0} Alice \u{3000}\x1d"), "Alice");
     }
 
     #[test]
@@ -489,5 +519,9 @@ mod tests {
         assert!(ct_eq(b"same", b"same"));
         assert!(!ct_eq(b"same", b"samf"));
         assert!(!ct_eq(b"same", b"different"));
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"", b"a"));
+        assert!(!ct_eq(b"a", b""));
+        assert!(!ct_eq(&[0x00, 0xff], &[0x00, 0xfe]));
     }
 }

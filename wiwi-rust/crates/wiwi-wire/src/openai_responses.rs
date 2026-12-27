@@ -260,14 +260,14 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
             _ => obj(vec![("type", s("object"))]),
         };
         // Responses defers a function by the same field name the Anthropic
-        // surface uses, so it round-trips unchanged. (Python forwards a
-        // non-bool verbatim; the IR field is `bool | None` here.)
+        // surface uses, so it round-trips unchanged. (The IR field is
+        // `bool | None`; strict bools and 0/1 coerce like the Anthropic twin.)
         let tool = ir::Tool {
             name: str_or_empty(get(t, "name")),
             description: str_or_empty(get(t, "description")),
             parameters_json_schema,
             strict: t.get("strict").and_then(tr::wire_bool_opt),
-            defer_loading: t.get("defer_loading").and_then(Value::as_bool),
+            defer_loading: tr::wire_bool_opt(get(t, "defer_loading")),
             ..Default::default()
         };
         return tool;
@@ -288,12 +288,12 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
                 }
             }
         }
-        let tool = ir::Tool {
-            name: canonical.to_string(),
-            builtin: Some(canonical.to_string()),
-            builtin_config: Some(config),
-            ..Default::default()
-        };
+        // Python `ir.Tool(name=..., builtin=..., builtin_config=...)` keeps
+        // the dataclass default parameters_json_schema `{"type": "object"}`
+        // (NOT `{}` — `Tool::default()`'s derive would give an empty map).
+        let mut tool = ir::Tool::new(canonical, "");
+        tool.builtin = Some(canonical.to_string());
+        tool.builtin_config = Some(config);
         return tool;
     }
     // Unknown hosted tool (file_search, computer, ...): keep it builtin-shaped
@@ -302,15 +302,14 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
     // spelling can re-emit it verbatim (round 179); every other surface drops
     // it with a warning. Both operands of `name or ttype` can be a non-string
     // — a null there crashes the fallback estimator (AUDIT #184/#186).
-    let mut cfg = obj(vec![
+    let cfg = obj(vec![
         (
             bt::WIRE_TYPE_KEY,
             ttype.map(Value::from).unwrap_or(Value::Null),
         ),
         (bt::WIRE_SURFACE_KEY, s("openai_responses")),
     ]);
-    let _ = &mut cfg; // (keep obj() construction obvious above)
-    let mut tool = ir::Tool::default();
+    let mut tool = ir::Tool::new("", "");
     let name = str_or_empty(get(t, "name"));
     tool.name = if !name.is_empty() {
         name
@@ -1066,8 +1065,27 @@ pub fn builtin_is_tool_search(builtin: Option<&str>) -> bool {
         Some(b) if !b.is_empty() => b,
         _ => return false,
     };
-    let canonical = bt::canonical_for("anthropic", builtin).unwrap_or(builtin);
+    let canonical = canonical_anthropic(builtin).unwrap_or(builtin);
     bt::wire_type_for("openai_responses", canonical) == Some("tool_search")
+}
+
+/// `bt::canonical_for("anthropic", ...)` plus the bare family-stem match
+/// (`builtin_tools.py:canonical_for`, AUDIT #691): `wiwi-ir`'s port checks
+/// `stem_` prefixes only, missing exact stems like `tool_search_tool_regex`.
+fn canonical_anthropic(wire_type: &str) -> Option<&'static str> {
+    if let Some(c) = bt::canonical_for("anthropic", wire_type) {
+        return Some(c);
+    }
+    for (canonical, row) in bt::builtin_tool_types() {
+        if let Some(Some(family)) = row.get("anthropic") {
+            if let Some((stem, _)) = family.rsplit_once('_') {
+                if wire_type == stem {
+                    return Some(*canonical);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Port of `_builtin_call_item` — A1 carve-out: a hosted builtin call is a
@@ -1115,18 +1133,37 @@ pub fn builtin_call_item(
 /// arguments crashed the encoder mid-stream, after content had already been
 /// sent (AUDIT #165). Only a JSON object can carry a query.
 pub fn builtin_query(arguments: &str) -> Value {
+    builtin_query_for(arguments, false)
+}
+
+/// Port of `_builtin_query(arguments, tool_search=...)` — with the regex
+/// tool-search `pattern` fallback (AUDIT #691, UPDATE.md Round 235). Returns
+/// a JSON string (`Value::String`).
+pub fn builtin_query_for(arguments: &str, tool_search: bool) -> Value {
     let parsed: Value = if arguments.is_empty() {
         empty_obj()
     } else {
         serde_json::from_str(arguments).unwrap_or_else(|_| empty_obj())
     };
     match parsed {
-        Value::Object(m) => m
-            .get("query")
-            .cloned()
-            .unwrap_or(Value::String(String::new())),
+        Value::Object(m) => Value::String(query_from_args(&m, tool_search)),
         _ => Value::String(String::new()),
     }
+}
+
+/// Port of `_query_from_args` — read `query` from hosted-tool args, falling
+/// back to regex `pattern` when `tool_search` is set. A non-string `query`
+/// (or null) falls back to a string `pattern` on tool search, else `""`.
+pub fn query_from_args(args: &Map<String, Value>, tool_search: bool) -> String {
+    if let Some(q) = args.get("query").and_then(Value::as_str) {
+        return q.to_string();
+    }
+    if tool_search {
+        if let Some(pat) = args.get("pattern").and_then(Value::as_str) {
+            return pat.to_string();
+        }
+    }
+    String::new()
 }
 
 /// Params the surface knows and forwards without modelling, each with the
@@ -1237,11 +1274,13 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
             // dispatch. Keyed on the flag, not the name (AUDIT #156). Read
             // the parsed dict, not raw_args: a raw_args that failed to parse
             // must not blank an available query.
-            let query = t
-                .args
-                .get("query")
-                .cloned()
-                .unwrap_or(Value::String(String::new()));
+            // `_query_from_args(t.args, _builtin_is_tool_search(t.builtin))`
+            // — tool search falls back to `pattern` when `query` is absent
+            // or non-string (AUDIT #691).
+            let query = Value::String(query_from_args(
+                &t.args,
+                builtin_is_tool_search(t.builtin.as_deref()),
+            ));
             output.push(builtin_call_item(&t.id, &query, t.builtin.as_deref()));
         } else {
             let arguments =
@@ -1490,7 +1529,7 @@ impl ResponsesStreamEncoder {
             // Stream path has only the accumulated raw argument string.
             let item = builtin_call_item(
                 &self.hosted_item_id(n, &t.call_id, t.builtin.as_deref()),
-                &builtin_query(&args),
+                &builtin_query_for(&args, builtin_is_tool_search(t.builtin.as_deref())),
                 t.builtin.as_deref(),
             );
             out.extend_from_slice(&self.item_done(idx, item));
@@ -4897,5 +4936,89 @@ mod tests {
         }
         assert!(enc.deferred_chars <= MAX_DEFERRED_CHARS);
         assert!(enc.deferred.len() <= MAX_DEFERRED_CHARS / blob.len() + 1);
+    }
+
+    #[test]
+    fn hosted_tool_decode_keeps_object_parameters_schema_default() {
+        // Python `ir.Tool(name=..., builtin=..., builtin_config=...)` uses the
+        // dataclass default `parameters_json_schema={"type": "object"}`.
+        let req = decode_request(
+            &m(json!({
+                "model": "m",
+                "input": "hi",
+                "tools": [
+                    {"type": "web_search"},
+                    {"type": "file_search"},
+                    {"type": "code_interpreter"}
+                ]
+            })),
+            None,
+        )
+        .unwrap();
+        assert_eq!(req.tools.len(), 3);
+        for t in &req.tools {
+            assert_eq!(t.parameters_json_schema, m(json!({"type": "object"})));
+        }
+    }
+
+    #[test]
+    fn builtin_is_tool_search_recognizes_bare_anthropic_stems() {
+        assert!(builtin_is_tool_search(Some("tool_search_tool_regex")));
+        assert!(builtin_is_tool_search(Some("tool_search_tool_bm25")));
+        assert!(builtin_is_tool_search(Some("tool_search_regex")));
+        assert!(!builtin_is_tool_search(Some("web_search")));
+        assert!(!builtin_is_tool_search(Some("")));
+    }
+
+    #[test]
+    fn query_from_args_falls_back_to_pattern_only_for_tool_search() {
+        let args = m(json!({"pattern": "foo.*"}));
+        assert_eq!(query_from_args(&args, true), "foo.*");
+        assert_eq!(query_from_args(&args, false), "");
+        assert_eq!(
+            builtin_query_for(r#"{"pattern":"bar.*"}"#, true),
+            json!("bar.*")
+        );
+        assert_eq!(builtin_query(r#"{"pattern":"bar.*"}"#), json!(""));
+        let non_str_q = m(json!({"query": 5, "pattern": "p"}));
+        assert_eq!(query_from_args(&non_str_q, true), "p");
+        let bad_both = m(json!({"query": null, "pattern": 3}));
+        assert_eq!(query_from_args(&bad_both, true), "");
+    }
+
+    #[test]
+    fn tool_search_pattern_fallback_reaches_sync_and_stream_items() {
+        // Sync: builtin tool_search with {"pattern": ...} args.
+        let mut turn = turn("");
+        turn.tool_calls.push(ir::ToolUsePart {
+            id: "call_1".into(),
+            name: "tool_search".into(),
+            args: m(json!({"pattern": "read_file.*"})),
+            builtin: Some("tool_search_regex".into()),
+            ..Default::default()
+        });
+        let resp = encode_response(&turn, "m", "R");
+        assert_eq!(resp["output"][0]["type"], json!("tool_search_call"));
+        assert_eq!(
+            resp["output"][0]["arguments"]["query"],
+            json!("read_file.*")
+        );
+
+        // Stream: args streamed as fragments then closed on ToolCallClose.
+        let raw = run(&[
+            open_builtin(0, "s0", "s", "tool_search_tool_regex"),
+            args(0, r#"{"pattern":"grep"#),
+            args(0, r#""}"#),
+            close(0),
+        ]);
+        let evs = events(&raw);
+        let done_item = evs
+            .iter()
+            .filter(|e| e["type"] == json!("response.output_item.done"))
+            .map(|e| &e["item"])
+            .next()
+            .expect("item.done emitted");
+        assert_eq!(done_item["type"], json!("tool_search_call"));
+        assert_eq!(done_item["arguments"]["query"], json!("grep"));
     }
 }

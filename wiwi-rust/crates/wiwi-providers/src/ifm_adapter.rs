@@ -17,17 +17,28 @@ use crate::ifm::{
 use crate::openai_adapter::OpenAIAdapter;
 
 /// Port of `IFMAdapter` (an `OpenAIAdapter` subclass in the Python).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IFMAdapter {
     pub inner: OpenAIAdapter,
     /// Set by `encode_request` and read by `headers`.
     session_id: Option<String>,
 }
 
+impl Default for IFMAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl IFMAdapter {
     pub fn new() -> Self {
+        // Python's `supports_top_k = True` class flag: inner.encode_request
+        // consults the inner OpenAIAdapter's field, so it must be set there
+        // too (not only on the trait method).
+        let mut inner = OpenAIAdapter::new();
+        inner.supports_top_k = true;
         Self {
-            inner: OpenAIAdapter::new(),
+            inner,
             session_id: None,
         }
     }
@@ -94,6 +105,12 @@ impl ProviderAdapter for IFMAdapter {
 
     fn build_url(&self, base_url: &str, model_id: &str, stream: bool) -> String {
         self.inner.build_url(base_url, model_id, stream)
+    }
+
+    fn realtime_url(&self, base_url: &str) -> Option<String> {
+        // IFM exposes no Realtime-style WebSocket surface (ifm_adapter.py).
+        let _ = base_url;
+        None
     }
 
     fn encode_request(
@@ -260,5 +277,262 @@ mod tests {
             a.headers(&ProviderKeyRef::new("k", "tok"))["X-Session-ID"],
             "client-x"
         );
+    }
+
+    #[test]
+    fn top_k_is_forwarded_without_warning() {
+        for mut a in [IFMAdapter::new(), IFMAdapter::default()] {
+            assert!(a.supports_top_k());
+            let mut r = req();
+            r.gen_params.top_k = Some(20);
+            let body = encode(&mut a, &r);
+            assert_eq!(body["top_k"], json!(20));
+            assert!(!a.take_warnings().iter().any(|w| w.contains("top_k")));
+            // Reset clears stream/warning state but must not drop top_k support.
+            a.reset();
+            let body = encode(&mut a, &r);
+            assert_eq!(body["top_k"], json!(20));
+        }
+    }
+
+    #[test]
+    fn url_realtime_and_model_id_match_python() {
+        let a = IFMAdapter::new();
+        assert_eq!(
+            a.build_url("https://api.ifm.ai/v1/", "IFM/K2-Horizon-375B-A23B", true),
+            "https://api.ifm.ai/v1/chat/completions"
+        );
+        assert_eq!(a.realtime_url("https://api.ifm.ai/v1"), None);
+        let h = a.headers(&ProviderKeyRef::new("main", "sk-ifm-test"));
+        assert_eq!(
+            h.get("Authorization").map(String::as_str),
+            Some("Bearer sk-ifm-test")
+        );
+        assert!(!h.contains_key("X-Session-ID"));
+
+        // Model id (including the `IFM/` prefix) is forwarded verbatim.
+        let mut a = a;
+        let body = a.encode_request(&req(), "IFM/K2-Horizon-375B-A23B", &Map::new());
+        assert_eq!(body["model"], json!("IFM/K2-Horizon-375B-A23B"));
+    }
+
+    #[test]
+    fn effort_aliases_budget_and_template_kwargs_match_python() {
+        let mut a = IFMAdapter::new();
+        for (raw, expected) in [
+            ("low", "low"),
+            ("minimal", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "high"),
+            ("max", "high"),
+            (" MAX ", "high"),
+        ] {
+            let mut r = req();
+            r.gen_params.reasoning_effort = Some(raw.to_string());
+            let body = encode(&mut a, &r);
+            assert!(!body.contains_key("reasoning_effort"));
+            assert_eq!(
+                body["chat_template_kwargs"]["reasoning_effort"],
+                json!(expected)
+            );
+        }
+
+        // Anthropic thinking_budget -> medium -> IFM medium.
+        let mut r = req();
+        r.gen_params.thinking_budget = Some(8_000);
+        let body = encode(&mut a, &r);
+        assert_eq!(
+            body["chat_template_kwargs"]["reasoning_effort"],
+            json!("medium")
+        );
+
+        // Deployment template kwargs survive; caller's effort overrides the
+        // deployment's default level.
+        let mut params = Map::new();
+        params.insert(
+            "extra_body".to_string(),
+            json!({"chat_template_kwargs": {"other_knob": 1, "reasoning_effort": "low"}}),
+        );
+        let mut r = req();
+        r.gen_params.reasoning_effort = Some("high".into());
+        let body = a.encode_request(&r, "k2", &params);
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"other_knob": 1, "reasoning_effort": "high"})
+        );
+
+        // Unknown level is dropped with a specific warning and leaves any
+        // deployment template kwargs alone.
+        let mut r = req();
+        r.gen_params.reasoning_effort = Some("turbo".into());
+        a.take_warnings();
+        let body = a.encode_request(&r, "k2", &Map::new());
+        assert!(!body.contains_key("reasoning_effort"));
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(a
+            .take_warnings()
+            .iter()
+            .any(|w| w.contains("'turbo' is not an IFM level")));
+    }
+
+    #[test]
+    fn tool_calls_images_and_unsupported_params_are_shaped() {
+        let mut a = IFMAdapter::new();
+        let mut r = ir::Request {
+            model: "m".into(),
+            messages: vec![
+                ir::Message {
+                    role: ir::Role::User,
+                    parts: vec![
+                        text_part("look it up "),
+                        ir::Part::Image(ir::ImagePart {
+                            url: Some("https://example.com/x.png".into()),
+                            ..Default::default()
+                        }),
+                    ],
+                },
+                ir::Message {
+                    role: ir::Role::Assistant,
+                    parts: vec![ir::Part::ToolUse(ir::ToolUsePart {
+                        id: "call_1".into(),
+                        name: "lookup".into(),
+                        args: [("id".to_string(), json!("A-1"))].into_iter().collect(),
+                        ..Default::default()
+                    })],
+                },
+                ir::Message {
+                    role: ir::Role::Tool,
+                    parts: vec![ir::Part::ToolResult(ir::ToolResultPart {
+                        tool_use_id: "call_1".into(),
+                        content: "shipped".into(),
+                        ..Default::default()
+                    })],
+                },
+            ],
+            ..Default::default()
+        };
+        r.extras.insert("store".to_string(), json!(true));
+        r.extras.insert("metadata".to_string(), json!({"k": "v"}));
+        // logprobs is documented as accepted on IFM and must survive.
+        r.extras.insert("logprobs".to_string(), json!(true));
+
+        let body = encode(&mut a, &r);
+        assert_eq!(body["messages"][0]["content"], json!("look it up "));
+        let assistant = &body["messages"][1];
+        assert_eq!(assistant["content"], json!(""));
+        assert_eq!(assistant["reasoning_content"], json!(""));
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["arguments"],
+            json!("{\"id\":\"A-1\"}")
+        );
+        assert_eq!(body["messages"][2]["role"], json!("tool"));
+        assert_eq!(body["messages"][2]["content"], json!("shipped"));
+        assert!(!body.contains_key("store"));
+        assert!(!body.contains_key("metadata"));
+        assert_eq!(body["logprobs"], json!(true));
+        let warnings = a.take_warnings().join("\n");
+        assert!(warnings.contains("text content only") && warnings.contains("image_url"));
+        assert!(warnings.contains("'store' is not supported by IFM"));
+        assert!(warnings.contains("'metadata' is not supported by IFM"));
+    }
+
+    #[test]
+    fn session_id_prefix_stability_omission_truncation_and_reset() {
+        let key = ProviderKeyRef::new("main", "tok");
+        let mut a = IFMAdapter::new();
+        assert!(!a.headers(&key).contains_key("X-Session-ID"));
+
+        let mut base = req();
+        base.messages = vec![
+            ir::Message {
+                role: ir::Role::System,
+                parts: vec![text_part("be terse")],
+            },
+            ir::Message {
+                role: ir::Role::User,
+                parts: vec![text_part("first question")],
+            },
+            ir::Message {
+                role: ir::Role::Assistant,
+                parts: vec![text_part("first answer")],
+            },
+        ];
+        let _ = encode(&mut a, &base);
+        let h1 = a.headers(&key)["X-Session-ID"].clone();
+        assert!(h1.starts_with("conv_"));
+        assert_eq!(h1.len(), 5 + 24);
+        assert!(!h1.contains("first question"));
+
+        // Appending later turns does not change the shared prefix digest.
+        let mut grown = base.clone();
+        grown.messages.push(ir::Message {
+            role: ir::Role::User,
+            parts: vec![text_part("second question")],
+        });
+        grown.messages.push(ir::Message {
+            role: ir::Role::Assistant,
+            parts: vec![text_part("second answer")],
+        });
+        let _ = encode(&mut a, &grown);
+        assert_eq!(a.headers(&key)["X-Session-ID"], h1);
+
+        // A different model or a different first user turn changes the digest.
+        let _ = a.encode_request(&grown, "other-model", &Map::new());
+        assert_ne!(a.headers(&key)["X-Session-ID"], h1);
+        let mut other_prompt = grown.clone();
+        other_prompt.messages[1].parts = vec![text_part("different")];
+        let _ = encode(&mut a, &other_prompt);
+        assert_ne!(a.headers(&key)["X-Session-ID"], h1);
+
+        // Provided session is trimmed and capped at 128 chars; blank falls back.
+        let mut params = Map::new();
+        params.insert(
+            "session_id".to_string(),
+            json!(format!("  {}  ", "x".repeat(130))),
+        );
+        let _ = a.encode_request(&grown, "k2", &params);
+        let sid = a.headers(&key)["X-Session-ID"].clone();
+        assert_eq!(sid, "x".repeat(128));
+
+        params.insert("session_id".to_string(), json!("   "));
+        let _ = a.encode_request(&grown, "k2", &params);
+        assert!(a.headers(&key)["X-Session-ID"].starts_with("conv_"));
+
+        a.reset();
+        assert!(!a.headers(&key).contains_key("X-Session-ID"));
+    }
+
+    #[test]
+    fn decode_response_and_stream_capture_reasoning_and_usage() {
+        let mut a = IFMAdapter::new();
+        let body = br#"{
+            "id": "chatcmpl-1",
+            "choices": [{
+                "message": {"role": "assistant", "content": "hello", "reasoning_content": "the user greeted me", "reasoning": "mirror"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 11, "completion_tokens": 214,
+                "completion_tokens_details": {"reasoning_tokens": 184}
+            }
+        }"#;
+        let turn = a.decode_response(200, body);
+        assert_eq!(turn.text, "hello");
+        assert_eq!(turn.thinking.len(), 1);
+        assert_eq!(turn.thinking[0].text, "the user greeted me");
+        assert_eq!(turn.usage.reasoning_tokens, 184);
+
+        let events = a.decode_stream_event(
+            "",
+            r#"{"choices":[{"delta":{"reasoning_content":"think "}}]}"#,
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, dl::IRStreamDelta::ThinkingDelta(t) if t.text == "think ")));
+        let events = a.decode_stream_event("", r#"{"choices":[{"delta":{"reasoning":"again"}}]}"#);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, dl::IRStreamDelta::ThinkingDelta(t) if t.text == "again")));
     }
 }

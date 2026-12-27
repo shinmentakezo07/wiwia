@@ -782,8 +782,18 @@ pub async fn hermes_status(
     if let Err(e) = require_admin(&state, &headers).await {
         return e.into_response();
     }
-    let provider = q.get("provider").cloned().unwrap_or_default();
-    let Some(acct) = state.router.provider(&provider) else {
+    let provider = q
+        .get("provider")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let acct_opt = if provider.is_empty() {
+        None
+    } else {
+        state.router.provider(&provider)
+    };
+    let Some(acct) = acct_opt else {
         return err(
             404,
             "not_found_error",
@@ -818,6 +828,74 @@ pub async fn hermes_status(
     )
 }
 
+/// Validated fields of a Nous device-code response (`hermes_oauth_device_code`).
+#[derive(Debug)]
+struct ValidatedDevice {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: String,
+    interval: i64,
+    expires_in: i64,
+}
+
+fn device_py_int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Bool(_) | Value::Null => None,
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Port of the strict `device` validation block in `hermes_oauth_device_code`.
+fn validate_hermes_device(device: &Map<String, Value>) -> Result<ValidatedDevice, String> {
+    let str_field = |name: &str| -> Result<String, String> {
+        if !device.contains_key(name) {
+            return Err(format!("'{name}'"));
+        }
+        match device
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => Ok(s.to_string()),
+            None => Err(format!("invalid or missing {name}")),
+        }
+    };
+    let device_code = str_field("device_code")?;
+    let user_code = str_field("user_code")?;
+    let verification_uri = str_field("verification_uri")?;
+    let verification_uri_complete = str_field("verification_uri_complete")?;
+    if !device.contains_key("interval") {
+        return Err("'interval'".to_string());
+    }
+    let interval = device
+        .get("interval")
+        .filter(|v| !v.is_boolean())
+        .and_then(device_py_int)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| "interval must be a positive integer".to_string())?;
+    if !device.contains_key("expires_in") {
+        return Err("'expires_in'".to_string());
+    }
+    let expires_in = device
+        .get("expires_in")
+        .filter(|v| !v.is_boolean())
+        .and_then(device_py_int)
+        .ok_or_else(|| "expires_in must be an integer".to_string())?;
+    Ok(ValidatedDevice {
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        interval,
+        expires_in,
+    })
+}
+
 pub async fn hermes_device_code(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -835,14 +913,54 @@ pub async fn hermes_device_code(
     if provider.is_empty() {
         return err(400, "invalid_request_error", "provider is required");
     }
-    let acct = match state.router.provider(&provider) {
-        Some(a) => a,
-        None => {
+    let existing = state.router.provider(&provider);
+    if let Some(a) = &existing {
+        if a.provider_type != "hermes" {
+            return err(
+                400,
+                "invalid_request_error",
+                format!("provider '{provider}' is not a Hermes account"),
+            );
+        }
+        if a.keys().is_empty() {
+            return err(
+                400,
+                "invalid_request_error",
+                format!("provider '{provider}' has no keys — add a pool key first, then connect"),
+            );
+        }
+    }
+    let device = match hermes_oauth::request_device_code(None, None).await {
+        Ok(d) => d,
+        Err(e) => {
+            return err(
+                502,
+                "upstream_error",
+                format!("Nous Portal device-code request failed: {e}"),
+            )
+        }
+    };
+    // Validate every field BEFORE bootstrapping a placeholder provider: a
+    // malformed upstream payload must never leave an enabled `hermes:pending`
+    // placeholder account behind in router or DB.
+    let dev = match validate_hermes_device(&device) {
+        Ok(d) => d,
+        Err(msg) => {
+            return err(
+                502,
+                "upstream_error",
+                format!("Invalid Nous Portal device-code response: {msg}"),
+            )
+        }
+    };
+    if existing.is_none() {
+        {
+            let base_url = wiwi_router::default_base_url("hermes");
             let acct = Arc::new(ProviderAccount::new(
                 &provider,
                 "hermes",
-                wiwi_router::default_base_url("hermes"),
-                state.router.settings.timeout,
+                &base_url,
+                120.0,
                 Default::default(),
                 true,
                 true,
@@ -860,8 +978,8 @@ pub async fn hermes_device_code(
                     .add_provider(
                         &provider,
                         "hermes",
-                        &acct.base_url,
-                        acct.timeout_s,
+                        &base_url,
+                        120.0,
                         &Map::new(),
                         true,
                         true,
@@ -878,33 +996,8 @@ pub async fn hermes_device_code(
                     )
                     .await;
             }
-            acct
         }
-    };
-    if acct.provider_type != "hermes" {
-        return err(
-            400,
-            "invalid_request_error",
-            format!("provider '{provider}' is not a Hermes account"),
-        );
     }
-    if acct.keys().is_empty() {
-        return err(
-            400,
-            "invalid_request_error",
-            format!("provider '{provider}' has no keys — add a pool key first, then connect"),
-        );
-    }
-    let device = match hermes_oauth::request_device_code(None, None).await {
-        Ok(d) => d,
-        Err(e) => {
-            return err(
-                502,
-                "upstream_error",
-                format!("Nous Portal device-code request failed: {e}"),
-            )
-        }
-    };
     // Evict every expired pending session, whichever flow owns it.
     state.evict_expired_pending().await;
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -913,8 +1006,8 @@ pub async fn hermes_device_code(
         json!({
             "kind": "hermes_device_code",
             "provider": provider,
-            "device_code": device.get("device_code").cloned().unwrap_or(Value::Null),
-            "interval": device.get("interval").and_then(Value::as_i64).unwrap_or(5),
+            "device_code": dev.device_code,
+            "interval": dev.interval,
             "created_at": wiwi_recovery::wall_clock(),
             "ttl_s": 600.0,
         }),
@@ -924,11 +1017,11 @@ pub async fn hermes_device_code(
         json!({
             "state": token,
             "provider": provider,
-            "user_code": device.get("user_code").cloned().unwrap_or(Value::Null),
-            "verification_uri": device.get("verification_uri").cloned().unwrap_or(Value::Null),
-            "verification_uri_complete": device.get("verification_uri_complete").cloned().unwrap_or(Value::Null),
-            "expires_in": device.get("expires_in").and_then(Value::as_i64).unwrap_or(0),
-            "interval": device.get("interval").and_then(Value::as_i64).unwrap_or(5),
+            "user_code": dev.user_code,
+            "verification_uri": dev.verification_uri,
+            "verification_uri_complete": dev.verification_uri_complete,
+            "expires_in": dev.expires_in,
+            "interval": dev.interval,
         }),
         &[],
     )
@@ -953,7 +1046,9 @@ pub async fn hermes_poll(
         .trim()
         .to_string();
     let sess = state.oauth_pending.read().await.get(&token).cloned();
-    let Some(sess) = sess else {
+    let Some(sess) =
+        sess.filter(|s| s.get("kind").and_then(Value::as_str) == Some("hermes_device_code"))
+    else {
         return err(404, "not_found_error", "unknown or expired session");
     };
     let provider = sess
@@ -973,7 +1068,8 @@ pub async fn hermes_poll(
         .get("created_at")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    if wiwi_recovery::wall_clock() - created_at > 600.0 {
+    let ttl_s = sess.get("ttl_s").and_then(Value::as_f64).unwrap_or(600.0);
+    if wiwi_recovery::wall_clock() - created_at > ttl_s {
         state.oauth_pending.write().await.remove(&token);
         return err(
             410,
@@ -990,11 +1086,22 @@ pub async fn hermes_poll(
     let tokens = match hermes_oauth::poll_token(&device_code, None, interval, 0, true).await {
         Ok(t) => t,
         Err(e) => {
-            state.oauth_pending.write().await.remove(&token);
+            // OAuth rejections carry a `code` (or relogin_required) and end
+            // the session. Transport/HTTP failures keep the pending session
+            // alive and answer 502 like Python's `except httpx.HTTPError`.
             if e.relogin_required {
+                state.oauth_pending.write().await.remove(&token);
                 return err(401, "authentication_error", e.message);
             }
-            return err(400, "invalid_request_error", e.message);
+            if e.code.is_some() {
+                state.oauth_pending.write().await.remove(&token);
+                return err(400, "invalid_request_error", e.message);
+            }
+            return err(
+                502,
+                "upstream_error",
+                format!("Nous Portal token poll failed: {}", e.message),
+            );
         }
     };
     let Some(tokens) = tokens else {
@@ -1026,7 +1133,7 @@ pub async fn hermes_poll(
         );
         if let Some(store) = state.config_store().await {
             for label in &gone {
-                let _ = store.delete_key(&provider, label).await;
+                let _ = store.delete_key_with_hard(&provider, label, true).await;
             }
         }
     }
@@ -1048,7 +1155,7 @@ pub async fn hermes_poll(
             });
             if let Some(store) = state.config_store().await {
                 let _ = store
-                    .update_key(&provider, &label, Some(&secret), None, None)
+                    .update_key_secret(&provider, &label, &secret, 1, true)
                     .await;
             }
             label
@@ -1119,6 +1226,7 @@ pub async fn hermes_refresh(
         .get("key_label")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_string();
     let mut chosen = None;
     for k in acct.keys() {
@@ -1225,6 +1333,7 @@ pub async fn hermes_disconnect(
         .get("key_label")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_string();
     let mut removed = Vec::new();
     let keys: Vec<ProviderKey> = acct
@@ -1250,7 +1359,7 @@ pub async fn hermes_disconnect(
         // in-memory list would bring every account straight back after a
         // restart.
         for label in &removed {
-            let _ = store.delete_key(&provider, label).await;
+            let _ = store.delete_key_with_hard(&provider, label, true).await;
         }
         // Clear the legacy single-account settings record too (best-effort,
         // same as Python's contextlib.suppress).
@@ -1272,7 +1381,7 @@ pub async fn hermes_disconnect(
         &actor.username,
         "hermes_oauth.disconnect",
         &provider,
-        json!({"key_label": body.get("key_label").cloned().unwrap_or(Value::Null), "disconnected": removed.len()}),
+        json!({"key_label": if wanted.is_empty() { Value::Null } else { json!(wanted) }, "disconnected": removed.len()}),
     )
     .await;
     json_response(
@@ -1319,5 +1428,62 @@ mod tests {
                 "{resolved}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod hermes_validation_tests {
+    use super::{validate_hermes_device, Map};
+    use serde_json::{json, Value};
+
+    fn base() -> Map<String, Value> {
+        json!({
+            "device_code": "dc",
+            "user_code": "ABCD",
+            "verification_uri": "https://nous.test/verify",
+            "verification_uri_complete": "https://nous.test/verify?code=ABCD",
+            "interval": 5,
+            "expires_in": 600,
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn rejects_missing_and_invalid_fields_with_python_messages() {
+        let mut d = base();
+        d.remove("device_code");
+        assert_eq!(validate_hermes_device(&d).unwrap_err(), "'device_code'");
+
+        let mut d = base();
+        d.insert("user_code".into(), json!(""));
+        assert_eq!(
+            validate_hermes_device(&d).unwrap_err(),
+            "invalid or missing user_code"
+        );
+
+        for bad in [json!(true), json!(0), json!(-1), json!("abc")] {
+            let mut d = base();
+            d.insert("interval".into(), bad);
+            assert_eq!(
+                validate_hermes_device(&d).unwrap_err(),
+                "interval must be a positive integer"
+            );
+        }
+
+        let mut d = base();
+        d.insert("expires_in".into(), json!(false));
+        assert_eq!(
+            validate_hermes_device(&d).unwrap_err(),
+            "expires_in must be an integer"
+        );
+
+        let mut d = base();
+        d.insert("interval".into(), json!("3"));
+        d.insert("expires_in".into(), json!(300.0));
+        let ok = validate_hermes_device(&d).unwrap();
+        assert_eq!(ok.interval, 3);
+        assert_eq!(ok.expires_in, 300);
     }
 }

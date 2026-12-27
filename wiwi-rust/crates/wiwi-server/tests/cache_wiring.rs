@@ -409,8 +409,6 @@ async fn singleflight_coalesces_concurrent_identical_requests() {
     let (_, stats) = admin(addr, Method::GET, "/admin/cache/stats", &[]).await;
     assert_eq!(stats["singleflight"]["enabled"], true);
     assert_eq!(stats["singleflight"]["leaders"], 2);
-    // Python's singleflight never bumps its lifetime `joined` counter (the
-    // `(result, joined)` return is the live signal) — parity.
-    assert_eq!(stats["singleflight"]["joined"], 0);
+    assert_eq!(stats["singleflight"]["joined"], 1);
     assert_eq!(stats["singleflight"]["active_flights"], 0);
 }

@@ -9,11 +9,11 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Value};
 
-use wiwi_auth::{sign_session, SESSION_TTL};
+use wiwi_auth::{ct_eq, sign_session, AuthError, SESSION_TTL};
 
 use crate::app::{
-    bearer_token, client_ip, json_body, json_response, request_is_https, require_user,
-    resolve_current_user, SharedState, SYNTHETIC_MASTER_ID,
+    client_ip, json_body, json_response, request_is_https, resolve_current_user, SharedState,
+    SYNTHETIC_MASTER_ID,
 };
 use crate::errors::APIError;
 
@@ -46,11 +46,34 @@ fn set_session_cookie(
 }
 
 fn clear_session_cookie(mut resp: Response) -> Response {
-    if let Ok(v) = HeaderValue::from_str("wiwi_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
-    {
+    // Starlette's `delete_cookie(path="/")` uses its defaults: httponly=False,
+    // samesite="lax", max_age=0, path="/".
+    if let Ok(v) = HeaderValue::from_str("wiwi_session=; Max-Age=0; Path=/; SameSite=Lax") {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
+}
+
+/// Python truthiness for a JSON `master_key` value.
+fn py_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// Python `str(mk)` for comparing a non-string master key.
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        other => other.to_string(),
+    }
 }
 
 async fn signup(
@@ -113,8 +136,7 @@ async fn signup(
     }
     let user = match users.create_user(username, password).await {
         Ok(u) => u,
-        Err(e) => {
-            let msg = e.to_string();
+        Err(AuthError::Invalid(msg)) => {
             let status = if msg.contains("already taken") {
                 409
             } else {
@@ -126,6 +148,18 @@ async fn signup(
                 "invalid_request_error"
             };
             return APIError::new(status, etype, msg, wiwi_context::Surface::Chat).into_response();
+        }
+        Err(e) => {
+            // Python only catches ValueError; an underlying DB failure surfaces
+            // as a 500, never a 400 validation error.
+            tracing::error!(error = %e, "auth_signup_create_user_failed");
+            return APIError::new(
+                500,
+                "api_error",
+                "internal server error",
+                wiwi_context::Surface::Chat,
+            )
+            .into_response();
         }
     };
     let anon = resolve_current_user(&state, &headers).await.is_none();
@@ -162,7 +196,19 @@ async fn login(
             .into_response()
         }
     };
-    let raw_user = body.get("username").and_then(Value::as_str).unwrap_or("");
+    let raw_user = match body.get("username") {
+        None => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return APIError::new(
+                401,
+                "authentication_error",
+                "invalid credentials",
+                wiwi_context::Surface::Chat,
+            )
+            .into_response();
+        }
+    };
     let norm_user = raw_user.trim().to_lowercase();
     let trusted = state
         .config
@@ -172,8 +218,9 @@ async fn login(
         .trusted_proxies
         .clone();
     let ip = client_ip(&headers, peer_addr, &trusted);
-    let mk = body.get("master_key").and_then(Value::as_str).unwrap_or("");
-    let scope = if !mk.is_empty() {
+    let mk_val = body.get("master_key");
+    let has_mk = py_truthy(mk_val);
+    let scope = if has_mk {
         format!("{ip}:master")
     } else {
         format!("{ip}:{norm_user}")
@@ -193,7 +240,7 @@ async fn login(
         );
         return resp;
     }
-    if !mk.is_empty() {
+    if has_mk {
         let configured = state
             .config
             .read()
@@ -201,7 +248,8 @@ async fn login(
             .general_settings
             .master_key
             .clone();
-        if mk == configured {
+        let mk_str = mk_val.map(py_str).unwrap_or_default();
+        if ct_eq(mk_str.as_bytes(), configured.as_bytes()) {
             state.login_throttle.reset(&scope);
             let secret = users.session_secret().to_string();
             let resp = json_response(
@@ -220,21 +268,36 @@ async fn login(
         )
         .into_response();
     }
-    let Some(password) = body.get("password").and_then(Value::as_str) else {
-        return APIError::new(
-            401,
-            "authentication_error",
-            "invalid credentials",
-            wiwi_context::Surface::Chat,
-        )
-        .into_response();
+    let password = match body.get("password") {
+        None => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return APIError::new(
+                401,
+                "authentication_error",
+                "invalid credentials",
+                wiwi_context::Surface::Chat,
+            )
+            .into_response();
+        }
     };
-    let Some(user) = users
-        .verify(&norm_user, password)
-        .await
-        .unwrap_or(None)
-        .filter(|u| !u.disabled)
-    else {
+    let verified = match users.verify(&norm_user, password).await {
+        Ok(u) => u,
+        Err(AuthError::Invalid(_)) => None,
+        Err(e) => {
+            // Python catches only ValueError here; a DB failure must surface as
+            // a 500 rather than a misleading "invalid credentials" 401.
+            tracing::error!(error = %e, "auth_login_verify_failed");
+            return APIError::new(
+                500,
+                "api_error",
+                "internal server error",
+                wiwi_context::Surface::Chat,
+            )
+            .into_response();
+        }
+    };
+    let Some(user) = verified.filter(|u| !u.disabled) else {
         return APIError::new(
             401,
             "authentication_error",
@@ -253,7 +316,7 @@ async fn login(
 
 async fn logout(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     if let Some(who) = resolve_current_user(&state, &headers).await {
-        state.pg_bearers.write().await.remove(&who.id);
+        state.pg_bearers.drop_key(&who.id);
     }
     clear_session_cookie(json_response(200, json!({"ok": true}), &[]))
 }
@@ -270,9 +333,16 @@ async fn me(State(state): State<SharedState>, headers: HeaderMap) -> Response {
 }
 
 async fn playground_key(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    let actor = match require_user(&state, &headers).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
+    // Python's `CurrentUser` guard (dependencies.require_user) raises
+    // "authentication required", distinct from app.rs's require_user text.
+    let Some(actor) = resolve_current_user(&state, &headers).await else {
+        return APIError::new(
+            401,
+            "authentication_error",
+            "authentication required",
+            wiwi_context::Surface::Chat,
+        )
+        .into_response();
     };
     if state.auth.read().await.is_none() {
         return APIError::new(
@@ -293,9 +363,4 @@ async fn playground_key(State(state): State<SharedState>, headers: HeaderMap) ->
         )
         .into_response(),
     }
-}
-
-#[allow(dead_code)]
-fn _unused(_: &HeaderMap, _: fn(&HeaderMap) -> String) {
-    let _ = bearer_token;
 }

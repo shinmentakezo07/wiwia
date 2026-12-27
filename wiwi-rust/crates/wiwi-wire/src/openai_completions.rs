@@ -76,7 +76,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         _ => return Err(DialectError("'model' is required".to_string())),
     };
     if let Some(n) = body.get("n") {
-        if !(n.is_null() || n.as_i64() == Some(1)) {
+        if !(n.is_null() || n.as_f64() == Some(1.0) || *n == Value::Bool(true)) {
             return Err(DialectError(
                 "'n' must be 1 (multiple choices unsupported)".to_string(),
             ));
@@ -87,6 +87,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         // genuinely unsupported.
         match body.get(key) {
             None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Number(n)) if n.as_f64() == Some(0.0) => {}
             _ => {
                 return Err(DialectError(format!(
                     "'{key}' is not supported on this surface"
@@ -309,6 +310,26 @@ mod tests {
         match &req.messages[0].parts[0] {
             ir::Part::Text(t) => assert_eq!(t.text, "hi"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn logprobs_and_echo_accept_false_zero_and_null_only() {
+        for v in [json!(0), json!(0.0), json!(false), json!(null)] {
+            assert!(
+                decode_request(&body(
+                    json!({"model": "g", "prompt": "hi", "logprobs": v, "echo": v})
+                ))
+                .is_ok(),
+                "{v}"
+            );
+        }
+        for v in [json!(1), json!(true), json!("false"), json!("0")] {
+            assert!(
+                decode_request(&body(json!({"model": "g", "prompt": "hi", "logprobs": v})))
+                    .is_err(),
+                "{v}"
+            );
         }
     }
 

@@ -103,8 +103,27 @@ pub async fn request_device_code(
 
 /// Poll the token endpoint until the user approves or the code expires.
 /// `single_poll` makes exactly one request and returns None on
-/// `authorization_pending`.
+/// `authorization_pending`, `slow_down` and transient 408/429/5xx responses.
 pub async fn poll_token(
+    device_code: &str,
+    client_id: Option<&str>,
+    poll_interval: i64,
+    expires_in: i64,
+    single_poll: bool,
+) -> Result<Option<Map<String, Value>>, HermesAuthError> {
+    poll_token_at(
+        TOKEN_URL,
+        device_code,
+        client_id,
+        poll_interval,
+        expires_in,
+        single_poll,
+    )
+    .await
+}
+
+async fn poll_token_at(
+    token_url: &str,
     device_code: &str,
     client_id: Option<&str>,
     poll_interval: i64,
@@ -121,7 +140,7 @@ pub async fn poll_token(
             break;
         }
         let resp = http
-            .post(TOKEN_URL)
+            .post(token_url)
             .header("Accept", "application/json")
             .form(&[
                 ("grant_type", GRANT_TYPE_DEVICE_CODE),
@@ -152,11 +171,17 @@ pub async fn poll_token(
             continue;
         }
         if code == "slow_down" {
+            if single_poll {
+                return Ok(None);
+            }
             interval = (interval + 1).min(30);
             tokio::time::sleep(std::time::Duration::from_secs(interval as u64)).await;
             continue;
         }
         if status >= 500 || status == 408 || status == 429 {
+            if single_poll {
+                return Ok(None);
+            }
             tokio::time::sleep(std::time::Duration::from_secs((interval * 2).min(30) as u64)).await;
             continue;
         }
@@ -379,5 +404,39 @@ mod tests {
         // A missing expires_in falls forward, never into the past (AUDIT #425).
         assert_eq!(compute_expires_at(&json!(null), Some(100.0)), 340.0);
         assert_eq!(compute_expires_at(&json!(3600), Some(100.0)), 3700.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_poll_returns_none_immediately_on_slow_down_and_503() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for body in [
+            r#"{"error":"slow_down"}"#.to_string(),
+            r#"{"error":"server_error"}"#.to_string(),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let b = body.clone();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b.len(),
+                    b
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let url = format!("http://{addr}/token");
+            let out = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                poll_token_at(&url, "dc", None, 5, 600, true),
+            )
+            .await
+            .expect("single_poll must not sleep on slow_down/5xx")
+            .unwrap();
+            assert!(out.is_none(), "body {body}");
+            srv.await.unwrap();
+        }
     }
 }

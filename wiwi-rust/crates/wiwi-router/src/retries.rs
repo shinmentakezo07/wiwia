@@ -365,6 +365,7 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                     if group_first_err.is_none() {
                         group_first_err = Some(e.clone());
                     }
+                    last_err = Some(e.clone());
                     // any error: clear this key/provider's cycle credit
                     router
                         .key_consec()
@@ -697,5 +698,58 @@ mod tests {
             "x"
         )));
         assert!(!entitlement_refusal(&WiwiError::new(500, "api_error", "x")));
+    }
+
+    #[tokio::test]
+    async fn retryable_context_window_error_triggers_group_end_fallback() {
+        let mut router = router_for(&["k"], 0);
+        router
+            .settings
+            .context_window_fallbacks
+            .insert("g".to_string(), vec!["g_big".to_string()]);
+        let big_dep = Arc::new(Deployment::new(
+            "g_big",
+            account(vec![ProviderKey::new("k2", "sk-k2", 1, true)]),
+            "m-big",
+            1,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+            false,
+            None,
+            true,
+            None,
+        ));
+        router.add_deployment(big_dep);
+
+        struct CwCall;
+        impl CallOne<&'static str> for CwCall {
+            fn call<'a>(
+                &'a self,
+                dep: Arc<Deployment>,
+                _key: ProviderKeyRef,
+                _ctx: &'a mut RequestContext,
+            ) -> BoxCallFut<'a, &'static str> {
+                Box::pin(async move {
+                    if dep.group == "g_big" {
+                        Ok("fallback-ok")
+                    } else {
+                        Err(WiwiError::retryable(
+                            400,
+                            "context_window_exceeded",
+                            "context too long",
+                        ))
+                    }
+                })
+            }
+        }
+        let call = CwCall;
+        let mut ctx = RequestContext::new(Surface::Chat, wiwi_ir::Request::new("g"));
+        ctx.group = Some("g".into());
+        let out = execute_with_retries(&router, &mut ctx, &call).await;
+        assert_eq!(out.unwrap(), "fallback-ok");
     }
 }

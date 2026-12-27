@@ -270,6 +270,9 @@ pub fn accumulated_stream_usage(
 
 /// Port of `flatten_request_text`.
 pub fn flatten_request_text(ctx: &RequestContext) -> String {
+    fn non_empty(s: &Option<String>) -> Option<String> {
+        s.as_deref().filter(|v| !v.is_empty()).map(str::to_string)
+    }
     let mut out: Vec<String> = Vec::new();
     for m in &ctx.ir_req.messages {
         for p in &m.parts {
@@ -279,9 +282,8 @@ pub fn flatten_request_text(ctx: &RequestContext) -> String {
                     out.push(r.content.clone());
                     for img in &r.images {
                         out.push(
-                            img.url
-                                .clone()
-                                .or_else(|| img.file_id.clone())
+                            non_empty(&img.url)
+                                .or_else(|| non_empty(&img.file_id))
                                 .unwrap_or_default(),
                         );
                     }
@@ -290,19 +292,21 @@ pub fn flatten_request_text(ctx: &RequestContext) -> String {
                 ir::Part::ToolUse(t) => {
                     out.push(t.name.clone());
                     out.push(
-                        t.raw_args
-                            .clone()
+                        non_empty(&t.raw_args)
                             .unwrap_or_else(|| Value::Object(t.args.clone()).to_string()),
                     );
                 }
                 ir::Part::Image(img) => out.push(
-                    img.url
-                        .clone()
-                        .or_else(|| img.file_id.clone())
+                    non_empty(&img.url)
+                        .or_else(|| non_empty(&img.file_id))
                         .unwrap_or_default(),
                 ),
                 ir::Part::Document(d) => {
-                    out.push(d.url.clone().or_else(|| d.name.clone()).unwrap_or_default());
+                    out.push(
+                        non_empty(&d.url)
+                            .or_else(|| non_empty(&d.name))
+                            .unwrap_or_default(),
+                    );
                     out.push(d.context.clone().unwrap_or_default());
                 }
                 ir::Part::Audio(_) => {}
@@ -783,7 +787,7 @@ impl Gateway {
             .client
             .post(&url)
             .headers(to_header_map(&headers))
-            .json(&Value::Object(body))
+            .json(&Value::Object(body.clone()))
             .timeout(Duration::from_secs_f64(timeout))
             .send()
             .await
@@ -801,11 +805,11 @@ impl Gateway {
                 return Err(transport_error(&e));
             }
         };
-        let latency = t0.elapsed().as_millis() as i64;
         let status = resp.status().as_u16();
         if status != 200 {
             let header_retry_after = resp_retry_after(&resp);
             let body_text = resp.text().await.unwrap_or_default();
+            let latency = t0.elapsed().as_millis() as i64;
             Self::note_attempt(ctx, &dep, &key, &format!("http_{status}"), latency);
             self.log_attempt(ctx, &dep, &key, &format!("http_{status}"), latency);
             let mut err = error_from_provider_status(status, &body_text, &dep.provider.name);
@@ -820,51 +824,53 @@ impl Gateway {
                         .map(|k| ProviderKeyRef::new(key.label.clone(), k.secret.clone()))
                         .unwrap_or_else(|| key.clone());
                     let retry_headers = self.headers(adapter.as_ref(), &retry_key, &dep, Some(ctx));
-                    let t0 = std::time::Instant::now();
+                    // Reuse the original encoded `body` (and outer `t0`) as
+                    // Python does; only headers carry the rotated token.
                     match self
                         .client
                         .post(&url)
                         .headers(to_header_map(&retry_headers))
-                        .json(&Value::Object(adapter.encode_request(
-                            &ctx.ir_req,
-                            &dep.model_id,
-                            &params,
-                        )))
+                        .json(&Value::Object(body))
                         .timeout(Duration::from_secs_f64(timeout))
                         .send()
                         .await
                     {
                         Ok(retry) => {
-                            let retry_latency = t0.elapsed().as_millis() as i64;
                             let retry_status = retry.status().as_u16();
                             if retry_status == 200 {
-                                let body = retry.bytes().await.unwrap_or_default();
-                                Self::note_attempt(
-                                    ctx,
-                                    &dep,
-                                    &key,
-                                    "ok_after_refresh",
-                                    retry_latency,
-                                );
-                                self.log_attempt(
-                                    ctx,
-                                    &dep,
-                                    &key,
-                                    "ok_after_refresh",
-                                    retry_latency,
-                                );
-                                dep.record_latency(retry_latency as f64);
-                                let turn = decode_guarded(
+                                let retry_body = match retry.bytes().await {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        let retry_latency = t0.elapsed().as_millis() as i64;
+                                        let name = if e.is_timeout() {
+                                            "ReadTimeout"
+                                        } else {
+                                            "ReadError"
+                                        };
+                                        Self::note_attempt(ctx, &dep, &key, name, retry_latency);
+                                        self.log_attempt(ctx, &dep, &key, name, retry_latency);
+                                        return Err(WiwiError::retryable(
+                                            502,
+                                            "api_connection_error",
+                                            transport_message(&e),
+                                        ));
+                                    }
+                                };
+                                let retry_latency = t0.elapsed().as_millis() as i64;
+                                return self.decode_attempt(
                                     adapter.as_mut(),
+                                    &dep,
+                                    &key,
+                                    ctx,
                                     retry_status,
-                                    &body,
-                                    &dep.provider.name,
-                                )?;
-                                self.price(ctx, &dep, &turn.usage);
-                                return Ok(turn);
+                                    &retry_body,
+                                    retry_latency,
+                                    "ok_after_refresh",
+                                );
                             }
                             let retry_retry_after = resp_retry_after(&retry);
                             let body_text = retry.text().await.unwrap_or_default();
+                            let retry_latency = t0.elapsed().as_millis() as i64;
                             Self::note_attempt(
                                 ctx,
                                 &dep,
@@ -899,7 +905,13 @@ impl Gateway {
                             };
                             Self::note_attempt(ctx, &dep, &key, name, retry_latency);
                             self.log_attempt(ctx, &dep, &key, name, retry_latency);
-                            return Err(transport_error(&e));
+                            // Python wraps refresh-retry transport failures in
+                            // a fixed retryable 502 api_connection_error.
+                            return Err(WiwiError::retryable(
+                                502,
+                                "api_connection_error",
+                                transport_message(&e),
+                            ));
                         }
                     }
                 }
@@ -909,13 +921,62 @@ impl Gateway {
             }
             return Err(err);
         }
-        Self::note_attempt(ctx, &dep, &key, "ok", latency);
-        self.log_attempt(ctx, &dep, &key, "ok", latency);
-        dep.record_latency(latency as f64);
-        let body = resp.bytes().await.unwrap_or_default();
-        let turn = decode_guarded(adapter.as_mut(), status, &body, &dep.provider.name)?;
-        self.price(ctx, &dep, &turn.usage);
-        Ok(turn)
+        let body = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                let latency = t0.elapsed().as_millis() as i64;
+                let name = if e.is_timeout() {
+                    "ReadTimeout"
+                } else {
+                    "ReadError"
+                };
+                Self::note_attempt(ctx, &dep, &key, name, latency);
+                self.log_attempt(ctx, &dep, &key, name, latency);
+                return Err(transport_error(&e));
+            }
+        };
+        let latency = t0.elapsed().as_millis() as i64;
+        self.decode_attempt(
+            adapter.as_mut(),
+            &dep,
+            &key,
+            ctx,
+            status,
+            &body,
+            latency,
+            "ok",
+        )
+    }
+
+    /// Port of `Gateway._decode_attempt`. Decode BEFORE recording a success
+    /// outcome: an undecodable 200 records `decode_error` (no latency append,
+    /// no pricing) and returns the retryable 502 error.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_attempt(
+        &self,
+        adapter: &mut dyn ProviderAdapter,
+        dep: &Deployment,
+        key: &ProviderKeyRef,
+        ctx: &mut RequestContext,
+        status: u16,
+        body: &[u8],
+        latency_ms: i64,
+        success_status: &str,
+    ) -> Result<ir::AssistantTurn, WiwiError> {
+        match decode_guarded(adapter, status, body, &dep.provider.name) {
+            Ok(turn) => {
+                Self::note_attempt(ctx, dep, key, success_status, latency_ms);
+                self.log_attempt(ctx, dep, key, success_status, latency_ms);
+                dep.record_latency(latency_ms as f64);
+                self.price(ctx, dep, &turn.usage);
+                Ok(turn)
+            }
+            Err(err) => {
+                Self::note_attempt(ctx, dep, key, "decode_error", latency_ms);
+                self.log_attempt(ctx, dep, key, "decode_error", latency_ms);
+                Err(err)
+            }
+        }
     }
 
     /// Port of `Gateway._complete_via_stream`.
@@ -931,125 +992,59 @@ impl Gateway {
         let handle = Arc::clone(self)
             .spawn_pump(dep.clone(), key.clone(), pump_ctx, q_tx, pending.clone())
             .await?;
-        // The pump owns the frames; wait for it to finish, then reassemble.
-        let _ = handle.task.await;
-        let mut text_parts: Vec<String> = Vec::new();
-        let mut think_stream: Vec<dl::IRStreamDelta> = Vec::new();
-        let mut tool_calls: Vec<ir::ToolUsePart> = Vec::new();
-        let mut open_calls: HashMap<i64, ir::ToolUsePart> = HashMap::new();
-        let mut arg_bufs: HashMap<i64, Vec<String>> = HashMap::new();
-        let mut usage = ir::Usage::default();
-        let mut stop_reason = ir::StopReason::Stop;
-        let mut stop_sequence = None;
-        let mut server_blocks: Vec<Value> = Vec::new();
-        let mut logprobs: Option<Map<String, Value>> = None;
+        // Drain `q_rx` concurrently with the pump task: the pump awaits queue
+        // puts for terminal frames, so awaiting `handle.task` first deadlocks
+        // as soon as the bounded queue fills (>4096 deltas).
+        let mut acc = ViaStreamTurnBuilder::default();
         let tool_schemas = tool_schemas(ctx);
+        let mut saw_end = false;
+        let mut stream_err: Option<WiwiError> = None;
         while let Some(d) = q_rx.recv().await {
             if ctx.first_token_at.is_none() && delta_has_content(&d) {
                 ctx.first_token_at = Some(std::time::Instant::now());
             }
-            match d {
-                dl::IRStreamDelta::StreamStart(s) => {
-                    ctx.stream_start_usage = Some(usage_final_from_start(&s));
+            match acc.apply(self, ctx, &tool_schemas, d) {
+                Ok(true) => {
+                    saw_end = true;
+                    break;
                 }
-                dl::IRStreamDelta::TextDelta(t) => {
-                    text_parts.push(t.text);
-                    think_stream.push(dl::IRStreamDelta::StreamEnd);
-                }
-                dl::IRStreamDelta::ThinkingDelta(t) => {
-                    think_stream.push(dl::IRStreamDelta::ThinkingDelta(t));
-                }
-                dl::IRStreamDelta::ToolCallOpen(o) => {
-                    open_calls.insert(
-                        o.index,
-                        ir::ToolUsePart {
-                            id: o.id,
-                            name: o.name,
-                            args: Map::new(),
-                            raw_args: Some(String::new()),
-                            builtin: o.builtin,
-                            block_type: o.block_type,
-                            ..Default::default()
-                        },
-                    );
-                    arg_bufs.insert(o.index, Vec::new());
-                    think_stream.push(dl::IRStreamDelta::StreamEnd);
-                }
-                dl::IRStreamDelta::ToolCallArgsDelta(a) => {
-                    if let Some(buf) = arg_bufs.get_mut(&a.index) {
-                        buf.push(a.args_fragment);
-                    }
-                }
-                dl::IRStreamDelta::ToolCallClose(c) => {
-                    let raw = arg_bufs
-                        .remove(&c.index)
-                        .map(|b| b.concat())
-                        .unwrap_or_default();
-                    if let Some(mut tc) = open_calls.remove(&c.index) {
-                        if !raw.is_empty() {
-                            match wiwi_streaming::partial_json::repair_to_object(&raw) {
-                                Some(o) => tc.args = o,
-                                None => tc.raw_args = Some(raw.clone()),
-                            }
-                        } else {
-                            tc.raw_args = Some(raw.clone());
-                        }
-                        self.check_tool_args(ctx, &tc.name, &raw, tool_schemas.get(&tc.name));
-                        tool_calls.push(tc);
-                    }
-                }
-                dl::IRStreamDelta::ServerToolResultDelta(s) => {
-                    server_blocks.push(Value::Object(s.block));
-                    think_stream.push(dl::IRStreamDelta::StreamEnd);
-                }
-                dl::IRStreamDelta::LogprobsDelta(l) => {
-                    logprobs = dl::merge_logprobs(logprobs, l.logprobs.as_ref());
-                }
-                dl::IRStreamDelta::UsageFinal(u) => {
-                    usage = ir::Usage {
-                        prompt_tokens: u.prompt,
-                        completion_tokens: u.output,
-                        cached_tokens: u.cached,
-                        reasoning_tokens: u.reasoning,
-                        cache_creation_tokens: u.cache_creation,
-                        cached_in_prompt: u.cached_in_prompt,
-                        estimated: u.estimated,
-                    };
-                }
-                dl::IRStreamDelta::Finish(f) => {
-                    stop_reason = f.stop_reason.unwrap_or(ir::StopReason::Stop);
-                    stop_sequence = f.stop_sequence;
-                }
-                dl::IRStreamDelta::StreamEnd => break,
-                dl::IRStreamDelta::StreamError(e) => {
-                    return Err(WiwiError {
-                        status: e.status.map(|s| s as u16).unwrap_or(502),
-                        etype: e.etype.unwrap_or_else(|| "api_error".to_string()),
-                        message: e.message,
-                        retryable: e.kind != "status",
-                        retry_after: None,
-                        upstream_type: None,
-                        egress_scoped: false,
-                    });
+                Ok(false) => {}
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
                 }
             }
         }
-        // Fold every attempt context (usage, cost, attempts) back in.
+        let _ = handle.task.await;
+        // Fold every attempt context (usage, cost, attempts) back in. On a
+        // mid-stream failure `pending` carries the pump's partial pricing
+        // (`_bill_partial`).
         let attempts: Vec<RequestContext> = std::mem::take(&mut *pending.lock().unwrap());
         for actx in &attempts {
             merge_resume_context(ctx, Some(actx));
         }
-        let mut turn = ir::AssistantTurn {
-            text: text_parts.concat(),
-            tool_calls,
-            stop_reason,
-            stop_sequence,
-            usage,
-            server_blocks,
-            logprobs,
-            ..Default::default()
-        };
-        turn.thinking = fold_thinking_parts(think_stream.iter());
+        if stream_err.is_none() && !saw_end {
+            // Abrupt end without a terminal frame: bill partial and fail
+            // retryably, never return a silently truncated turn.
+            stream_err = Some(WiwiError::retryable(
+                502,
+                "api_connection_error",
+                "upstream stream ended without completion",
+            ));
+        }
+        if let Some(err) = stream_err {
+            if ctx.usage.is_none() {
+                let base = usage_final_of(&acc.usage);
+                let text_len: usize = acc.text_parts.iter().map(|s| s.len()).sum();
+                let u = usage_fallback(ctx, &dep, &base, text_len).await;
+                self.price_stream(ctx, &dep, &u);
+            }
+            return Err(err);
+        }
+        // Flush tool calls that never got a Close (stream ended mid-call),
+        // sorted by index and validated, matching Python.
+        acc.flush_open_calls(self, ctx, &tool_schemas);
+        let mut turn = acc.into_turn();
         if turn.usage.prompt_tokens == 0 {
             let u = usage_fallback(ctx, &dep, &usage_final_of(&turn.usage), turn.text.len()).await;
             turn.usage = ir::Usage {
@@ -1061,8 +1056,8 @@ impl Gateway {
                 estimated: u.estimated,
                 cached_in_prompt: u.cached_in_prompt,
             };
-            self.price(ctx, &dep, &turn.usage);
         }
+        self.price(ctx, &dep, &turn.usage);
         Ok(turn)
     }
 
@@ -2369,6 +2364,161 @@ fn usage_final_of(u: &ir::Usage) -> dl::UsageFinal {
     }
 }
 
+/// Fold state for `_complete_via_stream` reassembly. Kept separate from the
+/// pump task so the bounded channel can be drained while the pump is running.
+#[derive(Default)]
+struct ViaStreamTurnBuilder {
+    text_parts: Vec<String>,
+    think_stream: Vec<dl::IRStreamDelta>,
+    tool_calls: Vec<ir::ToolUsePart>,
+    open_calls: HashMap<i64, ir::ToolUsePart>,
+    arg_bufs: HashMap<i64, Vec<String>>,
+    usage: ir::Usage,
+    stop_reason: ir::StopReason,
+    stop_sequence: Option<String>,
+    server_blocks: Vec<Value>,
+    logprobs: Option<Map<String, Value>>,
+}
+
+impl ViaStreamTurnBuilder {
+    /// Fold one delta. Returns `Ok(true)` on `StreamEnd`, `Err` on `StreamError`.
+    fn apply(
+        &mut self,
+        gw: &Gateway,
+        ctx: &mut RequestContext,
+        tool_schemas: &HashMap<String, Map<String, Value>>,
+        d: dl::IRStreamDelta,
+    ) -> Result<bool, WiwiError> {
+        match d {
+            dl::IRStreamDelta::StreamStart(s) => {
+                ctx.stream_start_usage = Some(usage_final_from_start(&s));
+            }
+            dl::IRStreamDelta::TextDelta(t) => {
+                self.text_parts.push(t.text);
+                self.think_stream.push(dl::IRStreamDelta::StreamEnd);
+            }
+            dl::IRStreamDelta::ThinkingDelta(t) => {
+                self.think_stream.push(dl::IRStreamDelta::ThinkingDelta(t));
+            }
+            dl::IRStreamDelta::ToolCallOpen(o) => {
+                self.open_calls.insert(
+                    o.index,
+                    ir::ToolUsePart {
+                        id: o.id,
+                        name: o.name,
+                        args: Map::new(),
+                        raw_args: Some(String::new()),
+                        builtin: o.builtin,
+                        block_type: o.block_type,
+                        ..Default::default()
+                    },
+                );
+                self.arg_bufs.insert(o.index, Vec::new());
+                self.think_stream.push(dl::IRStreamDelta::StreamEnd);
+            }
+            dl::IRStreamDelta::ToolCallArgsDelta(a) => {
+                if let Some(buf) = self.arg_bufs.get_mut(&a.index) {
+                    buf.push(a.args_fragment);
+                }
+            }
+            dl::IRStreamDelta::ToolCallClose(c) => {
+                let raw = self
+                    .arg_bufs
+                    .remove(&c.index)
+                    .map(|b| b.concat())
+                    .unwrap_or_default();
+                if let Some(tc) = self.open_calls.remove(&c.index) {
+                    let tc = close_tool_use_args(tc, &raw);
+                    gw.check_tool_args(ctx, &tc.name, &raw, tool_schemas.get(&tc.name));
+                    self.tool_calls.push(tc);
+                }
+            }
+            dl::IRStreamDelta::ServerToolResultDelta(s) => {
+                self.server_blocks.push(Value::Object(s.block));
+                self.think_stream.push(dl::IRStreamDelta::StreamEnd);
+            }
+            dl::IRStreamDelta::LogprobsDelta(l) => {
+                self.logprobs = dl::merge_logprobs(self.logprobs.take(), l.logprobs.as_ref());
+            }
+            dl::IRStreamDelta::UsageFinal(u) => {
+                self.usage = ir::Usage {
+                    prompt_tokens: u.prompt,
+                    completion_tokens: u.output,
+                    cached_tokens: u.cached,
+                    reasoning_tokens: u.reasoning,
+                    cache_creation_tokens: u.cache_creation,
+                    cached_in_prompt: u.cached_in_prompt,
+                    estimated: u.estimated,
+                };
+            }
+            dl::IRStreamDelta::Finish(f) => {
+                self.stop_reason = f.stop_reason.unwrap_or(ir::StopReason::Stop);
+                self.stop_sequence = f.stop_sequence;
+            }
+            dl::IRStreamDelta::StreamEnd => return Ok(true),
+            dl::IRStreamDelta::StreamError(e) => {
+                // Python `_complete_via_stream`: `WiwiError(502, "api_error",
+                // d.message, retryable=d.kind != "status")`.
+                let mut err = WiwiError::retryable(502, "api_error", e.message);
+                err.retryable = e.kind != "status";
+                return Err(err);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Flush still-open tool calls sorted by index, repairing `raw_args` and
+    /// running advisory tool-args validation (AUDIT #534).
+    fn flush_open_calls(
+        &mut self,
+        gw: &Gateway,
+        ctx: &mut RequestContext,
+        tool_schemas: &HashMap<String, Map<String, Value>>,
+    ) {
+        let mut indices: Vec<i64> = self.open_calls.keys().copied().collect();
+        indices.sort_unstable();
+        for idx in indices {
+            if let Some(tc) = self.open_calls.remove(&idx) {
+                let raw = self
+                    .arg_bufs
+                    .remove(&idx)
+                    .map(|b| b.concat())
+                    .unwrap_or_default();
+                let tc = close_tool_use_args(tc, &raw);
+                gw.check_tool_args(ctx, &tc.name, &raw, tool_schemas.get(&tc.name));
+                self.tool_calls.push(tc);
+            }
+        }
+    }
+
+    fn into_turn(self) -> ir::AssistantTurn {
+        let mut turn = ir::AssistantTurn {
+            text: self.text_parts.concat(),
+            tool_calls: self.tool_calls,
+            stop_reason: self.stop_reason,
+            stop_sequence: self.stop_sequence,
+            usage: self.usage,
+            server_blocks: self.server_blocks,
+            logprobs: self.logprobs,
+            ..Default::default()
+        };
+        turn.thinking = fold_thinking_parts(self.think_stream.iter());
+        turn
+    }
+}
+
+fn close_tool_use_args(mut tc: ir::ToolUsePart, raw: &str) -> ir::ToolUsePart {
+    if !raw.is_empty() {
+        match wiwi_streaming::partial_json::repair_to_object(raw) {
+            Some(o) => tc.args = o,
+            None => tc.raw_args = Some(raw.to_string()),
+        }
+    } else {
+        tc.raw_args = Some(raw.to_string());
+    }
+    tc
+}
+
 fn tool_schemas(ctx: &RequestContext) -> HashMap<String, Map<String, Value>> {
     ctx.ir_req
         .tools
@@ -2423,22 +2573,21 @@ fn decode_guarded(
     body: &[u8],
     provider_name: &str,
 ) -> Result<ir::AssistantTurn, WiwiError> {
-    let parsed: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return Err(WiwiError::retryable(
-                502,
-                "api_error",
-                format!("upstream {provider_name} returned an undecodable 200 response"),
-            ))
-        }
-    };
-    if !parsed.is_object() {
-        return Err(WiwiError::retryable(
+    let undecodable = |exc: &str| {
+        WiwiError::retryable(
             502,
             "api_error",
-            format!("upstream {provider_name} returned an undecodable 200 response"),
-        ));
+            format!("upstream {provider_name} returned an undecodable 200 response: {exc}"),
+        )
+    };
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        // orjson raises JSONDecodeError on non-JSON bodies; adapters then
+        // raise AttributeError when `.get` is called on a non-dict JSON value.
+        Err(_) => return Err(undecodable("JSONDecodeError")),
+    };
+    if !parsed.is_object() {
+        return Err(undecodable("AttributeError"));
     }
     Ok(adapter.decode_response(status, body))
 }
@@ -2984,5 +3133,439 @@ mod tests {
         assert!(delta_has_content(&dl::IRStreamDelta::TextDelta(
             dl::TextDelta { text: "x".into() }
         )));
+    }
+
+    fn flatten_single(part: Part) -> String {
+        let mut c = ctx(false);
+        c.ir_req.tools.clear();
+        c.ir_req.messages[0].parts = vec![part];
+        flatten_request_text(&c)
+    }
+
+    #[test]
+    fn flatten_text_treats_empty_strings_as_falsy() {
+        assert_eq!(
+            flatten_single(Part::Image(ir::ImagePart {
+                url: Some(String::new()),
+                file_id: Some("fid".into()),
+                mime: "image/png".into(),
+                ..Default::default()
+            })),
+            "fid"
+        );
+        assert_eq!(
+            flatten_single(Part::Image(ir::ImagePart {
+                url: Some("https://img".into()),
+                file_id: Some("fid".into()),
+                mime: "image/png".into(),
+                ..Default::default()
+            })),
+            "https://img"
+        );
+        assert_eq!(
+            flatten_single(Part::ToolUse(ir::ToolUsePart {
+                id: "t1".into(),
+                name: "lookup".into(),
+                args: json!({"a": 1}).as_object().unwrap().clone(),
+                raw_args: Some(String::new()),
+                ..Default::default()
+            })),
+            "lookup {\"a\":1}"
+        );
+        assert_eq!(
+            flatten_single(Part::ToolUse(ir::ToolUsePart {
+                id: "t1".into(),
+                name: "lookup".into(),
+                args: json!({"a": 1}).as_object().unwrap().clone(),
+                raw_args: Some("{\"raw\":true}".into()),
+                ..Default::default()
+            })),
+            "lookup {\"raw\":true}"
+        );
+        assert_eq!(
+            flatten_single(Part::Document(ir::DocumentPart {
+                url: Some(String::new()),
+                name: Some("report.pdf".into()),
+                context: Some("note".into()),
+                mime: "application/pdf".into(),
+                ..Default::default()
+            })),
+            "report.pdf note"
+        );
+        assert_eq!(
+            flatten_single(Part::ToolResult(ir::ToolResultPart {
+                content: "out".into(),
+                images: vec![ir::ImagePart {
+                    url: Some(String::new()),
+                    file_id: Some("tr-file".into()),
+                    mime: "image/png".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            "out tr-file"
+        );
+    }
+
+    #[test]
+    fn media_tokens_applies_base64_3_4_once() {
+        // Python: raw = (1040 * 3) // 4 = 780; 780 // 260 = 3 png tokens.
+        let mut c = ctx(false);
+        c.ir_req.messages[0].parts.push(Part::Image(ir::ImagePart {
+            b64: Some("A".repeat(1040)),
+            mime: "image/png".into(),
+            ..Default::default()
+        }));
+        assert_eq!(media_tokens(&c), 3);
+        assert_eq!(media_tokens(&c), estimate_media_tokens(1040, "image/png"));
+
+        // PDF: raw = 21000 bytes -> 6 pages * 1500 = 9000 tokens.
+        let mut doc = ctx(false);
+        doc.ir_req.messages[0]
+            .parts
+            .push(Part::Document(ir::DocumentPart {
+                b64: Some("B".repeat(28_000)),
+                mime: "application/pdf".into(),
+                ..Default::default()
+            }));
+        assert_eq!(media_tokens(&doc), 9000);
+
+        // Empty b64 is falsy in Python and costs nothing.
+        let mut empty = ctx(false);
+        empty.ir_req.messages[0]
+            .parts
+            .push(Part::Image(ir::ImagePart {
+                b64: Some(String::new()),
+                mime: "image/png".into(),
+                ..Default::default()
+            }));
+        assert_eq!(media_tokens(&empty), 0);
+    }
+
+    #[test]
+    fn via_stream_leftover_tool_calls_flush_sorted_repaired_and_validated() {
+        let gw = gateway_for("http://127.0.0.1:9", 1);
+        let mut c = ctx(false);
+        c.ir_req.tools[0].parameters_json_schema = json!({
+            "type": "object",
+            "required": ["q"],
+            "properties": {"q": {"type": "string"}}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let schemas = tool_schemas(&c);
+        let mut acc = ViaStreamTurnBuilder::default();
+        for (idx, id) in [(5, "call-five"), (2, "call-two"), (8, "call-eight")] {
+            acc.apply(
+                &gw,
+                &mut c,
+                &schemas,
+                dl::IRStreamDelta::ToolCallOpen(dl::ToolCallOpen {
+                    index: idx,
+                    id: id.to_string(),
+                    name: "lookup".to_string(),
+                    builtin: None,
+                    block_type: Default::default(),
+                }),
+            )
+            .unwrap();
+        }
+        for (idx, frag) in [
+            (5, "{\"q\":\"hel"),
+            (5, "lo\"}"),
+            (2, "{\"q\":42}"),
+            (8, "123"),
+        ] {
+            acc.apply(
+                &gw,
+                &mut c,
+                &schemas,
+                dl::IRStreamDelta::ToolCallArgsDelta(dl::ToolCallArgsDelta {
+                    index: idx,
+                    args_fragment: frag.to_string(),
+                }),
+            )
+            .unwrap();
+        }
+        acc.flush_open_calls(&gw, &mut c, &schemas);
+        let ids: Vec<&str> = acc.tool_calls.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["call-two", "call-five", "call-eight"]);
+        assert_eq!(acc.tool_calls[1].args.get("q"), Some(&json!("hello")));
+        // Unrepairable/non-object raw JSON is preserved verbatim in raw_args.
+        assert_eq!(acc.tool_calls[2].raw_args.as_deref(), Some("123"));
+        let violations = c.metadata["tool_args_violations"]
+            .as_array()
+            .expect("validation ran on unclosed calls");
+        assert!(!violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn via_stream_stream_error_maps_like_python() {
+        let gw = gateway_for("http://127.0.0.1:9", 1);
+        for (kind, retryable) in [("status", false), ("timeout", true), ("connection", true)] {
+            let mut c = ctx(false);
+            let mut acc = ViaStreamTurnBuilder::default();
+            let schemas = tool_schemas(&c);
+            let err = acc
+                .apply(
+                    &gw,
+                    &mut c,
+                    &schemas,
+                    dl::IRStreamDelta::StreamError(dl::StreamError {
+                        message: "boom".into(),
+                        kind: kind.to_string(),
+                        status: Some(429),
+                        etype: Some("rate_limit_error".into()),
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!((err.status, err.etype.as_str()), (502, "api_error"));
+            assert_eq!(err.retryable, retryable);
+            assert_eq!(err.message, "boom");
+        }
+    }
+
+    #[tokio::test]
+    async fn via_stream_drain_handles_over_4096_bounded_deltas_without_deadlock() {
+        let gw = gateway_for("http://127.0.0.1:9", 1);
+        let (tx, mut q_rx) = mpsc::channel::<dl::IRStreamDelta>(4096);
+        let producer = tokio::spawn(async move {
+            for _ in 0..10_000 {
+                tx.send(dl::IRStreamDelta::TextDelta(dl::TextDelta {
+                    text: "x".to_string(),
+                }))
+                .await
+                .unwrap();
+            }
+            tx.send(dl::IRStreamDelta::StreamEnd).await.unwrap();
+        });
+        let mut c = ctx(false);
+        let schemas = tool_schemas(&c);
+        let mut acc = ViaStreamTurnBuilder::default();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut saw_end = false;
+            while let Some(d) = q_rx.recv().await {
+                if acc.apply(&gw, &mut c, &schemas, d).unwrap() {
+                    saw_end = true;
+                    break;
+                }
+            }
+            assert!(saw_end);
+        })
+        .await
+        .expect("consumer drains concurrently with producer instead of deadlocking");
+        producer.await.unwrap();
+        assert_eq!(acc.text_parts.len(), 10_000);
+    }
+
+    fn key_ref(label: &str) -> ProviderKeyRef {
+        ProviderKeyRef::new(label.to_string(), format!("sk-{label}"))
+    }
+
+    #[tokio::test]
+    async fn undecodable_200_records_decode_error_without_pricing() {
+        for (raw, exc) in [
+            (
+                "<html>interstitial</html>".as_bytes().to_vec(),
+                "JSONDecodeError",
+            ),
+            ("[1, 2]".as_bytes().to_vec(), "AttributeError"),
+        ] {
+            let base = serve_once(200, vec![], raw).await;
+            let gw = gateway_for(&base, 1);
+            let (_, deps) = gw.router.resolve_group("g");
+            let dep = deps[0].clone();
+            let mut c = ctx(false);
+            let err = gw
+                .call_once(dep.clone(), key_ref("k0"), &mut c)
+                .await
+                .unwrap_err();
+            assert_eq!((err.status, err.etype.as_str()), (502, "api_error"));
+            assert!(err.retryable);
+            assert_eq!(
+                err.message,
+                format!(
+                    "upstream {} returned an undecodable 200 response: {exc}",
+                    dep.provider.name
+                )
+            );
+            assert_eq!(c.attempts.len(), 1);
+            assert_eq!(c.attempts[0].status, "decode_error");
+            assert!(c.usage.is_none(), "decode failure must not price the turn");
+            assert_eq!(c.cost, 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_200_body_records_transport_read_error_not_decode_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n{\"choices\":";
+            sock.write_all(resp).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+        let gw = gateway_for(&format!("http://{addr}"), 1);
+        let (_, deps) = gw.router.resolve_group("g");
+        let dep = deps[0].clone();
+        let mut c = ctx(false);
+        let err = gw.call_once(dep, key_ref("k0"), &mut c).await.unwrap_err();
+        assert_eq!(
+            (err.status, err.etype.as_str()),
+            (502, "api_connection_error")
+        );
+        assert!(err.retryable);
+        assert_eq!(c.attempts.len(), 1);
+        assert_eq!(c.attempts[0].status, "ReadError");
+        assert!(c.usage.is_none());
+    }
+
+    fn cline_gateway_for(base_url: &str) -> Arc<Gateway> {
+        // The >4096-delta test deliberately repeats "x" thousands of times.
+        let router_settings = wiwi_config::models::RouterSettings {
+            stream_loop_detection: false,
+            ..Default::default()
+        };
+        let cfg = wiwi_config::models::WiwiConfig {
+            providers: vec![wiwi_config::models::ProviderDef {
+                name: "cline_p".into(),
+                provider: wiwi_config::models::ProviderType::Cline,
+                base_url: Some(base_url.to_string()),
+                timeout_s: Some(5.0),
+                extra_headers: Default::default(),
+                round_robin: true,
+                enabled: true,
+                keys: vec![key_def("k0")],
+                alias_id: None,
+            }],
+            model_list: vec![wiwi_config::models::ModelEntry {
+                model_name: "g".into(),
+                wiwi_params: serde_json::from_value(json!({
+                    "provider": "cline_p",
+                    "model": "gpt-test",
+                }))
+                .unwrap(),
+            }],
+            router_settings,
+            general_settings: GeneralSettings::default(),
+            wiwi_settings: WiwiSettings::default(),
+            cache_settings: CacheSettings::default(),
+            healer: HealerSettings::default(),
+            telemetry: TelemetrySettings::default(),
+            realtime: RealtimeSettings::default(),
+        };
+        let mut engine = CostEngine::new(None);
+        engine.register("cline/gpt-test", 1e-6, 2e-6);
+        Gateway::new(
+            Arc::new(Router::new(&cfg).unwrap()),
+            Arc::new(RwLock::new(engine)),
+            true,
+        )
+    }
+
+    async fn serve_sse_batches(batches: Vec<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head =
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            if sock.write_all(head).await.is_err() {
+                return;
+            }
+            for b in batches {
+                if sock.write_all(&b).await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let _ = sock.shutdown().await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn force_stream_via_stream_drains_over_4096_deltas_end_to_end() {
+        // 6000 text deltas in batches, so the consumer must keep draining
+        // while the pump runs (old code awaited the pump before reading q_rx
+        // and deadlocked once the 4096-slot channel filled).
+        let mut batches = Vec::new();
+        for _ in 0..60 {
+            let mut batch = String::new();
+            for _ in 0..100 {
+                batch.push_str(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n",
+                );
+            }
+            batches.push(batch.into_bytes());
+        }
+        batches.push(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":6000}}\n\ndata: [DONE]\n\n".to_vec());
+        let base = serve_sse_batches(batches).await;
+        let gw = cline_gateway_for(&base);
+        let (_, deps) = gw.router.resolve_group("g");
+        let mut c = ctx(false);
+        let turn = tokio::time::timeout(
+            Duration::from_secs(10),
+            gw.call_once(deps[0].clone(), key_ref("k0"), &mut c),
+        )
+        .await
+        .expect("force_stream completion must not deadlock on >4096 deltas")
+        .unwrap();
+        assert_eq!(turn.text.len(), 6000, "all 6000 text deltas folded");
+        assert_eq!(turn.usage.prompt_tokens, 9);
+        assert_eq!(turn.usage.completion_tokens, 6000);
+        // Unconditional `price` on success: ctx.usage/cost reflect turn.usage.
+        assert_eq!(c.usage.as_ref().map(|u| u.prompt_tokens), Some(9));
+        assert!(
+            c.cost > 0.0,
+            "priced on success even when prompt_tokens > 0"
+        );
+        assert!(c.attempts.iter().any(|a| a.status == "ok"));
+    }
+
+    #[tokio::test]
+    async fn force_stream_via_stream_maps_stream_error_and_bills_partial() {
+        let sse = [
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial answer\"}}]}",
+            "",
+            "data: {\"error\":{\"message\":\"boom from upstream\"}}",
+            "",
+            "",
+        ]
+        .join("\n")
+        .into_bytes();
+        let base = serve_once(200, vec![], sse).await;
+        let gw = cline_gateway_for(&base);
+        let (_, deps) = gw.router.resolve_group("g");
+        let mut c = ctx(false);
+        let err = gw
+            .call_once(deps[0].clone(), key_ref("k0"), &mut c)
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.etype.as_str()), (502, "api_error"));
+        assert!(!err.retryable, "kind=status maps to retryable=False");
+        assert_eq!(err.message, "boom from upstream");
+        // Partial usage/cost from the pump's _bill_partial was folded into ctx.
+        let usage = c.usage.expect("partial usage billed on error");
+        assert!(usage.prompt_tokens > 0 || usage.completion_tokens > 0);
     }
 }

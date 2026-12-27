@@ -12,6 +12,7 @@ pub mod policy;
 pub mod prefix_index;
 mod redis_cache;
 mod response_cache;
+mod semantic;
 mod singleflight;
 pub mod stats;
 
@@ -21,6 +22,10 @@ pub use policy::{classify_entry_age, should_xfetch_recompute};
 pub use prefix_index::{prefix_hashes, PrefixAffinityIndex};
 pub use redis_cache::RedisResponseCache;
 pub use response_cache::MemoryResponseCache;
+pub use semantic::{
+    build_semantic_cache, semantic_prompt_text, Embedder, OpenAIEmbedder, SemanticCache,
+    SemanticLookup,
+};
 pub use singleflight::{FlightResult, SingleFlight};
 pub use stats::CacheStats;
 

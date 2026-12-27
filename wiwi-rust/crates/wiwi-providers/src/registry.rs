@@ -4,9 +4,6 @@
 //! [`fresh_adapter`] returns a private instance (the request hot path), while
 //! [`get_adapter`] returns a shared singleton, reset before handing it out.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-
 use crate::anthropic_adapter::AnthropicAdapter;
 use crate::bai_adapter::BAIAdapter;
 use crate::base::ProviderAdapter;
@@ -22,25 +19,21 @@ use crate::openrouter_adapter::OpenRouterAdapter;
 /// The provider types that share the OpenAI Chat wire shape.
 pub const OPENAI_WIRE_TYPES: &[&str] = &["openai", "openai-compatible", "gmicloud", "bai"];
 
-/// Port of `get_adapter` — the shared singleton, reset on hand-out. For
-/// callers that use the adapter synchronously.
+/// Port of `UNFRAMED_STREAM_PROVIDERS` — providers answering a streaming
+/// request with one whole JSON object per line rather than framed SSE.
+pub const UNFRAMED_STREAM_PROVIDERS: &[&str] = &["cline", "opencode"];
+
+/// Port of `get_adapter` — an adapter for `provider_type`, reset before
+/// handing out. Mirrors Python's `_SINGLETONS.get` before the
+/// `_OPENAI_WIRE_TYPES` fallback (so `bai` resolves to `BAIAdapter`).
 pub fn get_adapter(provider_type: &str) -> Option<Box<dyn ProviderAdapter>> {
-    if OPENAI_WIRE_TYPES.contains(&provider_type) {
-        // A stateless-per-call use can share one instance; each caller resets.
-        static HOLDER: OnceLock<Mutex<HashMap<String, ()>>> = OnceLock::new();
-        let _ = HOLDER.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut a = OpenAIAdapter::new();
-        a.reset();
-        return Some(Box::new(a));
-    }
-    fresh_adapter(provider_type)
+    let mut adapter = fresh_adapter(provider_type)?;
+    adapter.reset();
+    Some(adapter)
 }
 
 /// Port of `fresh_adapter` — a private instance for the request hot path.
 pub fn fresh_adapter(provider_type: &str) -> Option<Box<dyn ProviderAdapter>> {
-    if OPENAI_WIRE_TYPES.contains(&provider_type) {
-        return Some(Box::new(OpenAIAdapter::new()));
-    }
     match provider_type {
         "anthropic" => Some(Box::new(AnthropicAdapter::new())),
         "gemini" => Some(Box::new(GeminiAdapter::new())),
@@ -51,6 +44,7 @@ pub fn fresh_adapter(provider_type: &str) -> Option<Box<dyn ProviderAdapter>> {
         "hermes" => Some(Box::new(HermesAdapter::new())),
         "ifm" => Some(Box::new(IFMAdapter::new())),
         "bai" => Some(Box::new(BAIAdapter::new())),
+        _ if OPENAI_WIRE_TYPES.contains(&provider_type) => Some(Box::new(OpenAIAdapter::new())),
         _ => None,
     }
 }
@@ -59,6 +53,20 @@ pub fn fresh_adapter(provider_type: &str) -> Option<Box<dyn ProviderAdapter>> {
 /// coverage assert (`PROVIDER_TYPES` in `config.py` is truth).
 pub fn is_known(provider_type: &str) -> bool {
     fresh_adapter(provider_type).is_some()
+}
+
+/// Port of `registry.speaks_messages(provider_type, model_id)` — total
+/// predicate for whether a provider type serving *model_id* natively speaks
+/// the Anthropic Messages dialect. Unknown types answer `false`.
+pub fn speaks_messages(provider_type: &str, model_id: &str) -> bool {
+    match provider_type {
+        "anthropic" => true,
+        "opencode" => {
+            crate::opencode_adapter::route_for_model(model_id)
+                == crate::opencode_adapter::Route::Messages
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -97,14 +105,27 @@ mod tests {
         );
         assert_eq!(fresh_adapter("hermes").unwrap().provider_type(), "hermes");
         assert_eq!(fresh_adapter("ifm").unwrap().provider_type(), "ifm");
-        // The OpenAI-wire group resolves to the shared adapter.
+        // The OpenAI-wire group resolves to OpenAI except `bai`, which has
+        // its own explicit branch in Python's `fresh_adapter` and `_SINGLETONS`.
         for ptype in OPENAI_WIRE_TYPES {
             let adapter = fresh_adapter(ptype).unwrap();
-            // `bai` has its own subclass; the rest share the OpenAI adapter.
-            if *ptype != "bai" {
+            if *ptype == "bai" {
+                assert_eq!(adapter.provider_type(), "bai");
+                assert_eq!(get_adapter("bai").unwrap().provider_type(), "bai");
+            } else {
                 assert_eq!(adapter.provider_type(), "openai");
+                assert_eq!(get_adapter(ptype).unwrap().provider_type(), "openai");
             }
         }
+    }
+
+    #[test]
+    fn speaks_messages_and_unknown_types() {
+        assert!(speaks_messages("anthropic", "claude-3-5-sonnet"));
+        assert!(!speaks_messages("openai", "gpt-4o"));
+        assert!(!speaks_messages("unknown", "m"));
+        assert!(get_adapter("unknown").is_none());
+        assert_eq!(UNFRAMED_STREAM_PROVIDERS, &["cline", "opencode"]);
     }
 
     #[test]

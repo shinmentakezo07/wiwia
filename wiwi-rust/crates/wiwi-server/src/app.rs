@@ -10,14 +10,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use serde_json::{json, Map, Value};
 
-use wiwi_auth::verify_session;
+use wiwi_auth::{sign_session, verify_session, SESSION_RENEW_AFTER_S, SESSION_TTL};
 use wiwi_auth::{AuthInfo, AuthService, UserInfo, UserService};
 use wiwi_cache::{
     hit_rebase::rebase_cached_body, is_cacheable_request, response_cache_key,
@@ -36,7 +37,7 @@ pub const SYNTHETIC_MASTER_ID: &str = "master";
 
 /// Header names the gateway forwards verbatim to an upstream that reads them
 /// (Anthropic's Messages dialect is header-and-body coupled).
-const FORWARDABLE_HEADERS: &[&str] = &["anthropic-beta", "anthropic-version"];
+const FORWARDABLE_HEADERS: &[&str] = &["anthropic-beta"];
 
 pub type SharedState = Arc<AppState>;
 
@@ -46,7 +47,11 @@ pub fn bearer_token(headers: &HeaderMap) -> String {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        if authz.len() >= 7 && authz[..7].eq_ignore_ascii_case("bearer ") {
+        if authz
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+        {
             return authz[7..].trim().to_string();
         }
     }
@@ -76,20 +81,89 @@ pub fn key_owner_id(actor: &UserInfo) -> Option<String> {
     }
 }
 
-/// Port of `_parse_session_cookie`.
-pub fn session_cookie(headers: &HeaderMap) -> String {
+/// Starlette's `http.cookies._unquote`: unwrap surrounding double quotes and
+/// decode `\"`, `\\` and three-digit octal escapes.
+fn unquote_cookie_value(val: &str) -> String {
+    if val.len() < 2 || !val.starts_with('"') || !val.ends_with('"') {
+        return val.to_string();
+    }
+    let inner = &val[1..val.len() - 1];
+    let chars: Vec<char> = inner.chars().collect();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= chars.len() || chars[i + 1] == '\n' {
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        if i + 3 < chars.len()
+            && matches!(chars[i + 1], '0'..='3')
+            && matches!(chars[i + 2], '0'..='7')
+            && matches!(chars[i + 3], '0'..='7')
+        {
+            let code = ((chars[i + 1] as u32 - '0' as u32) << 6)
+                | ((chars[i + 2] as u32 - '0' as u32) << 3)
+                | (chars[i + 3] as u32 - '0' as u32);
+            if let Some(c) = char::from_u32(code) {
+                out.push(c);
+            }
+            i += 4;
+        } else {
+            out.push(chars[i + 1]);
+            i += 2;
+        }
+    }
+    out
+}
+
+/// Starlette `Request.cookies.get`: later pairs (and later Cookie headers)
+/// win, including an explicitly empty value (`wiwi_session=` overwrites an
+/// earlier non-empty value). Header bytes are decoded latin-1 as on ASGI.
+fn starlette_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut found: Option<String> = None;
     for value in headers.get_all(header::COOKIE) {
-        let Ok(raw) = value.to_str() else { continue };
+        let raw: String = value.as_bytes().iter().map(|&b| b as char).collect();
+        for chunk in raw.split(';') {
+            let (key, val) = match chunk.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => ("", chunk),
+            };
+            let key = key.trim();
+            let val = val.trim();
+            if (key.is_empty() && val.is_empty()) || key != name {
+                continue;
+            }
+            found = Some(unquote_cookie_value(val));
+        }
+    }
+    found
+}
+
+/// Port of `_parse_session_cookie`: the last `wiwi_session=` pair's raw
+/// (unquoted) value, used by sliding session renewal.
+fn raw_session_cookie(headers: &HeaderMap) -> String {
+    let mut out = String::new();
+    for value in headers.get_all(header::COOKIE) {
+        let raw: String = value.as_bytes().iter().map(|&b| b as char).collect();
         for part in raw.split(';') {
             let part = part.trim();
             if let Some(rest) = part.strip_prefix("wiwi_session=") {
-                if !rest.is_empty() {
-                    return rest.to_string();
-                }
+                out = rest.trim().to_string();
             }
         }
     }
-    String::new()
+    out
+}
+
+/// Port of `request.cookies.get("wiwi_session")`.
+pub fn session_cookie(headers: &HeaderMap) -> String {
+    starlette_cookie(headers, "wiwi_session").unwrap_or_default()
 }
 
 /// Port of `peer_is_trusted` — true when the direct peer falls inside any
@@ -132,7 +206,8 @@ pub fn client_ip(
             }
         }
     }
-    peer.map(|p| p.ip().to_string()).unwrap_or_default()
+    peer.map(|p| p.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Port of `request_is_https` — `X-Forwarded-Proto` is believed only when
@@ -164,7 +239,10 @@ pub async fn resolve_current_user(state: &AppState, headers: &HeaderMap) -> Opti
         .master_key
         .clone();
     let token = bearer_token(headers);
-    if !master_key.is_empty() && !token.is_empty() && token == master_key {
+    if !master_key.is_empty()
+        && !token.is_empty()
+        && wiwi_auth::ct_eq(token.as_bytes(), master_key.as_bytes())
+    {
         return Some(master_actor());
     }
     let cookie = session_cookie(headers);
@@ -193,7 +271,7 @@ pub async fn require_user(state: &AppState, headers: &HeaderMap) -> Result<UserI
         APIError::new(
             401,
             "authentication_error",
-            "not authenticated",
+            "authentication required",
             Surface::Chat,
         )
     })
@@ -228,7 +306,7 @@ pub async fn authenticate(
             500,
             "api_error",
             "gateway not initialized",
-            surface,
+            Surface::Chat,
         ));
     };
     let token = match bearer_override {
@@ -256,7 +334,7 @@ pub async fn authenticate(
         ));
     };
     let now = wiwi_recovery::wall_clock();
-    if info.disabled || info.expires_at.is_some_and(|e| now > e) {
+    if info.disabled || info.expires_at.is_some_and(|e| e != 0.0 && now > e) {
         return Err(APIError::new(
             401,
             "authentication_error",
@@ -271,7 +349,32 @@ pub async fn authenticate(
             format!(
                 "budget exhausted ({:.4}/{})",
                 info.spend_to_date,
-                info.max_budget.unwrap_or(0.0)
+                py_float_str(info.max_budget.unwrap_or(0.0))
+            ),
+            surface,
+        ));
+    }
+    // Fail closed on unpriced models when the operator asked for it
+    // (AUDIT #323): checked before the model allowlist, matching Python.
+    if !model.is_empty()
+        && model != "*"
+        && info.max_budget.is_some()
+        && matches!(
+            state
+                .config
+                .read()
+                .await
+                .general_settings
+                .unpriced_model_policy,
+            wiwi_config::models::UnpricedModelPolicy::Reject
+        )
+        && model_group_is_unpriced(state, model)
+    {
+        return Err(APIError::new(
+            503,
+            "unpriced_model_error",
+            format!(
+                "model '{model}' has no pricing entry; budget-capped keys are refused until an admin prices it (general_settings.unpriced_model_policy=reject)"
             ),
             surface,
         ));
@@ -310,12 +413,12 @@ pub async fn json_body(
             cfg.wiwi_settings.max_request_body_mb as f64
         }
     };
-    let limit = (cap_mb * 1024.0 * 1024.0) as usize;
-    if body.len() > limit {
+    let limit = cap_mb * 1024.0 * 1024.0;
+    if body.len() as f64 > limit {
         return Err(APIError::new(
             413,
             "invalid_request_error",
-            format!("request body exceeds {cap_mb} MiB"),
+            format!("request body exceeds {} MiB", fmt_g(cap_mb)),
             surface,
         ));
     }
@@ -364,12 +467,198 @@ pub fn surface_for_path(path: &str) -> Surface {
     }
 }
 
+/// Python `str(float)` for budget limits (`10.0` stays `"10.0"`).
+fn py_float_str(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".to_string();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() { "-inf" } else { "inf" }.to_string();
+    }
+    if v.fract() == 0.0 && v.abs() < 1e16 {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Python `:g` formatting (6 significant digits, trailing zeros stripped).
+fn fmt_g(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".to_string();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() { "-inf" } else { "inf" }.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let abs = v.abs();
+    if (1e-4..1e6).contains(&abs) {
+        let int_digits = (abs.log10().floor() as i32 + 1).max(0);
+        let decimals = (6 - int_digits).max(0) as usize;
+        let s = format!("{v:.decimals$}");
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s
+        }
+    } else {
+        let s = format!("{v:.5e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            let mant = mant.trim_end_matches('0').trim_end_matches('.');
+            let e: i32 = exp.parse().unwrap_or(0);
+            format!("{mant}e{}{:02}", if e < 0 { "-" } else { "+" }, e.abs())
+        } else {
+            s
+        }
+    }
+}
+
+/// Port of `_latin1_header_value` — latin-1 with `?` replacement, C0/DEL
+/// controls mapped to spaces, leading/trailing space/tab stripped.
+fn latin1_header_value(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| {
+            let o = c as u32;
+            if o > 0xff {
+                '?'
+            } else {
+                char::from_u32(o).unwrap_or('?')
+            }
+        })
+        .map(|c| {
+            if (c as u32) < 0x20 || c as u32 == 0x7f {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.trim_matches([' ', '\t']).to_string()
+}
+
+/// Port of `_model_group_is_unpriced`: true only when the group does not
+/// resolve to any deployment, or no deployment in it has a pricing row.
+fn model_group_is_unpriced(state: &AppState, group: &str) -> bool {
+    let (resolved, deps) = state.router.resolve_group(group);
+    if resolved.is_none() || deps.is_empty() {
+        return true;
+    }
+    let cost = state.cost.read();
+    for dep in &deps {
+        let key = format!("{}/{}", dep.provider.provider_type, dep.model_id);
+        if cost
+            .resolve(
+                &key,
+                Some(&dep.provider.provider_type),
+                Some(&dep.provider.name),
+            )
+            .is_some()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// First priced deployment's rates in the group (`(0.0, 0.0)` when unpriced),
+/// for the model-aware admission budget reserve. The cost lock is released
+/// before returning so no guard is ever held across `.await`.
+fn first_group_rates(state: &AppState, group: &str) -> (f64, f64) {
+    let (_, deps) = state.router.resolve_group(group);
+    let cost = state.cost.read();
+    for dep in &deps {
+        let key = format!("{}/{}", dep.provider.provider_type, dep.model_id);
+        if let Some(p) = cost.resolve(
+            &key,
+            Some(&dep.provider.provider_type),
+            Some(&dep.provider.name),
+        ) {
+            let rin = p
+                .get("input_cost_per_token")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let rout = p
+                .get("output_cost_per_token")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            return (rin, rout);
+        }
+    }
+    (0.0, 0.0)
+}
+
+/// Port of `_admission_reserve`.
+fn admission_reserve(
+    prompt_tokens: i64,
+    max_output_tokens: Option<i64>,
+    input_rate: f64,
+    output_rate: f64,
+) -> f64 {
+    const DEFAULT_RESERVE_OUTPUT_TOKENS: i64 = 256;
+    let out = max_output_tokens
+        .filter(|&m| m > 0)
+        .unwrap_or(DEFAULT_RESERVE_OUTPUT_TOKENS);
+    (prompt_tokens.max(0) as f64) * input_rate + (out as f64) * output_rate
+}
+
+/// Per-stage monotonic marks for the optional `x-wiwi-timings` header
+/// (`wiwi_settings.perf_timings`).
+#[derive(Clone, Copy)]
+struct StageTimings {
+    enabled: bool,
+    start: std::time::Instant,
+    marks: [Option<std::time::Instant>; 6],
+}
+
+impl StageTimings {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            start: std::time::Instant::now(),
+            marks: [None; 6],
+        }
+    }
+
+    /// Indices follow Python's order: decode, auth, admit, dispatch, upstream,
+    /// encode.
+    fn mark(&mut self, idx: usize) {
+        if self.enabled {
+            self.marks[idx] = Some(std::time::Instant::now());
+        }
+    }
+
+    fn header_value(&self) -> Option<String> {
+        const ORDER: [&str; 6] = ["decode", "auth", "admit", "dispatch", "upstream", "encode"];
+        if !self.enabled {
+            return None;
+        }
+        let mut prev = self.start;
+        let mut parts = Vec::new();
+        for (i, name) in ORDER.iter().enumerate() {
+            if let Some(at) = self.marks[i] {
+                let ms = ((at - prev).as_secs_f64() * 1000.0) as i64;
+                parts.push(format!("{name}={ms}"));
+                prev = at;
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(";"))
+        }
+    }
+}
+
 /// A JSON response with optional extra headers.
 pub fn json_response(status: u16, value: Value, headers: &[(&str, String)]) -> Response {
     let body = serde_json::to_vec(&value).unwrap_or_default();
     let mut b = Response::builder()
         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
-        .header(header::CONTENT_TYPE, "application/json");
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, body.len());
     for (name, value) in headers {
         if let Ok(v) = HeaderValue::from_str(value) {
             b = b.header(*name, v);
@@ -508,8 +797,11 @@ pub async fn run_chat_like(
     let request_started = std::time::Instant::now();
     let codec = codec_for(surface);
     let surf = surface;
+    let perf = state.config.read().await.wiwi_settings.perf_timings;
+    let mut timings = StageTimings::new(perf);
     // Server-held Responses history (key-scoped; an id is never a capability).
     let mut body = body;
+    let mut merged_history = false;
     if let Some(history) = codec.history {
         // Presence, not truthiness: a falsy non-string (`0`, `false`, `[]`,
         // `{}`) is still a typed-wrong value and must take the 400 below
@@ -556,12 +848,14 @@ pub async fn run_chat_like(
                 .cloned()
                 .unwrap_or_default();
             body = history(&body, &output_items, Some(&prev.input));
+            merged_history = true;
         }
     }
     let ir_req = (codec.decode)(&body).map_err(|e| {
         let _ = e;
         APIError::new(400, "invalid_request_error", e.0, surf)
     })?;
+    timings.mark(0);
     let info = authenticate(
         state,
         headers,
@@ -570,6 +864,7 @@ pub async fn run_chat_like(
         bearer_override.as_deref(),
     )
     .await?;
+    timings.mark(1);
     let group = state.router.resolve_group(&ir_req.model).0;
     let Some(group) = group else {
         return Err(APIError::new(
@@ -580,10 +875,34 @@ pub async fn run_chat_like(
         ));
     };
     let resp_model = ir_req.model.clone();
-    let est = if body_len > 0 {
+    let est = if merged_history {
+        (serde_json::to_vec(&body)
+            .map(|b| b.len())
+            .unwrap_or(body_len) as i64)
+            / 4
+    } else if body_len > 0 {
         (body_len / 4) as i64
     } else {
         estimate_request_tokens(&ir_req)
+    };
+    let unpriced_model = if info.key_type != wiwi_auth::KeyType::Master
+        && info.max_budget.is_some()
+        && !ir_req.model.is_empty()
+        && ir_req.model != "*"
+        && matches!(
+            state
+                .config
+                .read()
+                .await
+                .general_settings
+                .unpriced_model_policy,
+            wiwi_config::models::UnpricedModelPolicy::Warn
+        )
+        && model_group_is_unpriced(state, &ir_req.model)
+    {
+        ir_req.model.clone()
+    } else {
+        String::new()
     };
     let request_id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
     // Admission: rate limit, then budget reservation.
@@ -607,36 +926,66 @@ pub async fn run_chat_like(
     }
     let mut reserved = 0.0;
     if info.key_type != wiwi_auth::KeyType::Master && info.max_budget.is_some() {
-        let est_spend = est as f64 / 4.0 * 1e-6 + 0.000_1;
-        let ok = match state.auth.read().await.clone() {
-            Some(auth) => auth
-                .reserve_budget(&info.key_id, est_spend)
-                .await
-                .unwrap_or(false),
-            None => false,
+        let (rate_in, rate_out) = first_group_rates(state, &group);
+        let est_spend = if rate_in != 0.0 || rate_out != 0.0 {
+            admission_reserve(est, ir_req.gen_params.max_tokens, rate_in, rate_out)
+        } else {
+            est as f64 / 4.0 * 1e-6 + 0.000_1
         };
-        if !ok {
-            state.limiter.release(&info.key_id, &request_id).await;
-            let mut refused = RequestContext::new(surf, ir_req.clone());
-            refused.started = request_started;
-            refused.request_id = request_id.clone();
-            refused.auth = Some(Arc::new(info.clone()));
-            refused.group = Some(group.clone());
-            refused.status = 402;
-            state.logs.log_request(build_log_event(&refused));
-            return Err(APIError::new(
-                402,
-                "budget_exceeded",
-                format!(
-                    "budget exhausted ({:.4}/{})",
-                    info.spend_to_date,
-                    info.max_budget.unwrap_or(0.0)
-                ),
-                surf,
-            ));
+        if est_spend > 0.0 {
+            let mut ok = true;
+            if let Some(auth) = state.auth.read().await.clone() {
+                match auth.reserve_budget(&info.key_id, est_spend).await {
+                    Ok(reserved_ok) => ok = reserved_ok,
+                    Err(e) => {
+                        // A reservation store outage degrades to post-hoc
+                        // budget settlement, never a spurious 402 (AUDIT #324).
+                        state
+                            .spend_charge_failures
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        state.logs.log_proxy(
+                            wiwi_logging::events::ProxyLevel::Error,
+                            format!(
+                                "budget reservation failed for key {}; admission gate degrades to post-hoc",
+                                info.key_id
+                            ),
+                            request_id.clone(),
+                        );
+                        tracing::error!(key_id = %info.key_id, error = %e, "budget_reservation_failed");
+                        ok = true;
+                    }
+                }
+            }
+            if ok {
+                reserved = est_spend;
+            } else {
+                state.limiter.release(&info.key_id, &request_id).await;
+                let mut refused = RequestContext::new(surf, ir_req.clone());
+                refused.started = request_started;
+                refused.request_id = request_id.clone();
+                refused.auth = Some(Arc::new(info.clone()));
+                refused.group = Some(group.clone());
+                refused.status = 402;
+                refused.error = Some(Arc::new(wiwi_providers::base::WiwiError::new(
+                    402,
+                    "budget_exceeded",
+                    "budget exhausted at admission",
+                )));
+                state.logs.log_request(build_log_event(&refused));
+                return Err(APIError::new(
+                    402,
+                    "budget_exceeded",
+                    format!(
+                        "budget exhausted ({:.4}/{})",
+                        info.spend_to_date,
+                        py_float_str(info.max_budget.unwrap_or(0.0))
+                    ),
+                    surf,
+                ));
+            }
         }
-        reserved = est_spend;
     }
+    timings.mark(2);
     let mut ctx = RequestContext::new(surf, ir_req.clone());
     ctx.started = request_started;
     ctx.request_id = request_id.clone();
@@ -657,10 +1006,29 @@ pub async fn run_chat_like(
             .insert("request_body".to_string(), Value::Object(body.clone()));
     }
     let gateway = state.gateway.read().await.clone();
-    let success_headers = vec![("x-wiwi-request-id", request_id.clone())];
+    let mut success_headers = vec![("x-wiwi-request-id", request_id.clone())];
+    if !unpriced_model.is_empty() {
+        success_headers.push((
+            "x-wiwi-unpriced-model",
+            latin1_header_value(&unpriced_model),
+        ));
+    }
 
+    timings.mark(3);
     if ir_req.stream {
-        return start_stream(state, gateway, ctx, surf, resp_model, info, codec, body).await;
+        return start_stream(
+            state,
+            gateway,
+            ctx,
+            surf,
+            resp_model,
+            info,
+            codec,
+            body,
+            timings,
+            unpriced_model,
+        )
+        .await;
     }
 
     // ---- response cache lookup (exact-match, non-streaming) ----------------
@@ -685,6 +1053,8 @@ pub async fn run_chat_like(
     let mut cache_tags: Vec<String> = Vec::new();
     let mut cached_body: Option<Value> = None;
     let mut cached_kind = "HIT";
+    let sem_namespace = format!("{}:{}", surf.as_str(), group);
+    let mut sem_vector: Option<Vec<f64>> = None;
     if let Some(c) = cache.as_ref() {
         if !cache_bypass && cacheable {
             cache_key = response_cache_key(
@@ -754,6 +1124,24 @@ pub async fn run_chat_like(
                         c.delete(&cache_key).await;
                     }
                 }
+            } else if let Some(sc) = state.semantic_cache.as_ref() {
+                // Exact miss: try a high-threshold paraphrase match scoped to
+                // the same virtual key + surface + model group. A vector that
+                // matched nothing is kept so the upstream fill below can be
+                // indexed under its new cache key.
+                let sem_text = wiwi_cache::semantic_prompt_text(&ir_req, 8000);
+                if !sem_text.is_empty() {
+                    let res = sc.lookup(&sem_text, &sem_namespace, &info.key_id).await;
+                    sem_vector = res.vector;
+                    if let Some(hentry) = res.entry {
+                        if let Ok(Value::Object(parsed)) =
+                            serde_json::from_slice::<Value>(&hentry.payload)
+                        {
+                            cached_kind = "SEMANTIC";
+                            cached_body = Some(Value::Object(parsed));
+                        }
+                    }
+                }
             }
         }
     }
@@ -770,6 +1158,9 @@ pub async fn run_chat_like(
         if cached_kind == "STALE" {
             ctx.metadata
                 .insert("response_cache_stale".to_string(), Value::Bool(true));
+        } else if cached_kind == "SEMANTIC" {
+            ctx.metadata
+                .insert("semantic_cache_hit".to_string(), Value::Bool(true));
         }
         state.logs.log_proxy(
             wiwi_logging::events::ProxyLevel::Info,
@@ -803,14 +1194,9 @@ pub async fn run_chat_like(
                 &resp_model,
             );
         }
-        return Ok(json_response(
-            200,
-            served,
-            &[
-                ("x-wiwi-request-id", request_id.clone()),
-                ("x-wiwi-cache", cached_kind.to_string()),
-            ],
-        ));
+        let mut headers = success_headers.clone();
+        headers.push(("x-wiwi-cache", cached_kind.to_string()));
+        return Ok(json_response(200, served, &headers));
     }
 
     // ---- singleflight identity ---------------------------------------------
@@ -899,16 +1285,13 @@ pub async fn run_chat_like(
                 }
             }
             state.logs.log_request(build_log_event(&ctx));
-            Ok(json_response(
-                200,
-                served,
-                &[
-                    ("x-wiwi-request-id", request_id.clone()),
-                    ("x-wiwi-singleflight", "JOINED".to_string()),
-                ],
-            ))
+            let mut headers = success_headers.clone();
+            headers.push(("x-wiwi-singleflight", "JOINED".to_string()));
+            Ok(json_response(200, served, &headers))
         }
         (Ok(flight), false) => {
+            timings.mark(4);
+            timings.mark(5);
             let payload = match flight.payload {
                 Value::Object(m) => m,
                 // `codec.encode` always returns an object; an unexpected shape
@@ -953,6 +1336,11 @@ pub async fn run_chat_like(
                     )
                     .await;
                     c.record_fill(dispatch_t0.elapsed().as_secs_f64());
+                    if let Some(sc) = state.semantic_cache.as_ref() {
+                        if let Some(vec) = sem_vector.as_deref() {
+                            sc.record(&cache_key, Some(vec), &sem_namespace, &info.key_id);
+                        }
+                    }
                 }
             }
             if codec.store_response && body.get("store") != Some(&Value::Bool(false)) {
@@ -969,7 +1357,11 @@ pub async fn run_chat_like(
                 }
             }
             state.logs.log_request(build_log_event(&ctx));
-            Ok(json_response(200, Value::Object(payload), &success_headers))
+            let mut headers = success_headers.clone();
+            if let Some(t) = timings.header_value() {
+                headers.push(("x-wiwi-timings", t));
+            }
+            Ok(json_response(200, Value::Object(payload), &headers))
         }
         (Err(e), _) => {
             let (status, etype, message, retry_after) =
@@ -1088,6 +1480,8 @@ async fn start_stream(
     info: AuthInfo,
     codec: Codec,
     body: Map<String, Value>,
+    timings: StageTimings,
+    unpriced_model: String,
 ) -> Result<Response, APIError> {
     let req_id = ctx.request_id.clone();
     let include_usage = ctx.ir_req.stream_options_include_usage;
@@ -1296,7 +1690,16 @@ async fn start_stream(
         .header("x-wiwi-request-id", req_id)
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    let _ = &mut resp;
+    if !unpriced_model.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&latin1_header_value(&unpriced_model)) {
+            resp.headers_mut().insert("x-wiwi-unpriced-model", v);
+        }
+    }
+    if let Some(t) = timings.header_value() {
+        if let Ok(v) = HeaderValue::from_str(&t) {
+            resp.headers_mut().insert("x-wiwi-timings", v);
+        }
+    }
     Ok(resp)
 }
 
@@ -1414,30 +1817,75 @@ async fn release_reservation(state: &AppState, info: &AuthInfo, ctx: &mut Reques
 /// Port of `record_spend` (conditional charge + unconditional true-up).
 async fn record_spend(state: &AppState, info: &AuthInfo, ctx: &mut RequestContext) -> bool {
     let cost = ctx.cost;
+    // Batched path: the buffer aggregates the charge and the reservation
+    // release into one flush-time UPDATE and flushes synchronously near cap.
+    if let Some(spend) = state.spend.read().await.clone() {
+        let mut info_mut = info.clone();
+        let recorded = spend.charge(&mut info_mut, cost, ctx.budget_reserved);
+        ctx.budget_reserved = 0.0;
+        spend.maybe_flush_near_cap(&info_mut, cost).await;
+        return recorded;
+    }
     let Some(auth) = state.auth.read().await.clone() else {
         return true;
     };
     if ctx.budget_reserved > 0.0 {
-        let _ = auth
-            .release_budget_reservation(&info.key_id, ctx.budget_reserved)
-            .await;
-        ctx.budget_reserved = 0.0;
+        let reserved = ctx.budget_reserved;
+        match auth
+            .release_budget_reservation(&info.key_id, reserved)
+            .await
+        {
+            Ok(_) => ctx.budget_reserved = 0.0,
+            Err(e) => {
+                // A stranded reservation permanently shrinks headroom; count
+                // it and keep ctx.budget_reserved so a later release retries.
+                state
+                    .spend_charge_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::error!(
+                    key_id = %info.key_id, reserved, error = %e,
+                    "spend_reservation_release_failed"
+                );
+            }
+        }
     }
     match auth.update_spend(&info.key_id, cost).await {
         Ok(recorded) => {
             if !recorded {
-                // Crossing the cap: the money is real, so record it
-                // unconditionally; the caller still refuses this response.
-                let _ = auth.apply_spend_trueup(&info.key_id, cost).await;
+                // Over-cap crossing: record unconditionally via true-up so the
+                // NEXT request fails admission. If true-up fails, count it.
+                if let Err(e) = auth.apply_spend_trueup(&info.key_id, cost).await {
+                    state
+                        .spend_charge_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!(
+                        key_id = %info.key_id, cost, error = %e,
+                        "spend_charge_unrecorded"
+                    );
+                }
             }
             recorded
         }
-        Err(_) => {
+        Err(e) => {
+            // Transient write failure: loud log + counter, then unconditional
+            // retry. Only a failed true-up too returns false.
             state
                 .spend_charge_failures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = auth.apply_spend_trueup(&info.key_id, cost).await;
-            false
+            tracing::error!(
+                key_id = %info.key_id, cost, error = %e,
+                "spend_charge_failed"
+            );
+            match auth.apply_spend_trueup(&info.key_id, cost).await {
+                Ok(_) => true,
+                Err(e2) => {
+                    tracing::error!(
+                        key_id = %info.key_id, cost, error = %e2,
+                        "spend_charge_unrecorded"
+                    );
+                    false
+                }
+            }
         }
     }
 }
@@ -1461,6 +1909,7 @@ pub fn session_id(headers: &HeaderMap, query_session: Option<&str>) -> Option<St
         .get("x-wiwi-session-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
         .or_else(|| query_session.map(|s| s.to_string()))?;
     let raw = raw.trim();
     if raw.is_empty() {
@@ -1472,11 +1921,226 @@ pub fn session_id(headers: &HeaderMap, query_session: Option<&str>) -> Option<St
 
 // -- app factory ------------------------------------------------------------
 
+fn rewritten_v1_path(path: &str) -> Option<String> {
+    if path == "/V1" || path.starts_with("/V1/") {
+        Some(format!("/v1{}", &path[3..]))
+    } else {
+        None
+    }
+}
+
+/// Sliding session cookie renewal (`RequestIdMiddleware._maybe_renew_session_cookie`):
+/// re-sign a verified cookie once it is past half its TTL.
+async fn renewal_token_for(state: &AppState, raw_cookie: &str) -> Option<String> {
+    if raw_cookie.is_empty() {
+        return None;
+    }
+    let users_secret = state
+        .users
+        .read()
+        .await
+        .as_ref()
+        .map(|u| u.session_secret().to_string());
+    let secret = match users_secret {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            let env_secret = std::env::var("WIWI_SESSION_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty());
+            match env_secret {
+                Some(s) => s,
+                None => state
+                    .config
+                    .read()
+                    .await
+                    .general_settings
+                    .master_key
+                    .clone(),
+            }
+        }
+    };
+    if secret.is_empty() {
+        return None;
+    }
+    let (uid, role, expires) = verify_session(&secret, raw_cookie)?;
+    let now = wiwi_recovery::wall_clock();
+    if expires - now > SESSION_RENEW_AFTER_S {
+        return None;
+    }
+    Some(sign_session(&secret, &uid, &role, now + SESSION_TTL))
+}
+
+/// Pure-ASGI `RequestIdMiddleware` counterpart: `/V1` normalization, request
+/// id, early Content-Length 413, streamed byte cap, sliding cookie renewal,
+/// `x-wiwi-request-id` and `x-wiwi-latency-ms` on every response.
+async fn pipeline_middleware(
+    State(state): State<SharedState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let t0 = std::time::Instant::now();
+    let (max_body_mb, trusted_proxies) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.wiwi_settings.max_request_body_mb as f64,
+            cfg.general_settings.trusted_proxies.clone(),
+        )
+    };
+    let max_body_bytes = (max_body_mb * 1024.0 * 1024.0) as i128;
+    let orig_path = req.uri().path().to_string();
+    let exempt = orig_path == "/admin/backup/import";
+    let rid = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+
+    if !exempt {
+        let cl = req
+            .headers()
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .next()
+            .map(|v| v.as_bytes());
+        if let Some(bytes) = cl {
+            // Python `cl.isdigit()`: non-empty ASCII decimal digits only.
+            if !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit()) {
+                let cl_val = std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<u128>().ok())
+                    .unwrap_or(u128::MAX);
+                let too_big = if max_body_bytes < 0 {
+                    true
+                } else {
+                    cl_val > max_body_bytes as u128
+                };
+                if too_big {
+                    let path = rewritten_v1_path(&orig_path).unwrap_or(orig_path.clone());
+                    let surface = surface_for_path(&path);
+                    let exc = APIError::new(
+                        413,
+                        "invalid_request_error",
+                        format!("request body exceeds {} MiB", fmt_g(max_body_mb)),
+                        surface,
+                    );
+                    let body = render(&exc, &rid);
+                    return json_response(413, Value::Object(body), &[("x-wiwi-request-id", rid)]);
+                }
+            }
+        }
+    }
+
+    let mut secure_cookie = req.uri().scheme_str() == Some("https");
+    if !secure_cookie && !trusted_proxies.is_empty() {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0);
+        if peer_is_trusted(peer, &trusted_proxies) {
+            if let Some(v) = req.headers().get_all("x-forwarded-proto").iter().next() {
+                if let Ok(s) = v.to_str() {
+                    if s.split(',')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case("https")
+                    {
+                        secure_cookie = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let (mut parts, body) = req.into_parts();
+    let raw_cookie = raw_session_cookie(&parts.headers);
+    if let Some(new_path) = rewritten_v1_path(parts.uri.path()) {
+        let pq_str = match parts.uri.query() {
+            Some(q) => format!("{new_path}?{q}"),
+            None => new_path,
+        };
+        if let Ok(pq) = pq_str.parse::<axum::http::uri::PathAndQuery>() {
+            let mut uri_parts = parts.uri.clone().into_parts();
+            uri_parts.path_and_query = Some(pq);
+            if let Ok(uri) = axum::http::Uri::from_parts(uri_parts) {
+                parts.uri = uri;
+            }
+        }
+    }
+    // `spa_static` reads the request's x-wiwi-request-id for its API 404 body.
+    if let Ok(hv) = HeaderValue::from_str(&rid) {
+        parts.headers.insert("x-wiwi-request-id", hv);
+    }
+
+    let capped_body = if exempt {
+        body
+    } else {
+        // Bounded streamed/chunked cap: yield bytes up to the cap plus one
+        // trailing byte past it and then end the body, so `json_body`'s own
+        // length measurement (`body_too_large` equivalent) always trips.
+        let cap_limit = max_body_bytes.max(0) as u64;
+        let stream = futures::stream::unfold(
+            (body.into_data_stream(), 0u64, false),
+            move |(mut data_stream, mut seen, mut done)| async move {
+                if done {
+                    return None;
+                }
+                match futures::StreamExt::next(&mut data_stream).await {
+                    Some(Ok(bytes)) => {
+                        let len = bytes.len() as u64;
+                        seen = seen.saturating_add(len);
+                        if seen > cap_limit {
+                            let prev = seen - len;
+                            let remaining = cap_limit.saturating_sub(prev);
+                            let take = (remaining as usize).saturating_add(1).min(bytes.len());
+                            done = true;
+                            return Some((Ok(bytes.slice(..take)), (data_stream, seen, done)));
+                        }
+                        Some((Ok(bytes), (data_stream, seen, done)))
+                    }
+                    Some(Err(e)) => {
+                        done = true;
+                        Some((Err(e), (data_stream, seen, done)))
+                    }
+                    None => None,
+                }
+            },
+        );
+        Body::from_stream(stream)
+    };
+
+    let mut resp = next.run(Request::from_parts(parts, capped_body)).await;
+    if !resp.headers().contains_key("x-wiwi-request-id") {
+        if let Ok(hv) = HeaderValue::from_str(&rid) {
+            resp.headers_mut().insert("x-wiwi-request-id", hv);
+        }
+    }
+    if let Ok(hv) = HeaderValue::from_str(&format!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0)) {
+        resp.headers_mut().insert("x-wiwi-latency-ms", hv);
+    }
+
+    let has_session_cookie = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|v| v.as_bytes().starts_with(b"wiwi_session="));
+    if !has_session_cookie && !raw_cookie.is_empty() {
+        if let Some(token) = renewal_token_for(&state, &raw_cookie).await {
+            let cookie = format!(
+                "wiwi_session={token}; Max-Age={}; Path=/; HttpOnly; SameSite=lax{}",
+                SESSION_TTL as i64,
+                if secure_cookie { "; Secure" } else { "" }
+            );
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+        }
+    }
+    resp
+}
+
 /// Build the axum application: the API routes, then the SPA fallback.
 pub fn create_app(state: SharedState) -> Router {
+    let metrics_path = state.metrics_path.clone();
     let mut app = Router::new()
         .merge(crate::routers::v1::router())
-        .merge(crate::routers::system::router())
+        .merge(crate::routers::system::router(&metrics_path))
         .merge(crate::routers::public::router())
         .merge(crate::routers::auth::router())
         .merge(crate::routers::admin::router())
@@ -1484,20 +2148,34 @@ pub fn create_app(state: SharedState) -> Router {
         .merge(crate::routers::realtime::router());
 
     if let Some(dir) = crate::spa_static::resolve_static_dir() {
-        let spa = Arc::new(crate::spa_static::SpaStatic::new(dir));
+        let spa = Arc::new(crate::spa_static::SpaStatic::new(dir).with_metrics_path(metrics_path));
         app = app.fallback_service(tower::service_fn(move |req: axum::extract::Request| {
             let spa = spa.clone();
             async move { Ok::<_, std::convert::Infallible>(spa.serve(req).await) }
         }));
     } else {
-        app = app.fallback(get(|| async { StatusCode::NOT_FOUND }));
+        app = app.fallback(get(|| async {
+            json_response(404, serde_json::json!({"detail": "Not Found"}), &[])
+        }));
     }
-    // The request-body cap is enforced once, in `json_body`, against the
-    // configured `max_request_body_mb` (a 413 in the caller's dialect). axum's
-    // extractor default (2 MiB) would sit in front of it and answer an
-    // oversized body with a plain-text rejection before that check ran.
-    app.layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(state)
+    // axum's `Router::layer` runs after route matching, so wrapping the real
+    // router as a service behind an outer fallback lets `pipeline_middleware`
+    // normalize `/V1` paths BEFORE inner route matching (and run once for
+    // every route, fallback, 404 and 405). axum's 2 MiB extractor default is
+    // disabled on the inner router so the dialect 413 cap owns the refusal.
+    let inner: Router = app
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(state.clone());
+    let outer: Router = Router::new().fallback_service(tower::service_fn(move |req: Request| {
+        let inner = inner.clone();
+        async move {
+            match tower::ServiceExt::oneshot(inner, req).await {
+                Ok(resp) => Ok::<_, std::convert::Infallible>(resp),
+                Err(never) => match never {},
+            }
+        }
+    }));
+    outer.layer(middleware::from_fn_with_state(state, pipeline_middleware))
 }
 
 /// Helper so a handler can turn an `APIError` into the dialect body with the

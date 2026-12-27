@@ -489,11 +489,15 @@ impl ProviderAdapter for OpenAIAdapter {
         );
         body.insert("stream".to_string(), json!(req.stream));
 
-        let mt = g
-            .max_tokens
-            .or_else(|| deployment_params.get("max_tokens").and_then(ir::coerce_int));
+        let mt = match g.max_tokens {
+            Some(v) => Some(json!(v)),
+            None => deployment_params
+                .get("max_tokens")
+                .filter(|v| !v.is_null())
+                .cloned(),
+        };
         if let Some(mt) = mt {
-            body.insert("max_tokens".to_string(), json!(mt));
+            body.insert("max_tokens".to_string(), mt);
         }
         if let Some(t) = g.temperature {
             body.insert("temperature".to_string(), json!(t));

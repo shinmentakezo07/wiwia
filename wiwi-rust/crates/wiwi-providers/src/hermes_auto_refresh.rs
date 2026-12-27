@@ -94,7 +94,7 @@ impl HermesAutoRefresh {
             Ok(g) => g,
             Err(_) => return,
         };
-        if guard.is_some() {
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
             return;
         }
         self.stopped.store(false, Ordering::SeqCst);
@@ -165,16 +165,59 @@ impl HermesAutoRefresh {
         label: &str,
         cred: &serde_json::Map<String, Value>,
     ) -> Result<(), String> {
-        let expires_at = cred.get("expires_at").and_then(Value::as_f64);
-        if !hermes_oauth::expires_within_lead(
-            expires_at,
-            wiwi_recovery::wall_clock(),
-            hermes_oauth::REFRESH_LEAD_S,
-        ) {
+        if !Self::is_due(cred) {
             return Ok(()); // not due for refresh
         }
         self.refresh_locked(name, label, true, false).await;
         Ok(())
+    }
+
+    /// Python `hermes_oauth.expires_within_lead(cred.get("expires_at"), time.time())`:
+    /// `float(expires_at)` also accepts numeric strings, and unknown/unparseable
+    /// expiry counts as due.
+    fn expires_at_value(cred: &serde_json::Map<String, Value>) -> Option<f64> {
+        cred.get("expires_at").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+    }
+
+    fn is_due(cred: &serde_json::Map<String, Value>) -> bool {
+        hermes_oauth::expires_within_lead(
+            Self::expires_at_value(cred),
+            wiwi_recovery::wall_clock(),
+            hermes_oauth::REFRESH_LEAD_S,
+        )
+    }
+
+    /// Pure credential-build step of `_do_refresh` after a successful token
+    /// exchange: Python treats an empty `access_token` as missing (`if not access`),
+    /// and falls back to the old `refresh_token` when the new one is empty
+    /// (`result.get("refresh_token") or cred.get("refresh_token")`).
+    fn build_rotated_credential(
+        cred: &serde_json::Map<String, Value>,
+        result: &serde_json::Map<String, Value>,
+    ) -> Option<String> {
+        let access = result
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        let new_refresh = result
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| cred.get("refresh_token").and_then(Value::as_str));
+        let expires_at = hermes_oauth::compute_expires_at(
+            result.get("expires_in").unwrap_or(&Value::Null),
+            Some(wiwi_recovery::wall_clock()),
+        );
+        let label_field = cred.get("label").and_then(Value::as_str);
+        Some(hermes_oauth::encode_credential(
+            access,
+            new_refresh,
+            Some(expires_at),
+            label_field,
+        ))
     }
 
     /// On-demand refresh for the gateway's 401 hook, for one account.
@@ -252,15 +295,8 @@ impl HermesAutoRefresh {
         if !has_refresh {
             return false;
         }
-        if require_due {
-            let expires_at = cred.get("expires_at").and_then(Value::as_f64);
-            if !hermes_oauth::expires_within_lead(
-                expires_at,
-                wiwi_recovery::wall_clock(),
-                hermes_oauth::REFRESH_LEAD_S,
-            ) {
-                return false;
-            }
+        if require_due && !Self::is_due(&cred) {
+            return false;
         }
         self.do_refresh(name, label, &cred).await
     }
@@ -310,22 +346,11 @@ impl HermesAutoRefresh {
                 return false;
             }
         };
-        let Some(access) = result.get("access_token").and_then(Value::as_str) else {
+        let Some(new_credential_value) = Self::build_rotated_credential(cred, &result) else {
             self.circuit.lock().await.trip(&ident);
             tracing::warn!(provider = %name, key = %label, "hermes_auto_refresh_no_access_token");
             return false;
         };
-        let new_refresh = result
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .or_else(|| cred.get("refresh_token").and_then(Value::as_str));
-        let expires_at = hermes_oauth::compute_expires_at(
-            result.get("expires_in").unwrap_or(&Value::Null),
-            Some(wiwi_recovery::wall_clock()),
-        );
-        let label_field = cred.get("label").and_then(Value::as_str);
-        let new_credential_value =
-            hermes_oauth::encode_credential(access, new_refresh, Some(expires_at), label_field);
         // Persist the new credential to the pool key BEFORE anything that
         // can fail for a YAML-defined provider, so a crash leaves the fresh
         // token on the key rather than the reverse.
@@ -401,4 +426,126 @@ pub fn refresh_for_provider(
         let worker = worker.clone();
         Box::pin(async move { worker.refresh_now(&provider_name, &key_label).await })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_worker(
+        ptypes: Vec<(String, String)>,
+        keys: HashMap<String, Vec<(String, String)>>,
+    ) -> Arc<HermesAutoRefresh> {
+        let keys_c = Arc::new(keys);
+        HermesAutoRefresh::new(HermesRefreshDeps {
+            provider_types: Arc::new(move || ptypes.clone()),
+            provider_keys: Arc::new(move |p| keys_c.get(&p).cloned().unwrap_or_default()),
+            update_key_credential: Arc::new(|_, _, _| Box::pin(async {})),
+        })
+    }
+
+    #[tokio::test]
+    async fn sweep_selects_only_hermes_oauth_keys_with_refresh_and_skips_not_due() {
+        let future = wiwi_recovery::wall_clock() + 3600.0;
+        let good = hermes_oauth::encode_credential("at", Some("rt"), Some(future), Some("acct"));
+        let no_rt = hermes_oauth::encode_credential("at2", None, Some(future), None);
+        let mut keys = HashMap::new();
+        keys.insert(
+            "h".to_string(),
+            vec![
+                ("raw".into(), "sk-raw".into()),
+                ("bare".into(), "hermes:just-token".into()),
+                ("nort".into(), no_rt),
+                ("acct".into(), good),
+            ],
+        );
+        let w = make_worker(
+            vec![("h".into(), "hermes".into()), ("x".into(), "cline".into())],
+            keys,
+        );
+        // Only `acct` is a managed account, and its far-future expiry means no network call.
+        assert_eq!(w.sweep().await.unwrap(), 1);
+    }
+
+    #[test]
+    fn rotated_credential_rules_match_python() {
+        let cred = match serde_json::from_str::<Value>(
+            r#"{"access_token":"old","refresh_token":"old-rt","label":"acct"}"#,
+        ) {
+            Ok(Value::Object(m)) => m,
+            _ => unreachable!(),
+        };
+        // Empty access token is falsy in Python (`if not access`) -> None (trip).
+        let r_empty = json!({"access_token": "", "refresh_token": "new-rt"});
+        assert!(
+            HermesAutoRefresh::build_rotated_credential(&cred, r_empty.as_object().unwrap())
+                .is_none()
+        );
+
+        // Empty new refresh_token falls back to old (`or cred.get("refresh_token")`).
+        let r_rot = json!({"access_token": "new-at", "refresh_token": "", "expires_in": 3600});
+        let enc =
+            HermesAutoRefresh::build_rotated_credential(&cred, r_rot.as_object().unwrap()).unwrap();
+        let back = hermes_oauth::decode_credential(&enc).unwrap();
+        assert_eq!(back["access_token"], json!("new-at"));
+        assert_eq!(back["refresh_token"], json!("old-rt"));
+        assert_eq!(back["label"], json!("acct"));
+        assert!(
+            HermesAutoRefresh::expires_at_value(&back).unwrap() - wiwi_recovery::wall_clock()
+                > 3000.0
+        );
+
+        // Missing expires_in resolves to 2*lead ahead -> NOT due on next sweep (#425).
+        let r_noexp = json!({"access_token": "new-at"});
+        let enc2 = HermesAutoRefresh::build_rotated_credential(&cred, r_noexp.as_object().unwrap())
+            .unwrap();
+        let back2 = hermes_oauth::decode_credential(&enc2).unwrap();
+        assert!(!HermesAutoRefresh::is_due(&back2));
+    }
+
+    #[test]
+    fn expiry_lead_accepts_numeric_strings_and_unknown_is_due() {
+        let mut m = serde_json::Map::new();
+        m.insert("expires_at".into(), json!("99999999999"));
+        assert!(!HermesAutoRefresh::is_due(&m));
+        m.insert("expires_at".into(), json!("not-a-date"));
+        assert!(HermesAutoRefresh::is_due(&m));
+        let empty = serde_json::Map::new();
+        assert!(HermesAutoRefresh::is_due(&empty));
+    }
+
+    #[tokio::test]
+    async fn refresh_key_now_dead_circuit_and_forget_match_python() {
+        let w = make_worker(vec![], HashMap::new());
+        let ident = ident_key("h", "l");
+        w.circuit.lock().await.mark_dead(&ident);
+        let out = w.refresh_key_now("h", "l").await;
+        assert!(!out.ok && out.relogin_required);
+        assert_eq!(
+            out.error,
+            "refresh token rejected; a fresh device-code login is required"
+        );
+
+        // Force refresh bypasses a merely tripped circuit, but without a live
+        // credential returns false and reports non-relogin failure.
+        let out2 = w.refresh_key_now("other", "l").await;
+        assert!(!out2.ok && !out2.relogin_required);
+        assert_eq!(
+            out2.error,
+            "refresh failed; the account's circuit may be tripped"
+        );
+
+        // forget() on an idle account clears the dead circuit.
+        w.forget("h", "l").await;
+        assert!(!w.circuit.lock().await.dead(&ident));
+
+        // In-flight account keeps state on forget().
+        w.circuit.lock().await.mark_dead(&ident);
+        let st = w.state_for(&ident).await;
+        let _g = st.lock.lock().await;
+        w.forget("h", "l").await;
+        drop(_g);
+        assert!(w.circuit.lock().await.dead(&ident));
+    }
 }

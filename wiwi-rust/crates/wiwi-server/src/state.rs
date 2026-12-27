@@ -30,6 +30,18 @@ pub struct ConfigStore {
     db: Db,
 }
 
+/// Turn `"weight = :w"` SET clauses into `"weight = EXCLUDED.weight"` for an
+/// `ON CONFLICT ... DO UPDATE` arm (used by `ConfigStore::update_key`).
+fn conflict_assignments(sets: &[String]) -> String {
+    sets.iter()
+        .map(|s| {
+            let col = s.split_whitespace().next().unwrap_or("");
+            format!("{col} = EXCLUDED.{col}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl ConfigStore {
     pub fn new(db: Db) -> Self {
         ConfigStore { db }
@@ -76,7 +88,13 @@ impl ConfigStore {
             )",
             "CREATE TABLE IF NOT EXISTS model_prices (
                 model_id TEXT PRIMARY KEY,
-                entry TEXT NOT NULL
+                input_cost_per_token DOUBLE PRECISION NOT NULL DEFAULT 0,
+                output_cost_per_token DOUBLE PRECISION NOT NULL DEFAULT 0,
+                cache_read_input_cost_per_token DOUBLE PRECISION,
+                cache_creation_input_cost_per_token DOUBLE PRECISION,
+                max_input_tokens INTEGER,
+                max_output_tokens INTEGER,
+                mode TEXT
             )",
             "CREATE TABLE IF NOT EXISTS model_price_scopes (
                 model_id TEXT NOT NULL,
@@ -91,11 +109,12 @@ impl ConfigStore {
                 id TEXT PRIMARY KEY,
                 created_at DOUBLE PRECISION NOT NULL,
                 key_id TEXT NOT NULL,
-                surface TEXT NOT NULL,
+                surface TEXT NOT NULL DEFAULT 'responses',
                 model_group TEXT NOT NULL DEFAULT '',
                 input_json TEXT NOT NULL DEFAULT '[]',
                 output_json TEXT NOT NULL DEFAULT '{}'
             )",
+            "CREATE INDEX IF NOT EXISTS idx_stored_responses_created ON stored_responses(created_at)",
         ];
         for stmt in ddl {
             // SQLite rejects the AUTOINCREMENT spelling only if a table
@@ -109,10 +128,222 @@ impl ConfigStore {
             };
             self.db.execute(&stmt, &[]).await?;
         }
+        self.migrate_legacy_price_json_column().await?;
+        self.migrate().await?;
         Ok(())
     }
 
-    /// Port of `add_provider`.
+    /// Column set of `table` per dialect (empty when it does not exist).
+    async fn table_columns(
+        &self,
+        table: &str,
+    ) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+        if self.db.is_pg() {
+            let rows = self
+                .db
+                .fetch_all(
+                    "SELECT column_name FROM information_schema.columns \
+                     WHERE table_schema = current_schema() AND table_name = :t",
+                    &[("t", SqlVal::text(table))],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|r| r.opt_text(0).ok().flatten())
+                .collect())
+        } else {
+            let rows = self
+                .db
+                .fetch_all(&format!("PRAGMA table_info({table})"), &[])
+                .await?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|r| r.opt_text(1).ok().flatten())
+                .collect())
+        }
+    }
+
+    /// Port of `widen_pg_floats` — widen Postgres `real` (float4) columns to
+    /// `double precision`; no-op on SQLite or already-double columns.
+    async fn widen_pg_floats(&self, table: &str, columns: &[&str]) -> Result<(), sqlx::Error> {
+        if !self.db.is_pg() {
+            return Ok(());
+        }
+        let rows = self
+            .db
+            .fetch_all(
+                "SELECT column_name FROM information_schema.columns \
+                 WHERE table_schema = current_schema() AND table_name = :t \
+                 AND data_type = 'real'",
+                &[("t", SqlVal::text(table))],
+            )
+            .await?;
+        for r in rows {
+            if let Some(col) = r.opt_text(0).ok().flatten() {
+                if columns.contains(&col.as_str()) {
+                    self.db
+                        .execute(
+                            &format!(
+                                "ALTER TABLE {table} ALTER COLUMN {col} TYPE double precision"
+                            ),
+                            &[],
+                        )
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Port of `ConfigStore._migrate` — add columns and indexes introduced
+    /// after the initial DDL so existing databases upgrade cleanly.
+    async fn migrate(&self) -> Result<(), sqlx::Error> {
+        let cols = self.table_columns("providers").await?;
+        for (col, ddl) in [
+            ("extra_headers", "extra_headers TEXT NOT NULL DEFAULT '{}'"),
+            ("round_robin", "round_robin INTEGER NOT NULL DEFAULT 1"),
+            ("enabled", "enabled INTEGER NOT NULL DEFAULT 1"),
+            ("alias_id", "alias_id TEXT"),
+            ("detached", "detached INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !cols.contains(col) {
+                self.db
+                    .execute(&format!("ALTER TABLE providers ADD COLUMN {ddl}"), &[])
+                    .await?;
+            }
+        }
+        let key_cols = self.table_columns("provider_keys").await?;
+        if !key_cols.is_empty() && !key_cols.contains("detached") {
+            self.db
+                .execute(
+                    "ALTER TABLE provider_keys ADD COLUMN detached INTEGER NOT NULL DEFAULT 0",
+                    &[],
+                )
+                .await?;
+        }
+        let dep_cols = self.table_columns("deployments").await?;
+        if !dep_cols.is_empty() {
+            for (col, sql_type) in [
+                ("detached", "INTEGER NOT NULL DEFAULT 0"),
+                ("rpm", "INTEGER"),
+                ("tpm", "INTEGER"),
+                (
+                    "timeout",
+                    if self.db.is_pg() {
+                        "DOUBLE PRECISION"
+                    } else {
+                        "REAL"
+                    },
+                ),
+                ("max_tokens", "INTEGER"),
+                ("prompt_cache", "INTEGER"),
+            ] {
+                if !dep_cols.contains(col) {
+                    self.db
+                        .execute(
+                            &format!("ALTER TABLE deployments ADD COLUMN {col} {sql_type}"),
+                            &[],
+                        )
+                        .await?;
+                }
+            }
+        }
+        let price_cols = self.table_columns("model_prices").await?;
+        if !price_cols.is_empty() && !price_cols.contains("cache_creation_input_cost_per_token") {
+            self.db
+                .execute(
+                    "ALTER TABLE model_prices ADD COLUMN cache_creation_input_cost_per_token DOUBLE PRECISION",
+                    &[],
+                )
+                .await?;
+        }
+        if self.db.is_pg() {
+            self.widen_pg_floats("providers", &["timeout_s"]).await?;
+            let price_float_cols = [
+                "input_cost_per_token",
+                "output_cost_per_token",
+                "cache_read_input_cost_per_token",
+                "cache_creation_input_cost_per_token",
+            ];
+            self.widen_pg_floats("model_prices", &price_float_cols)
+                .await?;
+            self.widen_pg_floats("model_price_scopes", &price_float_cols)
+                .await?;
+        }
+        for idx in [
+            "CREATE INDEX IF NOT EXISTS idx_provider_keys_provider ON provider_keys(provider_name)",
+            "CREATE INDEX IF NOT EXISTS idx_deployments_provider ON deployments(provider_name)",
+            "CREATE INDEX IF NOT EXISTS idx_deployments_group ON deployments(group_name)",
+        ] {
+            self.db.execute(idx, &[]).await?;
+        }
+        Ok(())
+    }
+
+    /// Older Rust builds created `model_prices` with a single JSON `entry`
+    /// TEXT column instead of Python's 7 typed rate columns. Rebuild such a
+    /// table in Python's shape so both backends can share the database.
+    async fn migrate_legacy_price_json_column(&self) -> Result<(), sqlx::Error> {
+        let cols: Vec<String> = if self.db.is_pg() {
+            self.db
+                .fetch_all(
+                    "SELECT column_name FROM information_schema.columns \
+                     WHERE table_name = 'model_prices'",
+                    &[],
+                )
+                .await?
+                .into_iter()
+                .filter_map(|r| r.opt_text(0).ok().flatten())
+                .collect()
+        } else {
+            self.db
+                .fetch_all("PRAGMA table_info(model_prices)", &[])
+                .await?
+                .into_iter()
+                .filter_map(|r| r.opt_text(1).ok().flatten())
+                .collect()
+        };
+        if cols.is_empty() || cols.iter().any(|c| c == "input_cost_per_token") {
+            return Ok(());
+        }
+        if !cols.iter().any(|c| c == "entry") {
+            return Ok(());
+        }
+        let legacy: Vec<(String, Value)> = self
+            .db
+            .fetch_all("SELECT model_id, entry FROM model_prices", &[])
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let id = r.opt_text(0).ok().flatten()?;
+                let raw = r.opt_text(1).ok().flatten()?;
+                let v: Value = serde_json::from_str(&raw).ok()?;
+                Some((id, v))
+            })
+            .collect();
+        self.db.execute("DROP TABLE model_prices", &[]).await?;
+        self.db
+            .execute(
+                "CREATE TABLE model_prices (\
+                    model_id TEXT PRIMARY KEY,\
+                    input_cost_per_token DOUBLE PRECISION NOT NULL DEFAULT 0,\
+                    output_cost_per_token DOUBLE PRECISION NOT NULL DEFAULT 0,\
+                    cache_read_input_cost_per_token DOUBLE PRECISION,\
+                    cache_creation_input_cost_per_token DOUBLE PRECISION,\
+                    max_input_tokens INTEGER,\
+                    max_output_tokens INTEGER,\
+                    mode TEXT)",
+                &[],
+            )
+            .await?;
+        for (id, v) in legacy {
+            let e = v.as_object().cloned().unwrap_or_default();
+            self.upsert_price(&id, &Value::Object(e)).await?;
+        }
+        Ok(())
+    }
+
+    /// Port of `add_provider` (upsert with `detached=0`).
     #[allow(clippy::too_many_arguments)]
     pub async fn add_provider(
         &self,
@@ -125,34 +356,86 @@ impl ConfigStore {
         enabled: bool,
         alias_id: Option<&str>,
     ) -> Result<(), sqlx::Error> {
+        self.upsert_provider_row(
+            name,
+            provider_type,
+            base_url,
+            timeout_s,
+            extra_headers,
+            round_robin,
+            enabled,
+            alias_id,
+            false,
+        )
+        .await
+    }
+
+    /// Port of `add_provider` with explicit `detached` (tombstone rows pass
+    /// `detached=true`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_provider_row(
+        &self,
+        name: &str,
+        provider_type: &str,
+        base_url: &str,
+        timeout_s: f64,
+        extra_headers: &Map<String, Value>,
+        round_robin: bool,
+        enabled: bool,
+        alias_id: Option<&str>,
+        detached: bool,
+    ) -> Result<(), sqlx::Error> {
         self.db
             .execute(
                 "INSERT INTO providers (name, provider_type, base_url, timeout_s, \
-                 extra_headers, round_robin, enabled, alias_id) VALUES \
-                 (:name, :ptype, :base, :timeout, :headers, :rr, :enabled, :alias)",
+                 extra_headers, round_robin, enabled, alias_id, detached) VALUES \
+                 (:n, :t, :b, :s, :h, :r, :e, :a, :d) \
+                 ON CONFLICT (name) DO UPDATE SET \
+                 provider_type = EXCLUDED.provider_type, \
+                 base_url = EXCLUDED.base_url, \
+                 timeout_s = EXCLUDED.timeout_s, \
+                 extra_headers = EXCLUDED.extra_headers, \
+                 round_robin = EXCLUDED.round_robin, \
+                 enabled = EXCLUDED.enabled, \
+                 alias_id = EXCLUDED.alias_id, \
+                 detached = EXCLUDED.detached",
                 &[
-                    ("name", SqlVal::text(name)),
-                    ("ptype", SqlVal::text(provider_type)),
-                    ("base", SqlVal::text(base_url)),
-                    ("timeout", SqlVal::Real(Some(timeout_s))),
+                    ("n", SqlVal::text(name)),
+                    ("t", SqlVal::text(provider_type)),
+                    ("b", SqlVal::text(base_url)),
+                    ("s", SqlVal::real(timeout_s)),
                     (
-                        "headers",
+                        "h",
                         SqlVal::text(Value::Object(extra_headers.clone()).to_string()),
                     ),
-                    ("rr", SqlVal::Int(Some(if round_robin { 1 } else { 0 }))),
-                    ("enabled", SqlVal::Int(Some(if enabled { 1 } else { 0 }))),
-                    ("alias", SqlVal::Text(alias_id.map(str::to_string))),
+                    ("r", SqlVal::Int(Some(if round_robin { 1 } else { 0 }))),
+                    ("e", SqlVal::Int(Some(if enabled { 1 } else { 0 }))),
+                    ("a", SqlVal::Text(alias_id.map(str::to_string))),
+                    ("d", SqlVal::Int(Some(if detached { 1 } else { 0 }))),
                 ],
             )
             .await?;
         Ok(())
     }
 
-    /// Port of `update_provider` (the columns the admin PATCH writes).
+    /// Port of `update_provider` (columns from `fields`; `"alias_id"` present
+    /// in `fields` sets or clears `alias_id`). Returns `Ok(false)` when no DB
+    /// row matched (the YAML-defined `ConfigStoreNotFound` case).
     pub async fn update_provider(
         &self,
         name: &str,
         fields: &Map<String, Value>,
+    ) -> Result<bool, sqlx::Error> {
+        self.update_provider_renamed(name, fields, None).await
+    }
+
+    /// Port of `update_provider` including `new_name` rename (rewrites child
+    /// tables and `model_price_scopes` after removing colliding tombstones).
+    pub async fn update_provider_renamed(
+        &self,
+        name: &str,
+        fields: &Map<String, Value>,
+        new_name: Option<&str>,
     ) -> Result<bool, sqlx::Error> {
         let mut sets: Vec<String> = Vec::new();
         let mut params: Vec<(&str, SqlVal)> = vec![("name", SqlVal::text(name))];
@@ -195,23 +478,73 @@ impl ConfigStore {
                 ),
             ));
         }
+        let rename_to = new_name.filter(|nn| *nn != name);
+        if let Some(nn) = rename_to {
+            sets.push("name = :nn".into());
+            params.push(("nn", SqlVal::text(nn)));
+        }
         if sets.is_empty() {
-            return Ok(false);
+            return Ok(true);
+        }
+        if let Some(nn) = rename_to {
+            let tomb_owner = "provider_name IN (SELECT name FROM providers WHERE detached = 1)";
+            for tbl in ["provider_keys", "deployments"] {
+                self.db
+                    .execute(
+                        &format!(
+                            "DELETE FROM {tbl} WHERE provider_name = :nn \
+                             AND (detached = 1 OR {tomb_owner})"
+                        ),
+                        &[("nn", SqlVal::text(nn))],
+                    )
+                    .await?;
+            }
+            self.db
+                .execute(
+                    "DELETE FROM providers WHERE name = :nn AND detached = 1",
+                    &[("nn", SqlVal::text(nn))],
+                )
+                .await?;
+            self.db
+                .execute(
+                    "UPDATE provider_keys SET provider_name = :nn WHERE provider_name = :name",
+                    &[("nn", SqlVal::text(nn)), ("name", SqlVal::text(name))],
+                )
+                .await?;
+            self.db
+                .execute(
+                    "UPDATE deployments SET provider_name = :nn WHERE provider_name = :name",
+                    &[("nn", SqlVal::text(nn)), ("name", SqlVal::text(name))],
+                )
+                .await?;
+            self.db
+                .execute(
+                    "DELETE FROM model_price_scopes WHERE scope = :nn AND model_id IN \
+                     (SELECT model_id FROM model_price_scopes WHERE scope = :name)",
+                    &[("nn", SqlVal::text(nn)), ("name", SqlVal::text(name))],
+                )
+                .await?;
+            self.db
+                .execute(
+                    "UPDATE model_price_scopes SET scope = :nn WHERE scope = :name",
+                    &[("nn", SqlVal::text(nn)), ("name", SqlVal::text(name))],
+                )
+                .await?;
         }
         let sql = format!(
             "UPDATE providers SET {} WHERE name = :name",
             sets.join(", ")
         );
         let affected = self.db.execute(&sql, &params).await?;
-        Ok(affected > 0)
+        Ok(affected == 1)
     }
 
-    /// Port of `delete_provider`.
+    /// Port of `delete_provider` — removes provider row, its key and
+    /// deployment rows, and `model_price_scopes` bound to this account name.
     pub async fn delete_provider(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let affected = self
-            .db
+        self.db
             .execute(
-                "DELETE FROM providers WHERE name = :name",
+                "DELETE FROM deployments WHERE provider_name = :name",
                 &[("name", SqlVal::text(name))],
             )
             .await?;
@@ -223,14 +556,21 @@ impl ConfigStore {
             .await?;
         self.db
             .execute(
-                "DELETE FROM deployments WHERE provider_name = :name",
+                "DELETE FROM model_price_scopes WHERE scope = :name",
+                &[("name", SqlVal::text(name))],
+            )
+            .await?;
+        let affected = self
+            .db
+            .execute(
+                "DELETE FROM providers WHERE name = :name",
                 &[("name", SqlVal::text(name))],
             )
             .await?;
         Ok(affected > 0)
     }
 
-    /// Port of `add_key`.
+    /// Port of `add_key` (upsert, clears `detached`).
     pub async fn add_key(
         &self,
         provider: &str,
@@ -241,8 +581,11 @@ impl ConfigStore {
     ) -> Result<(), sqlx::Error> {
         self.db
             .execute(
-                "INSERT INTO provider_keys (provider_name, label, secret, weight, enabled) \
-                 VALUES (:p, :l, :s, :w, :e)",
+                "INSERT INTO provider_keys (provider_name, label, secret, weight, enabled, detached) \
+                 VALUES (:p, :l, :s, :w, :e, 0) \
+                 ON CONFLICT (provider_name, label) DO UPDATE SET \
+                 secret = EXCLUDED.secret, weight = EXCLUDED.weight, \
+                 enabled = EXCLUDED.enabled, detached = 0",
                 &[
                     ("p", SqlVal::text(provider)),
                     ("l", SqlVal::text(label)),
@@ -271,7 +614,9 @@ impl ConfigStore {
         Ok(row.map(|r| r.text(0).unwrap_or_default()))
     }
 
-    /// Port of `update_key` (secret/weight/enabled).
+    /// Port of `update_key` (secret/weight/enabled). With `secret` supplied,
+    /// inserts the row when absent; returns `Ok(false)` when no row exists and
+    /// no secret was supplied (`ConfigStoreNotFound`).
     pub async fn update_key(
         &self,
         provider: &str,
@@ -283,10 +628,6 @@ impl ConfigStore {
         let mut sets: Vec<String> = Vec::new();
         let mut params: Vec<(&str, SqlVal)> =
             vec![("p", SqlVal::text(provider)), ("l", SqlVal::text(label))];
-        if let Some(s) = secret {
-            sets.push("secret = :s".into());
-            params.push(("s", SqlVal::text(s)));
-        }
         if let Some(w) = weight {
             sets.push("weight = :w".into());
             params.push(("w", SqlVal::Int(Some(w))));
@@ -295,50 +636,218 @@ impl ConfigStore {
             sets.push("enabled = :e".into());
             params.push(("e", SqlVal::Int(Some(if e { 1 } else { 0 }))));
         }
+        if let Some(s) = secret {
+            sets.push("secret = :s".into());
+            params.push(("s", SqlVal::text(s)));
+        }
         if sets.is_empty() {
-            return Ok(false);
+            return Ok(true);
         }
         let sql = format!(
             "UPDATE provider_keys SET {} WHERE provider_name = :p AND label = :l",
             sets.join(", ")
         );
-        Ok(self.db.execute(&sql, &params).await? > 0)
+        if self.db.execute(&sql, &params).await? > 0 {
+            return Ok(true);
+        }
+        if secret.is_none() {
+            return Ok(false);
+        }
+        let conflict_set = conflict_assignments(&sets);
+        let ins_sql = format!(
+            "INSERT INTO provider_keys (provider_name, label, secret, weight, enabled, detached) \
+             VALUES (:p, :l, :s, :w_ins, :e_ins, 0) \
+             ON CONFLICT (provider_name, label) DO UPDATE SET {conflict_set}, detached = 0"
+        );
+        let mut ins_params = params;
+        ins_params.push(("w_ins", SqlVal::Int(Some(weight.unwrap_or(1)))));
+        ins_params.push(("e_ins", SqlVal::Int(Some(enabled.unwrap_or(true) as i64))));
+        self.db.execute(&ins_sql, &ins_params).await?;
+        Ok(true)
     }
 
-    /// Port of `upsert_key_routing` — insert-or-update the routing columns.
+    /// Port of `update_key_secret` — replace a stored key's secret (OAuth
+    /// rotation); inserts the row with caller's routing fields when absent
+    /// and clears `detached` (AUDIT #319).
+    pub async fn update_key_secret(
+        &self,
+        provider: &str,
+        label: &str,
+        secret: &str,
+        weight: i64,
+        enabled: bool,
+    ) -> Result<(), sqlx::Error> {
+        self.db
+            .execute(
+                "INSERT INTO provider_keys (provider_name, label, secret, weight, enabled, detached) \
+                 VALUES (:p, :l, :s, :w, :e, 0) \
+                 ON CONFLICT (provider_name, label) DO UPDATE SET \
+                 secret = EXCLUDED.secret, detached = 0",
+                &[
+                    ("p", SqlVal::text(provider)),
+                    ("l", SqlVal::text(label)),
+                    ("s", SqlVal::text(secret)),
+                    ("w", SqlVal::Int(Some(weight))),
+                    ("e", SqlVal::Int(Some(if enabled { 1 } else { 0 }))),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Port of `load_all` — all DB-stored providers/keys/deployments in the
+    /// exact field names and types Python's `load_all` returns.
+    pub async fn load_all(&self) -> Result<Value, sqlx::Error> {
+        let prov_rows = self
+            .db
+            .fetch_all(
+                "SELECT name, provider_type, base_url, timeout_s, extra_headers, \
+                 round_robin, enabled, alias_id, detached FROM providers ORDER BY name",
+                &[],
+            )
+            .await?;
+        let providers: Vec<Value> = prov_rows
+            .into_iter()
+            .map(|r| {
+                let eh_raw = r.opt_text(4).ok().flatten().unwrap_or_else(|| "{}".into());
+                let eh: Value = serde_json::from_str(&eh_raw).unwrap_or_else(|_| json!({}));
+                json!({
+                    "name": r.text(0).unwrap_or_default(),
+                    "provider_type": r.text(1).unwrap_or_default(),
+                    "base_url": r.text(2).unwrap_or_default(),
+                    "timeout_s": r.opt_real(3).ok().flatten(),
+                    "extra_headers": eh,
+                    "round_robin": r.opt_int(5).ok().flatten().unwrap_or(1) != 0,
+                    "enabled": r.opt_int(6).ok().flatten().unwrap_or(1) != 0,
+                    "alias_id": r.opt_text(7).ok().flatten(),
+                    "detached": r.opt_int(8).ok().flatten().unwrap_or(0) != 0,
+                })
+            })
+            .collect();
+        let key_rows = self
+            .db
+            .fetch_all(
+                "SELECT provider_name, label, secret, weight, enabled, detached \
+                 FROM provider_keys ORDER BY id",
+                &[],
+            )
+            .await?;
+        let keys: Vec<Value> = key_rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "provider_name": r.text(0).unwrap_or_default(),
+                    "label": r.text(1).unwrap_or_default(),
+                    "secret": r.text(2).unwrap_or_default(),
+                    "weight": r.opt_int(3).ok().flatten().unwrap_or(1),
+                    "enabled": r.opt_int(4).ok().flatten().unwrap_or(1) != 0,
+                    "detached": r.opt_int(5).ok().flatten().unwrap_or(0) != 0,
+                })
+            })
+            .collect();
+        let dep_rows = self
+            .db
+            .fetch_all(
+                "SELECT group_name, provider_name, model_id, weight, detached, \
+                 rpm, tpm, timeout, max_tokens, prompt_cache \
+                 FROM deployments ORDER BY id",
+                &[],
+            )
+            .await?;
+        let deployments: Vec<Value> = dep_rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "group_name": r.text(0).unwrap_or_default(),
+                    "provider_name": r.text(1).unwrap_or_default(),
+                    "model_id": r.text(2).unwrap_or_default(),
+                    "weight": r.opt_int(3).ok().flatten().unwrap_or(1),
+                    "detached": r.opt_int(4).ok().flatten().unwrap_or(0) != 0,
+                    "rpm": r.opt_int(5).ok().flatten(),
+                    "tpm": r.opt_int(6).ok().flatten(),
+                    "timeout": r.opt_real(7).ok().flatten(),
+                    "max_tokens": r.opt_int(8).ok().flatten(),
+                    "prompt_cache": r.opt_int(9).ok().flatten().map(|v| v != 0),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "providers": providers,
+            "keys": keys,
+            "deployments": deployments,
+        }))
+    }
+
+    /// Port of `upsert_key_routing` — sets weight/enabled/detached while
+    /// PRESERVING an existing row's secret (creates `secret=''` when absent).
     pub async fn upsert_key_routing(
         &self,
         provider: &str,
         label: &str,
-        secret: Option<&str>,
+        weight: i64,
+        enabled: bool,
+        detached: bool,
     ) -> Result<(), sqlx::Error> {
-        let existing = self.get_key_secret(provider, label).await?;
-        if existing.is_some() {
-            if let Some(secret) = secret {
-                self.update_key(provider, label, Some(secret), None, None)
-                    .await?;
-            }
-            return Ok(());
-        }
-        if let Some(secret) = secret {
-            self.add_key(provider, label, secret, 1, true).await?;
-        }
+        self.db
+            .execute(
+                "INSERT INTO provider_keys (provider_name, label, secret, weight, enabled, detached) \
+                 VALUES (:p, :l, '', :w, :e, :d) \
+                 ON CONFLICT (provider_name, label) DO UPDATE SET \
+                 weight = EXCLUDED.weight, enabled = EXCLUDED.enabled, detached = EXCLUDED.detached",
+                &[
+                    ("p", SqlVal::text(provider)),
+                    ("l", SqlVal::text(label)),
+                    ("w", SqlVal::Int(Some(weight))),
+                    ("e", SqlVal::Int(Some(if enabled { 1 } else { 0 }))),
+                    ("d", SqlVal::Int(Some(if detached { 1 } else { 0 }))),
+                ],
+            )
+            .await?;
         Ok(())
     }
 
-    /// Port of `delete_key`.
+    /// Port of `delete_key(hard=False)` — writes a `detached=1` tombstone with
+    /// cleared secret so neither a DB override nor YAML resurrects the key.
     pub async fn delete_key(&self, provider: &str, label: &str) -> Result<bool, sqlx::Error> {
-        Ok(self
-            .db
-            .execute(
-                "DELETE FROM provider_keys WHERE provider_name = :p AND label = :l",
-                &[("p", SqlVal::text(provider)), ("l", SqlVal::text(label))],
-            )
-            .await?
-            > 0)
+        self.delete_key_with_hard(provider, label, false).await
     }
 
-    /// Port of `add_deployment`.
+    /// Port of `delete_key(hard=...)`: `hard=True` physically deletes the row
+    /// (Hermes OAuth pool cleanup); otherwise tombstones.
+    pub async fn delete_key_with_hard(
+        &self,
+        provider: &str,
+        label: &str,
+        hard: bool,
+    ) -> Result<bool, sqlx::Error> {
+        if hard {
+            return Ok(self
+                .db
+                .execute(
+                    "DELETE FROM provider_keys WHERE provider_name = :p AND label = :l",
+                    &[("p", SqlVal::text(provider)), ("l", SqlVal::text(label))],
+                )
+                .await?
+                > 0);
+        }
+        self.db
+            .execute(
+                "INSERT INTO provider_keys (provider_name, label, secret, weight, enabled, detached) \
+                 VALUES (:p, :l, '', 1, 0, 1) \
+                 ON CONFLICT (provider_name, label) DO UPDATE SET \
+                 detached = 1, enabled = 0, secret = ''",
+                &[
+                    ("p", SqlVal::text(provider)),
+                    ("l", SqlVal::text(label)),
+                ],
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Port of `add_deployment` — upsert with `detached=0` and `_UNSET` limit
+    /// preservation: a `None` limit keeps the value already stored in the DB
+    /// row so a plain weight edit cannot wipe persisted limits.
     #[allow(clippy::too_many_arguments)]
     pub async fn add_deployment(
         &self,
@@ -352,35 +861,42 @@ impl ConfigStore {
         max_tokens: Option<i64>,
         prompt_cache: Option<bool>,
     ) -> Result<(), sqlx::Error> {
-        self.db
-            .execute(
-                "INSERT INTO deployments (group_name, provider_name, model_id, weight, \
-                 rpm, tpm, timeout, max_tokens, prompt_cache) VALUES \
-                 (:g, :p, :m, :w, :rpm, :tpm, :timeout, :max_tokens, :pc)",
+        let row = self
+            .db
+            .fetch_optional(
+                "SELECT rpm, tpm, timeout, max_tokens, prompt_cache FROM deployments \
+                 WHERE group_name = :g AND provider_name = :p AND model_id = :m",
                 &[
                     ("g", SqlVal::text(group)),
                     ("p", SqlVal::text(provider)),
                     ("m", SqlVal::text(model_id)),
-                    ("w", SqlVal::Int(Some(weight))),
-                    ("rpm", SqlVal::Int(rpm)),
-                    ("tpm", SqlVal::Int(tpm)),
-                    ("timeout", SqlVal::Real(timeout)),
-                    ("max_tokens", SqlVal::Int(max_tokens)),
-                    (
-                        "pc",
-                        SqlVal::Int(prompt_cache.map(|b| if b { 1 } else { 0 })),
-                    ),
                 ],
             )
             .await?;
-        Ok(())
+        let stored_rpm = row.as_ref().and_then(|r| r.opt_int(0).ok().flatten());
+        let stored_tpm = row.as_ref().and_then(|r| r.opt_int(1).ok().flatten());
+        let stored_timeout = row.as_ref().and_then(|r| r.opt_real(2).ok().flatten());
+        let stored_mt = row.as_ref().and_then(|r| r.opt_int(3).ok().flatten());
+        let stored_pc = row
+            .as_ref()
+            .and_then(|r| r.opt_int(4).ok().flatten())
+            .map(|v| v != 0);
+        self.upsert_deployment(
+            group,
+            provider,
+            model_id,
+            weight,
+            rpm.or(stored_rpm),
+            tpm.or(stored_tpm),
+            timeout.or(stored_timeout),
+            max_tokens.or(stored_mt),
+            prompt_cache.or(stored_pc),
+        )
+        .await
     }
 
-    /// Upsert a deployment row with every column a restore can carry.
-    ///
-    /// Port of the `add_deployment` upsert the Python backup restore relies on
-    /// (an omitted limit is written as NULL only because the caller supplies
-    /// the target's existing value; see `backup::_apply_deployments`).
+    /// Upsert a deployment row writing the supplied columns verbatim
+    /// (`detached=0`).
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_deployment(
         &self,
@@ -422,7 +938,8 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Port of `update_deployment_weight`.
+    /// Port of `update_deployment_weight` — upserts via `add_deployment` so
+    /// YAML deployments persist and stored limits are preserved.
     pub async fn update_deployment_weight(
         &self,
         group: &str,
@@ -430,33 +947,26 @@ impl ConfigStore {
         model_id: &str,
         weight: i64,
     ) -> Result<bool, sqlx::Error> {
-        Ok(self
-            .db
-            .execute(
-                "UPDATE deployments SET weight = :w WHERE group_name = :g \
-                 AND provider_name = :p AND model_id = :m",
-                &[
-                    ("w", SqlVal::Int(Some(weight))),
-                    ("g", SqlVal::text(group)),
-                    ("p", SqlVal::text(provider)),
-                    ("m", SqlVal::text(model_id)),
-                ],
-            )
-            .await?
-            > 0)
+        self.add_deployment(
+            group, provider, model_id, weight, None, None, None, None, None,
+        )
+        .await?;
+        Ok(true)
     }
 
-    /// Port of `delete_deployment`.
+    /// Port of `delete_deployment` — tombstones (`detached=1`) preserving any
+    /// existing weight/limits; inserts a `weight=1` placeholder tombstone if
+    /// no row exists yet.
     pub async fn delete_deployment(
         &self,
         group: &str,
         provider: &str,
         model_id: &str,
     ) -> Result<bool, sqlx::Error> {
-        Ok(self
+        let n = self
             .db
             .execute(
-                "DELETE FROM deployments WHERE group_name = :g \
+                "UPDATE deployments SET detached = 1 WHERE group_name = :g \
                  AND provider_name = :p AND model_id = :m",
                 &[
                     ("g", SqlVal::text(group)),
@@ -464,49 +974,137 @@ impl ConfigStore {
                     ("m", SqlVal::text(model_id)),
                 ],
             )
-            .await?
-            > 0)
+            .await?;
+        if n == 0 {
+            self.db
+                .execute(
+                    "INSERT INTO deployments (group_name, provider_name, model_id, weight, detached) \
+                     VALUES (:g, :p, :m, 1, 1) ON CONFLICT (group_name, provider_name, model_id) \
+                     DO UPDATE SET detached = 1",
+                    &[
+                        ("g", SqlVal::text(group)),
+                        ("p", SqlVal::text(provider)),
+                        ("m", SqlVal::text(model_id)),
+                    ],
+                )
+                .await?;
+        }
+        Ok(true)
     }
 
     /// Port of `upsert_price`.
     pub async fn upsert_price(&self, model_id: &str, entry: &Value) -> Result<(), sqlx::Error> {
-        // SQLite and Postgres share the ON CONFLICT spelling.
+        let obj = entry.as_object().cloned().unwrap_or_default();
+        // NOT NULL base columns default to 0 when omitted, like Python.
+        let ipt = obj
+            .get("input_cost_per_token")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let opt = obj
+            .get("output_cost_per_token")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let mi = obj.get("max_input_tokens").and_then(Value::as_i64);
+        let mo = obj.get("max_output_tokens").and_then(Value::as_i64);
+        let mode = obj.get("mode").and_then(Value::as_str).map(str::to_string);
         self.db
             .execute(
-                "INSERT INTO model_prices (model_id, entry) VALUES (:m, :e) \
-                 ON CONFLICT (model_id) DO UPDATE SET entry = :e",
+                "INSERT INTO model_prices (model_id, input_cost_per_token, output_cost_per_token, \
+                 cache_read_input_cost_per_token, cache_creation_input_cost_per_token, \
+                 max_input_tokens, max_output_tokens, mode) VALUES \
+                 (:m, :ipt, :opt, :cr, :cc, :mi, :mo, :mode) \
+                 ON CONFLICT (model_id) DO UPDATE SET \
+                 input_cost_per_token = EXCLUDED.input_cost_per_token, \
+                 output_cost_per_token = EXCLUDED.output_cost_per_token, \
+                 cache_read_input_cost_per_token = EXCLUDED.cache_read_input_cost_per_token, \
+                 cache_creation_input_cost_per_token = EXCLUDED.cache_creation_input_cost_per_token, \
+                 max_input_tokens = EXCLUDED.max_input_tokens, \
+                 max_output_tokens = EXCLUDED.max_output_tokens, \
+                 mode = EXCLUDED.mode",
                 &[
                     ("m", SqlVal::text(model_id)),
-                    ("e", SqlVal::text(entry.to_string())),
+                    ("ipt", SqlVal::real(ipt)),
+                    ("opt", SqlVal::real(opt)),
+                    ("cr", SqlVal::Real(obj.get("cache_read_input_cost_per_token").and_then(Value::as_f64))),
+                    ("cc", SqlVal::Real(obj.get("cache_creation_input_cost_per_token").and_then(Value::as_f64))),
+                    ("mi", SqlVal::Int(mi)),
+                    ("mo", SqlVal::Int(mo)),
+                    ("mode", SqlVal::Text(mode)),
                 ],
             )
             .await?;
         Ok(())
     }
 
-    /// Port of `delete_price`.
+    /// Port of `delete_price`: removes the base entry AND all provider scopes.
     pub async fn delete_price(&self, model_id: &str) -> Result<bool, sqlx::Error> {
-        Ok(self
+        let removed = self
             .db
             .execute(
                 "DELETE FROM model_prices WHERE model_id = :m",
                 &[("m", SqlVal::text(model_id))],
             )
             .await?
-            > 0)
+            > 0;
+        self.db
+            .execute(
+                "DELETE FROM model_price_scopes WHERE model_id = :m",
+                &[("m", SqlVal::text(model_id))],
+            )
+            .await?;
+        Ok(removed)
     }
 
-    /// Port of `load_prices`.
+    /// Port of `delete_price_scope`: removes only one provider override.
+    pub async fn delete_price_scope(&self, model_id: &str, scope: &str) -> Result<(), sqlx::Error> {
+        self.db
+            .execute(
+                "DELETE FROM model_price_scopes WHERE model_id = :m AND scope = :s",
+                &[("m", SqlVal::text(model_id)), ("s", SqlVal::text(scope))],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Port of `load_prices` — base rate rows as typed entry dicts.
     pub async fn load_prices(&self) -> Result<Vec<(String, Value)>, sqlx::Error> {
         let rows = self
             .db
-            .fetch_all("SELECT model_id, entry FROM model_prices", &[])
+            .fetch_all(
+                "SELECT model_id, input_cost_per_token, output_cost_per_token, \
+                 cache_read_input_cost_per_token, cache_creation_input_cost_per_token, \
+                 max_input_tokens, max_output_tokens, mode FROM model_prices ORDER BY model_id",
+                &[],
+            )
             .await?;
         let mut out = Vec::new();
         for r in rows {
             let id = r.text(0)?;
-            let entry: Value = serde_json::from_str(&r.text(1)?).unwrap_or(Value::Null);
-            out.push((id, entry));
+            let mut e = Map::new();
+            e.insert(
+                "input_cost_per_token".into(),
+                json!(r.opt_real(1)?.unwrap_or(0.0)),
+            );
+            e.insert(
+                "output_cost_per_token".into(),
+                json!(r.opt_real(2)?.unwrap_or(0.0)),
+            );
+            if let Some(v) = r.opt_real(3)? {
+                e.insert("cache_read_input_cost_per_token".into(), json!(v));
+            }
+            if let Some(v) = r.opt_real(4)? {
+                e.insert("cache_creation_input_cost_per_token".into(), json!(v));
+            }
+            if let Some(v) = r.opt_int(5)? {
+                e.insert("max_input_tokens".into(), json!(v));
+            }
+            if let Some(v) = r.opt_int(6)? {
+                e.insert("max_output_tokens".into(), json!(v));
+            }
+            if let Some(v) = r.opt_text(7)? {
+                e.insert("mode".into(), json!(v));
+            }
+            out.push((id, Value::Object(e)));
         }
         Ok(out)
     }
@@ -735,13 +1333,22 @@ pub struct StoredResponse {
 pub struct ResponseStore {
     db: Db,
     ttl_s: f64,
+    /// Wall-clock write timestamps since the last sweep, oldest first.
+    pending: parking_lot::Mutex<std::collections::VecDeque<f64>>,
+    /// Earliest wall-clock time the next maintenance DELETE is due.
+    next_maintenance: parking_lot::Mutex<f64>,
 }
 
 impl ResponseStore {
     pub fn new(db: Db, ttl_s: f64) -> Self {
         // Keep the configured TTL verbatim: non-positive disables expiry
         // (`response_state` and `sweep` both honour `ttl_s <= 0` -> never expire).
-        ResponseStore { db, ttl_s }
+        ResponseStore {
+            db,
+            ttl_s,
+            pending: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            next_maintenance: parking_lot::Mutex::new(0.0),
+        }
     }
 
     pub async fn startup(&self) -> Result<(), sqlx::Error> {
@@ -778,6 +1385,7 @@ impl ResponseStore {
                 ],
             )
             .await?;
+        self.pending.lock().push_back(ts);
         wiwi_core::state_machines::RESPONSE.fire("put", id);
         Ok(())
     }
@@ -858,13 +1466,31 @@ impl ResponseStore {
         if self.ttl_s <= 0.0 {
             return Ok(0);
         }
-        let cutoff = wiwi_recovery::wall_clock() - self.ttl_s;
-        self.db
+        let now = wiwi_recovery::wall_clock();
+        let due = {
+            let next = self.next_maintenance.lock();
+            let pending = self.pending.lock();
+            *next <= now || pending.front().is_some_and(|ts| now >= ts + self.ttl_s)
+        };
+        if !due {
+            return Ok(0);
+        }
+        let cutoff = now - self.ttl_s;
+        let removed = self
+            .db
             .execute(
                 "DELETE FROM stored_responses WHERE created_at < :cutoff",
                 &[("cutoff", SqlVal::Real(Some(cutoff)))],
             )
-            .await
+            .await?;
+        {
+            let mut pending = self.pending.lock();
+            while pending.front().is_some_and(|ts| *ts < cutoff) {
+                pending.pop_front();
+            }
+        }
+        *self.next_maintenance.lock() = now + self.ttl_s;
+        Ok(removed)
     }
 }
 
@@ -872,6 +1498,8 @@ impl ResponseStore {
 pub struct AttemptThrottle {
     limit: i64,
     window_s: f64,
+    max_keys: usize,
+    origin: Instant,
     hits: parking_lot::Mutex<HashMap<String, Vec<f64>>>,
 }
 
@@ -880,48 +1508,162 @@ impl AttemptThrottle {
         AttemptThrottle {
             limit,
             window_s,
+            max_keys: 10_000,
+            origin: Instant::now(),
             hits: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
+    fn now(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64()
+    }
+
+    fn drop_stale(&self, hits: &mut HashMap<String, Vec<f64>>, now: f64) {
+        let cutoff = now - self.window_s;
+        hits.retain(|_, v| !v.is_empty() && v[v.len() - 1] > cutoff);
+        if hits.len() > self.max_keys {
+            let mut entries: Vec<(String, f64)> = hits
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last().copied().unwrap_or(0.0)))
+                .collect();
+            entries.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            let n = (self.max_keys / 10).max(1);
+            for (k, _) in entries.into_iter().take(n) {
+                hits.remove(&k);
+            }
+        }
+    }
+
     pub fn check(&self, scope: &str) -> (bool, i64) {
-        let now = wiwi_recovery::wall_clock();
+        let now = self.now();
+        let cutoff = now - self.window_s;
         let mut hits = self.hits.lock();
-        let entry = hits.entry(scope.to_string()).or_default();
-        entry.retain(|t| now - t < self.window_s);
-        if entry.len() as i64 >= self.limit {
-            let retry = (entry[0] + self.window_s - now).max(1.0) as i64;
+        let evs: Vec<f64> = hits
+            .get(scope)
+            .map(|v| v.iter().copied().filter(|t| *t > cutoff).collect())
+            .unwrap_or_default();
+        if evs.len() as i64 >= self.limit {
+            let retry = (self.window_s - (now - evs[0])).max(1.0) as i64 + 1;
+            hits.insert(scope.to_string(), evs);
             return (false, retry);
+        }
+        if !evs.is_empty() {
+            hits.insert(scope.to_string(), evs);
+        }
+        if hits.len() > self.max_keys {
+            self.drop_stale(&mut hits, now);
         }
         (true, 0)
     }
 
     pub fn record_failure(&self, scope: &str) {
-        let now = wiwi_recovery::wall_clock();
-        self.hits
-            .lock()
-            .entry(scope.to_string())
-            .or_default()
-            .push(now);
+        let now = self.now();
+        let cutoff = now - self.window_s;
+        let mut hits = self.hits.lock();
+        let mut evs: Vec<f64> = hits
+            .get(scope)
+            .map(|v| v.iter().copied().filter(|t| *t > cutoff).collect())
+            .unwrap_or_default();
+        evs.push(now);
+        hits.insert(scope.to_string(), evs);
+        if hits.len() > self.max_keys {
+            self.drop_stale(&mut hits, now);
+        }
     }
 
     /// Port of `try_consume` — reserve an attempt slot atomically (check and
     /// record under one lock), returning `(allowed, retry_after_seconds)`.
     pub fn try_consume(&self, scope: &str) -> (bool, i64) {
-        let now = wiwi_recovery::wall_clock();
+        let now = self.now();
+        let cutoff = now - self.window_s;
         let mut hits = self.hits.lock();
-        let entry = hits.entry(scope.to_string()).or_default();
-        entry.retain(|t| now - t < self.window_s);
-        if entry.len() as i64 >= self.limit {
-            let retry = (entry[0] + self.window_s - now).max(1.0) as i64;
+        let mut evs: Vec<f64> = hits
+            .get(scope)
+            .map(|v| v.iter().copied().filter(|t| *t > cutoff).collect())
+            .unwrap_or_default();
+        if evs.len() as i64 >= self.limit {
+            let retry = (self.window_s - (now - evs[0])).max(1.0) as i64 + 1;
+            hits.insert(scope.to_string(), evs);
             return (false, retry);
         }
-        entry.push(now);
+        evs.push(now);
+        hits.insert(scope.to_string(), evs);
+        if hits.len() > self.max_keys {
+            self.drop_stale(&mut hits, now);
+        }
         (true, 0)
     }
 
     pub fn reset(&self, scope: &str) {
         self.hits.lock().remove(scope);
+    }
+
+    pub fn len(&self) -> usize {
+        self.hits.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Port of `_PgBearerCache` — 256-entry, use-ordered LRU of plaintext
+/// playground keys.
+pub struct PgBearerCache {
+    max: usize,
+    items: parking_lot::Mutex<indexmap::IndexMap<String, String>>,
+}
+
+impl Default for PgBearerCache {
+    fn default() -> Self {
+        Self::new(256)
+    }
+}
+
+impl PgBearerCache {
+    pub fn new(max: usize) -> Self {
+        PgBearerCache {
+            max,
+            items: parking_lot::Mutex::new(indexmap::IndexMap::new()),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        let mut items = self.items.lock();
+        let val = items.shift_remove(key)?;
+        let out = val.clone();
+        items.insert(key.to_string(), val);
+        Some(out)
+    }
+
+    pub fn set(&self, key: &str, plaintext: String) {
+        let mut items = self.items.lock();
+        items.shift_remove(key);
+        items.insert(key.to_string(), plaintext);
+        while items.len() > self.max {
+            let oldest = items.keys().next().cloned();
+            if let Some(k) = oldest {
+                items.shift_remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn remove(&self, key: &str) {
+        self.items.lock().shift_remove(key);
+    }
+
+    pub fn drop_key(&self, key: &str) {
+        self.remove(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.lock().is_empty()
     }
 }
 
@@ -946,6 +1688,21 @@ pub struct AppState {
     /// Concurrent identical-request dedupe (`wiwi_settings.singleflight_enabled`).
     /// Off by default: it changes billing (one charge for N served requests).
     pub singleflight: Option<Arc<wiwi_cache::SingleFlight<wiwi_providers::base::WiwiError>>>,
+    /// Opt-in semantic cache (in-memory vector index over the exact-match
+    /// backend); `None` unless enabled and fully configured.
+    pub semantic_cache: Option<Arc<wiwi_cache::SemanticCache>>,
+    pub semantic_embedder: Option<Arc<wiwi_cache::OpenAIEmbedder>>,
+    /// Background TTL sweeper for stored responses (aborted in shutdown).
+    pub response_sweep_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Periodic request-log/audit rollup+prune sweeper (started in `init_db`,
+    /// stopped in `shutdown`, matching Python `state.log_retention`).
+    pub log_retention: parking_lot::Mutex<Option<Arc<wiwi_logging::retention::LogRetention>>>,
+    pub opencode_version_refresh:
+        parking_lot::Mutex<Option<wiwi_providers::opencode_version::OpencodeVersionRefresh>>,
+    pub cline_version_refresh:
+        parking_lot::Mutex<Option<wiwi_providers::cline_version::ClineVersionRefresh>>,
+    /// Opt-in `HealthHealer` background worker (`healer.enabled`, off by default).
+    pub health_healer: parking_lot::Mutex<Option<Arc<crate::healer::HealthHealer>>>,
     /// Cache keys with a stale-while-revalidate refresh in flight, so a hot
     /// stale key schedules one background recompute, not one per request.
     pub cache_refreshing: parking_lot::Mutex<HashSet<String>>,
@@ -953,10 +1710,22 @@ pub struct AppState {
     /// Cached Cline model list (5-minute TTL, `GET /admin/cline/models`).
     pub cline_models_cache: RwLock<Option<crate::routers::admin::ClineModelsCache>>,
     pub oauth_pending: RwLock<HashMap<String, Value>>,
-    pub pg_bearers: RwLock<HashMap<String, String>>,
+    pub pg_bearers: PgBearerCache,
+    /// Per-actor weak mutex registry serializing cold-cache playground mints.
+    pub pg_locks: parking_lot::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    /// Serializes user patch last-admin guard with the write.
+    pub user_mutation_lock: tokio::sync::Mutex<()>,
+    /// Serializes provider create/rename (`provider_create_lock`).
+    pub provider_create_lock: tokio::sync::Mutex<()>,
+    /// YAML model_group_alias map captured before DB overlay.
+    pub alias_yaml_base: RwLock<indexmap::IndexMap<String, wiwi_config::models::AliasValue>>,
     pub login_throttle: AttemptThrottle,
     pub signup_throttle: AttemptThrottle,
     pub spend_charge_failures: AtomicI64,
+    /// Batched spend buffer (`wiwi_settings.spend_batching_enabled`).
+    pub spend: RwLock<Option<Arc<wiwi_auth::SpendBuffer>>>,
+    /// Configured Prometheus route path (`router_settings.prometheus_path`).
+    pub metrics_path: String,
     pub shutdown: AtomicBool,
     pub started: Instant,
     /// Background Cline OAuth token auto-refresh. `None` until `start_oauth_refreshers`
@@ -1034,16 +1803,8 @@ impl AppState {
         };
         // Response cache (off by default). Redis backend when redis_url is
         // set (same env-overrides-config resolution as the limiter above);
-        // memory otherwise. The semantic cache is not ported — say so once
-        // at startup rather than accepting the config and silently ignoring it.
+        // memory otherwise. Opt-in semantic cache reuses its bodies.
         let cs = &config.cache_settings;
-        if cs.semantic_enabled {
-            tracing::warn!(
-                note = "cache_settings.semantic_enabled is not implemented in the Rust backend; \
-                        only the exact-match response cache serves",
-                "semantic_cache_unsupported"
-            );
-        }
         let response_cache = if cs.enabled {
             Some(wiwi_cache::build_response_cache(
                 cs,
@@ -1053,6 +1814,11 @@ impl AppState {
             None
         };
         let ws = &config.wiwi_settings;
+        let (semantic_cache, semantic_embedder) =
+            match wiwi_cache::build_semantic_cache(cs, response_cache.clone()) {
+                Some((sc, emb)) => (Some(sc), Some(emb)),
+                None => (None, None),
+            };
         let singleflight = if ws.singleflight_enabled {
             Some(Arc::new(wiwi_cache::SingleFlight::<
                 wiwi_providers::base::WiwiError,
@@ -1072,6 +1838,7 @@ impl AppState {
             rs.stream_journal_ttl_s,
             rs.stream_journal_max_bytes,
         ));
+        let metrics_path_init = config.router_settings.prometheus_path.clone();
         Ok(Arc::new(AppState {
             config: RwLock::new(config),
             router,
@@ -1087,14 +1854,27 @@ impl AppState {
             journals,
             response_cache,
             singleflight,
+            semantic_cache,
+            semantic_embedder,
+            response_sweep_task: parking_lot::Mutex::new(None),
+            log_retention: parking_lot::Mutex::new(None),
+            opencode_version_refresh: parking_lot::Mutex::new(None),
+            cline_version_refresh: parking_lot::Mutex::new(None),
+            health_healer: parking_lot::Mutex::new(None),
             cache_refreshing: parking_lot::Mutex::new(HashSet::new()),
             alert_rules: RwLock::new(Vec::new()),
             cline_models_cache: RwLock::new(None),
             oauth_pending: RwLock::new(HashMap::new()),
-            pg_bearers: RwLock::new(HashMap::new()),
+            pg_bearers: PgBearerCache::default(),
+            pg_locks: parking_lot::Mutex::new(HashMap::new()),
+            user_mutation_lock: tokio::sync::Mutex::new(()),
+            provider_create_lock: tokio::sync::Mutex::new(()),
+            alias_yaml_base: RwLock::new(indexmap::IndexMap::new()),
             login_throttle: AttemptThrottle::new(10, 300.0),
             signup_throttle: AttemptThrottle::new(5, 3600.0),
             spend_charge_failures: AtomicI64::new(0),
+            spend: RwLock::new(None),
+            metrics_path: metrics_path_init,
             shutdown: AtomicBool::new(false),
             started: Instant::now(),
             cline_refresh: RwLock::new(None),
@@ -1132,6 +1912,81 @@ impl AppState {
         self.response_store.read().await.clone()
     }
 
+    /// Port of `_apply_cline_default_models` + lifespan reconciliation of the
+    /// stored `cline_settings:default_models` setting at startup: one
+    /// deployment per Cline account under `cline:<model_id>`, idempotent and
+    /// persisted so restarts rebuild identical groups.
+    pub async fn apply_stored_cline_defaults(&self) {
+        let saved = match self.config_store().await {
+            Some(store) => store
+                .get_setting("cline_settings:default_models")
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let Some(Value::Array(list)) = saved else {
+            return;
+        };
+        let ids: Vec<String> = list
+            .into_iter()
+            .map(|v| match v {
+                Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let store = self.config_store().await;
+        let mut applied = 0usize;
+        for mid in &ids {
+            let gname = format!("cline:{mid}");
+            for acct in self.router.providers_snapshot() {
+                if acct.provider_type != "cline" {
+                    continue;
+                }
+                if self
+                    .router
+                    .group(&gname)
+                    .iter()
+                    .any(|d| Arc::ptr_eq(&d.provider, &acct) && d.model_id == *mid)
+                {
+                    continue;
+                }
+                let dep = Arc::new(wiwi_router::Deployment::new(
+                    &gname,
+                    acct.clone(),
+                    mid,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                    Map::new(),
+                    false,
+                    None,
+                    true,
+                    None,
+                ));
+                self.router.add_deployment(dep);
+                if let Some(store) = &store {
+                    if let Err(e) = store
+                        .add_deployment(&gname, &acct.name, mid, 1, None, None, None, None, None)
+                        .await
+                    {
+                        tracing::debug!(group = %gname, provider = %acct.name, error = %e, "cline_default_deployment_dup");
+                    }
+                }
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            self.router.rebuild_cross_provider_pools();
+        }
+    }
+
     /// Port of `init_db` — open the pool and build the services.
     pub async fn init_db(self: &Arc<Self>) -> Result<(), String> {
         let gs = self.config.read().await.general_settings.clone();
@@ -1160,6 +2015,30 @@ impl AppState {
         } else {
             None
         };
+        // Background TTL sweeper for stored responses (interval 0 disables it;
+        // expiry stays enforced on read). Loop sleeps first, like Python's
+        // sweep_forever, and never dies on a transient DB error.
+        if ws.response_store_sweep_interval_s > 0.0 {
+            if let Some(st) = response_store.as_ref() {
+                let st = st.clone();
+                let interval = ws.response_store_sweep_interval_s;
+                let handle = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs_f64(interval)).await;
+                        match st.sweep().await {
+                            Ok(removed) if removed > 0 => {
+                                tracing::info!(removed, "stored_responses_swept");
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(error = %e, "stored_responses_sweep_failed");
+                            }
+                        }
+                    }
+                });
+                *self.response_sweep_task.lock() = Some(handle);
+            }
+        }
 
         // The durable log sink shares the same pool.
         let log_db = match &db {
@@ -1172,24 +2051,70 @@ impl AppState {
         }
         self.logs.set_db_sink(Some(sink));
         self.logs.start();
+        // Periodic rollup+prune of `request_logs` / `audit_logs` (Python
+        // `app.py` starts `LogRetention(self)` right after `set_db_sink`).
+        {
+            let weak = Arc::downgrade(self);
+            let fallback = wiwi_logging::retention::RetentionSettings {
+                log_retention_days: ws.log_retention_days,
+                log_max_rows: ws.log_max_rows,
+                log_prune_interval_s: ws.log_prune_interval_s,
+            };
+            let settings: wiwi_logging::retention::SettingsFn = Arc::new(move || {
+                if let Some(st) = weak.upgrade() {
+                    if let Ok(c) = st.config.try_read() {
+                        return wiwi_logging::retention::RetentionSettings {
+                            log_retention_days: c.wiwi_settings.log_retention_days,
+                            log_max_rows: c.wiwi_settings.log_max_rows,
+                            log_prune_interval_s: c.wiwi_settings.log_prune_interval_s,
+                        };
+                    }
+                }
+                fallback
+            });
+            let retention = Arc::new(wiwi_logging::retention::LogRetention::new(
+                self.logs.clone(),
+                settings,
+            ));
+            retention.start();
+            *self.log_retention.lock() = Some(retention);
+        }
 
         // Lay the DB-managed config over the YAML-built router.
         self.apply_stored_config(&store).await?;
-        // Prices: DB entries extend the built-in table.
-        if let Ok(prices) = store.load_prices().await {
-            let mut cost = self.cost.write();
-            for (model, entry) in prices {
-                if let Some(obj) = entry.as_object() {
-                    cost.register(
-                        &model,
-                        obj.get("input_cost_per_token")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0),
-                        obj.get("output_cost_per_token")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0),
-                    );
+        // Prices: DB entries extend the table, preserving all rate columns and
+        // attaching provider-scoped overrides (`providers` sub-map) so scoped
+        // prices survive a restart (Python config_store.load_prices + scopes).
+        {
+            let mut entries: std::collections::HashMap<String, Map<String, Value>> =
+                std::collections::HashMap::new();
+            if let Ok(prices) = store.load_prices().await {
+                for (model, entry) in prices {
+                    if let Some(obj) = entry.as_object() {
+                        entries.insert(model, obj.clone());
+                    }
                 }
+            }
+            // Group scopes and attach to their model entries.
+            if let Ok(scopes) = store.load_price_scopes().await {
+                let mut grouped: std::collections::HashMap<String, Map<String, Value>> =
+                    std::collections::HashMap::new();
+                for (model, scope, rates) in scopes {
+                    grouped
+                        .entry(model)
+                        .or_default()
+                        .insert(scope, Value::Object(rates));
+                }
+                for (model, sc_map) in grouped {
+                    entries
+                        .entry(model.clone())
+                        .or_default()
+                        .insert("providers".into(), Value::Object(sc_map));
+                }
+            }
+            let mut cost = self.cost.write();
+            for (model, entry) in entries {
+                cost.insert_entry(&model, entry);
             }
         }
         if let Ok(Some(rules)) = store.get_setting("alert_rules").await {
@@ -1197,6 +2122,24 @@ impl AppState {
                 *self.alert_rules.write().await = list.clone();
             }
         }
+        let spend_buf = {
+            let ws = self.config.read().await.wiwi_settings.clone();
+            if ws.spend_batching_enabled {
+                let buf = Arc::new(wiwi_auth::SpendBuffer::new(
+                    auth.clone(),
+                    (ws.spend_flush_interval_ms as f64 / 1000.0).max(0.01),
+                    ws.spend_flush_max_pending,
+                    ws.spend_flush_max_dollars_per_key,
+                    true,
+                ));
+                auth.set_spend_buffer(Some(buf.clone()));
+                buf.start();
+                Some(buf)
+            } else {
+                None
+            }
+        };
+        *self.spend.write().await = spend_buf;
         *self.auth.write().await = Some(auth);
         *self.users.write().await = Some(users);
         *self.config_store.write().await = Some(store);
@@ -1206,127 +2149,215 @@ impl AppState {
     }
 
     async fn apply_stored_config(&self, store: &ConfigStore) -> Result<(), String> {
-        // Providers: overlay DB rows by name (YAML entries stay when no row).
-        if let Ok(rows) = store.load_providers().await {
-            for row in rows {
-                let name = row["name"].as_str().unwrap_or("").to_string();
-                if name.is_empty() {
-                    continue;
-                }
-                let mut config = self.config.write().await;
-                let def = config.providers.iter_mut().find(|p| p.name == name);
-                let ptype = match wiwi_config::models::ProviderType::parse(
-                    row["provider_type"].as_str().unwrap_or("openai"),
-                ) {
-                    Some(p) => p,
-                    None => continue,
-                };
-                match def {
-                    Some(p) => {
-                        p.provider = ptype;
-                        p.base_url = row["base_url"].as_str().map(str::to_string);
-                        p.timeout_s = row["timeout_s"].as_f64();
-                        p.round_robin = row["round_robin"].as_bool().unwrap_or(true);
-                        p.enabled = row["enabled"].as_bool().unwrap_or(true);
-                        p.alias_id = row["alias_id"].as_str().map(str::to_string);
-                    }
-                    None => {
-                        config.providers.push(wiwi_config::models::ProviderDef {
-                            name: name.clone(),
-                            provider: ptype,
-                            base_url: row["base_url"].as_str().map(str::to_string),
-                            timeout_s: row["timeout_s"].as_f64(),
-                            extra_headers: Default::default(),
-                            round_robin: row["round_robin"].as_bool().unwrap_or(true),
-                            enabled: row["enabled"].as_bool().unwrap_or(true),
-                            keys: Vec::new(),
-                            alias_id: row["alias_id"].as_str().map(str::to_string),
-                        });
-                    }
+        // Port of `AppState._load_db_config`: layer DB rows over the YAML-built
+        // router directly so tombstones remove YAML entries, existing
+        // accounts' deployments see updated fields, and limits/weights apply.
+        let rows = store
+            .load_providers()
+            .await
+            .map_err(|e| format!("load providers: {e}"))?;
+        let known_types: std::collections::HashSet<&str> = wiwi_config::models::PROVIDER_TYPES
+            .iter()
+            .copied()
+            .collect();
+        for p in &rows {
+            let name = p["name"].as_str().unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            if p["detached"].as_bool().unwrap_or(false) {
+                self.router.remove_provider(name);
+                continue;
+            }
+            let ptype = p["provider_type"].as_str().unwrap_or("");
+            if !known_types.contains(ptype) {
+                tracing::warn!(
+                    provider = name,
+                    provider_type = ptype,
+                    "db_provider_type_unknown"
+                );
+                continue;
+            }
+            let base_url = p["base_url"].as_str().unwrap_or("").to_string();
+            let timeout_s = p["timeout_s"].as_f64().unwrap_or(120.0);
+            let extra_headers: std::collections::HashMap<String, String> = p["extra_headers"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .or_else(|| {
+                    p["extra_headers"].as_object().map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            let round_robin = p["round_robin"].as_bool().unwrap_or(true);
+            let enabled = p["enabled"].as_bool().unwrap_or(true);
+            let alias_id = p["alias_id"].as_str().map(str::to_string);
+            let keys = self
+                .router
+                .provider(name)
+                .map(|a| a.keys())
+                .unwrap_or_default();
+            let acct = Arc::new(ProviderAccount::new(
+                name,
+                ptype,
+                base_url,
+                timeout_s,
+                extra_headers,
+                round_robin,
+                enabled,
+                keys,
+                alias_id,
+            ));
+            self.router.upsert_provider(acct);
+        }
+        for p in &rows {
+            let Some(alias) = p["alias_id"].as_str() else {
+                continue;
+            };
+            let name = p["name"].as_str().unwrap_or("");
+            if alias.is_empty() || p["detached"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            if self.router.provider(name).is_some() {
+                if let Err(e) = self
+                    .router
+                    .set_provider_alias(name, Some(alias.to_string()))
+                {
+                    tracing::warn!(provider = name, error = %e, "alias_assign_skipped");
                 }
             }
         }
-        // Keys: append/override per (provider, label).
-        if let Ok(rows) = store.load_keys().await {
-            for row in rows {
-                let provider = row["provider"].as_str().unwrap_or("");
-                let label = row["label"].as_str().unwrap_or("");
+        if let Ok(keys) = store.load_keys().await {
+            for k in keys {
+                let provider = k["provider"].as_str().unwrap_or("");
+                let label = k["label"].as_str().unwrap_or("");
                 if provider.is_empty() || label.is_empty() {
                     continue;
                 }
-                let mut config = self.config.write().await;
-                let Some(def) = config.providers.iter_mut().find(|p| p.name == provider) else {
+                let Some(acct) = self.router.provider(provider) else {
                     continue;
                 };
-                let key = wiwi_config::models::KeyDef {
-                    label: label.to_string(),
-                    key: row["secret"].as_str().unwrap_or("").to_string(),
-                    weight: row["weight"].as_i64().unwrap_or(1),
-                    enabled: row["enabled"].as_bool().unwrap_or(true),
-                };
-                match def.keys.iter_mut().find(|k| k.label == label) {
-                    Some(existing) => *existing = key,
-                    None => def.keys.push(key),
+                let mut cur = acct.keys();
+                if k["detached"].as_bool().unwrap_or(false) {
+                    cur.retain(|x| x.label != label);
+                    acct.set_keys(cur);
+                    continue;
                 }
+                let secret = k["secret"].as_str().unwrap_or("");
+                let weight = k["weight"].as_i64().unwrap_or(1);
+                let enabled = k["enabled"].as_bool().unwrap_or(true);
+                if let Some(existing) = cur.iter_mut().find(|x| x.label == label) {
+                    if !secret.is_empty() {
+                        existing.secret = secret.to_string();
+                    }
+                    existing.weight = weight;
+                    existing.enabled = enabled;
+                } else {
+                    cur.push(ProviderKey::new(label, secret, weight, enabled));
+                }
+                acct.set_keys(cur);
             }
         }
-        // Persisted providers/deployments are rebuilt into the router.
-        let config = self.config.read().await.clone();
-        let mut router_deployments: Vec<(String, String, String, i64)> = Vec::new();
-        if let Ok(rows) = store.load_deployments().await {
-            for row in rows {
-                let group = row["group"].as_str().unwrap_or("").to_string();
-                let provider = row["provider"].as_str().unwrap_or("").to_string();
-                let model = row["model"].as_str().unwrap_or("").to_string();
+        if let Ok(deps) = store.load_deployments().await {
+            for d in deps {
+                let group = d["group"].as_str().unwrap_or("").to_string();
+                let provider = d["provider"].as_str().unwrap_or("").to_string();
+                let model = d["model"].as_str().unwrap_or("").to_string();
                 if group.is_empty() || provider.is_empty() || model.is_empty() {
                     continue;
                 }
-                router_deployments.push((
-                    group,
-                    provider,
-                    model,
-                    row["weight"].as_i64().unwrap_or(1),
-                ));
+                if d["detached"].as_bool().unwrap_or(false) {
+                    self.router.take_deployments_matching(&group, &|dep| {
+                        dep.provider.name == provider && dep.model_id == model
+                    });
+                    continue;
+                }
+                let Some(acct) = self.router.provider(&provider) else {
+                    continue;
+                };
+                let weight = d["weight"].as_i64().unwrap_or(1);
+                let existing = self
+                    .router
+                    .group(&group)
+                    .into_iter()
+                    .find(|dep| dep.provider.name == provider && dep.model_id == model);
+                if let Some(ex) = existing {
+                    let rpm = d["rpm"].as_i64().or(ex.rpm);
+                    let tpm = d["tpm"].as_i64().or(ex.tpm);
+                    let timeout = d["timeout"].as_f64().or(ex.timeout);
+                    let max_tokens = d["max_tokens"].as_i64().or(ex.max_tokens);
+                    let prompt_cache = d["prompt_cache"].as_bool().unwrap_or(ex.prompt_cache);
+                    self.router.update_deployment_limits(
+                        &group,
+                        &provider,
+                        &model,
+                        rpm,
+                        tpm,
+                        timeout,
+                        max_tokens,
+                        prompt_cache,
+                    );
+                    self.router
+                        .update_deployment_weight(&group, &provider, &model, weight);
+                } else {
+                    let extra_headers: indexmap::IndexMap<String, String> = d["extra_headers"]
+                        .as_object()
+                        .map(|m| {
+                            m.iter()
+                                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let dep = wiwi_router::Deployment::new(
+                        &group,
+                        acct,
+                        &model,
+                        weight,
+                        d["rpm"].as_i64(),
+                        d["tpm"].as_i64(),
+                        d["timeout"].as_f64(),
+                        d["max_tokens"].as_i64(),
+                        extra_headers,
+                        Map::new(),
+                        d["prompt_cache"].as_bool().unwrap_or(false),
+                        None,
+                        true,
+                        None,
+                    );
+                    self.router.add_deployment(Arc::new(dep));
+                }
             }
         }
-        // Rebuild each live account from the merged provider definition so
-        // DB-managed keys/base URLs/base timeouts reach the router.
-        for def in &config.providers {
-            let rebuilt = Arc::new(wiwi_router::provider_account_from_def(
-                def,
-                self.router.settings.timeout,
-            ));
-            self.router.upsert_provider(rebuilt);
+        self.router.rebuild_cross_provider_pools();
+
+        if let Ok(Some(v)) = store.get_setting("routing_strategy").await {
+            if let Ok(strategy) = serde_json::from_value::<wiwi_config::models::RoutingStrategy>(v)
+            {
+                self.router.set_strategy(strategy);
+            }
         }
-        for (group, provider, model, weight) in router_deployments {
-            let Some(acct) = self.router.provider(&provider) else {
-                continue;
-            };
-            let dep = wiwi_router::Deployment::new(
-                group,
-                acct,
-                model,
-                weight,
-                None,
-                None,
-                None,
-                None,
-                Default::default(),
-                Map::new(),
-                false,
-                None,
-                true,
-                None,
-            );
-            let group_name = dep.group.clone();
-            // Skip an exact duplicate (provider, model) already registered.
-            let exists = self
-                .router
-                .group(&group_name)
-                .iter()
-                .any(|d| d.provider.name == provider && d.model_id == dep.model_id);
-            if !exists {
-                self.router.add_deployment(Arc::new(dep));
+
+        let yaml_base = self.router.settings.model_group_alias.clone();
+        *self.alias_yaml_base.write().await = yaml_base.clone();
+        if let Ok(Some(Value::Object(overlay))) = store.get_setting("model_group_alias").await {
+            let mut merged = yaml_base;
+            for (k, v) in overlay {
+                if v.is_null() {
+                    merged.shift_remove(&k);
+                } else if let Some(coerced) = wiwi_config::models::coerce_alias_value(&v) {
+                    merged.insert(k, coerced);
+                } else {
+                    tracing::warn!(key = %k, "alias_overlay_dropped");
+                }
+            }
+            self.router.set_aliases(merged);
+        }
+
+        if let Ok(Some(rules)) = store.get_setting("alert_rules").await {
+            if let Some(list) = rules.as_array() {
+                *self.alert_rules.write().await = list.clone();
             }
         }
         Ok(())
@@ -1335,6 +2366,9 @@ impl AppState {
     pub async fn shutdown(&self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(buf) = self.spend.write().await.take() {
+            buf.stop().await;
+        }
         if let Some(w) = self.hermes_refresh.write().await.take() {
             w.stop().await;
         }
@@ -1343,6 +2377,32 @@ impl AppState {
         }
         *self.hermes_refresh_fallback.write().await = None;
         *self.cline_refresh_fallback.write().await = None;
+        if let Some(task) = self.response_sweep_task.lock().take() {
+            task.abort();
+        }
+        let retention = self.log_retention.lock().take();
+        if let Some(r) = retention {
+            r.stop().await;
+        }
+        self.journals.stop().await;
+        if let wiwi_ratelimit::Limiter::Redis(r) = &self.limiter {
+            r.close().await;
+        }
+        let ov = self.opencode_version_refresh.lock().take();
+        if let Some(mut ov) = ov {
+            ov.stop().await;
+        }
+        let cv = self.cline_version_refresh.lock().take();
+        if let Some(mut cv) = cv {
+            cv.stop().await;
+        }
+        let healer = self.health_healer.lock().take();
+        if let Some(h) = healer {
+            h.stop().await;
+        }
+        if let Some(emb) = &self.semantic_embedder {
+            emb.close().await;
+        }
         if let Some(cache) = &self.response_cache {
             cache.aclose().await;
         }
@@ -1405,12 +2465,17 @@ impl AppState {
                 let this = weak2.clone();
                 Box::pin(async move {
                     let Some(this) = this.upgrade() else {
-                        return;
+                        return Ok(());
                     };
-                    if let Some(store) = this.config_store().await {
-                        let _ = store.set_setting(&key, &value).await;
-                    }
-                }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+                    let Some(store) = this.config_store().await else {
+                        return Err("config store unavailable".to_string());
+                    };
+                    store
+                        .set_setting(&key, &value)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                    as std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
             }),
             provider_types: {
                 let this = Arc::downgrade(self);
@@ -1438,24 +2503,38 @@ impl AppState {
                         };
                         // In-memory pool first: a rotated single-use token must land
                         // on the live key before the DB write below, and the key's
-                        // health resets (mirrors k.recover(force=True)).
+                        // health resets (mirrors k.recover(force=True)). Disabled
+                        // state and weight are preserved (`store_access_token`).
+                        let mut shape = None;
                         if let Some(acct) = this.router.provider(&provider) {
                             acct.update_key(&label, |k| {
                                 k.secret = access_token_value.clone();
-                                k.enabled = true;
                                 k.recover(true);
+                                shape = Some((k.weight, k.enabled));
                             });
                         }
                         if let Some(store) = this.config_store().await {
-                            let _ = store
-                                .update_key(
-                                    &provider,
-                                    &label,
-                                    Some(&access_token_value),
-                                    None,
-                                    Some(true),
-                                )
-                                .await;
+                            if let Some((weight, enabled)) = shape {
+                                let _ = store
+                                    .update_key_secret(
+                                        &provider,
+                                        &label,
+                                        &access_token_value,
+                                        weight,
+                                        enabled,
+                                    )
+                                    .await;
+                            } else {
+                                let _ = store
+                                    .update_key(
+                                        &provider,
+                                        &label,
+                                        Some(&access_token_value),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                            }
                         }
                     }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
                 },

@@ -12,18 +12,36 @@ pub const PREFIX_VIRTUAL: &str = "sk-wiwi-";
 
 /// Port of `generate_virtual_key` — `PREFIX_VIRTUAL + secrets.token_urlsafe(32)`.
 ///
-/// The Python emits base64url(32 bytes) (43 chars); this port emits hex(32
-/// bytes) (64 chars) — the same 256 bits of entropy, an equally URL-safe
-/// charset, and no base64 dependency. The plaintext is opaque everywhere in
-/// the system: it is only ever hashed (SHA-256) and compared, so the charset
-/// is not observable to any caller. (A key minted by the Python gateway
-/// authenticates against this one and vice versa: both sides compare the
-/// raw string.)
+/// Python's `token_urlsafe(32)` is unpadded base64url over 32 random bytes:
+/// 43 URL-safe characters (`[A-Za-z0-9_-]`), 51 characters including the
+/// `sk-wiwi-` prefix. Hand-rolled base64url avoids a new crate dependency.
 pub fn generate_virtual_key() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
-    format!("{PREFIX_VIRTUAL}{}", hex_encode(&bytes))
+    format!("{PREFIX_VIRTUAL}{}", base64url_unpadded(&bytes))
+}
+
+/// Unpadded base64url (`base64.urlsafe_b64encode(b).rstrip(b"=")`), the exact
+/// encoding `secrets.token_urlsafe` uses.
+fn base64url_unpadded(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() >= 2 {
+            out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() == 3 {
+            out.push(ALPHABET[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Port of `hash_key` — SHA-256 hex digest, the at-rest key storage format.
@@ -58,11 +76,19 @@ mod tests {
         assert!(a.starts_with(PREFIX_VIRTUAL));
         assert!(b.starts_with(PREFIX_VIRTUAL));
         assert_ne!(a, b, "two draws must never collide");
-        // hex(32 bytes) = 64 chars of entropy after the prefix
-        assert_eq!(a.len(), PREFIX_VIRTUAL.len() + 64);
+        // token_urlsafe(32) = unpadded base64url(32 bytes) = 43 chars
+        assert_eq!(a.len(), PREFIX_VIRTUAL.len() + 43);
         assert!(a[PREFIX_VIRTUAL.len()..]
             .bytes()
-            .all(|c| c.is_ascii_hexdigit()));
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+        // Python: base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=")
+        let seq: Vec<u8> = (0u8..32).collect();
+        assert_eq!(
+            base64url_unpadded(&seq),
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        );
+        assert_eq!(base64url_unpadded(&[0xff, 0xee]), "_-4");
+        assert_eq!(base64url_unpadded(&[]), "");
     }
 
     #[test]
