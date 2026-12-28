@@ -1,6 +1,6 @@
 """Resolve an OAuth token response's expiry into an absolute ``expires_at``.
 
-Every OAuth provider wiwi supports (Cline, WorkBuddy, Hermes) hits the same
+Every OAuth provider wiwi supports (Cline, Hermes) hits the same
 trap: the wire contract for an access-token lifetime is *not* guaranteed. A
 response that omits ``expires_in`` — or returns ``0`` / a non-number — must
 never be recorded as *already expired*.

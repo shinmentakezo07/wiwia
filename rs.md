@@ -5,9 +5,12 @@ what is missing, what it cost, and the order I would finish it in. Numbers here
 are measured from the tree (production code = blank lines, `#`/`//` comments and
 docstrings stripped), not estimates.
 
-Status: **shipped, apart from the five gaps in §6.** `cargo check --workspace
---all-targets` clean, `cargo test --workspace --no-fail-fast` → **734 passed, 0
-failed**.
+Status: **shipped.** Of the five gaps §5 listed when the port landed, items 2–5
+(backup `rollups`/`responses`, Cline OAuth, Redis rate limiting, `/v1/realtime`)
+were closed by the 2026-12-25→27 parity batches (AUDIT #728–#799); item 1 — Rust
+test depth versus the Python regression corpus — remains open. At port time:
+`cargo check --workspace --all-targets` clean, `cargo test --workspace
+--no-fail-fast` → **734 passed, 0 failed**.
 
 ---
 
@@ -186,7 +189,10 @@ Notable work and fixes found while porting:
 
 ---
 
-## 5. Gaps — what is missing today
+## 5. Gaps — what was missing when the port landed
+
+> **Update 2026-12-28:** items 2–5 below are closed (the 2026-12-25→27 parity
+> batches, AUDIT #728–#799). Item 1 — test depth — remains open.
 
 | # | Gap | Impact | Size |
 |---|---|---|---|

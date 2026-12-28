@@ -4,10 +4,11 @@
 
 Self-hosted unified LLM gateway proxy (FastAPI + React admin SPA). Three inbound dialects
 (OpenAI Chat `/v1/chat/completions`, OpenAI Responses `/v1/responses`, Anthropic Messages
-`/v1/messages`) are decoded into one canonical IR (`wiwi/ir/`) and re-encoded to any of 13
-outbound provider types (openai, anthropic, gemini, openrouter, nvidia-nim, bai, cline-OAuth,
-workbuddy, opencode, hermes, ifm, gmicloud, openai-compatible) — always answered back in the
-caller's dialect.
+`/v1/messages`) are decoded into one canonical IR (`wiwi/ir/`) and re-encoded to any of 12
+outbound provider types (openai, anthropic, gemini, openai-compatible, openrouter, gmicloud,
+bai, nvidia-nim, cline, opencode, hermes, ifm) — always answered back in the
+caller's dialect. The gateway ships as two interchangeable backends — the Python `wiwi/`
+package (default) and a Rust port in `wiwi-rust/` (15 crates) — selected by `WIWI_BACKEND`.
 
 ## Where key code lives
 
@@ -29,7 +30,7 @@ caller's dialect.
 ## Commands (verified in this checkout)
 
 ```bash
-python3 -m pytest tests/ -q                # full suite (~4,000 tests, ~247s)
+python3 -m pytest tests/ -q                # full suite (4935 passed, 12 skipped at the 2026-12-24 baseline, ~391s)
 python3 -m pytest tests/test_codecs.py -q  # single file
 ruff check wiwi/ tests/ scripts/           # lint (line-length 100, py311)
 python3 -m pytest tests/ -q && ruff check wiwi/ tests/ scripts/   # verify before claiming done
@@ -46,7 +47,8 @@ wiwi --config wiwi.yaml                    # or: wiwi -c wiwi.yaml --host 0.0.0.
 ## Gotchas / constraints (read before touching code)
 
 - **`.venv/bin/python` is broken in this checkout** (symlink to empty Py3.14 venv). Use ambient
-  `python3` / `pytest` / `ruff` (Py 3.13.5, pytest 9.1.1). Never `.venv/bin/python`.
+  `python3` / `pytest` / `ruff` (Py 3.12.11 on this mount, pytest 9.1.1 — the pinned version
+  moves between mounts, so trust `python3 --version`). Never `.venv/bin/python`.
 - **Hub-and-spoke is binding**: dialect logic only in `wiwi/wire/`, provider logic only in
   `wiwi/providers/` + one branch in `registry.get_adapter()`. Never branch on dialect/provider
   in `core/`, `router/`, `auth/`. `registry.py` asserts loudly at import if a provider type
@@ -67,7 +69,7 @@ wiwi --config wiwi.yaml                    # or: wiwi -c wiwi.yaml --host 0.0.0.
 - Tests: `asyncio_mode = "auto"` (bare `async def test_…`); mock upstream HTTP with `respx`;
   app-level tests via `asgi-lifespan` + `httpx.ASGITransport`; property round-trips via `hypothesis`.
 - **New bugfix regressions go in numbered `tests/test_fix_roundN.py`** (latest present:
-  `test_fix_round194.py`; next: round195 — confirm numerically, never with a plain `ls`).
+  `test_fix_round238.py`; next: round239 — confirm numerically, never with a plain `ls`).
 - Ruff only (no black/isort), `line-length = 100`, `target-version = "py311"`. Pydantic v2 for
   config; plain dataclasses for IR/streaming hot paths; `orjson` in hot paths; `structlog`
   never `print`.
@@ -78,8 +80,8 @@ wiwi --config wiwi.yaml                    # or: wiwi -c wiwi.yaml --host 0.0.0.
   rest, plaintext shown once at mint).
 - `web/` uses **npm**; `web/package-lock.json` is authoritative and `start.sh` uses npm.
   `web/` is eslint-only, NOT ruff.
-- `web/src/pages/` mixes ~15 console pages with ~30 marketing pages (56 components total) —
-  directory alone doesn't tell you if a page is admin-facing.
+- `web/src/pages/` mixes console pages with public marketing pages — the directory alone
+  doesn't tell you if a page is admin-facing; check the route guards in `web/src/App.tsx`.
 - `web/tsconfig.json` + `npm run build` output lands in `wiwi/server/static/` (served at
   `/`, console at `/console`); rebuild after UI changes or the served bundle is stale.
 
@@ -88,5 +90,6 @@ wiwi --config wiwi.yaml                    # or: wiwi -c wiwi.yaml --host 0.0.0.
 - `asyncio_mode = "auto"` — bare `async def test_…`, no `@pytest.mark.asyncio`.
 - Upstream HTTP mocked with `respx`; app-level tests via `asgi-lifespan` + `httpx.ASGITransport`.
 - Property round-trips with `hypothesis` (`tests/test_property_roundtrip.py`).
-- Full suite: ~4,000 tests, ~247s. Verify before claiming done:
+- Full suite: 4935 passed, 12 skipped, ~391s at the 2026-12-24 baseline (271 files) — don't
+  trust pinned counts; re-run. Verify before claiming done:
   `python3 -m pytest tests/ -q && ruff check wiwi/ tests/`
