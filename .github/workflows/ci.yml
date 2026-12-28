@@ -78,3 +78,24 @@ jobs:
       # `npm run build` is `tsc -b && vite build`, so this is also the typecheck.
       - name: Build
         run: npm run build
+
+  rust:
+    name: rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: wiwi-rust
+    steps:
+      - uses: actions/checkout@v4
+
+      # ubuntu-latest ships rustc/cargo with the rustfmt and clippy components
+      # preinstalled; the committed wiwi-rust/Cargo.lock pins the build.
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --no-fail-fast

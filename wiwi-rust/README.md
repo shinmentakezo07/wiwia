@@ -63,7 +63,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast
 ```
 
-The `rust` CI job is not on `main` yet; run these three gates locally before shipping.
+These three gates run in CI (the `rust` job in `.github/workflows/ci.yml`); run them
+locally too before shipping — CI is a backstop, not a substitute.
 
 ## Port status and known gaps versus the Python
 
