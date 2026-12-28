@@ -231,7 +231,12 @@ function Inspector(props: { group: PublicModelGroup; aliases: AliasChip[]; token
             <p className="mc-ins-label">Request</p>
             <span className="mc-ins-dialect">OpenAI dialect</span>
           </div>
-          <pre className="mc-code">
+          <pre
+            className="mc-code focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50"
+            tabIndex={0}
+            role="group"
+            aria-label="Example curl request"
+          >
             <span className="mc-code-kw">curl</span>{" "}
             <span className="mc-code-url">{GW}/chat/completions</span> \
             {"\n  "}

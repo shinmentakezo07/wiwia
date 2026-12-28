@@ -312,14 +312,14 @@ export function AdminLayout() {
           }}
         />
         <div
-          className="absolute -left-40 -top-40 h-[600px] w-[600px] rounded-full"
+          className="wiwi-ambient-glow absolute -left-40 -top-40 h-[600px] w-[600px] rounded-full"
           style={{
             background:
               "radial-gradient(circle, rgba(59,130,246,0.04) 0%, transparent 60%)",
           }}
         />
         <div
-          className="absolute -bottom-40 -right-40 h-[500px] w-[500px] rounded-full"
+          className="wiwi-ambient-glow-alt absolute -bottom-40 -right-40 h-[500px] w-[500px] rounded-full"
           style={{
             background:
               "radial-gradient(circle, rgba(124,58,237,0.03) 0%, transparent 60%)",
@@ -432,21 +432,21 @@ export function AdminLayout() {
                           showCollapsed ? "justify-center px-2" : ""
                         } ${
                           isActive
-                            ? "bg-blue-500/[0.06] text-blue-200"
-                            : "text-[var(--admin-text-muted)] hover:bg-white/[0.02] hover:text-[var(--admin-text)]"
+                            ? "bg-gradient-to-r from-blue-500/[0.12] via-blue-500/[0.05] to-transparent text-blue-100"
+                            : "text-[var(--admin-text-muted)] hover:bg-white/[0.03] hover:text-[var(--admin-text)]"
                         }`
                       }
                     >
                       {({ isActive }) => (
                         <>
                           {isActive && (
-                            <span className="absolute left-0 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-r-full bg-blue-400" />
+                            <span className="admin-nav-active-bar absolute left-0 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-r-full bg-blue-400" />
                           )}
                           <Icon
                             className={`h-[18px] w-[18px] shrink-0 transition-colors duration-200 ${
                               isActive
-                                ? "text-blue-400"
-                                : "text-white/20 group-hover:text-white/40"
+                                ? "text-blue-300 drop-shadow-[0_0_6px_rgba(96,165,250,0.5)]"
+                                : "text-white/20 group-hover:text-white/45"
                             }`}
                           />
                           {!showCollapsed && (

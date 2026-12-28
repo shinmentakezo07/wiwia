@@ -912,14 +912,14 @@ export function DashboardPage() {
                   dataKey="t"
                   tickFormatter={(t: number) => fmtTime(t)}
                   minTickGap={56}
-                  tick={{ fontSize: 10.5, fill: "#6b7280" }}
+                  tick={{ fontSize: 10.5, fill: "#848c99" }}
                   tickLine={false}
                   axisLine={false}
                 />
                 <YAxis
                   width={30}
                   allowDecimals={false}
-                  tick={{ fontSize: 10.5, fill: "#6b7280" }}
+                  tick={{ fontSize: 10.5, fill: "#848c99" }}
                   tickLine={false}
                   axisLine={false}
                 />

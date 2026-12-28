@@ -41,6 +41,7 @@ function RoleCell(props: { u: AdminUser; meId?: string; onError: (m: string) => 
       value={props.u.role}
       onChange={(v) => patch.mutate(v)}
       options={ROLE_OPTIONS}
+      aria-label={`Role for ${props.u.username}`}
       className="text-[12px]"
     />
   );
@@ -100,7 +101,7 @@ export function UsersPage() {
           (query.data.users.length === 0 ? (
             <EmptyState>No users yet.</EmptyState>
           ) : (
-            <Table head={["Username", "Role", "Enabled", "Created", ""]}>
+            <Table head={["Username", "Role", "Enabled", "Created", "ID"]}>
               {query.data.users.map((u) => {
                 const isMe = me?.id === u.id;
                 return (

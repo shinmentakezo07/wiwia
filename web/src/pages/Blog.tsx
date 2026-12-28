@@ -295,7 +295,7 @@ export function BlogPage() {
                       className={`group block rounded-lg py-3 transition-colors hover:bg-white/[0.02] ${FOCUS_RING} sm:grid sm:grid-cols-[8.25rem_minmax(0,1fr)] sm:gap-6`}
                     >
                       <span className="mb-1 flex items-baseline gap-2 font-mono text-[12px] tracking-[0.02em] text-[var(--admin-text-dim)] sm:mb-0 sm:justify-end sm:pt-0.5">
-                        <span className="text-[10px] tabular-nums text-[var(--admin-text-dim)]/70">
+                        <span className="text-[10px] tabular-nums text-[var(--admin-text-dim)]">
                           {pad(index)}
                         </span>
                         <span className="transition-colors group-hover:text-[var(--admin-text-muted)]">

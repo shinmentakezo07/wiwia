@@ -1326,6 +1326,7 @@ export function AnalyticsPage() {
               value={selectedModel}
               onChange={setSelectedModel}
               options={modelSelectOptions}
+              aria-label="Filter by model"
             />
             <Button onClick={exportCsv} disabled={exporting || logs.length === 0}>
               <Download size={14} /> {exporting ? "Preparing…" : "Export CSV"}
@@ -1671,7 +1672,7 @@ export function AnalyticsPage() {
                 />
                 <XAxis
                   dataKey="label"
-                  tick={{ fontSize: 11, fill: "#6b7280" }}
+                  tick={{ fontSize: 11, fill: "#848c99" }}
                   tickLine={false}
                   axisLine={false}
                 />
@@ -1679,7 +1680,7 @@ export function AnalyticsPage() {
                   yAxisId="left"
                   width={44}
                   allowDecimals={false}
-                  tick={{ fontSize: 11, fill: "#6b7280" }}
+                  tick={{ fontSize: 11, fill: "#848c99" }}
                   tickLine={false}
                   axisLine={false}
                 />
@@ -1688,7 +1689,7 @@ export function AnalyticsPage() {
                   orientation="right"
                   width={56}
                   tickFormatter={(v: number) => fmtUsd(v)}
-                  tick={{ fontSize: 11, fill: "#6b7280" }}
+                  tick={{ fontSize: 11, fill: "#848c99" }}
                   tickLine={false}
                   axisLine={false}
                 />
@@ -1819,8 +1820,18 @@ export function AnalyticsPage() {
             title="Breakdown"
             right={
               <div className="flex items-center gap-2">
-                <Select value={groupDim} onChange={(v) => setGroupDim(v as GroupDim)} options={GROUP_OPTIONS} />
-                <Select value={metric} onChange={(v) => setMetric(v as Metric)} options={METRIC_OPTIONS} />
+                <Select
+                  value={groupDim}
+                  onChange={(v) => setGroupDim(v as GroupDim)}
+                  options={GROUP_OPTIONS}
+                  aria-label="Breakdown dimension"
+                />
+                <Select
+                  value={metric}
+                  onChange={(v) => setMetric(v as Metric)}
+                  options={METRIC_OPTIONS}
+                  aria-label="Breakdown metric"
+                />
               </div>
             }
           />
@@ -2037,7 +2048,7 @@ export function AnalyticsPage() {
                 <XAxis
                   type="number"
                   tickFormatter={(v: number) => fmtUsd(v)}
-                  tick={{ fontSize: 11, fill: "#6b7280" }}
+                  tick={{ fontSize: 11, fill: "#848c99" }}
                   tickLine={false}
                   axisLine={false}
                 />

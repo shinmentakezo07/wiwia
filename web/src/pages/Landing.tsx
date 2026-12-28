@@ -632,7 +632,7 @@ export function LandingPage() {
             key={s.label}
             className="group relative overflow-hidden rounded-2xl border border-[var(--admin-border)] bg-[var(--admin-surface)] px-4 py-6 text-center transition-all duration-200 hover:border-white/[0.12] hover:bg-white/[0.03]"
           >
-            <div className="pointer-events-none absolute -top-12 left-1/2 h-24 w-24 -translate-x-1/2 rounded-full bg-brand-500/10 blur-2xl transition-opacity duration-200 group-hover:opacity-150 opacity-0 group-hover:opacity-100" aria-hidden />
+            <div className="pointer-events-none absolute -top-12 left-1/2 h-24 w-24 -translate-x-1/2 rounded-full bg-brand-500/10 opacity-0 blur-2xl transition-opacity duration-200 group-hover:opacity-100" aria-hidden />
             <div className="relative bg-gradient-to-b from-[var(--admin-text)] to-[var(--admin-text-muted)] bg-clip-text text-3xl font-bold tabular-nums text-transparent sm:text-4xl">
               {s.value}
             </div>

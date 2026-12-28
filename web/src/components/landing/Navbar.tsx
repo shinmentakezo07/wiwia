@@ -106,7 +106,7 @@ const DESKTOP_LINK_BASE =
 
 function directLinkClass(active: boolean) {
   return active
-    ? "block whitespace-nowrap rounded-lg bg-blue-500/[0.08] px-3 py-2 text-sm text-blue-300"
+    ? "relative block whitespace-nowrap rounded-lg bg-blue-500/[0.08] px-3 py-2 text-sm text-blue-300 shadow-[inset_0_-2px_0_0_rgba(96,165,250,0.55)]"
     : DESKTOP_LINK_BASE;
 }
 

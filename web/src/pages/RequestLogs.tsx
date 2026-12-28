@@ -1413,17 +1413,25 @@ export function RequestLogsPage() {
           className="w-full sm:w-64"
         />
         <span aria-hidden className="admin-filter-deck-rule hidden lg:block" />
-        <Select value={model} onChange={setModel} options={modelOpts} className="h-8 w-[150px] text-[12px] pointer-coarse:h-11" />
+        <Select
+          value={model}
+          onChange={setModel}
+          options={modelOpts}
+          aria-label="Filter by model"
+          className="h-8 w-[150px] text-[12px] pointer-coarse:h-11"
+        />
         <Select
           value={providerSel}
           onChange={setProviderSel}
           options={providerOpts}
+          aria-label="Filter by provider"
           className="h-8 w-[160px] text-[12px] pointer-coarse:h-11"
         />
         <Select
           value={surface}
           onChange={setSurface}
           options={surfaceOpts}
+          aria-label="Filter by surface"
           className="h-8 w-[145px] text-[12px] pointer-coarse:h-11"
         />
         <span aria-hidden className="admin-filter-deck-rule hidden md:block" />

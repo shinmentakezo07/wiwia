@@ -353,7 +353,9 @@ export function BudgetsAlertsPage() {
           (keys.length === 0 ? (
             <EmptyState>No virtual keys yet.</EmptyState>
           ) : (
-            <Table head={["Key", "Spend", "Budget", "Usage", "Projected month-end", ""]}>
+            <Table
+              head={["Key", "Spend", "Budget", "Usage", "Projected month-end", <span key="actions" className="sr-only">Actions</span>]}
+            >
               {keys.map((k) => (
                 <BudgetRow
                   key={k.id}

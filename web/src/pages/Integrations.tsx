@@ -72,7 +72,7 @@ function IntegrationCard({ item, index }: { item: Integration; index: number }) 
             className="ml-auto shrink-0 text-white/25 transition-[color,transform] duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-white group-focus-visible:text-white motion-reduce:transition-none"
           />
         </div>
-        <p className="mt-0.5 font-mono text-[10.5px] uppercase tracking-[0.14em] text-white/35">{item.category}</p>
+        <p className="mt-0.5 font-mono text-[10.5px] uppercase tracking-[0.14em] text-white/60">{item.category}</p>
         <p className="mt-2.5 text-[13px] leading-relaxed text-white/55">{item.description}</p>
       </div>
     </Link>
@@ -124,7 +124,7 @@ export function IntegrationsPage() {
                   className={`group flex aspect-[4/3] flex-col items-center justify-center gap-2.5 transition-colors hover:bg-white/[0.04] focus-visible:bg-white/[0.04] focus-visible:outline-none`}
                 >
                   <img src={i.logo} alt="" loading="lazy" className="size-7 rounded-[5px] object-contain transition-transform duration-200 group-hover:scale-110 motion-reduce:transition-none" />
-                  <span className="px-1 text-center text-[11px] leading-tight text-white/45 transition-colors group-hover:text-white">{i.name}</span>
+                  <span className="px-1 text-center text-[11px] leading-tight text-white/60 transition-colors group-hover:text-white">{i.name}</span>
                 </Link>
               </li>
             ))}

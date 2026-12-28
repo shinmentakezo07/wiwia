@@ -279,12 +279,15 @@ export function Select(props: {
   className?: string;
   /** Wired by Field's aria-labelledby; accepted for direct use too. */
   "aria-labelledby"?: string;
+  /** Standalone selects (toolbars, filters) name themselves directly. */
+  "aria-label"?: string;
 }) {
   return (
     <select
       value={props.value}
       onChange={(e) => props.onChange(e.target.value)}
       aria-labelledby={props["aria-labelledby"]}
+      aria-label={props["aria-label"]}
       className={`admin-input w-auto ${props.className ?? ""}`}
     >
       {props.options.map((o) => (
@@ -718,6 +721,8 @@ export function Table(props: {
   head: ReactNode[];
   children: ReactNode;
   className?: string;
+  /** Accessible name for the scrollable table region (screen readers). */
+  scrollLabel?: string;
   /** `aria-sort` per column index — set it on the active sortable column only.
    *  The attribute belongs on the `<th>` (which carries the `columnheader` role),
    *  not on the button inside it, so it cannot live inside `head`. */
@@ -725,7 +730,12 @@ export function Table(props: {
 }) {
   return (
     <div className={`admin-table ${props.className ?? ""}`}>
-      <div className="admin-scroll overflow-x-auto">
+      <div
+        role="region"
+        aria-label={props.scrollLabel ?? "Table, scrollable"}
+        tabIndex={0}
+        className="admin-scroll overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-400/50"
+      >
         <table className="w-full text-left">
           <thead>
             <tr>

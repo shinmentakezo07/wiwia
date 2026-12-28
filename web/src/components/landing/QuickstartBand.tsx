@@ -155,7 +155,12 @@ function TerminalCard(props: { steps: QuickstartStep[]; status: { left: string; 
                       <span aria-hidden className="select-none font-mono text-[11px] text-emerald-400/80">
                         $
                       </span>
-                      <code className="min-w-0 flex-1 overflow-x-auto py-2 font-mono text-[11.5px] leading-snug whitespace-nowrap text-[var(--admin-text-muted)]">
+                      <code
+                        tabIndex={0}
+                        role="group"
+                        aria-label={`Command: ${step.command}`}
+                        className="min-w-0 flex-1 overflow-x-auto py-2 font-mono text-[11.5px] leading-snug whitespace-nowrap text-[var(--admin-text-muted)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/50"
+                      >
                         {step.command}
                       </code>
                       <button

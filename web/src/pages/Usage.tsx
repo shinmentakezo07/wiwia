@@ -731,6 +731,7 @@ export function UsagePage() {
               value={String(range)}
               onChange={(v) => setRange(Number(v))}
               options={RANGE_OPTIONS}
+              aria-label="Time range"
             />
             <Button onClick={exportCsv} disabled={exporting || sorted.length === 0}>
               <Download size={14} /> {exporting ? "Preparing…" : "Export CSV"}
@@ -1063,10 +1064,10 @@ export function UsagePage() {
                     range === 0 || range > 1440 ? fmtDateTime(t) : fmtTime(t)
                   }
                   minTickGap={48}
-                  tick={{ fontSize: 11, fill: "#6b7280" }}
+                  tick={{ fontSize: 11, fill: "#848c99" }}
                   tickLine={false}
                 />
-                <YAxis width={36} tick={{ fontSize: 11, fill: "#6b7280" }} tickLine={false} />
+                <YAxis width={36} tick={{ fontSize: 11, fill: "#848c99" }} tickLine={false} />
                 <Tooltip
                   content={<ChartTooltip fmt={(v) => `${Number(v).toFixed(1)} tok/s`} />}
                   cursor={{ stroke: "#3b82f6", strokeOpacity: 0.3 }}
@@ -1212,6 +1213,7 @@ export function UsagePage() {
               <Select
                 value={latencyMetric}
                 onChange={(v) => setLatencyMetric(v as LatencyMetric)}
+                aria-label="Latency metric"
                 options={[
                   { value: "ttft", label: "ttft" },
                   { value: "total", label: "total latency" },
@@ -1235,13 +1237,13 @@ export function UsagePage() {
                 <CartesianGrid strokeDasharray="2 4" stroke="#ffffff" strokeOpacity={0.045} vertical={false} />
                 <XAxis
                   dataKey="label"
-                  tick={{ fontSize: 11, fill: "#6b7280" }}
+                  tick={{ fontSize: 11, fill: "#848c99" }}
                   tickLine={false}
                 />
                 <YAxis
                   width={36}
                   allowDecimals={false}
-                  tick={{ fontSize: 11, fill: "#6b7280" }}
+                  tick={{ fontSize: 11, fill: "#848c99" }}
                   tickLine={false}
                 />
                 <Tooltip
@@ -1273,6 +1275,7 @@ export function UsagePage() {
             <Select
               value={groupDim}
               onChange={onGroupDimChange}
+              aria-label="Group summary by"
               options={[
                 { value: "model", label: "by model" },
                 { value: "key", label: "by key" },
@@ -1285,7 +1288,12 @@ export function UsagePage() {
           <EmptyState>No requests in this window.</EmptyState>
         ) : (
           <div className="admin-table">
-            <div className="admin-scroll overflow-x-auto">
+            <div
+              role="region"
+              aria-label="Grouped summary table, scrollable"
+              tabIndex={0}
+              className="admin-scroll overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-400/50"
+            >
               <table className="w-full text-left">
                 <thead>
                   <tr>

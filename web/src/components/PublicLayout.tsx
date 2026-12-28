@@ -29,11 +29,11 @@ export function PublicLayout() {
           }}
         />
         <div
-          className="absolute -left-40 -top-40 h-[600px] w-[600px] rounded-full"
+          className="wiwi-ambient-glow absolute -left-40 -top-40 h-[600px] w-[600px] rounded-full"
           style={{ background: "radial-gradient(circle, rgba(59,130,246,0.04) 0%, transparent 60%)" }}
         />
         <div
-          className="absolute -bottom-40 -right-40 h-[500px] w-[500px] rounded-full"
+          className="wiwi-ambient-glow-alt absolute -bottom-40 -right-40 h-[500px] w-[500px] rounded-full"
           style={{ background: "radial-gradient(circle, rgba(124,58,237,0.03) 0%, transparent 60%)" }}
         />
       </div>

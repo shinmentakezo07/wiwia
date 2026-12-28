@@ -32,6 +32,7 @@ function Cell({ ok }: { ok: boolean }) {
   if (ok) {
     return (
       <span
+        role="img"
         className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-400"
         aria-label="Yes"
       >
@@ -48,7 +49,7 @@ function Cell({ ok }: { ok: boolean }) {
     );
   }
   return (
-    <span className="font-mono text-[14px] text-[var(--admin-text-dim)]" aria-label="No">
+    <span role="img" className="font-mono text-[14px] text-[var(--admin-text-dim)]" aria-label="No">
       —
     </span>
   );

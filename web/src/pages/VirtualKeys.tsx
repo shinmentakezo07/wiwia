@@ -272,10 +272,10 @@ function SummaryStrip(props: { keys: VirtualKey[]; nowMs: number }) {
               i % 2 === 1 ? "border-l" : ""
             } ${i >= 2 ? "border-t" : ""} ${i > 0 ? "lg:border-t" : "lg:border-t-0"} lg:border-l-0`}
           >
-            <div className="min-w-0">
-              <dt className="admin-label">{it.label}</dt>
-              <dd className="mt-1 hidden truncate text-[11px] text-[var(--admin-text-dim)] sm:block">{it.sub}</dd>
-            </div>
+            <dt className="min-w-0">
+              <span className="admin-label block">{it.label}</span>
+              <span className="mt-1 hidden truncate text-[11px] text-[var(--admin-text-dim)] sm:block">{it.sub}</span>
+            </dt>
             <dd
               className={`mt-1 font-mono text-[20px] font-semibold tabular-nums leading-none lg:mt-0 ${
                 it.warn ? "text-amber-400" : "text-[var(--admin-text)]"
@@ -1465,6 +1465,7 @@ export function VirtualKeysPage() {
                     value={sort}
                     onChange={(v) => setSort(v as Sort)}
                     options={SORT_OPTIONS}
+                    aria-label="Sort keys"
                     className="min-w-0 flex-1 sm:flex-none"
                   />
                   <Button
