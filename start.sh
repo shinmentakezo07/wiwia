@@ -231,8 +231,20 @@ else
         echo "ERROR: WIWI_BACKEND=rust needs cargo on PATH (rustup: https://rustup.rs)." >&2
         exit 1
     fi
+    # Platform cargo wrappers may require a user systemd manager for cgroup
+    # scopes and exit 2 even on `--version` inside containers. Prefer a working
+    # wrapper, else fall back to rustup's real cargo so the build can proceed.
+    CARGO_BIN="$(type -P cargo 2>/dev/null || true)"
+    if [ -z "$CARGO_BIN" ] || ! "$CARGO_BIN" --version >/dev/null 2>&1; then
+        if [ -x "$HOME/.cargo/bin/cargo" ] && "$HOME/.cargo/bin/cargo" --version >/dev/null 2>&1; then
+            CARGO_BIN="$HOME/.cargo/bin/cargo"
+        else
+            echo "ERROR: no working cargo found (PATH and \$HOME/.cargo/bin/cargo both failed)." >&2
+            exit 1
+        fi
+    fi
     echo "==> Verifying Rust toolchain ..."
-    echo "    cargo: $(cargo --version)"
+    echo "    cargo: $("$CARGO_BIN" --version) [$CARGO_BIN]"
 fi
 
 # --- 4. redis for the response cache --------------------------------------
@@ -314,7 +326,7 @@ if [ "$BACKEND" = "rust" ]; then
     # every directory named `target`. Prefer that binary; machines without
     # the config fall back to the default ./target location.
     echo "==> Building Rust backend (cargo build -p wiwi-server --bin wiwi) ..."
-    ( cd "$SCRIPT_DIR/wiwi-rust" && cargo build -p wiwi-server --bin wiwi )
+    ( cd "$SCRIPT_DIR/wiwi-rust" && "$CARGO_BIN" build -p wiwi-server --bin wiwi )
     RUST_BIN="$HOME/.cache/cargo-target/wiwi-rust/debug/wiwi"
     if [ ! -x "$RUST_BIN" ]; then
         RUST_BIN="$SCRIPT_DIR/wiwi-rust/target/debug/wiwi"
