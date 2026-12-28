@@ -11,6 +11,7 @@
 // and survives back/forward.
 
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import type { CSSProperties } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ArrowRight, ArrowUpRight, Search, X } from "lucide-react";
 import {
@@ -181,7 +182,7 @@ export function GuidesPage() {
   return (
     <div className="mx-auto max-w-6xl px-1 pb-24">
       {/* ── hero: the whole story as one diff ── */}
-      <header className="border-b border-white/[0.07] pb-12 pt-8">
+      <header className="scroll-reveal border-b border-white/[0.07] pb-12 pt-8">
         <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-[var(--admin-text-dim)]">
           Setup guides — {GUIDES.length} tools · {GUIDE_CATEGORIES.length} categories
         </p>
@@ -332,13 +333,18 @@ export function GuidesPage() {
       {/* ── ledger + inspector ── */}
       {sel ? (
         <div className="grid gap-10 pt-10 lg:grid-cols-[minmax(0,1fr)_400px]">
-          <div aria-live="polite" className="min-w-0" onKeyDown={onLedgerKeyDown}>
+          <div
+          key={`${active ?? "all"}-${dialect ?? "all"}-${q}`}
+          aria-live="polite"
+          className="min-w-0"
+          onKeyDown={onLedgerKeyDown}
+        >
             {grouped.map(({ c, items }, ci) => (
               <section key={c} aria-labelledby={`cat-${c}`} className={ci ? "mt-12" : ""}>
                 <div className="flex items-end justify-between gap-4 pb-3">
                   <h2 id={`cat-${c}`} className="m-0 flex items-baseline gap-3">
                     <span
-                      className="font-mono text-[clamp(1.6rem,3vw,2.2rem)] leading-none text-white/[0.14]"
+                      className="font-mono text-[clamp(1.6rem,3vw,2.2rem)] leading-none text-white/40"
                       aria-hidden
                     >
                       {String(ci + 1).padStart(2, "0")}
@@ -357,7 +363,11 @@ export function GuidesPage() {
                     n += 1;
                     const on = g.slug === sel.slug;
                     return (
-                      <li key={g.slug} className="border-t border-white/[0.08]">
+                      <li
+                        key={g.slug}
+                        className="wiwi-list-in border-t border-white/[0.08]"
+                        style={{ "--i": n } as CSSProperties}
+                      >
                         <Link
                           id={`guide-row-${g.slug}`}
                           to={`/guides/${g.slug}`}
@@ -448,7 +458,7 @@ export function GuidesPage() {
       )}
 
       {/* ── closing: the universal fallback ── */}
-      <section aria-labelledby="guides-cta" className="mt-20 border-t border-white/[0.07] pt-14">
+      <section aria-labelledby="guides-cta" className="scroll-reveal mt-20 border-t border-white/[0.07] pt-14">
         <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-[var(--admin-text-dim)]">Missing a tool?</p>
         <h2
           id="guides-cta"

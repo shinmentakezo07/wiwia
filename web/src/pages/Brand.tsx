@@ -48,7 +48,7 @@ const GUIDELINES = [
 export function BrandPage() {
   return (
     <div className="mx-auto max-w-4xl space-y-10 pb-16">
-      <section className="text-center">
+      <section className="scroll-reveal text-center">
         <h1 className="text-3xl font-semibold tracking-[-0.02em] text-[var(--admin-text)] sm:text-4xl">
           Brand{" "}
           <span className="bg-gradient-to-r from-blue-400 to-fuchsia-400 bg-clip-text text-transparent">
@@ -61,7 +61,7 @@ export function BrandPage() {
         </p>
       </section>
 
-      <section className="grid gap-4 sm:grid-cols-2">
+      <section className="scroll-reveal grid gap-4 sm:grid-cols-2">
         {BRAND_ASSETS.map((asset) => (
           <Card key={asset.name} className="overflow-hidden">
             <div className={`flex min-h-[180px] items-center justify-center p-8 ${asset.previewBg}`}>
@@ -91,7 +91,7 @@ export function BrandPage() {
         ))}
       </section>
 
-      <section>
+      <section className="scroll-reveal">
         <Card className="p-6">
           <h2 className="mb-4 text-[20px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
             Usage guidelines

@@ -573,7 +573,10 @@ export function AdminLayout() {
               <span className="text-[9px] font-semibold uppercase tracking-[0.16em] text-[var(--admin-accent)] opacity-60">
                 {meta.section}
               </span>
-              <h1 className="mt-0.5 truncate text-[17px] font-semibold leading-tight tracking-[-0.02em] text-[var(--admin-text)]">
+              <h1
+                key={location.pathname}
+                className="admin-title-enter mt-0.5 truncate text-[17px] font-semibold leading-tight tracking-[-0.02em] text-[var(--admin-text)]"
+              >
                 {meta.title}
               </h1>
             </div>
@@ -628,7 +631,12 @@ export function AdminLayout() {
         }
       >
         <main ref={mainRef} className="admin-scroll h-full overflow-y-auto">
-          <div className="admin-stagger mx-auto max-w-[1400px] p-4 sm:p-6 lg:p-8">
+          {/* Keyed by pathname so every route change replays the entrance
+              stagger instead of reusing the previous page's DOM nodes. */}
+          <div
+            key={location.pathname}
+            className="admin-stagger mx-auto max-w-[1400px] p-4 sm:p-6 lg:p-8"
+          >
             <Outlet />
           </div>
         </main>

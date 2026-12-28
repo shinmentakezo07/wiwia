@@ -58,7 +58,7 @@ export function ComparePage() {
   return (
     <div className="mx-auto max-w-4xl space-y-10 pb-16">
       {/* ── header ── */}
-      <section>
+      <section className="scroll-reveal">
         <span className="admin-badge admin-badge-blue mb-4 inline-flex items-center gap-1.5">
           <Scale size={11} /> Comparisons
         </span>
@@ -73,7 +73,7 @@ export function ComparePage() {
       </section>
 
       {/* ── comparison table ── */}
-      <section>
+      <section className="scroll-reveal">
         <Card className="overflow-hidden p-0">
           <div
             tabIndex={0}
@@ -140,12 +140,12 @@ export function ComparePage() {
       </section>
 
       {/* ── per-competitor deep dives ── */}
-      <section className="grid gap-3 sm:grid-cols-3">
+      <section className="scroll-reveal grid gap-3 sm:grid-cols-3">
         {PRODUCTS.filter((p) => p.slug).map((p) => (
           <Link
             key={p.slug}
             to={`/compare/${p.slug}`}
-            className="group flex items-center justify-between gap-3 rounded-xl border border-[var(--admin-border)] bg-[var(--admin-surface)] px-4 py-3.5 transition-colors hover:border-[var(--admin-border-hover)]"
+            className="group flex items-center justify-between gap-3 rounded-xl border border-[var(--admin-border)] bg-[var(--admin-surface)] px-4 py-3.5 transition-[border-color,box-shadow] duration-200 hover:border-[var(--admin-border-hover)] hover:shadow-[0_0_28px_-14px_rgba(96,165,250,0.45)]"
           >
             <span className="text-[13.5px] font-medium text-[var(--admin-text)]">
               wiwi vs {p.name}
@@ -156,7 +156,7 @@ export function ComparePage() {
       </section>
 
       {/* ── guidance ── */}
-      <section className="rounded-2xl border border-[var(--admin-border)] bg-gradient-to-b from-white/[0.02] to-transparent p-8 sm:p-10">
+      <section className="scroll-reveal rounded-2xl border border-[var(--admin-border)] bg-gradient-to-b from-white/[0.02] to-transparent p-8 sm:p-10">
         <h2 className="text-xl font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
           Which one should you choose?
         </h2>

@@ -129,7 +129,7 @@ export function ContactPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-8 pb-16 sm:space-y-14">
       {/* ── hero: the honest pitch plus a live look at what gets sent ── */}
-      <section className="relative isolate overflow-hidden rounded-[28px] border border-white/[0.08] bg-[#08090c] shadow-[0_24px_80px_-48px_rgba(0,0,0,0.9)]">
+      <section className="scroll-reveal relative isolate overflow-hidden rounded-[28px] border border-white/[0.08] bg-[#08090c] shadow-[0_24px_80px_-48px_rgba(0,0,0,0.9)]">
         <div className="wiwi-top-highlight pointer-events-none absolute inset-x-0 top-0 z-10 h-px opacity-70" aria-hidden />
         <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden>
           <div className="hero-grid absolute inset-0 opacity-40 [mask-image:linear-gradient(to_bottom,black,transparent_90%)]" />
@@ -209,7 +209,7 @@ export function ContactPage() {
       </section>
 
       {/* ── form + sidebar ── */}
-      <section className="grid grid-cols-1 overflow-hidden rounded-2xl border border-white/[0.08] bg-[var(--admin-surface)] shadow-[0_20px_60px_-48px_rgba(0,0,0,0.9)] lg:grid-cols-[minmax(0,1.5fr)_minmax(280px,0.85fr)]">
+      <section className="scroll-reveal grid grid-cols-1 overflow-hidden rounded-2xl border border-white/[0.08] bg-[var(--admin-surface)] shadow-[0_20px_60px_-48px_rgba(0,0,0,0.9)] lg:grid-cols-[minmax(0,1.5fr)_minmax(280px,0.85fr)]">
         <Card className="rounded-none border-0 bg-transparent p-6 shadow-none sm:p-8 lg:p-9">
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/[0.07] pb-6">
             <div>

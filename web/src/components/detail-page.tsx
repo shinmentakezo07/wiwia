@@ -69,7 +69,7 @@ export function DetailHeader(props: {
   meta?: string;
 }) {
   return (
-    <div className="space-y-6">
+    <div className="scroll-reveal space-y-6">
       <Link
         to={props.backTo}
         className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--admin-text-dim)] transition-colors hover:text-blue-400"
@@ -106,7 +106,7 @@ export interface DetailStep {
 
 export function StepList(props: { steps: DetailStep[] }) {
   return (
-    <ol className="space-y-6">
+    <ol className="scroll-reveal space-y-6">
       {props.steps.map((step, i) => (
         <li key={step.title}>
           <Card className="p-5">
@@ -140,7 +140,7 @@ export interface FactRow {
 
 export function FactTable(props: { title?: string; rows: FactRow[] }) {
   return (
-    <Card className="overflow-hidden p-0">
+    <Card className="scroll-reveal overflow-hidden p-0">
       {props.title && (
         <div className="border-b border-[var(--admin-border)] bg-white/[0.015] px-5 py-3">
           <span className="admin-label">{props.title}</span>
@@ -201,7 +201,7 @@ function InlineCode({ text }: { text: string }) {
 export function ProseSection(props: { block: ProseBlock }) {
   const { block } = props;
   return (
-    <section className="space-y-4">
+    <section className="scroll-reveal space-y-4">
       {block.heading && (
         <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
           {block.heading}
@@ -265,7 +265,7 @@ export function DetailCta(props: {
   secondary?: { label: string; to: string };
 }) {
   return (
-    <div className="rounded-2xl border border-[var(--admin-border)] bg-gradient-to-b from-white/[0.02] to-transparent p-8 text-center">
+    <div className="scroll-reveal rounded-2xl border border-[var(--admin-border)] bg-gradient-to-b from-white/[0.02] to-transparent p-8 text-center">
       <h2 className="text-xl font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
         {props.title}
       </h2>

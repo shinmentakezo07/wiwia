@@ -34,14 +34,14 @@ export function MigrationDetailPage() {
         rows={migration.facts.map((f) => ({ label: f.label, value: f.value }))}
       />
 
-      <section className="space-y-4">
+      <section className="scroll-reveal space-y-4">
         <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
           Step by step
         </h2>
         <StepList steps={migration.steps} />
       </section>
 
-      <section className="space-y-3">
+      <section className="scroll-reveal space-y-3">
         <h2 className="flex items-center gap-2 text-[18px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
           <AlertTriangle size={16} className="text-amber-400" /> What to know before you switch
         </h2>

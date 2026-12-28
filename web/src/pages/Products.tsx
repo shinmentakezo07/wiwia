@@ -22,10 +22,10 @@ import {
   Waypoints,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import type { PointerEvent } from "react";
 import { Link } from "react-router-dom";
 import { CopyButton } from "@/components/ui";
 import { ClosingCta } from "@/components/ClosingCta";
+import { trackSpotlight } from "@/lib/spotlight";
 
 const MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
 
@@ -129,14 +129,6 @@ const STEPS: { title: string; body: string }[] = [
   { title: "Route", body: "A healthy deployment is picked from the key pool; retries and fallbacks happen here." },
   { title: "Re-encode", body: "The provider's reply streams back in the exact shape your client sent." },
 ];
-
-/** Track the pointer so the card's radial spotlight follows it. */
-function trackSpotlight(e: PointerEvent<HTMLElement>) {
-  const el = e.currentTarget;
-  const r = el.getBoundingClientRect();
-  el.style.setProperty("--x", `${e.clientX - r.left}px`);
-  el.style.setProperty("--y", `${e.clientY - r.top}px`);
-}
 
 // The hub-and-spoke model in one glance: dialects in, one IR, providers out.
 // Stacks vertically on narrow screens; the connectors switch axis with it.

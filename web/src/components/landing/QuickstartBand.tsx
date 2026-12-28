@@ -9,9 +9,10 @@
 // Visual language matches EnterpriseShowcase: framed dark panel, drifting
 // glows over a masked grid, conic-bordered card, pointer spotlight.
 
-import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, ArrowUpRight, Check, Copy, ShieldCheck, Terminal } from "lucide-react";
+import { trackSpotlight } from "@/lib/spotlight";
 
 export interface QuickstartStep {
   title: string;
@@ -35,20 +36,6 @@ export interface QuickstartBandProps {
   /** Mono sign-off under the actions; pass accent markup for the tail. */
   motto: ReactNode;
   status?: { left: string; right: string };
-}
-
-/** Track the pointer so the step's radial spotlight follows it, coalesced to one write per frame. */
-function trackSpotlight(e: PointerEvent<HTMLElement>) {
-  const el = e.currentTarget as HTMLElement & { _spotlightRaf?: number };
-  const x = e.clientX;
-  const y = e.clientY;
-  if (el._spotlightRaf) return;
-  el._spotlightRaf = requestAnimationFrame(() => {
-    const r = el.getBoundingClientRect();
-    el.style.setProperty("--x", `${x - r.left}px`);
-    el.style.setProperty("--y", `${y - r.top}px`);
-    el._spotlightRaf = undefined;
-  });
 }
 
 /** True while the element is on (or near) screen; gates the band's looping animations. */

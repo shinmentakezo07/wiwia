@@ -4,7 +4,8 @@
 // console-visuals.tsx (gauges, meters) depend on it — a shared leaf avoids an
 // import cycle between them.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { RefObject } from "react";
 
 /** True when the OS asks for reduced motion OR the console setting is on. */
 export function useReducedMotion(): boolean {
@@ -67,4 +68,62 @@ export function useAnimatedNumber(value: number, ms = 650): number {
   }, [value, ms, reduced]);
 
   return shown;
+}
+
+/**
+ * Reveal `.scroll-reveal` descendants once they enter the viewport.
+ *
+ * The container only receives `.scroll-reveal-ready` (which hides its targets)
+ * after the observer is installed, so a page with JavaScript disabled or a
+ * reader who prefers reduced motion still sees every section. Each target is
+ * revealed once and unobserved. `routeKey` re-arms the observer when the layout
+ * swaps in a new page.
+ */
+export function useScrollReveal(
+  rootRef: RefObject<HTMLElement | null>,
+  routeKey: string,
+): void {
+  const reduced = useReducedMotion();
+
+  // Layout effect: hide the targets before first paint so they do not flash
+  // visible, then fade in when the observer reports them on screen.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || reduced || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          entry.target.classList.add("is-revealed");
+          io.unobserve(entry.target);
+        }
+      },
+      { rootMargin: "0px 0px -6% 0px", threshold: 0 },
+    );
+    root.classList.add("scroll-reveal-ready");
+    const observe = (el: Element) => {
+      if (el instanceof HTMLElement && el.matches(".scroll-reveal:not(.is-revealed)")) {
+        io.observe(el);
+      }
+      for (const child of el.querySelectorAll(".scroll-reveal:not(.is-revealed)")) {
+        io.observe(child);
+      }
+    };
+    for (const el of root.querySelectorAll(".scroll-reveal:not(.is-revealed)")) io.observe(el);
+    // Sections that arrive with async data (or after a filter change) are not
+    // present on the first pass — watch for them so they never stay hidden.
+    const mo = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node.nodeType === Node.ELEMENT_NODE) observe(node as Element);
+        }
+      }
+    });
+    mo.observe(root, { childList: true, subtree: true });
+    return () => {
+      mo.disconnect();
+      io.disconnect();
+      root.classList.remove("scroll-reveal-ready");
+    };
+  }, [rootRef, reduced, routeKey]);
 }

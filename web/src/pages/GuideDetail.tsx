@@ -41,7 +41,7 @@ export function GuideDetailPage() {
       </div>
 
       {/* ── header: logo, dialect, the swap ── */}
-      <header className="mt-6 border-b border-white/[0.07] pb-10">
+      <header className="scroll-reveal mt-6 border-b border-white/[0.07] pb-10">
         <div className="flex flex-wrap items-center gap-5">
           <GuideLogo guide={guide} className="size-14" />
           <div className="min-w-0">
@@ -91,7 +91,7 @@ export function GuideDetailPage() {
           </ol>
 
           {/* ── verify: the shortest path from "configured" to "working" ── */}
-          <section aria-labelledby="verify-title" className="mt-2 border-t border-white/[0.07] pt-10">
+          <section aria-labelledby="verify-title" className="scroll-reveal mt-2 border-t border-white/[0.07] pt-10">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h2 id="verify-title" className="text-[16.5px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
                 Verify the swap
@@ -202,7 +202,7 @@ export function GuideDetailPage() {
       </div>
 
       {/* ── prev / next ── */}
-      <nav aria-label="More guides" className="mt-16 grid gap-3 border-t border-white/[0.07] pt-10 sm:grid-cols-2 sm:gap-6">
+      <nav aria-label="More guides" className="scroll-reveal mt-16 grid gap-3 border-t border-white/[0.07] pt-10 sm:grid-cols-2 sm:gap-6">
         <Link
           to={`/guides/${prev.slug}`}
           className="group flex min-h-16 flex-col justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.015] p-5 transition-colors hover:border-white/25 hover:bg-white/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30"

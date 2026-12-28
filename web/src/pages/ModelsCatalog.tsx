@@ -605,7 +605,7 @@ export function ModelsCatalogPage() {
   return (
     <div className="mx-auto max-w-6xl pb-24">
       {/* ── masthead ── */}
-      <header className="border-b border-white/[0.07] pb-10 pt-6 sm:pt-8">
+      <header className="scroll-reveal border-b border-white/[0.07] pb-10 pt-6 sm:pt-8">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <LiveBadge state={liveState} />
           <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-[var(--admin-text-dim)]">
@@ -829,7 +829,7 @@ export function ModelsCatalogPage() {
 
       {/* ── closing: the universal fallback ── */}
       {loaded && (
-        <section aria-labelledby="mc-cta" className="mt-20 border-t border-white/[0.07] pt-14">
+        <section aria-labelledby="mc-cta" className="scroll-reveal mt-20 border-t border-white/[0.07] pt-14">
           <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-[var(--admin-text-dim)]">
             Missing a model?
           </p>

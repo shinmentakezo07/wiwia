@@ -45,7 +45,7 @@ const ITEMS: LegalItem[] = [
 export function LegalPage() {
   return (
     <div className="mx-auto max-w-4xl space-y-10 pb-16">
-      <section>
+      <section className="scroll-reveal">
         <span className="admin-badge admin-badge-gray mb-4 inline-flex items-center gap-1.5">
           <Scale size={11} /> Legal
         </span>
@@ -58,7 +58,7 @@ export function LegalPage() {
         </p>
       </section>
 
-      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <section className="scroll-reveal grid grid-cols-1 gap-4 sm:grid-cols-2">
         {ITEMS.map((item) => {
           const Icon = item.icon;
           return (
@@ -90,7 +90,7 @@ export function LegalPage() {
         })}
       </section>
 
-      <p className="text-center text-[13px] text-[var(--admin-text-muted)]">
+      <p className="scroll-reveal text-center text-[13px] text-[var(--admin-text-muted)]">
         The source of truth is the repository:{" "}
         <Link to="/open-source" className="underline">
           self-hosting

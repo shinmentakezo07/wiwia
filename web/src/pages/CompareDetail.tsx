@@ -48,7 +48,7 @@ export function CompareDetailPage() {
         rows={comp.facts.map((f) => ({ label: f.label, value: f.value }))}
       />
 
-      <section className="space-y-3">
+      <section className="scroll-reveal space-y-3">
         <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-[var(--admin-text)]">
           Feature by feature
         </h2>
@@ -88,7 +88,7 @@ export function CompareDetailPage() {
         </Card>
       </section>
 
-      <section className="grid gap-4 sm:grid-cols-2">
+      <section className="scroll-reveal grid gap-4 sm:grid-cols-2">
         <Card className="p-5">
           <h3 className="flex items-center gap-2 text-[14px] font-semibold text-emerald-300">
             <ThumbsUp size={15} /> Where wiwi is ahead
@@ -117,7 +117,7 @@ export function CompareDetailPage() {
         </Card>
       </section>
 
-      <section className="grid gap-4 sm:grid-cols-2">
+      <section className="scroll-reveal grid gap-4 sm:grid-cols-2">
         <div className="rounded-xl border border-[var(--admin-border)] bg-[var(--admin-surface)] p-5">
           <span className="admin-label">Pick {comp.name} when</span>
           <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--admin-text-muted)]">{comp.pickThemWhen}</p>
@@ -131,7 +131,7 @@ export function CompareDetailPage() {
       {comp.migrationSlug && (
         <Link
           to={`/migration/${comp.migrationSlug}`}
-          className="group flex items-center justify-between gap-4 rounded-xl border border-[var(--admin-border)] bg-[var(--admin-surface)] p-5 transition-colors hover:border-[var(--admin-border-hover)]"
+          className="scroll-reveal group flex items-center justify-between gap-4 rounded-xl border border-[var(--admin-border)] bg-[var(--admin-surface)] p-5 transition-[border-color,box-shadow] duration-200 hover:border-[var(--admin-border-hover)] hover:shadow-[0_0_28px_-14px_rgba(96,165,250,0.45)]"
         >
           <div>
             <span className="admin-label">Next step</span>

@@ -93,7 +93,7 @@ export function MigrationPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-20 pb-16 sm:space-y-24">
       {/* ── hero ── */}
-      <section className="relative overflow-hidden rounded-[24px] border border-[var(--admin-border)] bg-[var(--admin-surface)] sm:rounded-[32px]">
+      <section className="scroll-reveal relative overflow-hidden rounded-[24px] border border-[var(--admin-border)] bg-[var(--admin-surface)] sm:rounded-[32px]">
         <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden>
           <div className="hero-grid absolute inset-x-0 top-0 h-[560px] opacity-60" />
           <div
@@ -142,7 +142,7 @@ export function MigrationPage() {
       </section>
 
       {/* ── guides: a ledger, one row per source ── */}
-      <section id="guides" className="scroll-mt-24">
+      <section id="guides" className="scroll-reveal scroll-mt-24">
         <SectionIntro
           index=".01 · guides"
           title="Choose where you're coming from"
@@ -187,7 +187,7 @@ export function MigrationPage() {
       </section>
 
       {/* ── the shape every migration shares ── */}
-      <section>
+      <section className="scroll-reveal">
         <SectionIntro index=".02 · the pattern" title="Every migration is the same three moves" />
         <ol className="grid gap-px overflow-hidden rounded-2xl border border-[var(--admin-border)] bg-[var(--admin-border)] md:grid-cols-3">
           {PHASES.map((p, i) => (

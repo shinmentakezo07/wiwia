@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { AnimatedNumber } from "@/components/AnimatedNumber";
+import { trackSpotlight } from "@/lib/spotlight";
 import type { Delta } from "@/lib/dashboard-metrics";
 
 // -- layout ------------------------------------------------------------------
@@ -35,11 +36,16 @@ export function Card(props: {
   /** Set false for an inner scroll container: a chart hover popout would
    *  otherwise be clipped by the card's own `overflow: hidden`. */
   clip?: boolean;
+  /** Disable the pointer-tracked highlight for flat/structural cards. */
+  spotlight?: boolean;
 }) {
+  const spotlight = props.spotlight !== false;
   return (
     <div
+      onPointerMove={spotlight ? trackSpotlight : undefined}
       className={`admin-card ${props.clip === false ? "admin-card-clip-x" : ""} ${props.className ?? ""}`}
     >
+      {spotlight && <span aria-hidden className="admin-card-spot" />}
       {props.children}
     </div>
   );
@@ -575,7 +581,7 @@ export function ProgressBar(props: { value: number; tone?: string }) {
   return (
     <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.05]">
       <div
-        className={`h-full rounded-full ${props.tone ?? (pct >= 100 ? "bg-red-400" : pct >= 80 ? "bg-amber-400" : "bg-emerald-400")}`}
+        className={`h-full rounded-full transition-[width] duration-500 ease-out motion-reduce:transition-none ${props.tone ?? (pct >= 100 ? "bg-red-400" : pct >= 80 ? "bg-amber-400" : "bg-emerald-400")}`}
         style={{ width: `${pct}%` }}
       />
     </div>

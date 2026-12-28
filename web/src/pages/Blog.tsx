@@ -9,6 +9,7 @@
 // No boxed cards, no beams, no glow.
 
 import { useMemo, useState } from "react";
+import type { CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, ArrowUpRight, Clock } from "lucide-react";
 import { BLOG_POSTS } from "@/data/blog";
@@ -71,7 +72,7 @@ export function BlogPage() {
   return (
     <div className="mx-auto max-w-5xl pb-16">
       {/* Header — quiet typographic open, no boxed hero */}
-      <header className="pb-6 pt-4 sm:pt-8">
+      <header className="scroll-reveal pb-6 pt-4 sm:pt-8">
         <p className="font-mono text-[10.5px] uppercase tracking-[0.16em] text-[var(--admin-text-dim)]">
           <span className="text-blue-400/80">writing</span>
           <span aria-hidden> · </span>
@@ -215,12 +216,13 @@ export function BlogPage() {
               </button>
             </div>
           ) : (
-            <ol>
+            <ol key={category}>
               {/* Featured — the newest post, full editorial treatment */}
               {showFeatured && (
                 <li
                   id={featured.slug}
-                  className="group relative scroll-mt-24 sm:pl-7"
+                  className="wiwi-list-in group relative scroll-mt-24 sm:pl-7"
+                  style={{ "--i": 0 } as CSSProperties}
                 >
                   <span
                     aria-hidden
@@ -275,7 +277,8 @@ export function BlogPage() {
                   <li
                     key={p.slug}
                     id={p.slug}
-                    className="relative mt-8 scroll-mt-24 sm:pl-7"
+                    className="wiwi-list-in relative mt-8 scroll-mt-24 sm:pl-7"
+                    style={{ "--i": index } as CSSProperties}
                   >
                     {i < rows.length - 1 && (
                       <span

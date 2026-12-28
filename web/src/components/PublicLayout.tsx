@@ -3,11 +3,17 @@
 // dark surface + ambient background tokens so the public pages share the same
 // visual language as the console without pulling in the admin sidebar.
 
-import { Outlet } from "react-router-dom";
+import { useRef } from "react";
+import { Outlet, useLocation } from "react-router-dom";
 import { Navbar } from "@/components/landing/Navbar";
 import { PublicFooter } from "@/components/landing/Footer";
+import { useScrollReveal } from "@/components/animated";
 
 export function PublicLayout() {
+  const location = useLocation();
+  const contentRef = useRef<HTMLDivElement>(null);
+  useScrollReveal(contentRef, location.pathname);
+
   return (
     <div data-admin className="relative z-0 min-h-screen bg-[var(--admin-bg)]">
       {/* Ambient background: faint grid + radial glows */}
@@ -35,9 +41,14 @@ export function PublicLayout() {
       {/* Top nav */}
       <Navbar />
 
-      {/* Content */}
+      {/* Content — keyed by pathname so a new route replays the entrance
+          stagger and re-arms the scroll-reveal observer. */}
       <main className="admin-scroll relative z-10">
-        <div className="admin-stagger mx-auto max-w-[1400px] p-4 sm:p-6 lg:p-8">
+        <div
+          ref={contentRef}
+          key={location.pathname}
+          className="admin-stagger mx-auto max-w-[1400px] p-4 sm:p-6 lg:p-8"
+        >
           <Outlet />
         </div>
       </main>

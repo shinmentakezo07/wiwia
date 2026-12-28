@@ -74,7 +74,7 @@ export function AboutPage() {
 
       <div className="space-y-10">
         {/* ── mission ── */}
-        <section aria-labelledby="mission-heading">
+        <section aria-labelledby="mission-heading" className="scroll-reveal">
           <SectionLabel index="01" label="Our mission" />
           <h2 id="mission-heading" className="sr-only">
             Our mission
@@ -104,7 +104,7 @@ export function AboutPage() {
         </section>
 
         {/* ── values — numbered ledger rows ── */}
-        <section aria-labelledby="values-heading">
+        <section aria-labelledby="values-heading" className="scroll-reveal">
           <SectionLabel index="02" label="What we believe" />
           <h2 id="values-heading" className="sr-only">
             What we believe
@@ -132,7 +132,7 @@ export function AboutPage() {
         </section>
 
         {/* ── links — quiet full-width rows ── */}
-        <section aria-labelledby="involved-heading">
+        <section aria-labelledby="involved-heading" className="scroll-reveal">
           <SectionLabel index="03" label="Get involved" />
           <h2 id="involved-heading" className="sr-only">
             Get involved

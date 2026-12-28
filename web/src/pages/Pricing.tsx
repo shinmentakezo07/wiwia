@@ -21,6 +21,7 @@ import { Badge, Card } from "@/components/ui";
 import { ClosingCta } from "@/components/ClosingCta";
 import { HeroBeamBackdrop } from "@/components/HeroBeamBackdrop";
 import { HERO_BEAMS_COMPACT } from "@/components/hero-beams";
+import { trackSpotlight } from "@/lib/spotlight";
 
 const cn = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join(" ");
 
@@ -229,7 +230,7 @@ export function PricingPage() {
       {/* ───────── Hero ───────── */}
       <section
         aria-labelledby="pricing-heading"
-        className="relative isolate overflow-hidden rounded-3xl border border-white/[0.08] bg-[#070707]"
+        className="scroll-reveal relative isolate overflow-hidden rounded-3xl border border-white/[0.08] bg-[#070707]"
       >
         <HeroBeamBackdrop beams={HERO_BEAMS_COMPACT} className="opacity-40" />
         <div aria-hidden className="hero-grid pointer-events-none absolute inset-0 opacity-20" />
@@ -312,7 +313,7 @@ export function PricingPage() {
       </section>
 
       {/* ───────── Plans ───────── */}
-      <section aria-labelledby="plans-heading">
+      <section aria-labelledby="plans-heading" className="scroll-reveal">
         <div className="mb-8 text-center">
           <span className="admin-label">Plans</span>
           <h2 id="plans-heading" className="mt-2 text-[26px] font-semibold tracking-[-0.02em] text-[var(--admin-text)]">
@@ -337,11 +338,7 @@ export function PricingPage() {
               >
                 <article
                   aria-labelledby={`plan-${i}`}
-                  onPointerMove={(e) => {
-                    const r = e.currentTarget.getBoundingClientRect();
-                    e.currentTarget.style.setProperty("--mx", `${e.clientX - r.left}px`);
-                    e.currentTarget.style.setProperty("--my", `${e.clientY - r.top}px`);
-                  }}
+                  onPointerMove={trackSpotlight}
                   className="wiwi-plan group relative flex h-full flex-col overflow-hidden rounded-[15px] bg-black p-6 sm:p-8 lg:p-10"
                 >
                   <div aria-hidden className="wiwi-plan-grid pointer-events-none absolute inset-0" />
@@ -417,7 +414,7 @@ export function PricingPage() {
       </section>
 
       {/* ───────── Principles ───────── */}
-      <section aria-label="Why it is simple" className="grid gap-4 sm:grid-cols-3">
+      <section aria-label="Why it is simple" className="scroll-reveal grid gap-4 sm:grid-cols-3">
         {PRINCIPLES.map((item, i) => {
           const Icon = item.icon;
           return (
@@ -442,7 +439,7 @@ export function PricingPage() {
       </section>
 
       {/* ───────── Compare ───────── */}
-      <section aria-labelledby="compare-heading">
+      <section aria-labelledby="compare-heading" className="scroll-reveal">
         <div className="mb-8 text-center">
           <span className="admin-label">Compare</span>
           <h2 id="compare-heading" className="mt-2 text-[26px] font-semibold tracking-[-0.02em] text-[var(--admin-text)]">
@@ -548,7 +545,7 @@ export function PricingPage() {
       </section>
 
       {/* ───────── FAQ ───────── */}
-      <section className="grid gap-8 lg:grid-cols-[minmax(0,0.6fr)_minmax(0,1.4fr)] lg:gap-14">
+      <section className="scroll-reveal grid gap-8 lg:grid-cols-[minmax(0,0.6fr)_minmax(0,1.4fr)] lg:gap-14">
         <div className="lg:sticky lg:top-24 lg:self-start">
           <span className="admin-label">FAQ</span>
           <h2 className="mt-2 text-[26px] font-semibold tracking-[-0.02em] text-[var(--admin-text)]">Questions</h2>

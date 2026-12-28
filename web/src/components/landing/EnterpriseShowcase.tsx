@@ -6,7 +6,6 @@
 // original enterprise surfaces; the diagram only restates what the copy says.
 
 import { Link } from "react-router-dom";
-import type { PointerEvent } from "react";
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
@@ -23,6 +22,7 @@ import {
   Server,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { trackSpotlight } from "@/lib/spotlight";
 
 const CAPABILITIES: { icon: LucideIcon; title: string; body: string }[] = [
   {
@@ -62,21 +62,6 @@ const INCLUDED = [
 ];
 
 const DEFAULT_SECONDARY_CTA = { label: "Explore Enterprise", to: "/enterprise" };
-
-/** Track the pointer so the card's radial spotlight follows it, coalesced to one write per frame. */
-function trackSpotlight(e: PointerEvent<HTMLElement>) {
-  const el = e.currentTarget;
-  const x = e.clientX;
-  const y = e.clientY;
-  const pending = (el as HTMLElement & { _spotlightRaf?: number })._spotlightRaf;
-  if (pending) return;
-  (el as HTMLElement & { _spotlightRaf?: number })._spotlightRaf = requestAnimationFrame(() => {
-    const r = el.getBoundingClientRect();
-    el.style.setProperty("--x", `${x - r.left}px`);
-    el.style.setProperty("--y", `${y - r.top}px`);
-    (el as HTMLElement & { _spotlightRaf?: number })._spotlightRaf = undefined;
-  });
-}
 
 /** True while the element is on (or near) screen. Gates every looping animation in the band so nothing runs offscreen. */
 function useInView<T extends HTMLElement>() {

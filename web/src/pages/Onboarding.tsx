@@ -64,7 +64,7 @@ export function OnboardingPage() {
   return (
     <div className="mx-auto max-w-2xl space-y-6 pb-16">
       {/* ── header ── */}
-      <section className="text-center">
+      <section className="scroll-reveal text-center">
         <Terminal className="mx-auto h-10 w-10 text-blue-400" />
         <h1 className="mt-4 text-3xl font-semibold tracking-[-0.02em] text-[var(--admin-text)]">
           Welcome to the{" "}
@@ -79,7 +79,7 @@ export function OnboardingPage() {
       </section>
 
       {/* ── step progress ── */}
-      <section>
+      <section className="scroll-reveal">
         <div className="mb-4 flex items-center justify-center gap-2">
           {STEPS.map((_, index) => (
             <button
@@ -149,7 +149,7 @@ export function OnboardingPage() {
       </section>
 
       {/* ── overview ── */}
-      <section>
+      <section className="scroll-reveal">
         <h2 className="mb-4 text-center text-[18px] font-semibold text-[var(--admin-text)]">
           All steps
         </h2>

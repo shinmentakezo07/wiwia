@@ -144,7 +144,7 @@ export function ClosingCta(props: ClosingCtaProps) {
   return (
     <section
       aria-labelledby={headingId}
-      className="relative isolate overflow-hidden rounded-2xl border border-white/[0.07] bg-[#080808] px-5 py-7 sm:p-9 lg:px-12 lg:py-12"
+      className="scroll-reveal relative isolate overflow-hidden rounded-2xl border border-white/[0.07] bg-[#080808] px-5 py-7 sm:p-9 lg:px-12 lg:py-12"
     >
       <div
         aria-hidden

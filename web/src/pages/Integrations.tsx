@@ -5,6 +5,7 @@
 // carry the visual weight. No glows, gradients or neon accents.
 
 import { useMemo, useState } from "react";
+import type { CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 
@@ -54,11 +55,12 @@ function Logo({ src, size = "md" }: { src: string; size?: "sm" | "md" }) {
   );
 }
 
-function IntegrationCard({ item }: { item: Integration }) {
+function IntegrationCard({ item, index }: { item: Integration; index: number }) {
   return (
     <Link
       to={`/guides/${item.slug}`}
-      className={`group flex h-full gap-4 rounded-2xl border border-white/10 bg-black p-4 transition-colors duration-200 hover:border-white/30 hover:bg-white/[0.025] motion-reduce:transition-none sm:p-5 ${FOCUS}`}
+      style={{ "--i": index } as CSSProperties}
+      className={`wiwi-list-in group flex h-full gap-4 rounded-2xl border border-white/10 bg-black p-4 transition-[color,background-color,border-color,box-shadow] duration-200 hover:border-white/30 hover:bg-white/[0.025] hover:shadow-[0_0_32px_-14px_rgba(96,165,250,0.5)] motion-reduce:transition-none sm:p-5 ${FOCUS}`}
     >
       <Logo src={item.logo} />
       <div className="min-w-0 flex-1">
@@ -91,10 +93,10 @@ export function IntegrationsPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-16 px-1 pb-24">
       {/* ── hero ── */}
-      <section aria-labelledby="integrations-title" className="pt-6 sm:pt-10">
+      <section aria-labelledby="integrations-title" className="scroll-reveal pt-6 sm:pt-10">
         <div className="grid items-center gap-10 lg:grid-cols-[1fr_1fr] lg:gap-14">
           <div>
-            <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-white/45">Integrations · {INTEGRATIONS.length} clients</p>
+            <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-white/60">Integrations · {INTEGRATIONS.length} clients</p>
             <h1 id="integrations-title" className="mt-5 text-4xl font-bold leading-[1.03] tracking-[-0.04em] text-white sm:text-5xl lg:text-[64px]">
               One gateway.
               <br />
@@ -131,11 +133,11 @@ export function IntegrationsPage() {
       </section>
 
       {/* ── grid ── */}
-      <section aria-label="All integrations" className="space-y-6">
+      <section aria-label="All integrations" className="scroll-reveal space-y-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <h2 className="text-[13px] font-semibold text-white">
             {category === "All" ? "All integrations" : category}
-            <span className="ml-2 font-mono text-[12px] font-normal text-white/40" aria-live="polite">{filtered.length}</span>
+            <span className="ml-2 font-mono text-[12px] font-normal text-white/60" aria-live="polite">{filtered.length}</span>
           </h2>
           <div role="group" aria-label="Filter by category" className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1 sm:pb-0">
             {CATEGORIES.map((c) => {
@@ -151,22 +153,22 @@ export function IntegrationsPage() {
                   }`}
                 >
                   {c}
-                  <span className={`font-mono text-[10.5px] ${active ? "text-black/50" : "text-white/35"}`}>{counts[c] ?? 0}</span>
+                  <span className={`font-mono text-[10.5px] ${active ? "text-black/60" : "text-white/55"}`}>{counts[c] ?? 0}</span>
                 </button>
               );
             })}
           </div>
         </div>
 
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {filtered.map((item) => (
-            <IntegrationCard key={item.slug} item={item} />
+        <div key={category} className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {filtered.map((item, i) => (
+            <IntegrationCard key={item.slug} item={item} index={i} />
           ))}
         </div>
       </section>
 
       {/* ── missing tool ── */}
-      <section className="flex flex-col items-start justify-between gap-5 rounded-2xl border border-white/10 p-6 sm:flex-row sm:items-center sm:p-8">
+      <section className="scroll-reveal flex flex-col items-start justify-between gap-5 rounded-2xl border border-white/10 p-6 sm:flex-row sm:items-center sm:p-8">
         <div>
           <h2 className="text-lg font-semibold tracking-[-0.01em] text-white">Don't see your tool?</h2>
           <p className="mt-1.5 max-w-lg text-[13.5px] leading-relaxed text-white/55">

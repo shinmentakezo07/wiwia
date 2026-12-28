@@ -7,6 +7,7 @@
 // no beams, no glow.
 
 import { useMemo, useState } from "react";
+import type { CSSProperties } from "react";
 import { Badge } from "@/components/ui";
 
 type ChangeKind = "feature" | "fix" | "improvement";
@@ -339,7 +340,7 @@ export function ChangelogPage() {
               No changes match this filter.
             </p>
           ) : (
-            <ol>
+            <ol key={filter}>
               {visible.map(({ entry, changes }, i) => {
                 const isLatest = entry.version === latest.version;
                 const counts = entryCounts(entry.changes);
@@ -347,7 +348,8 @@ export function ChangelogPage() {
                   <li
                     key={entry.version}
                     id={`v${entry.version}`}
-                    className={`relative scroll-mt-24 sm:pl-7 ${i > 0 ? "mt-10" : ""}`}
+                    className={`wiwi-list-in relative scroll-mt-24 sm:pl-7 ${i > 0 ? "mt-10" : ""}`}
+                    style={{ "--i": i } as CSSProperties}
                   >
                     {/* Timeline spine: hairline + node dot per release. The
                         rule stops at the last node so the ledger doesn't trail
