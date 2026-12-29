@@ -443,7 +443,7 @@ pub fn decode_request(
     if model.is_none() || model == Some("") {
         return Err(DialectError::new("'model' is required"));
     }
-    let model = model.unwrap().to_string();
+    let model = model.expect("checked non-empty above").to_string();
     if truthy(get(body, "previous_response_id")) && previous_output.is_none() {
         // Reachable only when the caller bypasses the store (state disabled,
         // or a direct codec call). The surface loads and key-checks the row
@@ -509,7 +509,7 @@ pub fn decode_request(
         } else if itype == Some("function_call_output") {
             decode_function_call_output_item(item, &mut messages)?;
         } else if itype == Some("web_search_call") || itype == Some("tool_search_call") {
-            decode_hosted_search_item(itype.unwrap(), item, &mut messages);
+            decode_hosted_search_item(itype.expect("matched above"), item, &mut messages);
         } else if itype == Some("reasoning") {
             decode_reasoning_item(item, &mut messages);
         } else {
@@ -751,7 +751,7 @@ fn decode_function_call_item(
         return Err(DialectError::new("function_call is missing 'call_id'"));
     }
     let mut part = ir::ToolUsePart::new(
-        call_id.unwrap(),
+        call_id.expect("checked above"),
         str_or_empty(get(item, "name")),
         load_args(&Value::String(raw_args.clone())),
     );
@@ -777,7 +777,7 @@ fn decode_function_call_output_item(
             "function_call_output is missing 'call_id'",
         ));
     }
-    let mut part = ir::ToolResultPart::new(raw_call_id.unwrap(), item_text(item));
+    let mut part = ir::ToolResultPart::new(raw_call_id.expect("checked above"), item_text(item));
     part.images = item_images(item);
     messages.push(ir::Message {
         role: ir::Role::Tool,

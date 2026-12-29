@@ -308,7 +308,11 @@ impl CrossProviderWRR {
         for (pname, weight) in &avail_providers {
             *self.state.entry(pname.clone()).or_insert(0.0) += *weight as f64;
         }
-        let mut best = avail_providers.keys().next().unwrap().clone();
+        let mut best = avail_providers
+            .keys()
+            .next()
+            .expect("avail_providers non-empty (checked above)")
+            .clone();
         let mut best_state = f64::NEG_INFINITY;
         for pname in avail_providers.keys() {
             let s = *self.state.get(pname).unwrap_or(&0.0);

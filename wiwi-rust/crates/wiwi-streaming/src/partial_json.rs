@@ -223,7 +223,7 @@ fn scan_into(st: &mut ScanState, text: &str) {
         // A completed value immediately followed by a new value/key with no
         // comma is the common missing-comma malformation.
         if st.value_end && !st.stack.is_empty() && !py_isspace(ch) {
-            let top = *st.stack.last().unwrap();
+            let top = *st.stack.last().expect("non-empty: guarded above");
             if top == ']' {
                 if matches!(ch, '"' | '\'' | '{' | '[' | '-')
                     || ch.is_alphabetic()
@@ -556,7 +556,7 @@ fn consume_single_quoted(text: &str, start: usize, cats: &mut BTreeSet<String>) 
     out.push('"');
     let mut j = start + 1;
     while j < n {
-        let ch = text[j..].chars().next().unwrap();
+        let ch = text[j..].chars().next().expect("j < n");
         if ch == '\'' {
             out.push('"');
             return (out, j + 1);
@@ -569,7 +569,7 @@ fn consume_single_quoted(text: &str, start: usize, cats: &mut BTreeSet<String>) 
                 j += 1;
                 continue;
             }
-            let nxt = text[j + 1..].chars().next().unwrap();
+            let nxt = text[j + 1..].chars().next().expect("j + 1 < n");
             if nxt == '\'' {
                 out.push('\'');
                 j += 2;
@@ -661,7 +661,7 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
     let mut prev_sig: Option<char> = None;
     let mut i = 0usize;
     while i < n && !root_done {
-        let ch = text[i..].chars().next().unwrap();
+        let ch = text[i..].chars().next().expect("i < n");
         if in_string {
             if ch == QUOTE {
                 in_string = false;
@@ -677,7 +677,7 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
                     i += 1; // dangling backslash: drop it
                     continue;
                 }
-                let nxt = text[i + 1..].chars().next().unwrap();
+                let nxt = text[i + 1..].chars().next().expect("i + 1 < n");
                 if nxt == 'u' {
                     if i + 6 <= n
                         && text.as_bytes()[i + 2..i + 6]
@@ -782,7 +782,7 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
         }
         // Missing comma between two values/keys inside a container.
         if last_value_end && !stack.is_empty() {
-            let top = *stack.last().unwrap();
+            let top = *stack.last().expect("non-empty: guarded above");
             let starts_value = matches!(ch, '"' | '\'' | '{' | '[' | '-')
                 || ch.is_alphabetic()
                 || ch.is_ascii_digit();
@@ -839,7 +839,7 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
         } else if ch == ',' {
             let mut j = i + 1;
             while j < n {
-                let c = text[j..].chars().next().unwrap();
+                let c = text[j..].chars().next().expect("j < n");
                 if py_isspace(c) {
                     j += c.len_utf8();
                 } else if text[j..].starts_with("//") {
@@ -911,7 +911,7 @@ fn heal_json_text_with_limit(text: &str, cats: &mut BTreeSet<String>, max_healed
         } else {
             let mut j = i;
             while j < n {
-                let c = text[j..].chars().next().unwrap();
+                let c = text[j..].chars().next().expect("j < n");
                 if py_isspace(c) || c < ' ' || is_bare_break(c) {
                     break;
                 }

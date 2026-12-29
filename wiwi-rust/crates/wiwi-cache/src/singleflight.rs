@@ -214,7 +214,8 @@ impl<E: Clone> SingleFlight<E> {
             match slot {
                 Slot::Bypass => {
                     self.bypassed.fetch_add(1, Ordering::Relaxed);
-                    let (result, st) = factory(state.take().unwrap()).await;
+                    let (result, st) =
+                        factory(state.take().expect("state taken once per attempt")).await;
                     return (result, false, st);
                 }
                 Slot::Wait(rx) => {
@@ -224,7 +225,11 @@ impl<E: Clone> SingleFlight<E> {
                             if result.is_ok() {
                                 self.joined.fetch_add(1, Ordering::Relaxed);
                             }
-                            return (result, true, state.take().unwrap());
+                            return (
+                                result,
+                                true,
+                                state.take().expect("leader succeeded; state untouched"),
+                            );
                         }
                         // The leader died; state is untouched — retry.
                         Err(_) => continue,
@@ -257,17 +262,18 @@ impl<E: Clone> SingleFlight<E> {
             };
             let Some(mut guard) = guard else {
                 self.bypassed.fetch_add(1, Ordering::Relaxed);
-                let (result, st) = factory(state.take().unwrap()).await;
+                let (result, st) =
+                    factory(state.take().expect("state taken once per attempt")).await;
                 return (result, false, st);
             };
             self.leaders.fetch_add(1, Ordering::Relaxed);
-            let (outcome, st) = factory(state.take().unwrap()).await;
+            let (outcome, st) = factory(state.take().expect("state taken once per attempt")).await;
             guard.publish(&outcome);
             return (outcome, false, st);
         }
 
         self.bypassed.fetch_add(1, Ordering::Relaxed);
-        let (result, st) = factory(state.take().unwrap()).await;
+        let (result, st) = factory(state.take().expect("state taken once per attempt")).await;
         (result, false, st)
     }
 

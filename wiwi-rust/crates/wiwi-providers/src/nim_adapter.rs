@@ -630,7 +630,7 @@ fn chat_kwargs(body: &mut Map<String, Value>) -> &mut Map<String, Value> {
     }
     body.get_mut("chat_template_kwargs")
         .and_then(Value::as_object_mut)
-        .unwrap()
+        .expect("chat_template_kwargs is inserted above")
 }
 
 fn wire_id(v: &Value) -> String {

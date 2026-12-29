@@ -2288,8 +2288,8 @@ impl DBSink {
         if minutes > 0 {
             first_t = bucket_start;
         } else if !by_t.is_empty() {
-            first_t = *by_t.keys().min().unwrap();
-            n_buckets = (by_t.keys().max().unwrap() - first_t) / bucket_seconds + 1;
+            first_t = *by_t.keys().min().expect("non-empty here");
+            n_buckets = (by_t.keys().max().expect("non-empty here") - first_t) / bucket_seconds + 1;
         } else {
             n_buckets = 0;
             // first_t is never read below: n_buckets == 0 guards the

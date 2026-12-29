@@ -8,7 +8,6 @@ license.workspace = true
   wiwi-ir = { workspace = true }
   wiwi-streaming = { workspace = true }
   wiwi-recovery = { workspace = true }
-  wiwi-config = { workspace = true }
   reqwest = { workspace = true }
   serde_json = { workspace = true }
   serde = { workspace = true }
@@ -23,3 +22,6 @@ license.workspace = true
   percent-encoding = { workspace = true }
   parking_lot = { workspace = true }
   uuid = { workspace = true }
+
+[dev-dependencies]
+  wiwi-config = { workspace = true }

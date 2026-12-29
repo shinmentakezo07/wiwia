@@ -537,9 +537,10 @@ impl ProviderAdapter for GeminiAdapter {
             return Vec::new();
         }
         if block_reason.is_none() && !cand_list.is_empty() {
-            let content = cand_list[0].get("content");
-            if content.map(py_truthy).unwrap_or(false) && !content.unwrap().is_object() {
-                return Vec::new();
+            if let Some(content) = cand_list[0].get("content") {
+                if py_truthy(content) && !content.is_object() {
+                    return Vec::new();
+                }
             }
         }
         let mut out: Vec<dl::IRStreamDelta> = Vec::new();

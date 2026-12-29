@@ -1785,7 +1785,8 @@ async fn import_providers(
             };
         let timeout_s = if robj.get("timeout_s").is_some_and(|v| !v.is_null()) {
             match crate::validation::finite_float(
-                robj.get("timeout_s").unwrap(),
+                robj.get("timeout_s")
+                    .expect("checked with is_some_and above"),
                 "timeout_s",
                 Some(0.0),
                 true,
@@ -4098,7 +4099,7 @@ async fn list_pricing(State(state): State<SharedState>, headers: HeaderMap) -> R
             if !list.is_empty() {
                 entry
                     .as_object_mut()
-                    .unwrap()
+                    .expect("entry_to_per_1m returns an object")
                     .insert("scopes".into(), Value::Array(list));
             }
         }
@@ -4350,14 +4351,17 @@ async fn put_pricing(
 
     let mut result = entry_to_per_1m(&model_id, &entry, scope.as_deref());
     let total_delta: f64 = key_deltas.iter().map(|(_, d)| d).sum();
-    result.as_object_mut().unwrap().insert(
-        "retroactive".into(),
-        json!({
-            "applied": !key_deltas.is_empty(),
-            "keys": key_deltas.len(),
-            "total_delta": round6(total_delta),
-        }),
-    );
+    result
+        .as_object_mut()
+        .expect("entry_to_per_1m returns an object")
+        .insert(
+            "retroactive".into(),
+            json!({
+                "applied": !key_deltas.is_empty(),
+                "keys": key_deltas.len(),
+                "total_delta": round6(total_delta),
+            }),
+        );
     json_response(200, result, &[])
 }
 
@@ -4576,7 +4580,7 @@ async fn patch_user(
     .await;
     let mut out = serde_json::to_value(&updated).unwrap_or_else(|_| json!({}));
     out.as_object_mut()
-        .unwrap()
+        .expect("UserRecord serializes to an object")
         .insert("revoked_keys".into(), json!(revoked));
     json_response(200, out, &[])
 }

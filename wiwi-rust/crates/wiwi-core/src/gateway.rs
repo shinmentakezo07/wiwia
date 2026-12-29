@@ -12,11 +12,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use parking_lot::RwLock;
+use parking_lot::{Mutex as StdMutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -770,26 +770,24 @@ impl Gateway {
 
     /// Install the legacy Cline on-demand refresh hook.
     pub fn set_cline_refresh(&self, hook: RefreshHook) {
-        *self.cline_refresh.lock().unwrap() = Some(hook);
+        *self.cline_refresh.lock() = Some(hook);
     }
 
     /// Install a provider-type-keyed on-demand refresh hook (e.g. "hermes").
     pub fn set_refresh_hook(&self, provider_type: &str, hook: RefreshHook) {
         self.refresh_hooks
             .lock()
-            .unwrap()
             .insert(provider_type.to_string(), hook);
     }
 
     fn resolve_refresh_hook(&self, dep: &Deployment) -> Option<RefreshHook> {
         if dep.provider.provider_type == "cline" {
-            if let Some(hook) = self.cline_refresh.lock().unwrap().as_ref() {
+            if let Some(hook) = self.cline_refresh.lock().as_ref() {
                 return Some(hook.clone());
             }
         }
         self.refresh_hooks
             .lock()
-            .unwrap()
             .get(&dep.provider.provider_type)
             .cloned()
     }
@@ -1709,7 +1707,7 @@ impl Gateway {
             // tell the client the running total instead (AUDIT_REPORT M5).
             let d = if matches!(d, dl::IRStreamDelta::UsageFinal(_)) {
                 let snapshot: Vec<RequestContext> =
-                    pending.lock().unwrap().iter().map(snapshot_ctx).collect();
+                    pending.lock().iter().map(snapshot_ctx).collect();
                 if snapshot.is_empty() {
                     d
                 } else {
@@ -1772,7 +1770,7 @@ impl Gateway {
         }
         // Fold every attempt context into this request so spend/logging sees
         // the resumed tokens too (AUDIT #106).
-        let attempts: Vec<RequestContext> = std::mem::take(&mut *pending.lock().unwrap());
+        let attempts: Vec<RequestContext> = std::mem::take(&mut *pending.lock());
         for actx in &attempts {
             merge_resume_context(ctx, Some(actx));
         }
@@ -1838,7 +1836,7 @@ impl Gateway {
                 // attempts too, just like Python's shared `ctx.attempts`.
                 if let Ok(pump_ctx) = task.await {
                     if !pump_ctx.attempts.is_empty() || !pump_ctx.metadata.is_empty() {
-                        pending.lock().unwrap().push(snapshot_ctx(&pump_ctx));
+                        pending.lock().push(snapshot_ctx(&pump_ctx));
                     }
                 }
                 Err(err)
@@ -2667,7 +2665,7 @@ impl Gateway {
         if *pushed || ctx.usage.is_none() {
             return;
         }
-        pending.lock().unwrap().push(snapshot_ctx(ctx));
+        pending.lock().push(snapshot_ctx(ctx));
         *pushed = true;
     }
 
@@ -2952,7 +2950,7 @@ impl CallOne<PumpHandle> for StreamCallOne {
 }
 
 fn mirror_advisory_metadata(live: &StdMutex<Map<String, Value>>, ctx: &RequestContext) {
-    let mut guard = live.lock().unwrap();
+    let mut guard = live.lock();
     for key in ["translation_warnings", "tool_args_violations"] {
         let Some(Value::Array(incoming)) = ctx.metadata.get(key) else {
             continue;
@@ -2974,7 +2972,6 @@ fn prior_attempt_count(ctx: &RequestContext, pending: &StdMutex<Vec<RequestConte
     ctx.attempts.len()
         + pending
             .lock()
-            .unwrap()
             .iter()
             .map(|s| s.attempts.len())
             .sum::<usize>()
@@ -4387,7 +4384,7 @@ mod tests {
                 };
                 let mut pending = Vec::new();
                 if let Some((head, _)) = read_http_head_and_body(&mut sock, &mut pending).await {
-                    out_heads.lock().unwrap().push(head);
+                    out_heads.lock().push(head);
                 }
                 let _ = sock.write_all(&resp).await;
                 let _ = sock.shutdown().await;
@@ -4566,7 +4563,7 @@ mod tests {
         let u = ret.usage.as_ref().expect("stream priced");
         assert_eq!((u.prompt_tokens, u.completion_tokens), (3, 2));
         {
-            let heads = heads.lock().unwrap();
+            let heads = heads.lock();
             assert_eq!(heads.len(), 2);
             assert!(header_in(&heads[1], "authorization")
                 .unwrap_or_default()
@@ -4882,7 +4879,7 @@ mod tests {
                     while let Some((_head, body)) =
                         read_http_head_and_body(&mut sock, &mut pending).await
                     {
-                        sink.lock().unwrap().push(body);
+                        sink.lock().push(body);
                         if sock
                             .write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n",
@@ -4956,7 +4953,7 @@ mod tests {
 
         // Propagation on the wire: traceparent points at the root trace and
         // each request's own attempt span (distinct span ids, shared trace).
-        let heads = heads.lock().unwrap();
+        let heads = heads.lock();
         assert_eq!(heads.len(), 2);
         let tp1 = header_in(&heads[0], "traceparent").expect("traceparent on request 1");
         let tp2 = header_in(&heads[1], "traceparent").expect("traceparent on request 2");
@@ -4970,7 +4967,7 @@ mod tests {
         // gateway tests also emit spans to the currently configured exporter.
         // Only spans in THIS request's trace belong to this assertion.
         let root_trace = root_ctx.trace_id_hex();
-        let spans = decode_otlp_bodies(&bodies.lock().unwrap());
+        let spans = decode_otlp_bodies(&bodies.lock());
         let up: Vec<&DecodedSpan> = spans
             .iter()
             .filter(|s| s.name == "wiwi.upstream" && hex_str(&s.trace_id) == root_trace)
@@ -5071,7 +5068,7 @@ mod tests {
         server.await.unwrap();
         otlp_task.abort();
 
-        let heads = heads.lock().unwrap();
+        let heads = heads.lock();
         assert_eq!(heads.len(), 2);
         let tp1 = header_in(&heads[0], "traceparent").expect("traceparent on 401 request");
         let tp2 = header_in(&heads[1], "traceparent").expect("traceparent on refresh request");
@@ -5082,7 +5079,7 @@ mod tests {
         let p1: Vec<&str> = tp1.split('-').collect();
 
         let root_trace = root.context().trace_id_hex();
-        let spans = decode_otlp_bodies(&bodies.lock().unwrap());
+        let spans = decode_otlp_bodies(&bodies.lock());
         let up: Vec<&DecodedSpan> = spans
             .iter()
             .filter(|s| s.name == "wiwi.upstream" && hex_str(&s.trace_id) == root_trace)
@@ -5161,13 +5158,13 @@ mod tests {
         server.await.unwrap();
         otlp_task.abort();
 
-        let heads = heads.lock().unwrap();
+        let heads = heads.lock();
         let tp = header_in(&heads[0], "traceparent").expect("traceparent propagated");
         let p: Vec<&str> = tp.split('-').collect();
         assert_eq!(p[1], root_trace);
         assert_eq!(p[2], outer_span_id);
 
-        let spans = decode_otlp_bodies(&bodies.lock().unwrap());
+        let spans = decode_otlp_bodies(&bodies.lock());
         let up: Vec<&DecodedSpan> = spans
             .iter()
             .filter(|s| s.name == "wiwi.upstream" && hex_str(&s.trace_id) == root_trace)

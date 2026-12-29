@@ -272,7 +272,7 @@ fn parse_invoke_name(attrs: &str) -> Result<String, NimToolProtocolError> {
     if rest.is_empty() {
         return Err(NimToolProtocolError::new("empty tool name"));
     }
-    let quote = rest.chars().next().unwrap();
+    let quote = rest.chars().next().expect("non-empty (guarded above)");
     let name = if quote == '"' || quote == '\'' {
         if rest.len() < 2 || !rest.ends_with(quote) {
             return Err(NimToolProtocolError::new("unterminated tool name"));

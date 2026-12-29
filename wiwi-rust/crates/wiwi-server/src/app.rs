@@ -1911,7 +1911,7 @@ async fn start_stream(
     }
     // Merge pump-recorded translation warnings (mirrored before the pump's
     // first body line) with any advisory metadata already on the request ctx.
-    let mut warning_metadata = out.live_metadata.lock().unwrap().clone();
+    let mut warning_metadata = out.live_metadata.lock().clone();
     for (k, v) in &initial_metadata {
         if k == "translation_warnings" || k == "tool_args_violations" {
             warning_metadata

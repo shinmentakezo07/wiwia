@@ -47,7 +47,7 @@ impl DepWindow {
         let cutoff = now - WINDOW_S;
         while let Some(front) = self.events.front() {
             if front.ts < cutoff {
-                let removed = self.events.pop_front().unwrap();
+                let removed = self.events.pop_front().expect("front() just returned Some");
                 self.total -= removed.tokens;
             } else {
                 break;
@@ -89,7 +89,10 @@ impl DepWindow {
                 .iter()
                 .rposition(|e| e.request_id == request_id && (e.estimated || !estimated_only))
             {
-                let removed = self.events.remove(pos).unwrap();
+                let removed = self
+                    .events
+                    .remove(pos)
+                    .expect("rposition() just returned Some");
                 self.total = (self.total - removed.tokens).max(0);
                 return true;
             }

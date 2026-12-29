@@ -78,7 +78,7 @@ pub fn interpolate(value: Value) -> Value {
         }
         // A list whose first element is a single `os.environ/NAME` string is
         // the list-valued form: `trusted_proxies: [os.environ/WIWI_TRUSTED_PROXIES]`.
-        Value::Sequence(seq) if seq.len() == 1 => match seq.into_iter().next().unwrap() {
+        Value::Sequence(seq) if seq.len() == 1 => match seq.into_iter().next().expect("len()==1") {
             Value::String(s) if s.starts_with(ENV_PREFIX) => {
                 let name = &s[ENV_PREFIX.len()..];
                 let items: Vec<Value> = split_env_list(&env_lookup(name))

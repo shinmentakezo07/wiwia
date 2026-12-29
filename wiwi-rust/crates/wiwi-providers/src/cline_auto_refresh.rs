@@ -431,7 +431,9 @@ impl ClineAutoRefresh {
                     .get("access_fingerprint")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let obj = record.as_object_mut().unwrap();
+                let obj = record
+                    .as_object_mut()
+                    .expect("record is an object (refresh_token read succeeded above)");
                 obj.insert("refresh_token".to_string(), json!(refresh_token));
                 let resolved_expires_at = Self::resolve_record_expires_at(expires_in);
                 obj.insert("expires_at".to_string(), json!(resolved_expires_at));

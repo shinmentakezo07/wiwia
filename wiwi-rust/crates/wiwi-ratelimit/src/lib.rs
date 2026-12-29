@@ -50,7 +50,7 @@ impl Window {
         let cutoff = now - WINDOW_S;
         while let Some(front) = self.events.front() {
             if front.ts < cutoff {
-                let removed = self.events.pop_front().unwrap();
+                let removed = self.events.pop_front().expect("front() just returned Some");
                 self.total -= removed.tokens;
             } else {
                 break;
