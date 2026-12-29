@@ -6,6 +6,8 @@
 
 # 🌀 wiwi
 
+### One gateway. Every client dialect. Any provider behind it.
+
 **Speak** OpenAI Chat · OpenAI Responses (Codex CLI) · Anthropic Messages (Claude Code) **on the inbound.**<br/>
 **Route to** OpenAI · Anthropic · Gemini · OpenRouter · NVIDIA NIM · Cline · GMI Cloud · B.AI · OpenCode Zen · Hermes (Nous Portal) · IFM (MBZUAI) · any OpenAI-compatible endpoint.
 
@@ -508,7 +510,8 @@ Four things wiwi does that a config-file gateway doesn't.
 
 ### 🔐 Keys, budgets, and what it cost
 
-- Virtual keys (`sk-wiwi-…`), SHA-256-hashed at rest, plaintext shown once at mint. Optional `custom_key` (≥16 chars).
+- Virtual keys (`sk-wiwi-…`), SHA-256-hashed at rest, plaintext shown once at mint. Optional `custom_key` (≥16
+  chars).
 - Per-key: `max_budget`, `rpm`, `tpm`, model allowlist, TTL, enable/disable. Per-deployment: `max_tokens`, `rpm`,
   `tpm`, `timeout`, `extra_headers`, `extra_body`.
 - User accounts with roles; `max_keys_per_user` caps live keys per owner.
