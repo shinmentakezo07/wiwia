@@ -1,7 +1,7 @@
 # Rust patterns review — wiwi-rust
 
 **Date:** 2026-11-29 · **Method:** ecc:rust-patterns skill pass — all four cargo gates plus rubric-pattern greps
-**Reviewed:** the wiwi-rust workspace (16 members: 15 library crates + the wiwi bin; 98 src files, ~61k lines) at main @ cc379ec **plus the uncommitted WIP** (3 modified files, 2 new test dirs).
+**Reviewed:** the wiwi-rust workspace (15 members: 14 library crates + the wiwi-server bin; 98 src files, ~61k lines) at main @ cc379ec **plus the uncommitted WIP** (3 modified files, 2 new test dirs).
 
 > **Update 2026-12-28 — where the findings below stand now.** F1 (fmt) and F5
 > (clippy noise + unused workspace deps) are resolved: `cargo fmt --check` and

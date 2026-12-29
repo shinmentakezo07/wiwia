@@ -16,7 +16,6 @@ members = [
     "crates/wiwi-core",
     "crates/wiwi-wire",
     "crates/wiwi-server",
-    "wiwi",
 ]
 
 [workspace.package]
