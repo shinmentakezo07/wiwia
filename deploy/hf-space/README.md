@@ -41,7 +41,7 @@ injected as environment variables at runtime, which is exactly how
 | Variable | Purpose |
 |---|---|
 | `WIWI_MASTER_KEY` | Admin API/UI access. **Required and already set.** The gateway refuses to start without it (`no session secret configured … Refusing to start with a default secret, which would allow forged admin sessions`), so a fresh Space reaches `RUNTIME_ERROR` until this secret exists. |
-| `WIWI_BACKEND` | Which implementation serves this Space: `python` (default). The Space builds the `Dockerfile` with its default build args, which compiles only the Python backend, so leave this unset/`python`; selecting `rust` fails at start with a clear error because the Rust binary is not in the image. |
+| `WIWI_BACKEND` | Which implementation serves this Space: `python` (default) or `rust`. Set it as a **Variable**, not a Secret: HuggingFace passes Variables to `docker build` as build args (so `rust` compiles the Rust backend into the image) and injects them at runtime too. A Secret is injected only at runtime, so `WIWI_BACKEND=rust` as a Secret builds a Python-only image and fails at start with "this image was built without the Rust backend". Changing it rebuilds the Space; the Rust stage adds a few minutes. |
 | `DATABASE_URL` | Already set by the deploy to SQLite under `/data`. Override with a Postgres URL to survive restarts. |
 | `WIWI_STREAM_JOURNAL_DIR` | Already set by the image to `/data/journals`. Must be under `/data` (the only writable path in a Space container). Set it if you move `DATABASE_URL` elsewhere and want the stream journal to follow. An unwritable journal directory is reported at startup as `stream_journal_dir_unwritable` and costs SSE reconnect-resume, not availability. |
 | `WIWI_TRUSTED_PROXIES` | Comma-separated proxy CIDRs, e.g. `10.0.0.0/8`. Set this to make wiwi trust the Space's ingress' `X-Forwarded-Proto`, which is what turns on the session cookie's `Secure` flag and `https://` OAuth callback URLs behind the Space's TLS terminator. Unset means no forwarded header is trusted (the safe default), so sessions still work — the cookie is just not marked `Secure`. No master key needs to be published to set it. |
@@ -78,8 +78,9 @@ The admin SPA is baked into the image at build time by the repo's `Dockerfile`
 
 The Space builds the repo's root `Dockerfile` — the same multi-stage image used
 by `docker compose up --build`: Python deps, the built SPA, and (only when the
-`WIWI_BACKEND` build arg selects `rust`) the Rust backend. The Space build uses
-the default build args, so it compiles the Python backend only and does not pay
-the cargo build. The image also `mkdir -p /data` so the SQLite database has
+`WIWI_BACKEND` build arg selects `rust`) the Rust backend. Space Variables are
+passed as build args, so `WIWI_BACKEND=rust` set as a Variable compiles and
+serves the Rust backend; leaving it unset/`python` skips the cargo build. The
+image also `mkdir -p /data` so the SQLite database has
 somewhere writable to live. The Space listens on port `4000` (`app_port` above);
 the container is told so explicitly rather than relying on the default.
