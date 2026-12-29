@@ -919,4 +919,3 @@ async fn logs_stats_cache_backup_query_validation() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(msg(&b), "invalid literal for int() with base 10: 'abc'");
 }
-

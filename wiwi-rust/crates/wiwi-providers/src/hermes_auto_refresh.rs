@@ -246,11 +246,7 @@ impl HermesAutoRefresh {
     /// #169, #427). A dead circuit means the account's grant was
     /// permanently rejected, so the handler can map it to 401; anything
     /// else is transient and maps to 502.
-    pub async fn refresh_key_now(
-        &self,
-        name: &str,
-        label: &str,
-    ) -> RefreshNowOutcome {
+    pub async fn refresh_key_now(&self, name: &str, label: &str) -> RefreshNowOutcome {
         if self.refresh_locked(name, label, false, true).await {
             return RefreshNowOutcome {
                 ok: true,
@@ -467,7 +463,10 @@ mod tests {
             ],
         );
         let w = make_worker(
-            vec![("h".into(), "hermes".into()), ("x".into(), "opencode".into())],
+            vec![
+                ("h".into(), "hermes".into()),
+                ("x".into(), "opencode".into()),
+            ],
             keys,
         );
         // Only `acct` is a managed account, and its far-future expiry means no network call.

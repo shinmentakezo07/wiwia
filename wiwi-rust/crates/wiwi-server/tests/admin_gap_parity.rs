@@ -610,4 +610,3 @@ async fn admin_handlers_propagate_store_errors_without_mutating_memory() {
         "router deployment must remain when DB delete failed"
     );
 }
-

@@ -1914,10 +1914,8 @@ fn validate_settings(doc: &Map<String, Value>) -> Result<Map<String, Value>, Bac
                     )));
                 }
             }
-            "alert_rules" => {
-                if !value.is_array() {
-                    return Err(BackupError::new("settings.alert_rules must be a list"));
-                }
+            "alert_rules" if !value.is_array() => {
+                return Err(BackupError::new("settings.alert_rules must be a list"));
             }
             _ => {}
         }
