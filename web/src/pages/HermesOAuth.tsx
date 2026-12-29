@@ -1,7 +1,6 @@
 // Hermes (Nous Portal) OAuth — connect accounts via the RFC 8628 device-code
 // flow, monitor token state, refresh, and disconnect.
 //
-// Unlike Cline (a paste-code flow because its OAuth ignores callback URLs),
 // Nous Portal uses standard device authorization: wiwi mints a device code and
 // a verification URL, the admin opens that URL in a browser and approves, and
 // wiwi polls the token endpoint. This page drives that loop: start → open

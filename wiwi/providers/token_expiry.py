@@ -1,6 +1,6 @@
 """Resolve an OAuth token response's expiry into an absolute ``expires_at``.
 
-Every OAuth provider wiwi supports (Cline, Hermes) hits the same
+Every OAuth provider wiwi supports (Hermes) hits the same
 trap: the wire contract for an access-token lifetime is *not* guaranteed. A
 response that omits ``expires_in`` — or returns ``0`` / a non-number — must
 never be recorded as *already expired*.
@@ -9,9 +9,9 @@ never be recorded as *already expired*.
 (``expires_within_lead(past, now)`` is ``True``) then treats the token as
 permanently due. The sweeper re-presents the **single-use** refresh grant on
 every tick until the upstream finally answers ``invalid_grant`` and the
-provider is marked dead. That is AUDIT #425 for Hermes, and the identical
-shape was later found in Cline and WorkBuddy, where the old code went one step
-further and *preserved the already-stale* expiry on a missing field.
+provider is marked dead. That is AUDIT #425 for Hermes, where the old code
+went one step further and *preserved the already-stale* expiry on a missing
+field.
 
 So all three resolve the field here instead. A missing or unusable value falls
 back to a forward window **strictly beyond the lead** (``2 * lead_s``), which

@@ -2,7 +2,7 @@
 
 Agent guide for **wiwi** — a self-hosted unified LLM gateway proxy (FastAPI; `requires-python
 >=3.11`, on the ambient `python3` — see Runtime/Tooling Preferences).
-Three inbound API dialects route through one canonical internal representation (IR) to twelve
+Three inbound API dialects route through one canonical internal representation (IR) to eleven
 outbound provider types; responses are always re-encoded in the caller's inbound dialect. Two
 further inbound routes reuse that same pipeline rather than adding a fourth dialect: legacy
 `POST /v1/completions` (bare `prompt` in, `choices[].text` out) and
@@ -55,9 +55,9 @@ stage (carries `surface`, params, auth, and the chosen dialect encoder).
 `GET`/`DELETE /v1/responses/{response_id}` (wiwi-owned stored Responses state,
 `server/response_store.py` — key-scoped, not a capability token); `GET /v1/models`,
 `GET /public/models`, `GET /health`, a configurable Prometheus path (`server/metrics.py`),
-`/admin/*` (master key), `/auth/*` (user sessions), `/cline/oauth/callback`.
+`/admin/*` (master key), `/auth/*` (user sessions).
 
-That is **9 routes under `/v1` and 57 under `/admin`** (measured; the parity
+That is **9 routes under `/v1` and 47 under `/admin`** (measured; the parity
 script below is truth, not this number). Every route handler lives in
 `wiwi/server/routers/` — one module per surface — and `create_app` mounts each
 with `include_router`, so a grep over `app.py` under-counts them. Count them
@@ -80,11 +80,11 @@ print('v1', len([r for r in routes if r[1].startswith('/v1')]),
       'admin', len([r for r in routes if r[1].startswith('/admin')]))"
 ```
 
-### Outbound provider types (12)
+### Outbound provider types (11)
 
 `openai`, `openai-compatible`, `gmicloud`, `bai` (all four share the OpenAI wire shape —
 `registry._OPENAI_WIRE_TYPES`), `anthropic`, `gemini`, `openrouter`, `nvidia-nim`, `opencode`
-(Zen), `cline` (OAuth), `hermes` (Nous Portal), `ifm` (MBZUAI — Chat
+(Zen), `hermes` (Nous Portal), `ifm` (MBZUAI — Chat
 wire with `reasoning_content` replay, `chat_template_kwargs` effort and `X-Session-ID`
 affinity).
 
@@ -102,7 +102,7 @@ with no `Finish`. All delta variants are `@dataclass(frozen=True)`.
 |---|---|
 | `wiwi/wire/` | Inbound codecs + encoders per dialect: `openai_chat.py`, `openai_responses.py`, `anthropic_messages.py`, `openai_completions.py` (legacy `/v1/completions`) |
 | `wiwi/ir/` | Canonical IR: `types.py` (tagged parts, messages, tools, `GenParams`, `Usage`), `builtin_tools.py`, `translation.py` (dialect↔IR translation helpers) |
-| `wiwi/providers/` | Outbound adapters (`<provider>_adapter.py`) + `base.py` (`ProviderAdapter` protocol, `WiwiError`), `registry.py`, `token_expiry.py`, and the OAuth support files `cline_oauth.py`, `cline_auto_refresh.py`, `cline_version.py`, `hermes_oauth.py`, `hermes_auto_refresh.py`, `opencode_version.py`, `nim_tool_schema.py`, `nim_native_tools.py`. `openai-compatible` and `gmicloud` have no adapter file — they resolve to the `openai` adapter via `_OPENAI_WIRE_TYPES` |
+| `wiwi/providers/` | Outbound adapters (`<provider>_adapter.py`) + `base.py` (`ProviderAdapter` protocol, `WiwiError`), `registry.py`, `token_expiry.py`, and the OAuth support files `hermes_oauth.py`, `hermes_auto_refresh.py`, `opencode_version.py`, `nim_tool_schema.py`, `nim_native_tools.py`. `openai-compatible` and `gmicloud` have no adapter file — they resolve to the `openai` adapter via `_OPENAI_WIRE_TYPES` |
 | `wiwi/router/` | `router.py`: `ProviderKey`/`ProviderAccount`/`Deployment`/`Router`, smooth WRR, cooldowns, fallbacks |
 | `wiwi/core/` | `gateway.py` (~3.0k lines; execution engine, pricing, log events), `context.py` (`RequestContext`), `recovery.py`, `telemetry.py` |
 | `wiwi/streaming/` | `deltas.py` (taxonomy), `sse.py`, `partial_json.py`, `validation.py`, `resume.py` (`StreamTape`), `tape_store.py` (`JournalStore`), `coalesce.py`, `loopdetect.py` |
@@ -112,7 +112,7 @@ with no `Finish`. All delta variants are `@dataclass(frozen=True)`.
 | `wiwi/cost/` | `pricing.py` |
 | `wiwi/logging_core/` | `db_sink.py`, `events.py`, `subsystem.py` (structlog workers), `hist.py`, `retention.py` |
 | `wiwi/server/` | `app.py` (~3.6k lines: `create_app`, `AppState`, `lifespan`, `run_chat_like`, the error handlers, and the `include_router` mounts), `config_store.py` (SQL DDL + admin persistence), `response_store.py` (Responses-API state), `backup.py`, `metrics.py`, `stats.py`, `static/` (built SPA) |
-| `wiwi/server/routers/` | HTTP routers, one module per surface (`v1_api`, `realtime`, `system`, `auth`, `public`, `admin_*`, `cline_oauth`, `hermes_oauth`). A router owns the HTTP shape (path, method, request/response models) and the rules live inline (only `admin_keys` delegates to `wiwi/server/services/` so far); per-surface factories in `create_app` bind them to the per-app state and closure helpers, and the auth guards are module-level dependencies in `wiwi/server/dependencies.py` |
+| `wiwi/server/routers/` | HTTP routers, one module per surface (`v1_api`, `realtime`, `system`, `auth`, `public`, `admin_*`, `hermes_oauth`). A router owns the HTTP shape (path, method, request/response models) and the rules live inline (only `admin_keys` delegates to `wiwi/server/services/` so far); per-surface factories in `create_app` bind them to the per-app state and closure helpers, and the auth guards are module-level dependencies in `wiwi/server/dependencies.py` |
 | `wiwi/server/schemas/` | Pydantic v2 request/response models per surface. `extra="ignore"`, and a validator raises `ValueError` (a `TypeError` escapes as a 500) |
 | `wiwi/server/services/` | The business rules behind the routes (authorization, invariants), raising `APIError`. No FastAPI imports, so the rules are testable without an HTTP client |
 | `wiwi/server/dependencies.py` | The auth guards as importable FastAPI dependencies (`require_user`, `require_admin`), reading the app state via `request.app.state.wiwi`. They must stay module-level: a per-app closure is invisible to FastAPI's annotation resolver, which silently demotes the parameter to a body field |
@@ -206,8 +206,8 @@ python3 scripts/bench.py -n 10 -c 1,4,16 --max-tokens 100               # TTFT, 
   `run_chat_like`, and the error handlers. The route handlers live in
   `wiwi/server/routers/` (`v1_api`, `realtime`, `system`, `auth`,
   `admin_providers`, `admin_models`, `admin_keys`, `admin_logs`, `admin_stats`,
-  `admin_pricing`, `admin_users`, `admin_backup`, `admin_cline_settings`,
-  `cline_oauth`, `hermes_oauth`, `public`); each factory receives the per-app
+  `admin_pricing`, `admin_users`, `admin_backup`, `hermes_oauth`,
+  `public`); each factory receives the per-app
   state and closure helpers. Navigate app.py by grepping for a helper name, and
   a route by grepping its router module.
 - `wiwi/server/config_store.py` — SQL DDL + migrations for admin-managed providers, keys,

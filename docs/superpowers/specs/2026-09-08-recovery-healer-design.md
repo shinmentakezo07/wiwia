@@ -3,15 +3,15 @@
 Date: 2026-09-08
 Status: Approved design (in-chat), spec for implementation planning
 Scope: new `wiwi/core/recovery.py`, `wiwi/config.py` (`HealerSettings`), `wiwi/router/router.py`
-(primitives refactor + probation hooks), `wiwi/providers/cline_auto_refresh.py` /
-`workbuddy_auto_refresh.py` (circuit refactor), `wiwi/server/app.py` (lifespan wiring),
+(primitives refactor + probation hooks), `wiwi/providers/legacy_auto_refresh.py` /
+`legacy_auto_refresh.py` (circuit refactor), `wiwi/server/app.py` (lifespan wiring),
 new `tests/test_recovery.py`. `wiwi/providers/base.py` is read, not modified.
 
 ## Goals
 
 1. **Helper**: one shared module for the retry/recovery policy primitives that are
    currently duplicated — exponential-backoff math (3 sites: router retry sleep,
-   Cline circuit breaker, WorkBuddy circuit breaker) and circuit-breaker state
+   Legacy circuit breaker, Legacy circuit breaker) and circuit-breaker state
    (2 sites).
 2. **Healer**: a background service that *actively* restores sick targets
    (cooling / invalid keys, cooled-down deployments) by probing them with a
@@ -62,7 +62,7 @@ provider_type, stream, key)` (verbatim from `gateway._build_url`) and
 
 1. `router.py` retry sleep (currently `min(5.0, max(ra, 0.5 * 2**attempt)) +
    uniform(0, 0.25)`) → `Backoff(base_s=0.5, cap_s=5.0, jitter_s=0.25)`.
-2. `cline_auto_refresh.py` / `workbuddy_auto_refresh.py`: the `_circuit` dict
+2. `legacy_auto_refresh.py` / `legacy_auto_refresh.py`: the `_circuit` dict
    idiom (`streak`/`until`, `streak >= 99` = dead) → `CircuitBreaker(base_s=300,
    cap_s=14400, clock=time.time)` (wall clock, matching current behavior); the
    `refresh_for_provider` hooks read the same instance.
@@ -70,7 +70,7 @@ provider_type, stream, key)` (verbatim from `gateway._build_url`) and
 
 ## Part B — HealthHealer
 
-Same lifecycle shape as `ClineAutoRefresh`: `.start() / .stop()`, stop-event,
+Same lifecycle shape as `LegacyAutoRefresh`: `.start() / .stop()`, stop-event,
 `asyncio.Task(name="health-healer")`, exception-swallowing sweep loop. Lives in
 `wiwi/core/recovery.py`; constructed in `lifespan` with
 `(router, settings, log_proxy=router.log_proxy)`.
@@ -108,8 +108,8 @@ Probe `max_tokens` is a module constant (1).
    `fresh_adapter(type)` → `encode_request` (IR `Request`: one `"ping"` user
    message, `max_tokens=1`) → `build_url` → POST on the healer's own
    short-timeout `httpx.AsyncClient`. No `RequestContext`, no retries, no
-   rate-limit/billing interaction. For `force_stream` adapters (Cline,
-   WorkBuddy) the probe sends `stream=True` and treats `200` + first SSE bytes
+   rate-limit/billing interaction. For `force_stream` adapters (Legacy,
+   Legacy) the probe sends `stream=True` and treats `200` + first SSE bytes
    as healthy — a non-streaming probe would false-negative every key there.
 4. **Verdict** (`probe_verdict`) → action:
 
@@ -149,7 +149,7 @@ Probe `max_tokens` is a module constant (1).
 ## Error handling
 
 - Healer loop swallows and logs per-target exceptions (pattern of
-  `ClineAutoRefresh._sweep`); a broken probe never affects serving traffic.
+  `LegacyAutoRefresh._sweep`); a broken probe never affects serving traffic.
 - Probe client never shares the gateway's httpx client or connection pool.
 - All restored state is in-memory; a restart cold-starts (existing router
   semantics).
@@ -173,7 +173,7 @@ Probe `max_tokens` is a module constant (1).
    - `enabled=false` → no task started; start/stop lifecycle clean.
 5. Probation: half-weight WRR placement, graduation on success, demotion on
    failure, `pick_deployment` prefers non-probation.
-6. Regression: existing `test_router.py` / cline / workbuddy suites stay green;
+6. Regression: existing `test_router.py` / legacy / legacy suites stay green;
    request bodies forwarded by the retry loop are byte-identical to today's.
 
 ## Verification gate

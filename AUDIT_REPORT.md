@@ -153,7 +153,7 @@ _complete_via_stream RAISED httpx.ReadError
   key err_count=0 status=active
 ```
 
-No retry, no failover, no key/deployment health accounting. Cline and WorkBuddy are the
+No retry, no failover, no key/deployment health accounting. Legacy and Legacy are the
 `force_stream=True` providers, and their non-streaming surface always takes this path.
 `_pump_once` handles the identical failure correctly (`:1093-1101`).
 
@@ -161,7 +161,7 @@ No retry, no failover, no key/deployment health accounting. Cline and WorkBuddy 
 **File:** `wiwi/core/gateway.py:490-497` vs `:1018-1026`
 **Status:** `FIXED` — the same path now estimates usage when the provider omits it (`estimated=True`), matching the stream pump. Before/after: `0/0, estimated=False, cost=0` → `1/2, estimated=True, cost=3e-06`.
 
-Both Cline (`cline_adapter.py:134`) and WorkBuddy (`workbuddy_adapter.py:245`) pop
+Both Legacy (`legacy_adapter.py:134`) and Legacy (`legacy_adapter.py:245`) pop
 `stream_options`, so upstream never sends usage — the zero case is the normal case.
 The streaming pump falls back to `estimate_tokens_async(..., estimated=True)`; the
 non-streaming reassembly prices the zeros directly. Spend and TPM record 0 while
@@ -215,7 +215,7 @@ OpenRouter were fixed in round 49.
 **File:** `wiwi/providers/nim_adapter.py:253-257`, `wiwi/providers/gemini_adapter.py:218`
 **Status:** `FIXED` — NIM returns early on a non-dict `choices[0]`; Gemini drops a frame whose first candidate is non-dict *before* opening the stream, and skips non-dict `parts` elements.
 
-`{"choices": [null]}` → `openai: []`, `openrouter: []`, `cline: []`, but
+`{"choices": [null]}` → `openai: []`, `openrouter: []`, `legacy: []`, but
 `nvidia-nim` and `gemini`: `AttributeError: 'NoneType' object has no attribute 'get'`
 → 500 + deployment cooldown + key error streak for a frame carrying no semantics.
 The round-49 fix guarded the SSE *frame* but not its first element.
@@ -316,7 +316,7 @@ is rendered nowhere.
 `components/shared/EnterpriseComponents.tsx:801`
 **Status:** `FIXED` — the frontend routes no longer fall through to the marketing landing page.
 
-`/docs/cursor|cline|n8n`, `/blog/<slug>`, `/migration/<slug>`, `/compare/<vendor>`,
+`/docs/cursor|legacy|n8n`, `/blog/<slug>`, `/migration/<slug>`, `/compare/<vendor>`,
 `/legal/privacy` all miss the route table and hit the `path="*"` catch-all → `/`.
 `AUDIT.md` #113 claims a `/docs/*` redirect was added and marks it **fixed**, but
 `grep '"/docs' web/src/main.tsx` returns only the bare `/docs` route — the claimed fix is
@@ -399,12 +399,12 @@ and disk for nothing, plus comments promising filters that do not exist.
 | `cost/pricing.py:45` `CostEngine.register` | tests only; production writes `cost.prices[mid]` directly |
 | `auth/service.py:200` `AuthService.evict` | zero callers anywhere; siblings inline `_cache.pop` |
 | `logging_core/db_sink.py:148` `invalidate_cache` | test-only; the 5 s TTL staleness it was meant to bound is unbounded |
-| `providers/cline_adapter.py:95` `set_header_context` | tests only — `X-Task-ID` is never emitted for a real request |
+| `providers/legacy_adapter.py:95` `set_header_context` | tests only — `X-Task-ID` is never emitted for a real request |
 | `providers/anthropic_adapter.py:40` `_system_text` | zero references; `_system_blocks_or_text` is used |
 | `streaming/resume.py:96` `replay_thinking` | tests only (#118 replaced it with `replay_thinking_parts`) |
 | `streaming/sse.py:79` `iter_sse_events` | dead (already noted in `AUDIT.md`) |
 | `server/app.py:1817` `require_user_dep` | dead; also a trap — a plain function, not a `Depends` |
-| `{cline,opencode,workbuddy}_version.py` `get_version` | no caller; headers use the cached sync getters, refreshed by the workers at `app.py:834-847` — **headers are not stale** |
+| `{legacy,opencode,legacy}_version.py` `get_version` | no caller; headers use the cached sync getters, refreshed by the workers at `app.py:834-847` — **headers are not stale** |
 | `ratelimit/memory.py:41` `_inflight` | assigned once, never read |
 | `ratelimit/redis.py:64` `RedisRateLimiter` | never constructed (`app.py:536` builds the memory limiter) — the dormant half of `AUDIT.md` #31 |
 | `router/router.py:869` `excluded_providers` | never populated; half the cycle-exclusion test is permanently `False` |
@@ -430,9 +430,9 @@ UI.
   `components/landing/*` except `Navbar.tsx`, all of `components/shared/*`, and
   `theme.ts` — ~6.8k LOC of an abandoned `llmgateway.io` port whose live equivalents are
   inlined in `pages/Landing.tsx` and `components/PublicLayout.tsx`.
-- **Unwired API helpers:** `clineAutoConnect` (so the backend
-  `POST /admin/cline/oauth/auto-connect` is unreachable from the SPA — both UIs call
-  `clineLoginUrl` instead) and `getRequestLogsWithLimit`.
+- **Unwired API helpers:** `legacyAutoConnect` (so the backend
+  `POST /admin/legacy/oauth/auto-connect` is unreachable from the SPA — both UIs call
+  `legacyLoginUrl` instead) and `getRequestLogsWithLimit`.
 - **Unused props/types:** `SSEHandlers` (`api/sse.ts:4`), `LatencyRibbon.unitLabel`.
 
 ### Dead-code scan noise (checked, no defect)

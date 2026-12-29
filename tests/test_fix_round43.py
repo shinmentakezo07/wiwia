@@ -398,7 +398,7 @@ def test_openrouter_dict_form_tool_arguments_do_not_crash():
 # ---------------------------------------------------------------------------
 
 def test_healer_probe_treats_200_envelope_error_as_unhealthy():
-    """A 200 body carrying a WorkBuddy error envelope is not HEALTHY.
+    """A 200 body carrying a removed-provider error envelope is not HEALTHY.
 
     Pre-fix ``_probe`` returned HEALTHY on ``status_code == 200`` without
     inspecting the body, so a dead session was restored into rotation

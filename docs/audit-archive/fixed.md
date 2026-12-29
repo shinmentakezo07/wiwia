@@ -24,9 +24,9 @@ up. Regression coverage: `tests/test_fix_round180.py` (22 tests), with rounds
 | 383 | 🟠 High | `HealerSettings` validated only `probation_weight`, so `tick_s: 0` made the paid probe loop a tight busy-spin, `max_probes_per_sweep` had no floor, and `probes_to_restore: 0` restored a key on one lucky probe. The spend knobs now reject the degenerate values (`tick_s`/`probe_timeout_s` > 0, counts ≥ 1, intervals not negative) while small cadences and a `0` minimum interval stay legal |
 | 373 | 🟠 High | Two concurrent `POST /admin/providers` for one name both answered 200 — the duplicate guard ran before the first `await` and nothing reserved the name, so the DB kept the first key and the router the last. Guard + persist + insert are now one critical section under `AppState.provider_create_lock` |
 | 469 | 🟡 Medium | Any upstream 429 cooled the *key*, and the OpenCode free tier shares one `anonymous` sentinel, so one model's blip retired every free deployment for the cooldown. A 429 with no `Retry-After` is now a deployment failure (`deployment_scoped_failure`), charged through `record_fail`, and the credential stays in rotation; a 429 **with** a stated window is still a quota statement and still cools the key — *except* when the body names a quota marker, which is #556 |
-| 424 | 🟡 Medium | Hermes device-code sessions were stashed in the Cline pending map and swept by Cline's single TTL. One generic `AppState.oauth_pending` now holds all three browser flows with a per-session `ttl_s`, swept by `evict_expired_pending()` |
+| 424 | 🟡 Medium | Hermes device-code sessions were stashed in the Legacy pending map and swept by Legacy's single TTL. One generic `AppState.oauth_pending` now holds all three browser flows with a per-session `ttl_s`, swept by `evict_expired_pending()` |
 | 461 | 🟡 Medium | Per-deployment `rpm`/`tpm`/`timeout`/`max_tokens`/`prompt_cache` had no column, so they never survived a backup/restore or the DB overlay. Both DDLs and the `_migrate` ALTER list gained the five columns; `add_deployment` takes them as keyword-only `_UNSET`-defaulted values (a weight edit cannot wipe them, `None` clears one); `load_all`, the startup merge and the backup export/apply all carry them. `delete_deployment` now UPDATEs the tombstone so a detach preserves weight and limits |
-| 462 | 🟠 Medium | A failed Cline OAuth *record* write dropped the replacement single-use grant: the next tick presented the consumed token, got `invalid_grant`, and retired the provider. The rotation is now held in `_pending` and re-persisted by `flush_pending` (sweep) or `_refresh_locked` (401 hook / admin refresh) **before** any new rotation is attempted |
+| 462 | 🟠 Medium | A failed Legacy OAuth *record* write dropped the replacement single-use grant: the next tick presented the consumed token, got `invalid_grant`, and retired the provider. The rotation is now held in `_pending` and re-persisted by `flush_pending` (sweep) or `_refresh_locked` (401 hook / admin refresh) **before** any new rotation is attempted |
 | 532 | 🟡 Medium | All-time `stats.timeseries` bucketing was wrong for any chart with more than one populated bucket: `starts` held one entry per event, so `bisect_right` returned the index after the last equal element and an event in bucket 0 was attributed to bucket N (clamped onto the last day). The index is arithmetic again over the contiguous grid (a deduped `bisect` would compress the gaps) — full entry at the end of this file |
 | 486 | 🟡 Medium | `.admin-btn`/`.admin-input` rendered at ~36/38 px and the shell's sidebar/sign-out controls at 32-42 px, under the binding 44 px touch floor. Raised in the unlayered coarse-pointer block (and `pointer-coarse:` variants on the shell controls); desktop density is unchanged |
 | 377 | 🟠 High | On touch the 88 px stepper painted over the 72 px weight field (its `padding-right` lived in `@layer components` and lost to the caller's `px-*` utility), and a suffixed `NumberInput` lost its `pr-16` because `{...rest}` re-applied the caller's `className` after it. The stepper is now a **sibling** of the input on coarse pointers (unlayered rule), so no padding has to win a layer fight, and `NumberInput` merges the two class names |
@@ -34,7 +34,7 @@ up. Regression coverage: `tests/test_fix_round180.py` (22 tests), with rounds
 
 **Also corrected in this pass (register drift, #340):**
 
-* #411 (Cline OAuth status) was marked open but is fixed — `cline_oauth_status`
+* #411 (Legacy OAuth status) was marked open but is fixed — `legacy_oauth_status`
   falls back to decoding the pool key's JWT (`app.py:6252-6279`).
 * #351 carried a second, stale `**Status: open**` line under its "fixed"
   marker; the guard exists at `wiwi/ir/types.py:412`.
@@ -180,7 +180,7 @@ lands in a downloaded file) · **Status: fixed** — round 169
 
 **Trigger.** `GET /admin/backup` **without** `include_secrets=1`. The export
 sweeps the whole `settings` table and redacts any key starting with
-`_SECRET_SETTING_PREFIX`, which is the single string `"cline_oauth:"`. The
+`_SECRET_SETTING_PREFIX`, which is the single string `"legacy_oauth:"`. The
 Hermes OAuth record is stored under a *different* prefix,
 `"hermes_oauth:<provider>"` (`wiwi/server/app.py:6314`), so it never matches
 the rule and is written verbatim — refresh token and all.
@@ -189,7 +189,7 @@ Reproduced against a live gateway with a synthetic Hermes record:
 
 ```
 include_secrets flag in doc: False
-cline_oauth:mycline   -> {'connected': True, 'email': 'a@b.c', 'redacted': True}
+legacy_oauth:myprovider -> {'connected': True, 'email': 'a@b.c', 'redacted': True}
 hermes_oauth:myhermes -> {'connected': True, 'email': 'a@b.c',
                           'refresh_token': 'REFRESH-SECRET-abc123',
                           'access_token': 'ACCESS-SECRET-def456'}
@@ -203,7 +203,7 @@ are false for Hermes: the record never rides in the keys section at all, and
 its secret rides in the **settings** section regardless of the toggle.
 
 **Fix sketch.** Replace the single-prefix rule with a set of credential-bearing
-prefixes (`cline_oauth:`, `hermes_oauth:`, and any future provider added
+prefixes (`legacy_oauth:`, `hermes_oauth:`, and any future provider added
 alongside them) — or, better, mark a record secret at *write* time (a
 `secret: True` flag on the record) and redact on that flag, so a new OAuth
 provider is covered the day it is added rather than the day someone
@@ -219,7 +219,7 @@ defence must not depend on the writer staying absent.
 hole open for the *next* provider:
 
 1. `_SECRET_SETTING_PREFIX` became `_SECRET_SETTING_PREFIXES`, a tuple
-   naming every credential-bearing prefix (`cline_oauth:`, `hermes_oauth:`),
+   naming every credential-bearing prefix (`legacy_oauth:`, `hermes_oauth:`),
    matched through a new `_is_secret_setting_key` helper.
 2. `_redact_oauth` now strips by **substring** match against
    `_SECRET_RECORD_FIELDS` rather than by equality against three exact
@@ -819,7 +819,7 @@ attachments became indistinguishable to the model.
 audio part (the drop itself is unavoidable — the Messages API has no audio
 content block, and Gemini's `inline_data` audio shape differs from the
 inbound dialects'). Gemini and the OpenAI-wire family (OpenAI, OpenRouter,
-NIM, BAI, Cline, WorkBuddy, Hermes) report the dropped document
+NIM, BAI, Legacy, Legacy, Hermes) report the dropped document
 title/context. Anthropic is exempt from the latter: it has native `title`
 and `context` fields, and a test pins that.
 
@@ -953,8 +953,8 @@ tree before being written down.
 **Trigger:** any upstream that emits an `id:` or `retry:` field line.
 This is legal SSE — those are *fields* of the frame, not payloads.
 
-**Cause.** `allow_unframed` exists so the envelope providers (Cline,
-WorkBuddy), which answer with one whole JSON object per line, are not
+**Cause.** `allow_unframed` exists so the envelope providers (Legacy,
+Legacy), which answer with one whole JSON object per line, are not
 silently discarded. Its implementation, however, was a catch-all: **any**
 line that is not a comment, not `event:` and not `data:` was emitted as an
 immediate data event — including `id:`, `retry:` and any other legal SSE
@@ -1347,9 +1347,9 @@ not cover and that does not exist on the target is dropped rather than left
 dangling — an un-owned key still authenticates (`auth/service.py` exempts
 `owner_id IS NULL`), while a dangling one does not.
 
-### 490. A secret-less backup overwrote a live `cline_oauth:*` record with the redacted placeholder
+### 490. A secret-less backup overwrote a live `legacy_oauth:*` record with the redacted placeholder
 
-**Severity:** 🟠 High (restoring a backup without secrets disconnected the target's working Cline accounts) · **Status: fixed** — round 161 (`tests/test_fix_round161.py`)
+**Severity:** 🟠 High (restoring a backup without secrets disconnected the target's working Legacy accounts) · **Status: fixed** — round 161 (`tests/test_fix_round161.py`)
 **Files:** `wiwi/server/backup.py` (`_apply_settings` — pre-fix it wrote every setting verbatim; `_redact_oauth`, whose docstring already promised the correct behaviour)
 
 The export redacts credential-bearing settings and marks the result
@@ -1428,24 +1428,24 @@ on disk. Logged as `backup_vkey_id_collision_rekeyed`.
 
 ---
 
-## ✅ Fixed — round 160: WorkBuddy refused every Codex / Claude Code request (2026-10-18)
+## ✅ Fixed — round 160: Legacy refused every Codex / Claude Code request (2026-10-18)
 
-Reported verbatim from a Claude Code session routed at a `workbuddy`
+Reported verbatim from a Claude Code session routed at a `legacy`
 deployment::
 
-    API Error: 400 {"error":{"message":"WorkBuddy AI: Illegal API invocation
-    from an unapproved channel — WorkBuddy refuses chats from Codex and
+    API Error: 400 {"error":{"message":"Legacy AI: Illegal API invocation
+    from an unapproved channel — Legacy refuses chats from Codex and
     Claude Code (their system prompt); use it from Hermes, OpenCode or Pi, or
     add another provider to this group","type":"invalid_request_error"}}
 
 Two independent defects, either of which alone produces that failure. 17
 regressions were in `tests/test_fix_round160.py` (file removed with the
-WorkBuddy provider in commit e97ce21).
+Legacy provider in commit e97ce21).
 
 ### 487. The fingerprint rewrite covered one sentence out of seven, and the 400 it caused was terminal
 
 **Severity:** 🟠 High (the provider is unusable from the two clients it is most likely to be bought for, and the gateway had no way to route around it) · **Status: fixed** — round 160 (tests removed with the provider in commit e97ce21)
-**Files:** `wiwi/providers/workbuddy_adapter.py` (`_SANITIZE_FEATURES` :53, `_IDENTITY_REWRITES` :84, `_sanitize_text` :110 — pre-fix the rewrite was one `_REWRITES` entry and the gate listed four literals), `wiwi/providers/base.py` (`_CHANNEL_REFUSAL_MARKERS` :242, the 400 branch :339 in `_classify_provider_status`)
+**Files:** `wiwi/providers/legacy_adapter.py` (`_SANITIZE_FEATURES` :53, `_IDENTITY_REWRITES` :84, `_sanitize_text` :110 — pre-fix the rewrite was one `_REWRITES` entry and the gate listed four literals), `wiwi/providers/base.py` (`_CHANNEL_REFUSAL_MARKERS` :242, the 400 branch :339 in `_classify_provider_status`)
 
 `_sanitize_text` exists to break the *verbatim template match* the upstream
 moderation runs against an unapproved client's system prompt. Pre-fix it rewrote
@@ -1485,7 +1485,7 @@ load-bearing:
   and the model still needs its own instructions intact.
 - **The classifier branch is keyed on the vendor's wording, not the provider
   name.** `unapproved channel` / `illegal api invocation` is a phrase a second
-  vendor can reuse; keying on `workbuddy` would have left the next one broken.
+  vendor can reuse; keying on `legacy` would have left the next one broken.
 
 Second defect: even with a clean request shape, an unapproved-channel refusal is
 per-*deployment*, so another deployment in the same model group can serve the
@@ -1502,26 +1502,26 @@ to (`docs/UPSTREAM_DIAGNOSIS.md`, step 0). The branch sits *after* the
 context-window check, so a 400 that is both a channel refusal and a
 too-long-context keeps its own more specific `context_window_exceeded`.
 
-## ✅ Fixed — round 159: WorkBuddy accounts could not be created without an out-of-band auth file (2026-10-18)
+## ✅ Fixed — round 159: Legacy accounts could not be created without an out-of-band auth file (2026-10-18)
 
-Reported as "the WorkBuddy login URL is wrong". It was not wrong — there was no
-login URL. The `workbuddy` provider had no browser-login flow at all, so the only
-way to create an account was `/import` with a `workbuddy2api`-style `auths/` JSON
+Reported as "the Legacy login URL is wrong". It was not wrong — there was no
+login URL. The `legacy` provider had no browser-login flow at all, so the only
+way to create an account was `/import` with a `legacy2api`-style `auths/` JSON
 that the operator had to obtain from a *different* client, on another machine.
-`cline` (`build_auth_url`) and `hermes` (`request_device_code`) both ship a login
-flow; WorkBuddy was the one OAuth-ish provider that did not. 20 regressions
+`legacy` (`build_auth_url`) and `hermes` (`request_device_code`) both ship a login
+flow; Legacy was the one OAuth-ish provider that did not. 20 regressions
 were in `tests/test_fix_round159.py` (file removed with the provider in
 commit e97ce21).
 
-### 485. The `workbuddy` provider shipped no browser-login flow, so `authUrl` had nowhere to come from
+### 485. The `legacy` provider shipped no browser-login flow, so `authUrl` had nowhere to come from
 
 **Severity:** 🟠 High (a fresh operator cannot connect the provider from wiwi at all — the credential must be harvested out-of-band first) · **Status: fixed** — round 159 (tests removed with the provider in commit e97ce21)
-**Files:** `wiwi/providers/workbuddy_auth.py` (`accepted_auth_url` :372, `start_login` :425, `poll_login` :508), `wiwi/server/app.py` (`/admin/workbuddy/login/start` :6921, `/admin/workbuddy/login/poll` :6975), `web/src/api/client.ts` (`workbuddyLoginStart` :621, `workbuddyLoginPoll` :628), `web/src/api/types.ts` (login types :440), `web/src/pages/WorkBuddyAccounts.tsx` (`LoginDialog` :206)
+**Files:** `wiwi/providers/legacy_auth.py` (`accepted_auth_url` :372, `start_login` :425, `poll_login` :508), `wiwi/server/app.py` (`/admin/legacy/login/start` :6921, `/admin/legacy/login/poll` :6975), `web/src/api/client.ts` (`legacyLoginStart` :621, `legacyLoginPoll` :628), `web/src/api/types.ts` (login types :440), `web/src/pages/LegacyAccounts.tsx` (`LoginDialog` :206)
 
-`workbuddy_auth.py` could already *refresh* a WorkBuddy credential and could
+`legacy_auth.py` could already *refresh* a Legacy credential and could
 parse one, but nothing in it could *obtain* one. There was no `start_login`, no
 `poll_login`, no auth-URL allowlist, and no admin route — the three legs that
-Cline and Hermes each own. The operator-visible symptom is a `docs_url`
+Legacy and Hermes each own. The operator-visible symptom is a `docs_url`
 (`wiwi/router/router.py`, `https://www.codebuddy.cn`) that looks like a login
 link in the provider row but is the CN *web* Origin, not something a CLI login
 can be driven against.
@@ -1535,7 +1535,7 @@ code inside a 200, the same envelope quirk the chat leg has);
 `GET {base}/v2/plugin/login/account?state=…` with the access token as bearer
 gives uid/nickname/enterpriseId. Verified live in both realms: the login page is
 on the **API host itself** — `https://copilot.tencent.com/login?platform=CLI&state=…`
-(CN) and `https://www.workbuddy.ai/login?platform=CLI&state=…` (global) — so
+(CN) and `https://www.legacy.ai/login?platform=CLI&state=…` (global) — so
 `www.codebuddy.cn` is never the URL to hand an operator.
 
 Three properties of the fix are load-bearing, because each is somewhere the
@@ -1544,15 +1544,15 @@ naive version would have gone wrong:
 - **The `authUrl` is relayed from the upstream, never composed.** It carries the
   upstream's own `state`, and a pinned string breaks the day Tencent moves the
   page. `accepted_auth_url` host-allowlists the answer (`copilot.tencent.com`,
-  `www.workbuddy.ai`, `www.codebuddy.cn`; https only) so a hostile or misrouted
+  `www.legacy.ai`, `www.codebuddy.cn`; https only) so a hostile or misrouted
   reply cannot turn the admin console into an open redirector — the SPA opens
   whatever comes back.
 - **The SPA polls with a wiwi-side token, not the upstream `state`.** The
   upstream identifier is the one the token leg authenticates with, so it stays
   server-side; the pending session lives in the shared `oauth_pending` store
-  (renamed from `cline_pending` in round 180, #424) as
-  `{"kind": "workbuddy_login", "provider", "realm", "state", "created_at",
-  "ttl_s"}` and is told apart from the Cline/Hermes entries by `"kind"`.
+  (renamed from `legacy_pending` in round 180, #424) as
+  `{"kind": "legacy_login", "provider", "realm", "state", "created_at",
+  "ttl_s"}` and is told apart from the Legacy/Hermes entries by `"kind"`.
 - **A poll that finds the login still pending does not consume the session**
   (almost every first poll lands before the human has typed a password), while
   success and every terminal error do — and the provider *type* is checked
@@ -1561,13 +1561,13 @@ naive version would have gone wrong:
   `/login/poll`, not by `/login/start`: a login nobody approves must leave no
   trace.
 
-**Consequence:** an operator now connects WorkBuddy from the console the way
-they connect Cline and Hermes, with no out-of-band file.
+**Consequence:** an operator now connects Legacy from the console the way
+they connect Legacy and Hermes, with no out-of-band file.
 
 ### 486. Every `.admin-btn` / `.admin-input` in the console renders under the binding 44 px touch target
 
 **Severity:** 🟡 Medium (a binding house rule is violated console-wide; cost is mis-taps on a phone, not data loss) · **Status: fixed** — round 180 (`web/src/styles.css`, `web/src/components/Layout.tsx`)
-**Files:** `web/src/styles.css` (`.admin-input` :452 `padding: 8px 12px` → ~38 px, `.admin-btn` :580 `padding: 7px 14px` → ~36 px); unfixed examples in the app shell around `web/src/pages/WorkBuddyAccounts.tsx` (`Close sidebar` 36×36, sidebar nav 237×42, `Sign out` 40×32, `Open sidebar` 40×40)
+**Files:** `web/src/styles.css` (`.admin-input` :452 `padding: 8px 12px` → ~38 px, `.admin-btn` :580 `padding: 7px 14px` → ~36 px); unfixed examples in the app shell around `web/src/pages/LegacyAccounts.tsx` (`Close sidebar` 36×36, sidebar nav 237×42, `Sign out` 40×32, `Open sidebar` 40×40)
 
 Measured, not eyeballed, on the running console at 375×812 with
 `getBoundingClientRect()`: the two shared classes land at ~36 px and ~38 px,
@@ -2015,9 +2015,9 @@ each other after a report of bugs in the refresh logic. One entry, #471.
 **Severity:** 🟠 High · **Status: fixed** — round 153 (`tests/test_fix_round153.py`; found and fixed 2026-10-15)
 **Files:** `wiwi/providers/hermes_auto_refresh.py:366` (`_workers`), `:367-381` (`_worker_for`)
 
-AUDIT #451 moved Cline and WorkBuddy's module-global `_workers` fallback off
-raw `id(state)` — Cline to a `weakref`-carrying entry that prunes dead
-referents, WorkBuddy to a cache anchored **on the state object** itself. Both
+AUDIT #451 moved Legacy and Legacy's module-global `_workers` fallback off
+raw `id(state)` — Legacy to a `weakref`-carrying entry that prunes dead
+referents, Legacy to a cache anchored **on the state object** itself. Both
 call out why: `id()` is not unique for a process lifetime, so a re-created
 `AppState` could be handed a worker bound to a *dead* state and inherit its
 locks, dead circuits and stale generation counters.
@@ -2061,7 +2061,7 @@ Two distinct failures, both confirmed by execution:
    and the inherited generation counter is the counter that guards the
    single-use refresh grant against double presentation (AUDIT #169).
 
-Fix mirrors WorkBuddy's (the stronger of the two): anchor the fallback worker on
+Fix mirrors Legacy's (the stronger of the two): anchor the fallback worker on
 the state object itself, so it becomes unreachable — and collectable — the
 moment the state dies. No module global, no `id()` at all, so neither failure
 mode has anything to attach to. `AppState` is a normal class, so `setattr`
@@ -2181,7 +2181,7 @@ and a live call: ``agent_key`` is the **same JWT** as ``access_token``
 single-token bearer is correct and no ``agent_key`` handling is needed. The gap
 was purely account multiplicity.
 
-Fix mirrors the WorkBuddy per-key-credential precedent. Each pool key's secret
+Fix mirrors the Legacy per-key-credential precedent. Each pool key's secret
 is a ``hermes:<json>`` blob (access + refresh + expiry + email label); the
 adapter resolves the bearer from it (a bare ``hermes:<token>`` still works for
 paste-a-token). ``HermesAutoRefresh`` now keys its locks, generation counters
@@ -2213,16 +2213,16 @@ Found by comparing the three OAuth providers' refresh machinery. One entry,
 
 **Severity:** 🟠 High · **Status: fixed** — round 134 (`tests/test_fix_round134.py`; found and fixed 2026-10-12)**Files:** (new) `wiwi/providers/hermes_auto_refresh.py`; `wiwi/server/app.py:1216` (lifespan wiring), `:1247-1260` (sweeper + 401 hook), `AppState.__init__` + teardown
 
-Cline and WorkBuddy each refresh proactively (a background sweeper that rotates
+Legacy and Legacy each refresh proactively (a background sweeper that rotates
 tokens inside the lead window) **and** on demand (a gateway 401 hook). Hermes
 shipped with neither: `wiwi/providers/hermes_oauth.py` exposes a working
 `refresh_access_token`, and the admin API calls it from
 `/admin/hermes/oauth/refresh` (`app.py:6037`), but nothing rotated a token
-automatically. The lifespan block (`app.py:1216`) wires `ClineAutoRefresh`,
-`WorkBuddyAutoRefresh`, their 401 hooks (`gw._on_demand_cline_refresh`,
-`gw._on_demand_refresh_hooks["workbuddy"]`) — and has no Hermes equivalent.
+automatically. The lifespan block (`app.py:1216`) wires `LegacyAutoRefresh`,
+`LegacyAutoRefresh`, their 401 hooks (`gw._on_demand_legacy_refresh`,
+`gw._on_demand_refresh_hooks["legacy"]`) — and has no Hermes equivalent.
 
-An access token that expired — or was invalidated upstream, the way Cline
+An access token that expired — or was invalidated upstream, the way Legacy
 sometimes 401s a still-valid JWT (the AUDIT round-7 trigger) — mid-session
 produced a hard 401 to the caller with no rotation. Under the default
 `failover_mode == "any_error"` that 401 charged the key's error streak, and a
@@ -2230,7 +2230,7 @@ produced a hard 401 to the caller with no rotation. Under the default
 (default 5) retires a healthy key after ~3 expired turns. On a Hermes pool with
 one key, every request then fails with "all keys cooling".
 
-Fix mirrors the Cline refresher exactly: a 60 s sweeper rotating tokens inside
+Fix mirrors the Legacy refresher exactly: a 60 s sweeper rotating tokens inside
 `hermes_oauth.REFRESH_LEAD_S`, plus a 401 hook rotating unconditionally. Both
 funnel through one `HermesAutoRefresh` worker (`_worker_for`) so they share one
 per-provider lock and one `CircuitBreaker` — Nous returns a fresh
@@ -2462,10 +2462,10 @@ the whole console (`test_a_restored_gateway_is_still_usable` now does exactly
 that, hitting eight `/admin/*` reads after a restore). A restore's real test is
 "is the result still a working gateway", not "does the data match".
 
-### 420. WorkBuddy account export silently did nothing in Firefox
+### 420. Legacy account export silently did nothing in Firefox
 
 **Severity:** ⚪ Low · **Status: fixed** — round 129 (`web/src/api/backup.ts`)
-**Files:** `web/src/pages/WorkBuddyAccounts.tsx:276-281` (pre-fix)
+**Files:** `web/src/pages/LegacyAccounts.tsx:276-281` (pre-fix)
 
 The export handler built an anchor, set `href`/`download`, and called
 `.click()` — but never appended it to the document:
@@ -2473,14 +2473,14 @@ The export handler built an anchor, set `href`/`download`, and called
 ```js
 const a = document.createElement("a");
 a.href = url;
-a.download = `workbuddy-auths-${...}.json`;
+a.download = `legacy-auths-${...}.json`;
 a.click();                    // <-- no appendChild, no remove
 URL.revokeObjectURL(url);
 ```
 
 Chrome tolerates a click on a detached element; **Firefox does not**, and
 ignores it silently. The button reports success, the network tab shows
-nothing, and no file appears. WorkBuddy's OAuth tokens are the one account
+nothing, and no file appears. Legacy's OAuth tokens are the one account
 type an operator cannot re-derive, so a silently empty export is the worst
 possible failure mode for exactly the page that holds them.
 
@@ -2508,20 +2508,20 @@ cards, add-account dialog), two new modules `web/src/pages/oauth-shared.tsx` (co
 flow, status, callback banner) and `web/src/pages/oauth-routing.tsx` (routing + default
 models), plus additive primitives in `web/src/components/ui.tsx` and `styles.css`.
 
-### 399. Cross-account routing pool deploys to *disconnected* Cline accounts
+### 399. Cross-account routing pool deploys to *disconnected* Legacy accounts
 
 **Severity:** 🟡 Medium (silent misconfiguration; the deployment 401s on first use) · **Status: fixed**
 **Files:** `web/src/pages/OAuthProviders.tsx` (old `:739-741` unfiltered `providers` prop,
 `:757-763` `createPool` loop, `:961-968` gate on `providers.length >= 2` rather than
 connected count)
-**Fix:** statuses hoisted to a page-level `useClineStatusIndex`; `createPool` now iterates
+**Fix:** statuses hoisted to a page-level `useLegacyStatusIndex`; `createPool` now iterates
 only connected accounts, and the helper copy names how many were skipped.
 
 Deliberately **client-side only**. `connected: false` means only "there is no
-`cline_oauth:<name>` row in the settings table", which is also true of a Cline account
+`legacy_oauth:<name>` row in the settings table", which is also true of a Legacy account
 provisioned from YAML or import that holds a perfectly valid key — so
 `POST /admin/model-groups/{name}/deployments` (`wiwi/server/app.py:4492`) must *not*
-reject such a provider. Gating it server-side would break config-only Cline deployments.
+reject such a provider. Gating it server-side would break config-only Legacy deployments.
 
 ### 400. The routing-strategy toggle on the OAuth page mutated **global** router state
 
@@ -2560,8 +2560,8 @@ the selection with no warning. The same bug class was already recorded unnumbere
 **Severity:** 🟡 Medium (dead primary button; two same-sounding operations with different
 server semantics) · **Status: fixed**
 **Files:** old `web/src/pages/OAuthProviders.tsx:687-715`;
-`wiwi/server/app.py:4357-4399` (PUT only *adds*, via `_apply_cline_default_models`)
-vs `:4404-4451` (DELETE pops the whole `cline:<id>` group)
+`wiwi/server/app.py:4357-4399` (PUT only *adds*, via `_apply_legacy_default_models`)
+vs `:4404-4451` (DELETE pops the whole `legacy:<id>` group)
 **Fix:** Save is now enabled whenever the list is dirty, including at zero, with an
 `aria-describedby` hint and an explicit `Alert` when zero is the confusing state; the
 destructive path is renamed "Remove all defaults" (see #404).
@@ -2571,17 +2571,17 @@ permanently disabled primary button, and the only escape — "Clear all" — is 
 different server path. Even clicking it would not have removed the existing deployments,
 because `PUT []` only persists an empty list; the UI implied otherwise.
 
-### 403. The Cline callback banner was dropped when `cline_provider` was absent, and could not be dismissed
+### 403. The Legacy callback banner was dropped when `legacy_provider` was absent, and could not be dismissed
 
-**Severity:** ⚪ Low (dormant path today, but it is the only UI for `/cline/oauth/callback`)
+**Severity:** ⚪ Low (dormant path today, but it is the only UI for `/legacy/oauth/callback`)
 · **Status: fixed**
 **Files:** old `web/src/pages/OAuthProviders.tsx:108` / `:117` (`?? ""`),
 `:991-993` (`callbackResult?.provider === p.name ? … : null`), `:308-328` (no dismiss)
 **Fix:** rendered once at page level with a dismiss button, so there is no key to mismatch.
 
-Worse than hidden: `_stripClineParams` had already deleted the params from the URL before
-the match was attempted, so a missing `cline_provider` destroyed the result rather than
-merely failing to show it. The old code also made `cline_provider` a *routing key*, which
+Worse than hidden: `_stripLegacyParams` had already deleted the params from the URL before
+the match was attempted, so a missing `legacy_provider` destroyed the result rather than
+merely failing to show it. The old code also made `legacy_provider` a *routing key*, which
 is what made it fragile; it is now message text only.
 
 ### 404. "Clear all" ran N destructive requests with no confirmation
@@ -2596,7 +2596,7 @@ model count. The serialized `for … await` loop is preserved byte-identically �
 The inconsistency was stark: a reversible single-request action got a confirmation modal
 while an irreversible multi-request one did not.
 
-### 405. A failed Cline status poll rendered as "not connected"
+### 405. A failed Legacy status poll rendered as "not connected"
 
 **Severity:** 🟡 Medium (a gateway blip is indistinguishable from a genuine disconnect)
 · **Status: fixed**
@@ -2607,11 +2607,11 @@ while an irreversible multi-request one did not.
 `expires soon` / `not connected` — and a Retry control beside it.
 
 This branch fires on a real condition, not just a theoretical one:
-`GET /admin/cline/oauth/status` returns 404 for an unknown provider
+`GET /admin/legacy/oauth/status` returns 404 for an unknown provider
 (`wiwi/server/app.py:5692-5698`), so a provider removed from the router mid-poll reported
 itself as "not connected" and offered a full re-connect flow.
 
-### 406. `window.open` for the Cline login had no popup-blocker handling and no copy fallback
+### 406. `window.open` for the Legacy login had no popup-blocker handling and no copy fallback
 
 **Severity:** ⚪ Low · **Status: fixed**
 **Files:** old `web/src/pages/OAuthProviders.tsx:239` and
@@ -2654,15 +2654,15 @@ was previously silent to assistive technology.
 
 **Severity:** ⚪ Low (documentation defect that hides a real constraint) · **Status: fixed**
 **Files:** old `web/src/pages/OAuthProviders.tsx:6-8`, contradicting its own comment at
-`:229-233`; `wiwi/providers/cline_oauth.py:41-45`; `REMINDERS.md:99-108`
+`:229-233`; `wiwi/providers/legacy_oauth.py:41-45`; `REMINDERS.md:99-108`
 **Fix:** the new `oauth-shared.tsx` header states plainly that no one-click path exists and
 why. The UI now presents the manual three-step flow as the designed path rather than
-labelling a button "Connect with Cline" and describing the manual requirement only in body
+labelling a button "Connect with Legacy" and describing the manual requirement only in body
 copy 350 lines below.
 
-`build_auth_url` sends `callback_url` and `redirect_uri`, but Cline's Google OAuth ignores
-both and lands the browser on `https://app.cline.bot/auth/callback?code=…`. The gateway's
-`GET /cline/oauth/callback` (`wiwi/server/app.py:5610`) therefore never fires, and the
+`build_auth_url` sends `callback_url` and `redirect_uri`, but Legacy's Google OAuth ignores
+both and lands the browser on `https://app.legacy.bot/auth/callback?code=…`. The gateway's
+`GET /legacy/oauth/callback` (`wiwi/server/app.py:5610`) therefore never fires, and the
 whole `auto-connect` + state-token + banner pipeline is dormant by design.
 
 ### 412. `Dialog`'s focus effect re-ran on every parent render, yanking focus to the trigger
@@ -2693,25 +2693,25 @@ renders a distinct "Copy failed" state instead of "Copied". `CopyButton` also ac
 floor without reimplementing it.
 
 The clipboard API rejects on an insecure context or a denied permission. Since the whole
-Cline connect flow now depends on this button as the fallback when the login link cannot be
+Legacy connect flow now depends on this button as the fallback when the login link cannot be
 opened, a false "Copied" would be worse than an error.
 
 ---
 
-### 411. `/admin/cline/oauth/status` reads a settings row that a credential-provisioned account never creates
+### 411. `/admin/legacy/oauth/status` reads a settings row that a credential-provisioned account never creates
 **Severity:** 🟠 High (the console reports real, credentialed accounts as disconnected) · **Status: fixed** — re-verified 2026-10-29 (round 180); the fallback exists at `app.py:6252-6279`
-**Files:** `wiwi/server/app.py:5692-5715` (`cline_oauth_status`), reading
-`config_store` key `cline_oauth:<provider>` minted at `:5465-5466`; credentials actually live
+**Files:** `wiwi/server/app.py:5692-5715` (`legacy_oauth_status`), reading
+`config_store` key `legacy_oauth:<provider>` minted at `:5465-5466`; credentials actually live
 in `provider_keys` (written by `connect` at `:5520`)
-**Fix:** have `cline_oauth_status` fall back to inspecting the account's pool keys — decode
-the stored JWT's `exp` (and `email` claim) when no `cline_oauth:<name>` row exists, and
+**Fix:** have `legacy_oauth_status` fall back to inspecting the account's pool keys — decode
+the stored JWT's `exp` (and `email` claim) when no `legacy_oauth:<name>` row exists, and
 report that credential as expired rather than absent.
 
-**Observed on a live install (2026-10-11).** Three Cline accounts each hold a real
+**Observed on a live install (2026-10-11).** Three Legacy accounts each hold a real
 WorkOS-issued JWT in `provider_keys`, with distinct `email`/`sub`/`sid` claims, all
 `exp`ired 25–32 days earlier. The `settings` table is empty, so every status lookup misses
 and all three report `{"connected": false}` — while remaining `healthy: true`, still holding
-a pool key, and still serving ten live deployments across two `cline:*` routing groups.
+a pool key, and still serving ten live deployments across two `legacy:*` routing groups.
 The console has no way to express "expired credential that is still deployed", and this
 entry is the reason the redesign distinguishes the states it can actually observe.
 
@@ -3123,7 +3123,7 @@ index='0'  openai    : ToolCallOpen(index='0', ...)   <- str where contract says
 ```
 
 **Consequence:** affects all four OpenAI-wire types (`openai`,
-`openai-compatible`, `gmicloud`, `bai`) plus `cline`, `workbuddy`,
+`openai-compatible`, `gmicloud`, `bai`) plus `legacy`, `legacy`,
 `nvidia-nim`, and the opencode chat route, since all inherit this path. A
 hashable-wrong index (`"0"`) is a second, quieter bug: `0` and `"0"` key
 different dicts, so one provider call can split across two tool blocks.
@@ -3499,7 +3499,7 @@ mutation calls `Router.rebuild_cross_provider_pools`, which recreates the
 `_CrossProviderWRR` object (and so its cursor dict) from scratch.
 
 All **eight** current mutation sites honour that contract — the four admin
-deployment endpoints, the Cline default-model reconciler, the startup DB loader,
+deployment endpoints, the Legacy default-model reconciler, the startup DB loader,
 the provider importer, and `_build` — so there is **no live bug**. But the
 contract is unenforced and spread across unrelated modules, and a future
 membership edit that forgot to rebuild would leave an orphaned key behind. Two
@@ -3866,7 +3866,7 @@ Pinned by `tests/test_fix_round109.py` (6 of its 7 tests failed before the fix).
 **Severity:** 🟡 Medium · **Status: fixed**
 **Files:** `wiwi/config.py` (`_interpolate`, `GeneralSettings`), `wiwi.yaml.example`
 
-Round 106 gated the session cookie's `Secure` flag and the Cline OAuth callback
+Round 106 gated the session cookie's `Secure` flag and the Legacy OAuth callback
 scheme on `general_settings.trusted_proxies`. That list was settable **only** by
 editing `wiwi.yaml`:
 
@@ -4025,7 +4025,7 @@ admins now own their keys.
 
 ## ✅ Fixed — round 105 (2026-09-28)
 
-Playground wrapper (introduced in round 103), plus the Cline auto-connect
+Playground wrapper (introduced in round 103), plus the Legacy auto-connect
 callback URL. Every finding reproduced against the pre-fix source and pinned
 by `tests/test_fix_round105.py`.
 ### 308. The playground bearer cache was never cleared and never bounded
@@ -4071,15 +4071,15 @@ across all admins at once.
   Verified this does not newly expose admins to `max_keys_per_user` (default
   50, versus a playground alias cap of 5 that is trimmed first).
 
-### 311. The Cline OAuth callback URL was built from the untrusted ASGI scheme
+### 311. The Legacy OAuth callback URL was built from the untrusted ASGI scheme
 
 **Severity:** 🟡 Medium · **Status: fixed**
-**File:** `wiwi/server/app.py` — `_request_base` (serves `_cline_oauth_auto_connect`)
+**File:** `wiwi/server/app.py` — `_request_base` (serves `_legacy_oauth_auto_connect`)
 
 **What:** `_request_base` composed `f"{request.url.scheme or 'https'}://{host}"`.
 That is the same untrusted input as #310: behind an external TLS terminator
 (uvicorn only maps `X-Forwarded-Proto` for `forwarded_allow_ips`) the scheme is
-http, so the `callback_url` handed to Cline in the auto-connect flow was emitted
+http, so the `callback_url` handed to Legacy in the auto-connect flow was emitted
 as `http://…` and the authorization code came back over plaintext. `public_url`
 masked it only where the operator had set it; the default path was wrong.
 
@@ -4531,7 +4531,7 @@ pane header's "all selected" badge and its select-all/clear button.
 
 **Trigger:** a search whose results span a model_id registered under more than
 one provider — real in this data (`glm-5.3-flash` is deployed under `civ`,
-`cov` and `pai`; `cline-free/solar-pro4` under `22`, `3` and `shinm`).
+`cov` and `pai`; `legacy-free/solar-pro4` under `22`, `3` and `shinm`).
 
 **Consequence:** `allOn` was computed over a flat list of bare `model_id`
 strings, so a single provider's copy satisfied `every()` for every occurrence of
@@ -4660,7 +4660,7 @@ https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion.md.
 `wiwi/streaming/sse.py` (`LineSSEParser`), `wiwi/core/recovery.py`
 (`_body_is_error_envelope`).
 
-**Trigger:** a streaming client against Cline or WorkBuddy — both
+**Trigger:** a streaming client against Legacy or Legacy — both
 `force_stream`, so the envelope shape reaches every streaming caller — or a
 health probe classifying one of their 200 bodies.
 
@@ -4802,7 +4802,7 @@ reconnect-skip scenario, single-frame and no-frame pass-through).
 
 **Where:** `wiwi/core/gateway.py` — `_complete_via_stream`.
 
-**Trigger:** a `force_stream` provider (Cline, WorkBuddy) whose body ends with
+**Trigger:** a `force_stream` provider (Legacy, Legacy) whose body ends with
 no `finish_reason` and no `[DONE]` — an abrupt close mid-turn.
 
 **Consequence:** `aiter_lines` ends cleanly on an abrupt close rather than
@@ -4818,7 +4818,7 @@ pump's `_price_partial` had no counterpart here.
 one bills the partial delivery and raises a retryable
 `api_connection_error` so failover takes over. `CancelledError` and mid-read
 exceptions bill the partial first (the cancel path shielded). Also fixed: a body
-line with no SSE field prefix — how the Cline/WorkBuddy envelope providers
+line with no SSE field prefix — how the Legacy/Legacy envelope providers
 answer a "streaming" request — was silently dropped by `LineSSEParser` (not a
 comment, `event:`, or `data:`), losing the whole turn; it is now fed to the
 adapter as a data frame, which surfaced as a real regression in
@@ -4920,7 +4920,7 @@ delta type, so the split invariant has an executable specification.
 
 Fixed in `wiwi/core/recovery.py`: `_body_is_error_envelope` now recognizes the
 Anthropic (`{"type":"error","error":{…}}`) and OpenAI (`{"error":{…}}`) error
-bodies in addition to WorkBuddy's `{"code": N, "msg": …}` envelope — previously
+bodies in addition to Legacy's `{"code": N, "msg": …}` envelope — previously
 those 200s decoded into an empty-but-successful turn with no exception and no
 signal, so the healer called a dead key HEALTHY and restored it.
 Regression tests: `tests/test_fix_round91.py`. Gate: `2434 passed`, `ruff` clean.
@@ -4945,7 +4945,7 @@ Regression tests: `tests/test_fix_round91.py`. Gate: `2434 passed`, `ruff` clean
 `_body_is_error_envelope` (`wiwi/core/recovery.py:133`).
 
 **What:** `probe_verdict(status, body)` recognized exactly one class of 200
-business error — WorkBuddy's `{"code": <non-zero>, "msg": …}` envelope — and
+business error — Legacy's `{"code": <non-zero>, "msg": …}` envelope — and
 nothing else. An Anthropic- or OpenAI-shaped upstream that answers HTTP 200 with
 its own dialect's error object was declared HEALTHY.
 
@@ -4973,7 +4973,7 @@ but only bodies in the shapes that were already handled.
 
 **Fix (as applied):** `_body_is_error_envelope` recognizes the Anthropic
 (`{"type":"error","error":{…}}`) and OpenAI (`{"error":{message|type|code|param}}`)
-shapes by their own structural markers, in addition to WorkBuddy's envelope.
+shapes by their own structural markers, in addition to Legacy's envelope.
 Deliberately **shape-based rather than adapter-owned**: `probe_verdict` is a
 pure synchronous classifier with no adapter in scope, the shapes are unambiguous
 by their markers, and recognition keys on structure — never on a
@@ -4990,7 +4990,7 @@ requires *any* of `message`/`type`/`code`/`param` inside a non-empty
 reachable as a success from any provider in `PROVIDER_TYPES`, and the fleet's
 own decoders are *stricter-blind* than this classifier: they treat any
 non-empty `{"error": {...}}` as an error with no marker check at all
-(`openai_adapter.py:520`, `cline_adapter.py:153`, `gemini_adapter.py:298`, which
+(`openai_adapter.py:520`, `legacy_adapter.py:153`, `gemini_adapter.py:298`, which
 reads the inner `code` as a *status*), so a 200 body of that shape already
 becomes a `StreamError` one layer down. Recognition here is therefore narrower
 than what the adapters already do with the same bytes.
@@ -5009,7 +5009,7 @@ reason claimed.
 
 **Second half of the fix — the SSE frame (found in whole-branch review).** The
 force-stream arm was the difference between the fix working and not working on
-`cline`/`workbuddy`/`opencode`, which all set `force_stream`: their probe
+`legacy`/`legacy`/`opencode`, which all set `force_stream`: their probe
 returns SSE even on HTTP 200, so the error object arrives **inside a `data:`
 line**, not as a bare JSON body. Verified against the verbatim pre-fix source
 (`git show 365dd2c:wiwi/core/recovery.py`), which is unambiguous — the SSE path
@@ -5105,7 +5105,7 @@ transport: { baseUrl: "https://opencode.ai", forceStream: true, ... }
 ```
 
 `OpencodeAdapter` is wiwi's transport for the same gateway and shipped the
-opposite declaration, while Cline and WorkBuddy — streaming-only upstreams for
+opposite declaration, while Legacy and Legacy — streaming-only upstreams for
 the same structural reason — both declare `force_stream = True`.
 
 **Fix:** declare `force_stream = True` and force `body["stream"] = True` in
@@ -5287,7 +5287,7 @@ sending no credential at all — so `headers()` now emits one `log.debug` line
 naming the route and the chosen scheme (`opencode_credential_scheme`), and a
 mirror line for the sentinel path (`opencode_credential_omitted`, with
 `reason="anonymous_sentinel"`). The key value is never logged (only
-`label=key.label`, matching `workbuddy_adapter.py:179`). This turns a
+`label=key.label`, matching `legacy_adapter.py:179`). This turns a
 misconfigured route from a probe matrix into a one-line log read.
 
 **Status: fixed** — `tests/test_fix_round72.py` (8 tests: messages scheme,
@@ -5434,7 +5434,7 @@ Also fixed (round 41, continued):
 | 77 | OpenCode clears per-stream tool state on `response.failed` | `wiwi/providers/opencode_adapter.py` | `test_opencode_failed_clears_resp_tools` |
 | 79 | A cleanly completed stream graduates a probation deployment | `wiwi/core/gateway.py` | `test_streaming_success_graduates_probation_deployment` |
 | 85 | Non-string provider key secret rejected with 400 on all write paths | `wiwi/server/app.py` | `test_provider_key_non_string_secret_rejected` |
-| 87 | Unknown WorkBuddy business envelope is retryable (failover runs) | `wiwi/providers/workbuddy_adapter.py` | `test_workbuddy_unknown_envelope_is_retryable` |
+| 87 | Unknown Legacy business envelope is retryable (failover runs) | `wiwi/providers/legacy_adapter.py` | `test_legacy_unknown_envelope_is_retryable` |
 | 88 | NIM synthesizes an Open for args-before-id and adopts a later real id | `wiwi/providers/nim_adapter.py` | `test_nim_synthesized_open_adopts_later_real_id` |
 
 All 38 round-41 tests were verified to fail against the pre-fix source.
@@ -5484,16 +5484,16 @@ All new round-42 tests were verified to fail against the pre-fix source.
 
 The round-44 findings below were implemented and verified green (`1556 passed`,
 `ruff` clean). Each fix had a regression test in `tests/test_fix_round44.py`;
-the file was removed with the WorkBuddy provider in commit e97ce21.
+the file was removed with the Legacy provider in commit e97ce21.
 
 | # | Fix | File(s) | Test |
 |---|---|---|---|
-| 111 | WorkBuddy `User-Agent` tracks the live CodeBuddy CLI version (npm-polled, 5-min TTL) | `wiwi/providers/workbuddy_version.py` (new), `wiwi/providers/workbuddy_auth.py`, `wiwi/server/app.py` (lifespan) | `test_headers_use_live_codebuddy_version`, `test_gateway_sends_live_user_agent_upstream` |
-| 112 | Bare-token WorkBuddy requests carry `User-Agent` + `X-Requested-With` instead of leaking httpx's own UA | `wiwi/providers/workbuddy_adapter.py` (`headers`) | `test_bare_token_path_carries_live_user_agent` |
+| 111 | Legacy `User-Agent` tracks the live CodeBuddy CLI version (npm-polled, 5-min TTL) | `wiwi/providers/legacy_version.py` (new), `wiwi/providers/legacy_auth.py`, `wiwi/server/app.py` (lifespan) | `test_headers_use_live_codebuddy_version`, `test_gateway_sends_live_user_agent_upstream` |
+| 112 | Bare-token Legacy requests carry `User-Agent` + `X-Requested-With` instead of leaking httpx's own UA | `wiwi/providers/legacy_adapter.py` (`headers`) | `test_bare_token_path_carries_live_user_agent` |
 
-Both fixes descend from the same root: the WorkBuddy provider's client
+Both fixes descend from the same root: the Legacy provider's client
 fingerprint was a hardcoded constant rather than a live value. #111 is the
-same bug class as the earlier Cline live-version fix (see "✅ Fixed — Cline
+same bug class as the earlier Legacy live-version fix (see "✅ Fixed — Legacy
 live version fingerprint" below); #112 is a second, independent occurrence of
 the same omission on the paste-a-token path.
 
@@ -5615,7 +5615,7 @@ keys.
 |---|---|---|---|
 | 119 | A force_stream probe body carrying a business-error envelope inside an SSE `data:` frame is no longer HEALTHY | `wiwi/core/recovery.py` (`_body_is_error_envelope`) | `test_healer_does_not_restore_key_from_sse_error_envelope` (plus control `test_healer_restores_key_from_healthy_sse_probe`) |
 
-**#119 details.** `_probe` sends force_stream (WorkBuddy/Cline) probes with
+**#119 details.** `_probe` sends force_stream (Legacy/Legacy) probes with
 `stream=True`, so a business error on an HTTP 200 arrives as an SSE body with
 the envelope inside a `data:` frame. The #96 fix only `json.loads`-ed the bare
 body, so the wrapped envelope raised `ValueError` → "not an envelope" →
@@ -5628,24 +5628,24 @@ and healthy SSE completions remain HEALTHY.
 
 ---
 
-## ✅ Fixed — Cline live version fingerprint
+## ✅ Fixed — Legacy live version fingerprint
 
-### Cline adapter announced wiwi and Python versions as Cline versions
+### Legacy adapter announced wiwi and Python versions as Legacy versions
 
 **Severity:** 🟡 Medium (upstream compatibility and misleading client fingerprint)
 
-**Files:** `wiwi/providers/cline_adapter.py` (pre-fix lines 104-114)
+**Files:** `wiwi/providers/legacy_adapter.py` (pre-fix lines 104-114)
 
-**Trigger:** any request routed through the Cline provider before this fix.
+**Trigger:** any request routed through the Legacy provider before this fix.
 
 The adapter used wiwi's package version for `User-Agent`, `X-CLIENT-VERSION`, and
-`X-CORE-VERSION`, and Python's interpreter version for `X-PLATFORM-VERSION`. Cline expects the
+`X-CORE-VERSION`, and Python's interpreter version for `X-PLATFORM-VERSION`. Legacy expects the
 live CLI version in all client-version fields and its separately published core package version in
-`X-CORE-VERSION`, so the request fingerprint did not match a real Cline CLI.
+`X-CORE-VERSION`, so the request fingerprint did not match a real Legacy CLI.
 
-**Fix:** added `wiwi/providers/cline_version.py`, which independently refreshes `cline` and
-`@cline/core` from npm every five minutes on a background task and serves stale values after
-failure. `ClineAdapter.headers()` reads the synchronous cache with no request-path I/O, and the
+**Fix:** added `wiwi/providers/legacy_version.py`, which independently refreshes `legacy` and
+`@legacy/core` from npm every five minutes on a background task and serves stale values after
+failure. `LegacyAdapter.headers()` reads the synchronous cache with no request-path I/O, and the
 worker is started and stopped by the FastAPI lifespan. Covered by
 `tests/test_fix_round36.py`.
 
@@ -5657,7 +5657,7 @@ Four gaps found by reading the DB layer (`logging_core/db_sink.py`,
 `auth/`, `server/config_store.py`) against its own documented invariants.
 **All four are fixed** (#148–#151, below); each entry records what the fix
 was, what covers it, and how it was verified. One residual is called out in
-#149 (Cline OAuth settings rows across a rename) and left open on purpose.
+#149 (Legacy OAuth settings rows across a rename) and left open on purpose.
 
 Every fix was verified three ways: a regression test in
 `tests/test_fix_round59.py` that fails on the pre-fix code, a **mutation
@@ -5760,7 +5760,7 @@ time and the cost engine resolves scopes by name at *read* time
 (`cost/pricing.py:163`, account-first), a later provider created with the
 freed name `acct-a` silently inherits those rates — and `provider.delete`
 already guards against exactly this class of leak for `alias_to_provider`
-(`app.py:2128`) and for the Cline OAuth setting (`app.py:2134`), so the
+(`app.py:2128`) and for the Legacy OAuth setting (`app.py:2134`), so the
 precedent is established one line away.
 
 `update_provider` is the more likely path in practice: it deliberately updates
@@ -5770,7 +5770,7 @@ child rows first so the rename cannot violate referential integrity
 **Fix sketch:** add `UPDATE model_price_scopes SET scope = :nn WHERE scope =
 :name` beside the two existing child updates in `update_provider`, and
 `DELETE FROM model_price_scopes WHERE scope = :n` in `delete_provider`. (The
-same gap exists for `settings` rows keyed `cline_oauth:<provider>` —
+same gap exists for `settings` rows keyed `legacy_oauth:<provider>` —
 `app.py:3655` — which `delete_provider` cleans up at `app.py:2134` but a
 rename leaves stranded.)
 
@@ -5795,7 +5795,7 @@ Covered by `tests/test_fix_round59.py::test_provider_rename_rewrites_price_scope
 `acct-b` → `acct-c` tracked the scope with no restart, and deleting the
 provider cleared it in both the API and the DB.
 
-**Still open:** the `settings` rows keyed `cline_oauth:<provider>` noted
+**Still open:** the `settings` rows keyed `legacy_oauth:<provider>` noted
 above — a rename strands them. Left unfixed here to keep this change scoped
 to the reported defect; `delete_provider` already cleans them up.
 
@@ -6711,17 +6711,17 @@ guard test asserting every `db_sink._COLS` entry appears in
 
 ---
 
-## ✅ Fixed — Cline/WorkBuddy OAuth + backup/restore audit (2026-10-14)
+## ✅ Fixed — Legacy/Legacy OAuth + backup/restore audit (2026-10-14)
 
-Two read-only audits run back to back: the Cline/WorkBuddy OAuth surfaces
-(`app.py`'s Cline connect/refresh/disconnect, `cline_oauth.py`,
-`cline_auto_refresh.py`, `workbuddy_auth.py`, `workbuddy_auto_refresh.py`,
-`workbuddy_import`) read against the WorkBuddy and Hermes equivalents they were
+Two read-only audits run back to back: the Legacy/Legacy OAuth surfaces
+(`app.py`'s Legacy connect/refresh/disconnect, `legacy_oauth.py`,
+`legacy_auto_refresh.py`, `legacy_auth.py`, `legacy_auto_refresh.py`,
+`legacy_import`) read against the Legacy and Hermes equivalents they were
 modelled on, and the backup/restore subsystem (`wiwi/server/backup.py`) read
 against its own docstrings and the column lists in `logging_core/db_sink.py`.
 
 Both audits compared each surface to a *sibling that already got it right*. The
-pattern in almost every entry below is that Cline drifted from the WorkBuddy /
+pattern in almost every entry below is that Legacy drifted from the Legacy /
 Hermes shape that round 136 and the DB-layer audit established — the shared
 refresh lock, the write-ordering rule, the "forget the dead state on disconnect"
 rule. The backup entries are the same class of defect one layer down: the
@@ -6738,40 +6738,40 @@ inline `**Status: fixed**` line naming its round test file — #443/#444/#446/#4
 #448/#449/#450/#451 in `tests/test_fix_round143.py` (with #450/#451 extended by
 `tests/test_fix_round144.py`), #445/#452/#453 in `tests/test_fix_round144.py`, and
 #454-#459 in `tests/test_fix_round142.py`. The `test_fix_round144.py` file was
-removed with the WorkBuddy provider in commit e97ce21, so only the Cline halves'
+removed with the Legacy provider in commit e97ce21, so only the Legacy halves'
 regressions (in the surviving `tests/test_fix_round143.py`) remain in the tree.
 Two are fixed only in part — #458's
 config-section half is still open as #460, and #456's honest fix left per-deployment
 limits YAML-owned, still open as #461 — both since closed (see the backfill Addendum: #460 2026-10-19, #461 round 180). Full gate green at the time of writing:
 3218 passed, 11 skipped, ruff clean.
 
-### 443. The Cline admin refresh bypasses the shared lock and the circuit — one grant, two rotations
+### 443. The Legacy admin refresh bypasses the shared lock and the circuit — one grant, two rotations
 
 **Severity:** 🔴 Critical · **Status: fixed** — round 143 (`tests/test_fix_round143.py`; fixed 2026-10-14)
 
-The hand-rolled refresh is deleted; `cline_oauth_refresh` calls
-`ClineAutoRefresh.refresh_now(provider)` →
+The hand-rolled refresh is deleted; `legacy_oauth_refresh` calls
+`LegacyAutoRefresh.refresh_now(provider)` →
 `_refresh_locked(name, require_due=False, force=True)`, so the admin
 route shares the worker's lock, circuit and `mark_dead` decision.
 The worker's boolean result maps onto the route's existing
 200/`authentication_error` responses, and a transient failure is a
 502 rather than a 500.
 
-**Files:** `wiwi/server/app.py:5840-5888` (`cline_oauth_refresh`), specifically
-the direct `cline_oauth.refresh_token(record["refresh_token"])` at `:5859`;
-`wiwi/providers/cline_auto_refresh.py:132` (`_refresh_locked`, the guarded
-entry point it skips); `wiwi/providers/workbuddy_auto_refresh.py:261`
+**Files:** `wiwi/server/app.py:5840-5888` (`legacy_oauth_refresh`), specifically
+the direct `legacy_oauth.refresh_token(record["refresh_token"])` at `:5859`;
+`wiwi/providers/legacy_auto_refresh.py:132` (`_refresh_locked`, the guarded
+entry point it skips); `wiwi/providers/legacy_auto_refresh.py:261`
 (`refresh_key_now`) and `:153` (`_rotate_locked`); `wiwi/server/app.py:6442`
-(WorkBuddy admin refresh → `refresh_key_now`); `wiwi/server/app.py:6179`
+(Legacy admin refresh → `refresh_key_now`); `wiwi/server/app.py:6179`
 (Hermes admin refresh → `state.hermes_refresh._refresh_locked`)
 
-`cline_oauth_refresh` calls `cline_oauth.refresh_token(...)` itself and then
+`legacy_oauth_refresh` calls `legacy_oauth.refresh_token(...)` itself and then
 does its own record write at `:5872-5877`. It never acquires
-`ClineAutoRefresh._locks[name]`, never checks `self._circuit`, and never bumps
+`LegacyAutoRefresh._locks[name]`, never checks `self._circuit`, and never bumps
 `self._generations` — so it is the **only** one of the three OAuth admin
-refresh routes that does not route through the worker. WorkBuddy goes through
+refresh routes that does not route through the worker. Legacy goes through
 `refresh_key_now` → `_rotate_locked(force=True)`; Hermes goes through
-`_refresh_locked(require_due=False)`. Cline is the sole outlier.
+`_refresh_locked(require_due=False)`. Legacy is the sole outlier.
 
 Because the lock is not held, the 60 s sweeper tick and an operator's Refresh
 click can both decide the same provider is due (the sweeper's 5-minute lead
@@ -6792,28 +6792,28 @@ grant it no longer owns, burning one `invalid_grant` per tick until the
 provider is finally marked dead by the sweeper. One button click destroys a
 working login.
 
-**Fix sketch:** delete the hand-rolled refresh from `cline_oauth_refresh` and
-call `state.cline_refresh.refresh_now(provider)` →
+**Fix sketch:** delete the hand-rolled refresh from `legacy_oauth_refresh` and
+call `state.legacy_refresh.refresh_now(provider)` →
 `_refresh_locked(name, require_due=False, force=True)` (add the `force`
 parameter `_refresh_locked` does not currently have, so the admin route can skip
 the due-check without skipping the lock); let the worker own the record write
 and the `mark_dead` decision, and map its boolean return onto the
 200/`authentication_error` responses the route already returns.
 
-### 444. A Cline refresh response with no `expiresAt` is a permanent refresh storm that kills the grant
+### 444. A Legacy refresh response with no `expiresAt` is a permanent refresh storm that kills the grant
 
 **Severity:** 🔴 Critical · **Status: fixed** — round 143 (`tests/test_fix_round143.py`; fixed 2026-10-14)
 
 The conditional expiry write is gone; `_do_refresh` resolves through
-`cline_oauth.resolve_expires_at` →
+`legacy_oauth.resolve_expires_at` →
 `wiwi/providers/token_expiry.compute_expires_at`, so a payload with
 no usable `expiresIn` falls **forward** to `2 * REFRESH_LEAD_S`
 rather than preserving the already-due deadline. Both the sweeper and
 the admin path go through the worker, so there is one write site.
 
-**Files:** `wiwi/providers/cline_auto_refresh.py:192-193`
-(`_do_refresh`'s conditional expiry write), `wiwi/providers/cline_auto_refresh.py:116`
-(`_sweep`'s due-check), `wiwi/providers/cline_oauth.py` (`parse_expires_at` /
+**Files:** `wiwi/providers/legacy_auto_refresh.py:192-193`
+(`_do_refresh`'s conditional expiry write), `wiwi/providers/legacy_auto_refresh.py:116`
+(`_sweep`'s due-check), `wiwi/providers/legacy_oauth.py` (`parse_expires_at` /
 `resolve_expires_at`), `wiwi/server/app.py:5873-5874` (the same conditional
 guard on the admin path)
 
@@ -6847,27 +6847,27 @@ expiry must be resolved to a *fresh* one, not preserved.
 back to `now + REFRESH_LEAD_S` when the payload carries nothing usable), and
 delete the `if result.get(...)` guard on both the sweeper and admin paths.
 
-### 445. A WorkBuddy refresh response with no `expiresIn` is the same storm — and the docstring documents the opposite behaviour
+### 445. A Legacy refresh response with no `expiresIn` is the same storm — and the docstring documents the opposite behaviour
 
-**Severity:** 🔴 Critical · **Status: fixed** — round 144 (`tests/test_fix_round144.py`, removed with the WorkBuddy provider in commit e97ce21; fixed 2026-10-14)
+**Severity:** 🔴 Critical · **Status: fixed** — round 144 (`tests/test_fix_round144.py`, removed with the Legacy provider in commit e97ce21; fixed 2026-10-14)
 
-`workbuddy_auth.refresh_token` resolves the field through
+`legacy_auth.refresh_token` resolves the field through
 `wiwi/providers/token_expiry.compute_expires_at`, and the docstring
 that documented the opposite behaviour was rewritten. Note the
-shared helper now backs **all three** OAuth providers (Cline,
-WorkBuddy, Hermes), so #425/#444/#445 are one rule in one module.
+shared helper now backs **all three** OAuth providers (Legacy,
+Legacy, Hermes), so #425/#444/#445 are one rule in one module.
 
 One pre-existing test was **updated, not deleted**:
-`tests/test_workbuddy_adapter.py::test_refresh_token_preserves_expiry_when_missing`
+`tests/test_legacy_adapter.py::test_refresh_token_preserves_expiry_when_missing`
 was renamed to
 `test_refresh_token_falls_forward_when_expires_in_is_missing` and
 inverted — it now asserts the new expiry differs from the old one,
 is in the future, and is outside the lead window.
 
-**Files:** `wiwi/providers/workbuddy_auth.py:310-319` (`rotated = WorkBuddyAuth(...,
+**Files:** `wiwi/providers/legacy_auth.py:310-319` (`rotated = LegacyAuth(...,
 expires_at=auth.expires_at, …)` then the conditional `expires_in` overwrite),
-`wiwi/providers/workbuddy_auth.py:263-270` (the `refresh_token` docstring),
-`wiwi/providers/workbuddy_auto_refresh.py:119` (`_check_key`'s due-check)
+`wiwi/providers/legacy_auth.py:263-270` (the `refresh_token` docstring),
+`wiwi/providers/legacy_auto_refresh.py:119` (`_check_key`'s due-check)
 
 The rotated auth is built with `expires_at=auth.expires_at` — the caller's
 **old** value — and only `:317-319` replaces it, and only when `expiresIn` is a
@@ -6889,7 +6889,7 @@ it will treat the current code as deliberate and refuse to change it.
 rewrite the docstring to say what the code does — a missing `expiresIn` is
 treated as "expire at the next refresh", never "keep the old deadline".
 
-### 446. Cline `_do_refresh` persisted the pool key BEFORE the OAuth record, with neither write guarded — a DB error permanently loses the grant
+### 446. Legacy `_do_refresh` persisted the pool key BEFORE the OAuth record, with neither write guarded — a DB error permanently loses the grant
 
 **Severity:** 🟠 High · **Status: fixed** — round 143 (no dedicated regression test; fixed 2026-10-14)
 
@@ -6904,10 +6904,10 @@ which exercises the guarded path end to end. **There is no test that
 fails a `set_setting` mid-rotation and asserts the grant survived** —
 that is the gap a future agent should close.
 
-**Files:** `wiwi/providers/cline_auto_refresh.py:190-193` (`_update_secret` then
+**Files:** `wiwi/providers/legacy_auto_refresh.py:190-193` (`_update_secret` then
 the record write), `wiwi/core/gateway.py:588` / `:715` / `:1814` (the three
 `await refresh_hook(...)` call sites, none wrapped in a `try`),
-`wiwi/providers/workbuddy_auto_refresh.py:212` (`_write_secret`, the WorkBuddy
+`wiwi/providers/legacy_auto_refresh.py:212` (`_write_secret`, the Legacy
 counter-example that gets it right)
 
 `_do_refresh` calls `await self._update_secret(name, …)` at `:190` and only
@@ -6935,17 +6935,17 @@ hook path cannot produce a 500; and add the same guard to the 401-hook call
 sites in `gateway.py` so a future hook failure degrades to "no rotation" rather
 than an exception.
 
-### 447. The Cline admin refresh/connect paths wrote only `keys[0]` — reintroducing the stale-sibling bug the sweeper's own docstring documents fixing
+### 447. The Legacy admin refresh/connect paths wrote only `keys[0]` — reintroducing the stale-sibling bug the sweeper's own docstring documents fixing
 
 **Severity:** 🟠 High · **Status: fixed** — round 143 (`tests/test_fix_round143.py`; fixed 2026-10-14)
 
-All three Cline admin paths now route through
-`ClineAutoRefresh.store_access_token`, which writes every key the
+All three Legacy admin paths now route through
+`LegacyAutoRefresh.store_access_token`, which writes every key the
 record owns. The stale-sibling 401 → second-rotation chain is gone.
 
 **Files:** `wiwi/server/app.py:5590-5599` (`_update_provider_secret`,
 `key0 = acct.keys[0]`), `wiwi/server/app.py:5663`, `:5760`, `:5868` (its three
-callers), `wiwi/providers/cline_auto_refresh.py:200-208` (`_update_secret` and
+callers), `wiwi/providers/legacy_auto_refresh.py:200-208` (`_update_secret` and
 the docstring below it)
 
 `_update_provider_secret` does `key0 = acct.keys[0]` and rewrites exactly that
@@ -6956,12 +6956,12 @@ key, and its docstring says exactly why:
 > 401-refresh retries to pick a still-stale sibling key from the round-robin
 > cursor.
 
-That is the fix. `cline_oauth_refresh` and `cline_oauth_connect` still route
+That is the fix. `legacy_oauth_refresh` and `legacy_oauth_connect` still route
 through the un-fixed path, so the sweeper and the admin button disagree about
 what "refresh this provider" means — and the admin button is the one an operator
 reaches for *because* the sweeper is failing.
 
-Trigger: a 2-key Cline pool. The operator clicks Refresh. `keys[0]` is now
+Trigger: a 2-key Legacy pool. The operator clicks Refresh. `keys[0]` is now
 fresh; `keys[1]` still holds the pre-rotation access token. Smooth WRR sends the
 next request to `keys[1]`, which 401s, which fires the on-demand hook, which
 rotates **a second time** — burning the grant the admin click just consumed. If
@@ -6970,11 +6970,11 @@ One admin click: two burned grants, one dead provider. The admin path also never
 takes the lock (see #443), so it can compound with a concurrent sweeper tick.
 
 **Fix sketch:** give `_update_provider_secret` the same all-keys semantics as
-`ClineAutoRefresh._update_secret` — or, better, delete it and have all three
-Cline routes go through the sweeper worker, which now owns both the write and
+`LegacyAutoRefresh._update_secret` — or, better, delete it and have all three
+Legacy routes go through the sweeper worker, which now owns both the write and
 the ordering (#443, #446).
 
-### 448. `ClineAutoRefresh._update_secret` clobbered EVERY pool key with the OAuth access token — destroying non-OAuth keys
+### 448. `LegacyAutoRefresh._update_secret` clobbered EVERY pool key with the OAuth access token — destroying non-OAuth keys
 
 **Severity:** 🟠 High · **Status: fixed** — round 143 (`tests/test_fix_round143.py`; fixed 2026-10-14)
 
@@ -6984,17 +6984,17 @@ overwrites only the keys whose secret matches it, falling back to all
 keys when no fingerprint exists yet (first rotation after a connect).
 A raw API key the operator added to the pool survives.
 
-**Files:** `wiwi/providers/cline_auto_refresh.py:200-215` (`for k in acct.keys:
+**Files:** `wiwi/providers/legacy_auto_refresh.py:200-215` (`for k in acct.keys:
 k.secret = secret`)
 
 The counter-fix to #447 over-corrects. `_update_secret` loops over
 `acct.keys` and assigns the WorkOS bearer to every entry, persisting each one.
-The docstring's premise — "a Cline provider's key pool entries all authenticate
+The docstring's premise — "a Legacy provider's key pool entries all authenticate
 with the same OAuth account" — is a convention, not an invariant, and nothing
-enforces it: an operator can add a plain API key to a Cline pool through the
+enforces it: an operator can add a plain API key to a Legacy pool through the
 normal key-add path.
 
-Trigger: a Cline provider whose pool is `["a", "b"]`, where `a` is
+Trigger: a Legacy provider whose pool is `["a", "b"]`, where `a` is
 OAuth-managed and `b` is a separately pasted raw API key. One successful refresh
 writes the OAuth access token into `b` and persists it. The raw key is gone —
 not shadowed, overwritten — and the operator has to re-paste it. Every
@@ -7013,7 +7013,7 @@ a fingerprint of the access token on the record when it is written, and have
 rotation after a connect). This is the shape Hermes already uses in
 `encode_credential`/`_update_secret`.
 
-### 449. Cline connect overwrote a working refresh grant with `None`
+### 449. Legacy connect overwrote a working refresh grant with `None`
 
 **Severity:** 🟠 High · **Status: fixed** — round 143 (`tests/test_fix_round143.py`; fixed 2026-10-14)
 
@@ -7021,9 +7021,9 @@ Both connect paths **merge**: a `None` `refresh_token` from a
 truncated paste-code exchange keeps the existing working grant
 instead of writing null over it.
 
-**Files:** `wiwi/server/app.py:5666-5670` (`cline_oauth_connect`'s record
-dict), `wiwi/server/app.py:5763-5767` (`/cline/oauth/callback`'s identical
-record dict), `wiwi/providers/cline_oauth.py:232-234` (`exchange_code`'s
+**Files:** `wiwi/server/app.py:5666-5670` (`legacy_oauth_connect`'s record
+dict), `wiwi/server/app.py:5763-5767` (`/legacy/oauth/callback`'s identical
+record dict), `wiwi/providers/legacy_oauth.py:232-234` (`exchange_code`'s
 return, `refresh_token` is `None` for a truncated code)
 
 Both connect paths build the record unconditionally:
@@ -7036,7 +7036,7 @@ record = {
 }
 ```
 
-`cline_oauth.exchange_code` documents at `:214` that `refresh_token` **will be
+`legacy_oauth.exchange_code` documents at `:214` that `refresh_token` **will be
 `None`** when the pasted Google-OAuth code is a truncated token blob — that is a
 normal, expected outcome of the paste-code flow, not an error, and the function
 returns successfully. The connect handler then persists `refresh_token: null` over
@@ -7046,7 +7046,7 @@ Trigger: a provider that is already connected and auto-refreshing well. The
 operator re-runs connect (to fix an email label, or because the paste-code dialog
 is the documented flow) and pastes a code that decodes without a refresh token.
 The working grant is replaced with null. `_sweep` then skips the provider
-forever — `cline_auto_refresh_refresh` requires a stored `refresh_token` — so it
+forever — `legacy_auto_refresh_refresh` requires a stored `refresh_token` — so it
 serves until the access token expires and then hard-401s, with no sweeper and no
 recovery except another manual paste. The connect handler returned 200.
 
@@ -7058,27 +7058,27 @@ is a legitimate result rather than a failure.
 
 ### 450. `mark_dead` is permanent and keyed on `(provider, label)` — a re-created account inherits the corpse
 
-**Severity:** 🟠 High · **Status: fixed** — rounds 143 + 144 (`tests/test_fix_round143.py`; the round-144 file was removed with the WorkBuddy provider in commit e97ce21; fixed 2026-10-14)
+**Severity:** 🟠 High · **Status: fixed** — rounds 143 + 144 (`tests/test_fix_round143.py`; the round-144 file was removed with the Legacy provider in commit e97ce21; fixed 2026-10-14)
 
 Installing a new credential now clears the identity's breaker entry,
 so a dead circuit means "*this* grant is unusable", not "this
-account name is forever dead". Wired into Cline connect,
-`workbuddy_import`, provider delete, key delete and disconnect.
+account name is forever dead". Wired into Legacy connect,
+`legacy_import`, provider delete, key delete and disconnect.
 
 **Files:** `wiwi/core/recovery.py:81-95` (`clear` / `blocked` / `mark_dead`),
-`wiwi/providers/workbuddy_auto_refresh.py:198` (`mark_dead(ident)`),
-`wiwi/providers/cline_auto_refresh.py:185` (`mark_dead(name)`)
+`wiwi/providers/legacy_auto_refresh.py:198` (`mark_dead(ident)`),
+`wiwi/providers/legacy_auto_refresh.py:185` (`mark_dead(name)`)
 
 `CircuitBreaker._dead` is a plain `set` that only `clear()` removes, and
 `clear()` runs only at the *end* of a successful rotation
-(`workbuddy_auto_refresh.py`, and `cline_auto_refresh._do_refresh`'s tail).
+(`legacy_auto_refresh.py`, and `legacy_auto_refresh._do_refresh`'s tail).
 `blocked()` short-circuits on membership at `recovery.py:86-88`, i.e. **before**
 any rotation is attempted — so once dead, the only thing that can clear the
 state is a rotation, and a rotation requires not being dead. The circuit is
 self-locking by construction.
 
-The WorkBuddy identity is `(provider, label)` where `label` is derived from the
-account (`nickname or uid`, see the label derivation in `workbuddy_import`). So
+The Legacy identity is `(provider, label)` where `label` is derived from the
+account (`nickname or uid`, see the label derivation in `legacy_import`). So
 the operator's remedy for a dead account — delete the key, import a fresh valid
 auth for the same account — **reuses the same identity**, because reusing the
 same nickname or uid is the normal case. The new, perfectly valid credential is
@@ -7086,42 +7086,42 @@ born inside a dead circuit. The sweeper reports "blocked by the refresh circuit
 breaker" and the 401 hook returns `False`, so the request 401s and the operator
 is told to use the force-refresh button — the one control that works.
 
-Cline has the same shape keyed on `(provider_name)`, so it is one reconnect away
+Legacy has the same shape keyed on `(provider_name)`, so it is one reconnect away
 from the same lockout.
 
 This makes #451 (state never purged) actively harmful rather than merely leaky:
 the corpse outlives the credential that created it.
 
 **Fix sketch:** clear the breaker entry whenever a new credential is installed
-for an identity — on `workbuddy_import` of a label, on Cline connect, and on
+for an identity — on `legacy_import` of a label, on Legacy connect, and on
 Hermes `/poll`. A dead circuit should mean "this grant is unusable", and a
 *different* grant is not that. Keep `mark_dead` sticky only against the
 credential that earned it.
 
-### 451. Per-provider OAuth state is never purged on disconnect or provider delete (Cline and WorkBuddy)
+### 451. Per-provider OAuth state is never purged on disconnect or provider delete (Legacy and Legacy)
 
-**Severity:** 🟠 High · **Status: fixed** — rounds 143 + 144 (`tests/test_fix_round143.py`; the round-144 file was removed with the WorkBuddy provider in commit e97ce21; fixed 2026-10-14)
+**Severity:** 🟠 High · **Status: fixed** — rounds 143 + 144 (`tests/test_fix_round143.py`; the round-144 file was removed with the Legacy provider in commit e97ce21; fixed 2026-10-14)
 
 `forget(provider)` / `forget(provider, label)` on both workers pops
 the lock, the generation counter and the breaker entries, called from
-every teardown path (key delete, provider delete, Cline disconnect,
-WorkBuddy disconnect). The module-global `_workers` fallback cache,
+every teardown path (key delete, provider delete, Legacy disconnect,
+Legacy disconnect). The module-global `_workers` fallback cache,
 keyed on `id(state)`, was also moved off raw `id` so CPython id
 recycling cannot hand a fresh `AppState` a worker bound to a dead
 one. Hermes got the same `forget` in round 138 (#441).
 
-**Files:** `wiwi/providers/cline_auto_refresh.py:53` (`_locks`), `:57`
-(`_generations`), `:185` (`mark_dead`), `wiwi/providers/workbuddy_auto_refresh.py:59-70`
+**Files:** `wiwi/providers/legacy_auto_refresh.py:53` (`_locks`), `:57`
+(`_generations`), `:185` (`mark_dead`), `wiwi/providers/legacy_auto_refresh.py:59-70`
 (`_locks` / `_generations` / the breaker's per-identity dicts),
-`wiwi/server/app.py:5886` (`DELETE /admin/cline/oauth/disconnect`),
+`wiwi/server/app.py:5886` (`DELETE /admin/legacy/oauth/disconnect`),
 `wiwi/server/app.py:3699-3730` (`admin_delete_provider`), `wiwi/server/app.py:3582`
 (`admin_delete_provider_key`)
 
 Three structures per provider — the refresh `asyncio.Lock`, the generation
 counter used for the in-flight-rotation race check, and the circuit breaker's
 streak/until/dead entries — are created on first touch and never removed. None
-of the three teardown paths (key delete, provider delete, Cline disconnect,
-WorkBuddy disconnect) pops anything.
+of the three teardown paths (key delete, provider delete, Legacy disconnect,
+Legacy disconnect) pops anything.
 
 Two consequences. The obvious one is unbounded growth: every
 connect-then-disconnect cycle leaks a lock, a counter and a breaker entry for a
@@ -7137,11 +7137,11 @@ and re-checks under the lock, so a popped entry must be treated as "someone
 else owns this now" rather than "restart the counter at zero". Hermes already
 has the `forget` shape in `hermes_auto_refresh.py` — port it.
 
-### 452. `workbuddy_import` mutated the router BEFORE persisting, with no exception guard — half-imported account and a bare 500
+### 452. `legacy_import` mutated the router BEFORE persisting, with no exception guard — half-imported account and a bare 500
 
-**Severity:** 🟠 High · **Status: fixed** — round 144 (`tests/test_fix_round144.py`, removed with the WorkBuddy provider in commit e97ce21; fixed 2026-10-14)
+**Severity:** 🟠 High · **Status: fixed** — round 144 (`tests/test_fix_round144.py`, removed with the Legacy provider in commit e97ce21; fixed 2026-10-14)
 
-`workbuddy_import` persists first and mutates the in-memory pool only
+`legacy_import` persists first and mutates the in-memory pool only
 after every `add_key` lands, rolling the DB back on failure — so a
 partial batch leaves neither half applied.
 
@@ -7178,9 +7178,9 @@ the fact that nothing has been mutated yet and simply returns a 500 with a clear
 message), and only then append to `existing.keys`. Log the audit row in a
 `finally`-style path so a failed import is still recorded.
 
-### 453. `workbuddy_import` did not dedupe labels WITHIN one import batch
+### 453. `legacy_import` did not dedupe labels WITHIN one import batch
 
-**Severity:** 🟠 High · **Status: fixed** — round 144 (`tests/test_fix_round144.py`, removed with the WorkBuddy provider in commit e97ce21; fixed 2026-10-14)
+**Severity:** 🟠 High · **Status: fixed** — round 144 (`tests/test_fix_round144.py`, removed with the Legacy provider in commit e97ce21; fixed 2026-10-14)
 
 `taken` is updated as each label is accepted inside the loop, so a
 second entry with the same `nickname` in one batch trips the same
@@ -8034,7 +8034,7 @@ body).
 
 A 401 from an OAuth-backed provider triggers a token refresh and one reconnect.
 `_call_once` and the pump both record `ok_after_refresh` for that second attempt;
-`_complete_via_stream` — the arm Cline and WorkBuddy take for every non-streaming
+`_complete_via_stream` — the arm Legacy and Legacy take for every non-streaming
 caller — fell through to the pump loop on the retry's 200 without recording
 anything, though `_end_attempt_span`'s docstring states "the 401-refresh path
 appends `ok_after_refresh` or `http_401`". The request log therefore credited an
@@ -8224,7 +8224,7 @@ sees that one.
 
 ### 534. `_complete_via_stream` drops three delta kinds and two post-processing steps the pump performs
 
-🟡 **Medium (silent fidelity loss on Cline / WorkBuddy / OpenCode)** —
+🟡 **Medium (silent fidelity loss on Legacy / Legacy / OpenCode)** —
 `wiwi/core/gateway.py:900-960` (`_apply_event`), `:945-946` (the `Finish` arm);
 contrast `_pump_once` at `:2018-2019` (loop detector), `:2035-2095` (all arms),
 `:2205` (`_validate_leftover_tool_args`)
@@ -9133,7 +9133,7 @@ module AST and fails if any `Load`-context reference to the name reappears.
 
 - **`bai_adapter.py`** — overrides only `encode_request`; `decode_stream_event` is inherited
   from `OpenAIAdapter` with its #110 guards intact.
-- **`cline_adapter.py`**, **`workbuddy_adapter.py`** — the `{success,data}` unwrap and
+- **`legacy_adapter.py`**, **`legacy_adapter.py`** — the `{success,data}` unwrap and
   `{"error":{...}}` branches `isinstance`-guard; `null`/`42`/`"hi"`/`[1,2,3]` all return
   `[]` without raising. (A suspected `_HDR_RE` corruption was chased and **ruled out** — a
   byte dump confirmed the regex is correct and it behaves on multi-line/code-block input.)
@@ -9413,14 +9413,14 @@ drives a Claude-Code-shaped streaming request through `create_app` with an
 upstream injecting every poison frame mid-stream and asserts the client
 still receives the completion with no error event.
 **File:** `wiwi/providers/openai_adapter.py:431-442` (+ inherited/forwarded by
-`openai-compatible`, `gmicloud`, `bai`, `cline`, `workbuddy`, `openrouter`,
+`openai-compatible`, `gmicloud`, `bai`, `legacy`, `legacy`, `openrouter`,
 `opencode` chat route); `wiwi/providers/nim_adapter.py:303-310` +
 `wiwi/providers/nim_native_tools.py:106`; `wiwi/providers/gemini_adapter.py:264-269,277-283`
 **Trigger (each reproduced against `fresh_adapter`):**
 
 - `{"choices":[{"delta":5}]}` → `delta = c.get("delta") or {}` keeps the
   truthy int; `AttributeError` at `openai_adapter.py:432`. Same frame crashes
-  openrouter, opencode, gmicloud, bai, cline, workbuddy (inherited path).
+  openrouter, opencode, gmicloud, bai, legacy, legacy (inherited path).
 - `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":"x"}]}}]}` →
   `fn.get` crash (`:441`); a `null` tool_calls entry crashes at `:440`.
 - `{"choices":[{"delta":{"content":5}}]}` → **no crash in the adapter**:
@@ -9455,7 +9455,7 @@ continue`, and `u if isinstance(u, dict) else None` at the two usage reads.
 
 **Status: fixed** — type-guarded per read, not per frame, in all three
 decoder implementations (the pure-inheritance adapters — `openai-compatible`,
-`gmicloud`, `bai`, `cline`, `workbuddy`, `opencode` chat route — get it from
+`gmicloud`, `bai`, `legacy`, `legacy`, `opencode` chat route — get it from
 the OpenAI base): `delta` non-dict decodes as empty (a finish-only chunk
 carries no `delta` key and must still reach finish handling); `tool_calls`
 non-list becomes empty, null/scalar entries are skipped, `function` is
@@ -9668,10 +9668,10 @@ the admin API.
 **Severity:** 🟠 High (secret exposure risk — same class as #154)
 **File:** `code.md` (repo root; `.gitignore` covers `key.md` but not this)
 
-Holds four live WorkBuddy/CodeBuddy JWTs (two `accessToken`, two
+Holds four live Legacy/CodeBuddy JWTs (two `accessToken`, two
 `refreshToken`, ~1.4 KB and 700 B each) for two accounts. `.gitignore:13`
 protects the sibling `key.md`, and the file's own section documents the same
-class of file (`wiwi-providers-*.json`, `workbuddy-auths-*.json`) — but
+class of file (`wiwi-providers-*.json`, `legacy-auths-*.json`) — but
 `code.md` was not added, so a `git add -A` / `git add .` commits it. Confirmed
 never committed (`git log --all -- code.md` is empty) and confirmed
 `git check-ignore code.md` does not match.
@@ -9769,11 +9769,11 @@ the Anthropic base64/url arm when `data`/`url` is falsy.
 
 ---
 
-### 169. Cline's on-demand 401 refresh bypasses the sweeper's lock and circuit — a rotating refresh token can be burned twice
+### 169. Legacy's on-demand 401 refresh bypasses the sweeper's lock and circuit — a rotating refresh token can be burned twice
 
 **Severity:** 🟠 High (provider permanently marked dead until a human re-authenticates)
-**Files:** `wiwi/providers/cline_auto_refresh.py:191-218` (the on-demand hook,
-which builds its **own** `ClineAutoRefresh` worker at `:191`) vs `:112-121`
+**Files:** `wiwi/providers/legacy_auto_refresh.py:191-218` (the on-demand hook,
+which builds its **own** `LegacyAutoRefresh` worker at `:191`) vs `:112-121`
 (the sweeper, which takes a per-provider `asyncio.Lock` and re-reads the record
 under it); wiring at `wiwi/server/app.py:811-820`
 
@@ -9782,7 +9782,7 @@ performs the identical refresh with **neither the lock nor the shared circuit**:
 it constructs a fresh worker, so `worker._circuit` is a different object from
 the sweeper's.
 
-`cline_oauth.py:12` states the hazard in its own module docstring — *"Refresh
+`legacy_oauth.py:12` states the hazard in its own module docstring — *"Refresh
 tokens rotate. Each refresh consumes the old refresh_token"* — and
 `_UNRECOVERABLE_CODES = {"invalid_grant", "invalid_request"}` (`:39`) maps the
 resulting error to `mark_dead(provider)`, which `CircuitBreaker.blocked` treats
@@ -9795,11 +9795,11 @@ Both read the same `refresh_token` from the config store and both POST
 
 **Consequence:** the provider stops refreshing until an operator
 re-authenticates. The hook path has no lock, so N concurrent 401s make it
-N-way. `workbuddy_auto_refresh._worker_for` already routes through the shared
-worker — the Cline path is the one that does not.
+N-way. `legacy_auto_refresh._worker_for` already routes through the shared
+worker — the Legacy path is the one that does not.
 
-**Fix sketch:** route the hook through the shared `state.cline_refresh` worker
-so both paths share one lock and one circuit (mirroring WorkBuddy).
+**Fix sketch:** route the hook through the shared `state.legacy_refresh` worker
+so both paths share one lock and one circuit (mirroring Legacy).
 
 **Status: fixed** — round 84 — `tests/test_fix_round84.py`.
 
@@ -10390,7 +10390,7 @@ already computed at `:75-76`.
 ### 194. A JSON `null` usage counter slips past `.get(k, 0)` into `UsageFinal` — six adapters
 
 **Severity:** 🟠 High (mid-stream `TypeError` after partial output; the key is cooled for a frame carrying no content)
-**Files:** `providers/openai_adapter.py:491-494`, `providers/openrouter_adapter.py:302-305`, `providers/nim_adapter.py:305-308`, `providers/anthropic_adapter.py:748-753`; inherited by `cline`, `workbuddy`, `bai`
+**Files:** `providers/openai_adapter.py:491-494`, `providers/openrouter_adapter.py:302-305`, `providers/nim_adapter.py:305-308`, `providers/anthropic_adapter.py:748-753`; inherited by `legacy`, `legacy`, `bai`
 
 `.get(k, 0)` defaults a *missing* key, not a null one — the AUDIT #160 pattern
 in a different field. The poisoned value reaches `core/gateway.py:1465`
@@ -10496,8 +10496,8 @@ admin path (the operator's explicit "this key is fine now") does not.
 **File:** `wiwi/providers/openrouter_adapter.py:280` (`top_error.get("message", "OpenRouter stream error")`)
 
 A null `message` passes the missing-key default and reaches the client as
-`"message": null`. `ClineAdapter`'s equivalent arm coerces correctly
-(`str(... or "Cline stream error")`).
+`"message": null`. `LegacyAdapter`'s equivalent arm coerces correctly
+(`str(... or "Legacy stream error")`).
 
 **Fix sketch:** `msg = top_error.get("message") or "OpenRouter stream error"`.
 
@@ -10617,7 +10617,7 @@ request id under another's summary.
 
 ---
 
-### 209. OAuth Cline "Clear all" fires N concurrent read-modify-write deletes and silently keeps some defaults
+### 209. OAuth Legacy "Clear all" fires N concurrent read-modify-write deletes and silently keeps some defaults
 
 **Severity:** 🟡 Medium (reports success while leaving defaults behind)
 **File:** `web/src/pages/OAuthProviders.tsx:683-686` vs `wiwi/server/app.py:2877-2887`
@@ -10743,7 +10743,7 @@ returns `[]` for a shape it does not model, here for a shape it deliberately
 ignores. Fixing one does not fix the other.
 
 OpenRouter already mapped this shape (`openrouter_adapter.py:277-281`); Gemini,
-Cline and WorkBuddy map their own variants. OpenAI, NIM (its own copy of the
+Legacy and Legacy map their own variants. OpenAI, NIM (its own copy of the
 decode loop, not a delegate) and B.A.I did not.
 
 **Fix:** detect a dict-valued top-level `error`, flush any open tool calls, and
@@ -10942,7 +10942,7 @@ work.
 
 **Severity:** 🟠 High (self-inflicted cooldown from an upstream frame the adapter should ignore)
 **File:** `wiwi/providers/openai_adapter.py:510` (`choices = chunk.get("choices") or []`), crash at `:527`; same shape at `openrouter_adapter.py:297`/`:338` and `nim_adapter.py:340`/`:343`
-**Inherited by:** `cline`, `workbuddy`, `bai`, `opencode` (chat route)
+**Inherited by:** `legacy`, `legacy`, `bai`, `opencode` (chat route)
 
 **Trigger:** any SSE frame whose `choices` is truthy but not a list. `or []`
 defaults only a *falsy* value, so `5` or `true` survives.
@@ -10953,8 +10953,8 @@ defaults only a *falsy* value, so `5` or `true` survives.
 openai     CRASH -> TypeError: 'int' object is not subscriptable
 openrouter CRASH -> TypeError: 'int' object is not subscriptable
 nvidia-nim CRASH -> TypeError: 'int' object is not subscriptable
-cline      CRASH -> TypeError: 'int' object is not subscriptable
-workbuddy  CRASH -> TypeError: 'int' object is not subscriptable
+legacy      CRASH -> TypeError: 'int' object is not subscriptable
+legacy  CRASH -> TypeError: 'int' object is not subscriptable
 bai        CRASH -> TypeError: 'int' object is not subscriptable
 opencode   CRASH -> TypeError: 'int' object is not subscriptable
 openai {"choices": true} -> CRASH TypeError: 'bool' object is not subscriptable
@@ -10980,7 +10980,7 @@ No test covers it.
 **Severity:** 🟠 High (the H2/AUDIT #92 class on an arm the fix missed)
 **File:** `wiwi/core/gateway.py:496` (`raw = await resp.aread()` in the non-200 arm)
 
-**Trigger:** any `force_stream` provider (Cline, WorkBuddy — the only path their
+**Trigger:** any `force_stream` provider (Legacy, Legacy — the only path their
 *non-streaming* callers take) returns a non-200 whose body drops mid-read.
 
 **Reproduced** against a real socket peer sending `502` + `Content-Length: 5000`
@@ -11891,12 +11891,12 @@ re-import credentials that already exist.
 ### 339. Admin UI: swallowed query errors render authoritative-looking false zeroes
 
 **Severity:** 🟠 High · **Status: fixed** — all three pages branch on the query's `isError` and render an explicit error state instead of the zeroed stat cards / "Unknown provider account."
-**Files:** `web/src/pages/WorkBuddyAccounts.tsx:318-342`, `:348-360`; `web/src/pages/OAuthProviders.tsx:970-978`; `web/src/pages/ProviderDetail.tsx:1387`
+**Files:** `web/src/pages/LegacyAccounts.tsx:318-342`, `:348-360`; `web/src/pages/OAuthProviders.tsx:970-978`; `web/src/pages/ProviderDetail.tsx:1387`
 
 `accountsQ`/`providersQ` errors are never read (the grep for `error|isError`
-in `WorkBuddyAccounts.tsx` returns zero **query**-error reads). Both queries
+in `LegacyAccounts.tsx` returns zero **query**-error reads). Both queries
 poll every 15 s. The stat cards then render `accounts.length`,
-`workbuddyProviders.length` and `dueCount` as facts, sourced from `undefined`
+`legacyProviders.length` and `dueCount` as facts, sourced from `undefined`
 data — so a gateway outage produces a confident "Accounts 0 / Providers 0 /
 Need refresh 0" that re-renders every 15 s and looks live. `ProviderDetail.tsx`
 conflates a failed fetch with a missing provider, reporting a transient blip as
@@ -11949,9 +11949,9 @@ clearest evidence yet that the drift is systematic rather than random:
 
 **A second, subtler failure mode, found in the same round:** entries are
 matched by NUMBER, and several numbers are used TWICE in this file (#420 is
-both a WorkBuddy export entry and the `[DONE]` entry; #356 and #357 are each
+both a Legacy export entry and the `[DONE]` entry; #356 and #357 are each
 used twice). A number-based update pass therefore rewrites the WRONG entry's
-status — which is how #420's WorkBuddy marker was briefly overwritten with
+status — which is how #420's Legacy marker was briefly overwritten with
 the round-162 marker. Any bulk status update must match on the entry's
 **exact heading text**, not its number.
 
@@ -13332,7 +13332,7 @@ round 200 (`tests/test_fix_round200.py`)
 **Where:** `wiwi/streaming/sse.py:173-181` (`LineSSEParser.feed_line`), consumed
 by both stream arms in `wiwi/core/gateway.py` and `wiwi/core/recovery.py`.
 
-**Trigger:** with `allow_unframed=True` (Cline, WorkBuddy, OpenCode), feed
+**Trigger:** with `allow_unframed=True` (Legacy, Legacy, OpenCode), feed
 `data: {"seq":1}` followed by `{"type":"seq2"}` before a blank line. The
 second line returns immediately while the first remains buffered until a blank
 line or `flush()`. The gateway therefore decodes the later event first; the
@@ -13710,11 +13710,11 @@ The configuration permits an empty master key, and startup then selects the publ
 
 ---
 
-### 56. Untrusted forwarded headers can redirect Cline OAuth callbacks to an attacker host
+### 56. Untrusted forwarded headers can redirect Legacy OAuth callbacks to an attacker host
 **File:** `wiwi/server/app.py:2240-2245, 2294-2300`
-**Trigger:** the gateway is reachable directly or through a proxy that does not strip untrusted `X-Forwarded-Host`/`X-Forwarded-Proto` headers, and an admin starts Cline auto-connect.
+**Trigger:** the gateway is reachable directly or through a proxy that does not strip untrusted `X-Forwarded-Host`/`X-Forwarded-Proto` headers, and an admin starts Legacy auto-connect.
 
-`_request_base()` trusts client-supplied forwarded headers when constructing the callback URL sent to Cline. A request with `X-Forwarded-Proto: https` and `X-Forwarded-Host: attacker.example` produced both `callback_url` and `redirect_uri` pointing to `https://attacker.example/cline/oauth/callback?...`. After the admin completes authentication at Cline, the embedded authorization code is delivered to that attacker-controlled origin, where it can be decoded into the access token and refresh token. The pending state token does not protect the code from being observed at the poisoned callback host.
+`_request_base()` trusts client-supplied forwarded headers when constructing the callback URL sent to Legacy. A request with `X-Forwarded-Proto: https` and `X-Forwarded-Host: attacker.example` produced both `callback_url` and `redirect_uri` pointing to `https://attacker.example/legacy/oauth/callback?...`. After the admin completes authentication at Legacy, the embedded authorization code is delivered to that attacker-controlled origin, where it can be decoded into the access token and refresh token. The pending state token does not protect the code from being observed at the poisoned callback host.
 
 **Fix:** derive the callback origin from a configured public/base URL, or only honor forwarded headers after they have been validated by a trusted proxy middleware. Validate the host against an allowlist and reject unexpected schemes/ports; never construct credential-bearing OAuth redirect URIs from arbitrary request headers.
 
@@ -14168,7 +14168,7 @@ pump side, so this is the one unguarded sibling.
 
 `text`/`thinking` are declared `nonlocal` in `_apply_event`, so they live in a
 closure **cell**, which keeps the intermediate string at refcount 2 and defeats
-CPython's in-place `realloc`. Reachable for Cline/WorkBuddy, whose
+CPython's in-place `realloc`. Reachable for Legacy/Legacy, whose
 non-streaming callers are reassembled through this path.
 
 **Reproduced:**
@@ -14215,7 +14215,7 @@ provider routes already use).
 ### 247. Every non-streaming `decode_response` crashes on a `null`/non-dict nested field — and the failure is charged to key and deployment health
 
 **Severity:** 🔴 Critical (self-inflicted outage from a frame carrying no semantics)
-**File:** `wiwi/providers/openai_adapter.py:364-365,375,411`; `openrouter_adapter.py:179-180,219,253`; `anthropic_adapter.py:596,643,646`; `gemini_adapter.py:233,235,238,268`; `opencode_adapter.py:654-663`; inherited by `cline`, `workbuddy`, `bai`, `gmicloud`, `openai-compatible`
+**File:** `wiwi/providers/openai_adapter.py:364-365,375,411`; `openrouter_adapter.py:179-180,219,253`; `anthropic_adapter.py:596,643,646`; `gemini_adapter.py:233,235,238,268`; `opencode_adapter.py:654-663`; inherited by `legacy`, `legacy`, `bai`, `gmicloud`, `openai-compatible`
 
 The streaming decoders were hardened read-by-read in rounds 49/61
 (AUDIT #110/#136/#153/#154). The **sync** decoders were never given the same
@@ -14410,7 +14410,7 @@ finding remain open.
 | 145 | `cache_creation_per_1m` was accepted, echoed, and never stored |
 | 146 | Startup loop on pre-existing databases: rollup index created before its columns exist |
 | 147 | OpenCode's live version refresh read a per-IP-rate-limited GitHub API, so the User-Agent degraded to `opencode/unknown` |
-| 170 | WorkBuddy treats an unknown expiry as "refresh now", rotating every key every sweep |
+| 170 | Legacy treats an unknown expiry as "refresh now", rotating every key every sweep |
 | 188 | `release()` skipped the global RPM/TPM refund for an empty `key_id` — **fixed during this sweep** |
 | 189 | A late reconciliation could be admitted past the TPM cap — **fixed during this sweep** |
 | 207 | Playground "Retry" after a failed request permanently duplicates the user's message |
@@ -14455,11 +14455,11 @@ finding remain open.
 | 538 | A warning header over the cap appends U+2026, turning a billed 200 into a 500 |
 | 539 | Deleting a YAML-defined provider never recorded the decision |
 | 540 | A corrupt response-cache entry raised out of the hit path |
-| 541 | The Cline OAuth callback never enforced its pending-session TTL |
+| 541 | The Legacy OAuth callback never enforced its pending-session TTL |
 | 542 | A stream that ends with no usage never refunded its admission slot |
 | 543 | `/metrics` was bearer-only while every other operator surface accepts a session |
 | 544 | The last-admin guard was check-then-act across three awaits |
-| 545 | Deleting a Cline default model popped the whole `cline:<id>` group |
+| 545 | Deleting a Legacy default model popped the whole `legacy:<id>` group |
 | 547 | The legacy `functions` / `function_call` tool protocol was silently dropped |
 | 548 | `/v1/completions` rejected `logprobs: false` and `echo: false` |
 | 549 | The Anthropic encoder emitted content blocks after the terminal `error` event |

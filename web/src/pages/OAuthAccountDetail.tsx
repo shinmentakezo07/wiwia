@@ -1,24 +1,19 @@
 // OAuth account detail — the edit page behind `/console/oauth/:provider/:account`.
 //
-// Cline treats one provider as one account, so `account` repeats the provider
-// name and the page shows the provider settings plus its key pool. WorkBuddy
-// and Hermes store one account per pool key, so `account` is that key's label
+// Hermes stores one account per pool key, so `account` is that key's label
 // and the page shows that identity, its refresh state, and its pool weight.
 //
-// Models are deliberately not added per account here. `DefaultModelsCard`
-// (Cline) and `SharedModelsCard` (Hermes) add one model id to every
-// account of the type at once; `DeploymentsCard` then shows and detaches what
-// this provider actually serves.
+// Models are deliberately not added per account here. `SharedModelsCard`
+// (Hermes) adds one model id to every account of the type at once;
+// `DeploymentsCard` then shows and detaches what this provider actually serves.
 
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
-
   ExternalLink,
   Hexagon,
-  Link2,
   Loader2,
   RefreshCw,
   Trash2,
@@ -34,12 +29,7 @@ import {
   useHermesAccountActions,
   useHermesStatusQuery,
 } from "@/components/hermes-hooks";
-import {
-  AccountSettingsCard,
-  DeploymentsCard,
-  KeyPoolCard,
-} from "@/pages/ProviderDetail";
-import { DefaultModelsCard } from "@/pages/oauth-routing";
+import { DeploymentsCard } from "@/pages/ProviderDetail";
 import { SharedModelsCard } from "@/pages/oauth-models";
 import {
   Alert,
@@ -59,9 +49,8 @@ import {
 
 const TYPE_META: Record<
   string,
-  { label: string; prefix: string; icon: typeof Link2 }
+  { label: string; prefix: string; icon: typeof Hexagon }
 > = {
-  cline: { label: "Cline", prefix: "cline", icon: Link2 },
   hermes: { label: "Hermes", prefix: "hermes", icon: Hexagon },
 };
 
@@ -341,9 +330,7 @@ export function OAuthAccountDetailPage() {
 
   const Icon = meta.icon;
   const displayName =
-    p.provider_type === "cline"
-      ? p.name
-      : p.keys.find((k) => k.label === account)?.label || account || p.name;
+    p.keys.find((k) => k.label === account)?.label || account || p.name;
 
   return (
     <div>
@@ -398,27 +385,16 @@ export function OAuthAccountDetailPage() {
       )}
 
       <div className="space-y-4">
-        {p.provider_type === "cline" ? (
-          <>
-            <AccountSettingsCard p={p} onError={setError} />
-            <KeyPoolCard p={p} providerName={p.name} onError={setError} />
-          </>
-        ) : (
-          <HermesAccountSection p={p} account={account} onError={setError} />
-        )}
+        <HermesAccountSection p={p} account={account} onError={setError} />
 
-        {p.provider_type === "cline" ? (
-          <DefaultModelsCard providers={sameType} onError={setError} />
-        ) : (
-          <SharedModelsCard
-            providerType={p.provider_type}
-            prefix={meta.prefix}
-            label={meta.label}
-            accountCount={sameType.reduce((n, x) => n + x.keys.length, 0)}
-            providers={sameType}
-            onError={setError}
-          />
-        )}
+        <SharedModelsCard
+          providerType={p.provider_type}
+          prefix={meta.prefix}
+          label={meta.label}
+          accountCount={sameType.reduce((n, x) => n + x.keys.length, 0)}
+          providers={sameType}
+          onError={setError}
+        />
 
         <DeploymentsCard provider={p.name} onError={setError} />
       </div>

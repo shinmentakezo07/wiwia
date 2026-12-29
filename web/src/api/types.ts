@@ -331,32 +331,6 @@ export interface BuiltinProvider {
   configured: boolean;
 }
 
-// -- Cline OAuth -------------------------------------------------------------
-
-export interface ClineAutoConnectResponse {
-  auth_url: string;
-  state: string;
-  provider: string;
-}
-
-export interface ClineConnectResponse {
-  provider: string;
-  email: string | null;
-  access_token_masked: string;
-}
-
-export interface ClineStatusResponse {
-  connected: boolean;
-  email?: string | null;
-  expires_at?: string | null;
-  needs_refresh?: boolean;
-}
-
-export interface ClineRefreshResponse {
-  provider: string;
-  access_token_masked: string;
-  expires_at: string | null;
-}
 // -- Hermes (Nous Portal) OAuth (device-code flow) ---------------------------
 export interface HermesDeviceCodeResponse {
   state: string;
@@ -409,12 +383,6 @@ export interface HermesDisconnectResponse {
    *  was OAuth-managed). */
   disconnected: number;
 }
-
-export interface ClineDisconnectResponse {
-  provider: string;
-  disconnected: boolean;
-}
-
 
 // -- Provider backup (export/import) -------------------------------------------
 

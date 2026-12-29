@@ -1828,16 +1828,12 @@ pub struct AppState {
     pub log_retention: parking_lot::Mutex<Option<Arc<wiwi_logging::retention::LogRetention>>>,
     pub opencode_version_refresh:
         parking_lot::Mutex<Option<wiwi_providers::opencode_version::OpencodeVersionRefresh>>,
-    pub cline_version_refresh:
-        parking_lot::Mutex<Option<wiwi_providers::cline_version::ClineVersionRefresh>>,
     /// Opt-in `HealthHealer` background worker (`healer.enabled`, off by default).
     pub health_healer: parking_lot::Mutex<Option<Arc<crate::healer::HealthHealer>>>,
     /// Cache keys with a stale-while-revalidate refresh in flight, so a hot
     /// stale key schedules one background recompute, not one per request.
     pub cache_refreshing: parking_lot::Mutex<HashSet<String>>,
     pub alert_rules: RwLock<Vec<Value>>,
-    /// Cached Cline model list (5-minute TTL, `GET /admin/cline/models`).
-    pub cline_models_cache: RwLock<Option<crate::routers::admin::ClineModelsCache>>,
     pub oauth_pending: RwLock<HashMap<String, Value>>,
     pub pg_bearers: PgBearerCache,
     /// Per-actor weak mutex registry serializing cold-cache playground mints.
@@ -1857,20 +1853,15 @@ pub struct AppState {
     pub metrics_path: String,
     pub shutdown: AtomicBool,
     pub started: Instant,
-    /// Background Cline OAuth token auto-refresh. `None` until `start_oauth_refreshers`
-    /// is called from startup (mirrors Python's `state.cline_refresh`).
-    pub cline_refresh: RwLock<Option<Arc<wiwi_providers::cline_auto_refresh::ClineAutoRefresh>>>,
     /// Background Hermes (Nous Portal) OAuth token auto-refresh. `None` until
     /// `start_oauth_refreshers` is called from startup (mirrors Python's
     /// `state.hermes_refresh`).
     pub hermes_refresh: RwLock<Option<Arc<wiwi_providers::hermes_auto_refresh::HermesAutoRefresh>>>,
-    /// Lazily-built workers for pre-lifespan callers (tests, minimal
+    /// Lazily-built worker for pre-lifespan callers (tests, minimal
     /// states) — Python's `_worker_for` fallback, cached on the state so
-    /// it dies with it. Never started: only their lock/circuit/ownership
+    /// it dies with it. Never started: only its lock/circuit/ownership
     /// logic is used, and a second sweeper would double-rotate
     /// single-use grants.
-    cline_refresh_fallback:
-        RwLock<Option<Arc<wiwi_providers::cline_auto_refresh::ClineAutoRefresh>>>,
     hermes_refresh_fallback:
         RwLock<Option<Arc<wiwi_providers::hermes_auto_refresh::HermesAutoRefresh>>>,
 }
@@ -2005,11 +1996,9 @@ impl AppState {
             response_sweep_task: parking_lot::Mutex::new(None),
             log_retention: parking_lot::Mutex::new(None),
             opencode_version_refresh: parking_lot::Mutex::new(None),
-            cline_version_refresh: parking_lot::Mutex::new(None),
             health_healer: parking_lot::Mutex::new(None),
             cache_refreshing: parking_lot::Mutex::new(HashSet::new()),
             alert_rules: RwLock::new(Vec::new()),
-            cline_models_cache: RwLock::new(None),
             oauth_pending: RwLock::new(HashMap::new()),
             pg_bearers: PgBearerCache::default(),
             pg_locks: parking_lot::Mutex::new(HashMap::new()),
@@ -2023,9 +2012,7 @@ impl AppState {
             metrics_path: metrics_path_init,
             shutdown: AtomicBool::new(false),
             started: Instant::now(),
-            cline_refresh: RwLock::new(None),
             hermes_refresh: RwLock::new(None),
-            cline_refresh_fallback: RwLock::new(None),
             hermes_refresh_fallback: RwLock::new(None),
         }))
     }
@@ -2056,81 +2043,6 @@ impl AppState {
 
     pub async fn response_store(&self) -> Option<Arc<ResponseStore>> {
         self.response_store.read().await.clone()
-    }
-
-    /// Port of `_apply_cline_default_models` + lifespan reconciliation of the
-    /// stored `cline_settings:default_models` setting at startup: one
-    /// deployment per Cline account under `cline:<model_id>`, idempotent and
-    /// persisted so restarts rebuild identical groups.
-    pub async fn apply_stored_cline_defaults(&self) {
-        let saved = match self.config_store().await {
-            Some(store) => store
-                .get_setting("cline_settings:default_models")
-                .await
-                .ok()
-                .flatten(),
-            None => None,
-        };
-        let Some(Value::Array(list)) = saved else {
-            return;
-        };
-        let ids: Vec<String> = list
-            .into_iter()
-            .map(|v| match v {
-                Value::String(s) => s,
-                other => other.to_string(),
-            })
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let store = self.config_store().await;
-        let mut applied = 0usize;
-        for mid in &ids {
-            let gname = format!("cline:{mid}");
-            for acct in self.router.providers_snapshot() {
-                if acct.provider_type != "cline" {
-                    continue;
-                }
-                if self
-                    .router
-                    .group(&gname)
-                    .iter()
-                    .any(|d| Arc::ptr_eq(&d.provider, &acct) && d.model_id == *mid)
-                {
-                    continue;
-                }
-                let dep = Arc::new(wiwi_router::Deployment::new(
-                    &gname,
-                    acct.clone(),
-                    mid,
-                    1,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Default::default(),
-                    Map::new(),
-                    false,
-                    None,
-                    true,
-                    None,
-                ));
-                self.router.add_deployment(dep);
-                if let Some(store) = &store {
-                    if let Err(e) = store
-                        .add_deployment(&gname, &acct.name, mid, 1, None, None, None, None, None)
-                        .await
-                    {
-                        tracing::debug!(group = %gname, provider = %acct.name, error = %e, "cline_default_deployment_dup");
-                    }
-                }
-                applied += 1;
-            }
-        }
-        if applied > 0 {
-            self.router.rebuild_cross_provider_pools();
-        }
     }
 
     /// Port of `init_db` — open the pool and build the services.
@@ -2546,11 +2458,7 @@ impl AppState {
         if let Some(w) = self.hermes_refresh.write().await.take() {
             w.stop().await;
         }
-        if let Some(w) = self.cline_refresh.write().await.take() {
-            w.stop().await;
-        }
         *self.hermes_refresh_fallback.write().await = None;
-        *self.cline_refresh_fallback.write().await = None;
         if let Some(task) = self.response_sweep_task.lock().take() {
             task.abort();
         }
@@ -2566,10 +2474,6 @@ impl AppState {
         if let Some(mut ov) = ov {
             ov.stop().await;
         }
-        let cv = self.cline_version_refresh.lock().take();
-        if let Some(mut cv) = cv {
-            cv.stop().await;
-        }
         let healer = self.health_healer.lock().take();
         if let Some(h) = healer {
             h.stop().await;
@@ -2583,152 +2487,17 @@ impl AppState {
         self.logs.stop().await;
     }
 
-    /// Start the Cline and Hermes OAuth background auto-refreshers and wire
-    /// their on-demand 401 hooks onto the gateway. Port of the lifespan
-    /// sequence in wiwi/server/app.py. Call once, after init_db has attached
-    /// a config store.
+    /// Start the Hermes OAuth background auto-refresher and wire its
+    /// on-demand 401 hook onto the gateway. Port of the lifespan sequence in
+    /// wiwi/server/app.py. Call once, after init_db has attached a config
+    /// store.
     pub async fn start_oauth_refreshers(self: &Arc<Self>) {
-        self.start_cline_refresher().await;
         self.start_hermes_refresher().await;
     }
 
-    /// Port of `_worker_for` (Cline) -- the live refresher when startup has
-    /// run, else a lazily-built fallback cached on the state. Its deps hold
-    /// only a `Weak` reference to the state, so the cache cannot keep the
-    /// state alive (Python caches the fallback on `id(state)`). The fallback is never
-    /// started: only its lock/circuit/ownership logic is used, and a second
-    /// sweeper would double-rotate single-use grants.
-    pub async fn cline_worker(
-        self: &Arc<Self>,
-    ) -> Arc<wiwi_providers::cline_auto_refresh::ClineAutoRefresh> {
-        if let Some(w) = self.cline_refresh.read().await.clone() {
-            return w;
-        }
-        let mut slot = self.cline_refresh_fallback.write().await;
-        if let Some(w) = slot.clone() {
-            return w;
-        }
-        let worker =
-            wiwi_providers::cline_auto_refresh::ClineAutoRefresh::new(self.cline_refresh_deps());
-        *slot = Some(worker.clone());
-        worker
-    }
-
-    /// The closure wiring shared by the startup refresher and the lazily
-    /// built fallback above: settings records via the config store, pool
-    /// snapshots via the live router, credential writes in-memory first.
-    fn cline_refresh_deps(
-        self: &Arc<Self>,
-    ) -> wiwi_providers::cline_auto_refresh::ClineRefreshDeps {
-        let weak1 = Arc::downgrade(self);
-        let weak2 = Arc::downgrade(self);
-        let weak3 = Arc::downgrade(self);
-        wiwi_providers::cline_auto_refresh::ClineRefreshDeps {
-            get_setting: std::sync::Arc::new(move |key: String| {
-                let this = weak1.clone();
-                Box::pin(async move {
-                    let this = this.upgrade()?;
-                    match this.config_store().await {
-                        Some(store) => store.get_setting(&key).await.ok().flatten(),
-                        None => None,
-                    }
-                })
-                    as std::pin::Pin<Box<dyn Future<Output = Option<serde_json::Value>> + Send>>
-            }),
-            set_setting: std::sync::Arc::new(move |key: String, value: serde_json::Value| {
-                let this = weak2.clone();
-                Box::pin(async move {
-                    let Some(this) = this.upgrade() else {
-                        return Ok(());
-                    };
-                    let Some(store) = this.config_store().await else {
-                        return Err("config store unavailable".to_string());
-                    };
-                    store
-                        .set_setting(&key, &value)
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-                    as std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
-            }),
-            provider_types: {
-                let this = Arc::downgrade(self);
-                std::sync::Arc::new(move || {
-                    let Some(this) = this.upgrade() else {
-                        return Vec::new();
-                    };
-                    futures::executor::block_on(this.provider_types_snapshot())
-                })
-            },
-            provider_keys: {
-                let this = Arc::downgrade(self);
-                std::sync::Arc::new(move |provider: String| {
-                    this.upgrade()
-                        .map(|this| this.provider_keys_snapshot(&provider))
-                        .unwrap_or_default()
-                })
-            },
-            store_key_credential: std::sync::Arc::new(
-                move |provider: String, label: String, access_token_value: String| {
-                    let this = weak3.clone();
-                    Box::pin(async move {
-                        let Some(this) = this.upgrade() else {
-                            return;
-                        };
-                        // In-memory pool first: a rotated single-use token must land
-                        // on the live key before the DB write below, and the key's
-                        // health resets (mirrors k.recover(force=True)). Disabled
-                        // state and weight are preserved (`store_access_token`).
-                        let mut shape = None;
-                        if let Some(acct) = this.router.provider(&provider) {
-                            acct.update_key(&label, |k| {
-                                k.secret = access_token_value.clone();
-                                k.recover(true);
-                                shape = Some((k.weight, k.enabled));
-                            });
-                        }
-                        if let Some(store) = this.config_store().await {
-                            if let Some((weight, enabled)) = shape {
-                                let _ = store
-                                    .update_key_secret(
-                                        &provider,
-                                        &label,
-                                        &access_token_value,
-                                        weight,
-                                        enabled,
-                                    )
-                                    .await;
-                            } else {
-                                let _ = store
-                                    .update_key(
-                                        &provider,
-                                        &label,
-                                        Some(&access_token_value),
-                                        None,
-                                        None,
-                                    )
-                                    .await;
-                            }
-                        }
-                    }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
-                },
-            ),
-        }
-    }
-
-    async fn start_cline_refresher(self: &Arc<Self>) {
-        let worker =
-            wiwi_providers::cline_auto_refresh::ClineAutoRefresh::new(self.cline_refresh_deps());
-        worker.start();
-        let gw = self.gateway.read().await.clone();
-        gw.set_cline_refresh(wiwi_providers::cline_auto_refresh::refresh_for_provider(
-            worker.clone(),
-        ));
-        *self.cline_refresh.write().await = Some(worker);
-    }
     /// Port of `_worker_for` (Hermes) -- the live refresher when startup
     /// has run, else a lazily-built fallback cached on the state. Like the
-    /// Cline fallback it is never started: only its lock/circuit logic is
+    /// fallback above it is never started: only its lock/circuit logic is
     /// used, and a second sweeper would double-rotate single-use grants.
     pub async fn hermes_worker(
         self: &Arc<Self>,
@@ -2746,9 +2515,8 @@ impl AppState {
         worker
     }
 
-    /// Hermes mirrors the Cline deps wiring above, with one delta: there is
-    /// no settings record (each account lives on its pool key as a
-    /// `hermes:<json>` credential blob, so the refresh result is written
+    /// Hermes has no settings record (each account lives on its pool key as
+    /// a `hermes:<json>` credential blob, so the refresh result is written
     /// back to that key).
     fn hermes_refresh_deps(
         self: &Arc<Self>,

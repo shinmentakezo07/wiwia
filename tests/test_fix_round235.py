@@ -8,7 +8,6 @@ adjacent ``wiwi/wire/openai_responses.py`` query extraction and
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import json
 import time
@@ -836,31 +835,6 @@ async def test_item14_provider_alias_id_move_and_name_collision(tmp_path):
         assert r2.providers['a-prov'].alias_id is None
 
 
-async def test_item15_deselected_settings_does_not_reconcile_cline(tmp_path):
-    db = tmp_path / 't15.db'
-    extra = [ProviderDef(name='cl1', provider='cline', keys=[KeyDef(label='k', key='sk-c')])]
-    doc = {'kind': 'wiwi.backup', 'version': 1, 'providers': [{'name': 'brand-new-p', 'provider_type': 'openai', 'base_url': 'https://x.example'}], 'settings': {'cline_settings:default_models': ['claude-evil']}}
-    async with c_boot(c_make_cfg(db, extra_providers=extra)) as (app, c):
-        r = await c.post('/admin/backup/import?dry_run=1&sections=providers', json=doc)
-        assert r.status_code == 200, r.text
-        body = r.json()
-        assert body['sections'] == ['providers']
-        assert set(body['counts']) == {'providers'}
-        r = await c.post('/admin/backup/import?sections=providers', json=doc)
-        assert r.status_code == 200, r.text
-        res = r.json()
-        assert 'settings' not in res and 'cline_default_models' not in res
-        assert 'brand-new-p' in app.state.wiwi.router.providers
-        assert not [g for g in app.state.wiwi.router.groups if g.startswith('cline:')]
-        st = app.state.wiwi.config_store
-        assert await st.get_setting('cline_settings:default_models') is None
-        deps = [d for d in (await st.load_all())['deployments'] if d['group_name'].startswith('cline:')]
-        assert deps == []
-        plan = await bk.validate_backup(app.state.wiwi, doc, sections=('providers',))
-        direct = await bk.apply_backup(app.state.wiwi, plan)
-        assert 'cline_default_models' not in direct
-
-
 async def test_item16_no_secrets_export_redacts_extra_headers(tmp_path):
     import orjson
     db = tmp_path / 't16.db'
@@ -1325,37 +1299,6 @@ async def test_18_concurrent_playground_requests_mint_one_shared_key(tmp_path, i
         async with app.state.wiwi.auth.engine.connect() as conn:
             total_rows = (await conn.execute(sa.text("SELECT COUNT(*) FROM vkeys WHERE key_alias='playground'"))).scalar_one()
         assert total_rows == 1
-
-
-def _e_cline_code(access: str='acc-new-1234567890') -> str:
-    payload = {'accessToken': access, 'refreshToken': 'ref-new', 'email': 'u@x.io', 'expiresAt': '2030-01-01T00:00:00.000Z'}
-    return base64.b64encode(json.dumps(payload).encode()).decode()
-
-
-async def test_19_cline_oauth_rejects_non_cline_providers(tmp_path):
-    provs = [ProviderDef(name='openai-prov', provider='openai', base_url='https://api.openai.com/v1', keys=[KeyDef(label='default', key='sk-original-openai')]), ProviderDef(name='cline-prov', provider='cline', base_url='https://api.cline.bot/api/v1', keys=[KeyDef(label='default', key='workos:stale-token')])]
-    async with _e_running(tmp_path, providers=provs) as (app, admin, _user):
-        st = app.state.wiwi
-        r = await admin.post('/admin/cline/oauth/connect', json={'provider': 'openai-prov', 'code': _e_cline_code()}, headers=e_H)
-        assert r.status_code == 400, r.text
-        acct = st.router.providers['openai-prov']
-        assert acct.keys[0].secret == 'sk-original-openai'
-        assert await st.config_store.get_key_secret('openai-prov', 'default') in (None, 'sk-original-openai')
-        assert await st.config_store.get_setting('cline_oauth:openai-prov') is None
-        r2 = await admin.post('/admin/cline/oauth/auto-connect', json={'provider': 'openai-prov'}, headers=e_H)
-        assert r2.status_code == 400, r2.text
-        assert not any(s.get('provider') == 'openai-prov' for s in st.oauth_pending.values())
-        ac = await admin.post('/admin/cline/oauth/auto-connect', json={'provider': 'cline-prov'}, headers=e_H)
-        assert ac.status_code == 200, ac.text
-        st.router.providers['cline-prov'].provider_type = 'openai'
-        cb = await admin.get('/cline/oauth/callback', params={'code': _e_cline_code(), 'state': ac.json()['state']}, follow_redirects=False)
-        assert cb.status_code == 302
-        assert 'cline_error=' in cb.headers['location']
-        assert st.router.providers['cline-prov'].keys[0].secret == 'workos:stale-token'
-        st.router.providers['cline-prov'].provider_type = 'cline'
-        ok = await admin.post('/admin/cline/oauth/connect', json={'provider': 'cline-prov', 'code': _e_cline_code('acc-happy-999')}, headers=e_H)
-        assert ok.status_code == 200, ok.text
-        assert st.router.providers['cline-prov'].keys[0].secret == 'acc-happy-999'
 
 
 class _e_FakeResp:

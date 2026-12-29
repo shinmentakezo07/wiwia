@@ -5,7 +5,7 @@
    ``stream_loop_limit`` of 100 that was ~30 us of pure CPU per token. The
    detector is now O(1) per token and restricted to short periods.
 2. **Adapter state bleed** — adapters accumulate per-stream state (open tool
-   indices, NIM framers, buffered args, Cline header context) that is only
+   indices, NIM framers, buffered args) that is only
    cleared on ``finish_reason``. A stream that dies mid-flight left that state
    behind. Adapters are now shared singletons that ``get_adapter`` resets, and
    callers that hold one across an await use ``fresh_adapter``.
@@ -109,7 +109,7 @@ class TestLoopDetector:
 class TestAdapterReset:
     @pytest.mark.parametrize("provider_type", [
         "openai", "openai-compatible", "gmicloud", "anthropic", "gemini",
-        "openrouter", "nvidia-nim", "cline",
+        "openrouter", "nvidia-nim",
     ])
     def test_every_adapter_exposes_reset(self, provider_type):
         from wiwi.providers.registry import fresh_adapter
@@ -144,16 +144,6 @@ class TestAdapterReset:
         # Framers must be replaced, not merely reused: a fresh framer has no
         # held-back text and no mode, so it echoes input straight through.
         assert ad._content_framer.feed("plain text") == "plain text"
-
-    def test_cline_reset_clears_header_context(self):
-        """Cline forwards a client-sent task id; it must not leak between requests."""
-        from wiwi.providers.registry import fresh_adapter
-
-        ad = fresh_adapter("cline")
-        ad.set_header_context({"task_id": "victim-task"})
-        assert ad._context == {"task_id": "victim-task"}
-        ad.reset()
-        assert ad._context == {}
 
     def test_gemini_reset_clears_stream_state(self):
         from wiwi.providers.registry import fresh_adapter

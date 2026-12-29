@@ -9,7 +9,7 @@
 ### One gateway. Every client dialect. Any provider behind it.
 
 **Speak** OpenAI Chat · OpenAI Responses (Codex CLI) · Anthropic Messages (Claude Code) **on the inbound.**<br/>
-**Route to** OpenAI · Anthropic · Gemini · OpenRouter · NVIDIA NIM · Cline · GMI Cloud · B.AI · OpenCode Zen · Hermes (Nous Portal) · IFM (MBZUAI) · any OpenAI-compatible endpoint.
+**Route to** OpenAI · Anthropic · Gemini · OpenRouter · NVIDIA NIM · GMI Cloud · B.AI · OpenCode Zen · Hermes (Nous Portal) · IFM (MBZUAI) · any OpenAI-compatible endpoint.
 
 <p>
   <a href="#-quickstart"><img alt="Get started" src="https://img.shields.io/badge/get%20started-%20quickstart-6366f1?style=for-the-badge"></a>
@@ -100,8 +100,8 @@ the envelope is OpenAI's.
   </tr>
   <tr>
     <td>
-      <img alt="Hub-and-spoke architecture: three inbound dialects decode into one canonical IR, which the router dispatches to twelve outbound providers" src="docs/assets/wiwi-hub-spoke.svg" width="100%">
-      <br/><sub>Three codecs in, one IR, twelve adapters out — adding either side is one module.</sub>
+      <img alt="Hub-and-spoke architecture: three inbound dialects decode into one canonical IR, which the router dispatches to eleven outbound providers" src="docs/assets/wiwi-hub-spoke.svg" width="100%">
+      <br/><sub>Three codecs in, one IR, eleven adapters out — adding either side is one module.</sub>
     </td>
   </tr>
 </table>
@@ -120,7 +120,7 @@ constraint is enforced by an import-time `assert` in the registry, not by conven
 
 | 😩 Problem | 💡 wiwi's answer |
 |---|---|
-| One client dialect, many models behind it | **Hub-and-spoke translation.** Any of 3 inbound dialects ↔ any of 12 outbound provider types. N×M coverage from N+M modules. |
+| One client dialect, many models behind it | **Hub-and-spoke translation.** Any of 3 inbound dialects ↔ any of 11 outbound provider types. N×M coverage from N+M modules. |
 | Rate-limit pain across many keys | **Smooth weighted round-robin** key pools, per-key cooldowns, `failover_mode`, retries. |
 | Reasoning params don't line up | IR collapses `reasoning_effort`, `thinking.budget_tokens`, OpenRouter's `reasoning{}` into one form. Multi-turn survives a mid-conversation model switch. |
 | Want a UI, not just YAML | Built-in dark console at `/console` — keys, providers, pools, live SSE logs, per-request TTFT/TPS/cost. |
@@ -467,7 +467,7 @@ Four things wiwi does that a config-file gateway doesn't.
 
 ### 🔁 Translation, both directions
 
-- **3 inbound dialects × 12 outbound provider types**, with `drop_params` and `extra_headers` for the awkward edges.
+- **3 inbound dialects × 11 outbound provider types**, with `drop_params` and `extra_headers` for the awkward edges.
 - **Builtin tool translation** — one canonical `web_search`, rendered natively per surface:
 
   | Canonical | Anthropic | Responses | Gemini | OpenRouter | OpenAI Chat |
@@ -591,7 +591,6 @@ Any inbound dialect works with any outbound provider — the IR handles translat
     <td align="center"><img src="web/public/logos/gemini.svg" width="16" alt="Gemini"></td>
     <td align="center"><img src="web/public/logos/openrouter.svg" width="16" alt="OpenRouter"></td>
     <td align="center"><img src="web/public/logos/nvidia-nim.svg" width="16" alt="NVIDIA NIM"></td>
-    <td align="center"><img src="web/public/logos/cline.svg" width="16" alt="Cline"></td>
     <td align="center"><img src="web/public/logos/gmicloud.svg" width="16" alt="GMI Cloud"></td>
     <td align="center"><img src="web/public/logos/bai.svg" width="16" alt="B.AI"></td>
     <td align="center"><img src="web/public/logos/opencode.svg" width="16" alt="OpenCode Zen"></td>
@@ -645,7 +644,6 @@ without a matching adapter.
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | multimodal, structured output, function calling |
 | `openrouter` | `https://openrouter.ai/api/v1` | unified `reasoning{}` translation, `reasoning_details` decoding |
 | `nvidia-nim` | `https://integrate.api.nvidia.com/v1` | **vLLM quirks**: strips boolean JSON-Schema subschemas, aliases params named `type`, restores agent-facing names on the way back |
-| `cline` | `https://api.cline.bot/api/v1` | OAuth (WorkOS) with on-demand refresh, cross-account WRR |
 | `gmicloud` | `https://api.gmi-serving.com/v1` | GMI Cloud serving endpoint |
 | `bai` | `https://api.b.ai/v1` | one key across Chat / Responses / Messages |
 | `opencode` | `https://opencode.ai/inference/v1` | per-model protocol routing with a live `User-Agent` |
@@ -671,7 +669,7 @@ A `.env` in the cwd loads first, so real environment variables always win.
 providers:              # named provider accounts, each with a pool of keyed entries
   - name: openai-main
     provider: openai    # openai | anthropic | gemini | openai-compatible | openrouter
-                        # | gmicloud | bai | nvidia-nim | cline
+                        # | gmicloud | bai | nvidia-nim
                         # | opencode | hermes | ifm
     keys:
       - {label: main,   key: os.environ/OPENAI_API_KEY,   weight: 3}
@@ -867,7 +865,7 @@ All `/admin/*` requires the master key (`Authorization: Bearer …`) or an admin
 | **Models & routing** | `GET /admin/models` · `PATCH /admin/model-groups/{name}` · `POST/DELETE …/deployments` · `POST /admin/aliases` · `GET/PUT/DELETE /admin/pricing/{id}` |
 | **Logs & stats** | `GET /admin/logs/{requests,proxy,audit}` · `GET /admin/logs/requests/{id}/metrics` · `GET /admin/stream` (SSE) · `GET /admin/stats/{overview,timeseries}` · `GET/PUT /admin/alert-rules` |
 | **Users & sessions** | `GET /admin/users` · `PATCH /admin/users/{uid}` · `POST /auth/{signup,login,logout}` · `GET /auth/me` |
-| **OAuth** | `/admin/cline/oauth/*` · `/cline/oauth/callback` · `/admin/hermes/oauth/*` |
+| **OAuth** | `/admin/hermes/oauth/*` |
 
 → Every endpoint, field, and a runnable `curl` for each → [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md).
 

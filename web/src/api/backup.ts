@@ -103,9 +103,9 @@ export function importBackup(
 /** Trigger a client-side download of `data` as pretty-printed JSON.
  *
  *  This replaces the blob → anchor → revoke sequence that had been copy-pasted
- *  into the Providers, WorkBuddy, and Analytics pages. The anchor is attached
+ *  into the Providers and Analytics pages. The anchor is attached
  *  to the document before `.click()`: Firefox ignores a click on a detached
- *  element, which is why the WorkBuddy export silently did nothing there. */
+ *  element. */
 export function downloadJson(filename: string, data: unknown): void {
   downloadBlob(filename, new Blob([JSON.stringify(data, null, 2)], {
     type: "application/json",

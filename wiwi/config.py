@@ -43,7 +43,6 @@ PROVIDER_TYPES: tuple[str, ...] = (
     "gmicloud",
     "bai",
     "nvidia-nim",
-    "cline",
     "opencode",
     "hermes",
     "ifm",

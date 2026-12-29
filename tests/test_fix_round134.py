@@ -2,7 +2,7 @@
 
 Bug: Hermes shipped with a working token-refresh protocol
 (``hermes_oauth.refresh_access_token``) and an admin endpoint that calls it
-(``/admin/hermes/oauth/refresh``), but no automation. Cline and WorkBuddy both
+(``/admin/hermes/oauth/refresh``), but no automation. The earlier OAuth providers both
 refresh proactively (a background sweeper) *and* on demand (a gateway 401
 hook); Hermes had neither. An access token that expired — or was invalidated
 upstream — mid-session produced a hard 401 to the caller with no rotation, and
@@ -10,7 +10,7 @@ under the default ``failover_mode == "any_error"`` that 401 charged the key's
 error streak, so a routine expiry could retire an otherwise healthy key
 (AUDIT #423).
 
-Fix: ``wiwi/providers/hermes_auto_refresh.py`` mirrors the Cline refresher — a
+Fix: ``wiwi/providers/hermes_auto_refresh.py`` mirrors the original OAuth refresher — a
 60 s sweeper that rotates tokens inside the lead window, and a 401 hook that
 rotates unconditionally. Both funnel through one worker (one per-provider lock,
 one circuit breaker) via ``_worker_for`` so a rotating refresh token is never

@@ -26,13 +26,12 @@ restart or never worked in the first place.
    ``EXISTS`` subquery) — rejected it. The key authenticated on the source
    and was dead on the target, while the merge reported it as applied.
 
-3. **A secret-less backup overwrote a live ``cline_oauth:*`` record with
+3. **A secret-less backup overwrote a live ``hermes_oauth:*`` record with
    the redacted placeholder.** The export redacts the refresh token and
    marks the record ``{"redacted": True}``; the docstring on
    ``_redact_oauth`` says import "skips a redacted record rather than
    writing the placeholder over a live token". Nothing skipped it. The
-   target's working Cline token was replaced by a record carrying no
-   token at all.
+   target's working token was replaced by a record carrying no token at all.
 
 4. **A provider key imported from a secret-less backup was never
    persisted.** ``_apply_keys`` writes the DB row only when the document
@@ -249,20 +248,20 @@ async def test_redacted_oauth_record_does_not_clobber_a_live_token(client):
     """A secret-less export carries ``{"redacted": True}``; importing it must
     leave the target's live refresh token alone."""
     await client.wiwi.config_store.set_setting(
-        "cline_oauth:acct1",
+        "hermes_oauth:acct1",
         {"connected": True, "refresh_token": "SRC-TOKEN", "expires_at": 1.0})
     doc = await _export(client, sections="settings")
-    exported = doc["settings"]["cline_oauth:acct1"]
+    exported = doc["settings"]["hermes_oauth:acct1"]
     assert exported.get("redacted") is True
     assert "refresh_token" not in exported
 
     await client.wiwi.config_store.set_setting(
-        "cline_oauth:acct1",
+        "hermes_oauth:acct1",
         {"connected": True, "refresh_token": "LIVE-TOKEN", "expires_at": 2.0})
 
     m = await _merge(client, doc, sections=["settings"])
     assert m.status_code == 200, m.text
-    after = await client.wiwi.config_store.get_setting("cline_oauth:acct1")
+    after = await client.wiwi.config_store.get_setting("hermes_oauth:acct1")
     assert after.get("refresh_token") == "LIVE-TOKEN", (
         "the redacted placeholder overwrote a live token")
 
@@ -271,17 +270,17 @@ async def test_redacted_oauth_record_is_not_written_at_all(client):
     """A redacted record carries no information worth storing — it must not
     land in the settings table in place of the real one."""
     await client.wiwi.config_store.set_setting(
-        "cline_oauth:acct1",
+        "hermes_oauth:acct1",
         {"connected": True, "refresh_token": "LIVE-TOKEN", "expires_at": 2.0})
     await client.wiwi.config_store.set_setting(
-        "cline_oauth:acct2",
+        "hermes_oauth:acct2",
         {"connected": True, "refresh_token": "SRC-TOKEN", "expires_at": 1.0})
     doc = await _export(client, sections="settings")
 
     m = await _merge(client, doc, sections=["settings"])
     assert m.status_code == 200, m.text
-    a1 = await client.wiwi.config_store.get_setting("cline_oauth:acct1")
-    a2 = await client.wiwi.config_store.get_setting("cline_oauth:acct2")
+    a1 = await client.wiwi.config_store.get_setting("hermes_oauth:acct1")
+    a2 = await client.wiwi.config_store.get_setting("hermes_oauth:acct2")
     assert a1.get("refresh_token") == "LIVE-TOKEN"
     assert a2.get("refresh_token") == "SRC-TOKEN"
 
@@ -290,7 +289,7 @@ async def test_redacted_settings_are_reported_as_skipped(client):
     """The response must say the file carried records the merge declined to
     write — otherwise "0 settings applied" reads as "the file had none"."""
     await client.wiwi.config_store.set_setting(
-        "cline_oauth:acct1",
+        "hermes_oauth:acct1",
         {"connected": True, "refresh_token": "SRC-TOKEN", "expires_at": 1.0})
     doc = await _export(client, sections="settings")
 

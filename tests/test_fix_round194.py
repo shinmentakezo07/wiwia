@@ -24,12 +24,12 @@ wrong side of a boundary.
 
 3. **`allow_unframed=True` for every provider.** Two gateway stream arms
    and the recovery probe built ``LineSSEParser(allow_unframed=True)``
-   unconditionally, citing "envelope providers (Cline)" in the
+   unconditionally, citing "envelope providers" in the
    comment while the code applied the lenient parser to *all* providers. A
    strictly-framed SSE provider emitting a stray unframed JSON line (relay
    pretty-print, error envelope without ``data:``) would be fed to
    ``decode_stream_event`` where the strict parser drops it. Now the flag
-   is gated on the deployment's provider type (``cline``)
+   is gated on the deployment's provider type (``opencode``)
    so the strict parser is the default everywhere else.
 
 4. **Redis limiter minted a fresh ``uuid4()`` per scope when
@@ -142,7 +142,6 @@ def test_absent_tool_choice_stays_unconstrained():
 
 
 def test_allow_unframed_only_for_envelope_providers():
-    assert _allow_unframed_for("cline") is True
     assert _allow_unframed_for("openai") is False
     assert _allow_unframed_for("anthropic") is False
     assert _allow_unframed_for("gemini") is False

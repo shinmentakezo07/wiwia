@@ -3,21 +3,15 @@
 // section bands: keys (pool + add), models (picker + deployments), account.
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Boxes, CheckCircle2, ChevronDown, ChevronUp, Cloud, Cpu, Eye, EyeOff, Globe, KeyRound, Layers, Link2, Loader2, LogIn, Plus, RefreshCw, RotateCcw, Search, Server, Settings, Sparkles, Sunrise, Trash2, Unlink, X, Zap } from "lucide-react";
+import { ArrowLeft, Boxes, CheckCircle2, ChevronDown, ChevronUp, Cloud, Cpu, Eye, EyeOff, Globe, KeyRound, Layers, Loader2, LogIn, Plus, RefreshCw, RotateCcw, Search, Server, Settings, Sparkles, Sunrise, Trash2, Unlink, X, Zap } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import {
   addDeployment,
-  clineAutoConnect,
-  clineConnect,
-  clineDisconnect,
-  clineRefresh,
-  clineStatus,
   deleteProvider,
   deleteProviderKey,
   deleteDeployment,
-  fetchClineModels,
   fetchProviderModels,
   getModels,
   getProviders,
@@ -77,7 +71,6 @@ const PROVIDER_ICON: Record<string, LucideIcon> = {
   "openai-compatible": Server,
   gmicloud: Cloud,
   bai: Globe,
-  cline: Link2,
   opencode: Layers,
   hermes: Sparkles,
   ifm: Sunrise,
@@ -91,7 +84,6 @@ const PROVIDER_TYPE_OPTIONS = [
   { value: "openrouter", label: "OpenRouter" },
   { value: "gmicloud", label: "GMI Cloud" },
   { value: "bai", label: "B.AI" },
-  { value: "cline", label: "Cline" },
   { value: "opencode", label: "OpenCode Zen" },
   { value: "hermes", label: "Hermes (Nous Portal)" },
   { value: "ifm", label: "IFM (MBZUAI)" },
@@ -570,10 +562,7 @@ function ModelPickerCard(props: { p: Provider; onError: (m: string) => void; cla
   }, [groupsQuery.data, props.p.name]);
 
   const fetchM = useMutation({
-    mutationFn: () =>
-      props.p.provider_type === "cline"
-        ? fetchClineModels()
-        : fetchProviderModels(props.p.name),
+    mutationFn: () => fetchProviderModels(props.p.name),
     onSuccess: (d) => {
       setModels(d.models.map((m) => m.id));
       setSelected([]);
@@ -639,11 +628,7 @@ function ModelPickerCard(props: { p: Provider; onError: (m: string) => void; cla
       <CardHeader
         icon={Layers}
         title="Attach models"
-        subtitle={
-          props.p.provider_type === "cline"
-            ? "Global Cline list, shared across all Cline accounts."
-            : `${deployedHere.size} model${deployedHere.size === 1 ? "" : "s"} already deployed from this account`
-        }
+        subtitle={`${deployedHere.size} model${deployedHere.size === 1 ? "" : "s"} already deployed from this account`}
         right={
           <Button variant="outline" disabled={fetchM.isPending} onClick={() => fetchM.mutate()}>
             {fetchM.isPending
@@ -691,7 +676,7 @@ function ModelPickerCard(props: { p: Provider; onError: (m: string) => void; cla
 
           {models !== null && !fetchM.isPending && models.length === 0 && (
             <EmptyState>
-              No models returned{props.p.provider_type === "cline" ? " by any Cline account" : " by this account"}.
+              No models returned by this account.
             </EmptyState>
           )}
 
@@ -1516,336 +1501,6 @@ export function AccountSettingsCard(props: { p: Provider; onError: (m: string) =
   );
 }
 
-// -- Cline OAuth (automatic redirect + paste-code fallback) -------------------
-
-type DetailCallbackResult =
-  | { ok: true; email: string }
-  | { ok: false; error: string };
-
-/** Read the ?cline_connected / ?cline_error params left by the redirect
- * callback and clean the URL. One-shot (guarded by a ref). */
-function useClineCallbackBanner(): DetailCallbackResult | null {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const [result, setResult] = useState<DetailCallbackResult | null>(null);
-  const seen = useRef(false);
-  useEffect(() => {
-    if (seen.current) return;
-    const connected = searchParams.get("cline_connected");
-    const error = searchParams.get("cline_error");
-    if (connected === "1") {
-      seen.current = true;
-      setResult({ ok: true, email: searchParams.get("cline_email") ?? "" });
-      _stripClineParams(searchParams, setSearchParams);
-    } else if (error) {
-      seen.current = true;
-      setResult({ ok: false, error });
-      _stripClineParams(searchParams, setSearchParams);
-    }
-  }, [searchParams, setSearchParams]);
-  return result;
-}
-
-function _stripClineParams(
-  searchParams: URLSearchParams,
-  setSearchParams: (
-    nextInit: string | URLSearchParams,
-    opts?: { replace?: boolean },
-  ) => void,
-): void {
-  const next = new URLSearchParams(searchParams);
-  next.delete("cline_connected");
-  next.delete("cline_email");
-  next.delete("cline_error");
-  next.delete("cline_provider");
-  setSearchParams(next.size === 0 ? "" : next, { replace: true });
-}
-
-function ClineOAuthCard(props: { p: Provider; onError: (m: string) => void }) {
-  const qc = useQueryClient();
-  const [code, setCode] = useState("");
-  const [localError, setLocalError] = useState<string | null>(null);
-  const [showManual, setShowManual] = useState(false);
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
-  const callbackResult = useClineCallbackBanner();
-
-  // Poll status every 30s so the "needs refresh" badge stays current without
-  // a manual page reload. Only poll once we've loaded the first response to
-  // avoid wasting requests while disconnected.
-  const statusQ = useQuery({
-    queryKey: ["cline-oauth-status", props.p.name],
-    queryFn: () => clineStatus(props.p.name),
-    refetchInterval: 30_000,
-  });
-
-  const status = statusQ.data;
-  const connected = status?.connected === true;
-  const needsRefresh = status?.needs_refresh === true;
-  const hasKeys = props.p.keys.length > 0;
-  const qKey = ["cline-oauth-status", props.p.name];
-
-  const returnPath = `/console/providers/${encodeURIComponent(props.p.name)}`;
-
-  // Connect: open Cline's login page in a new tab through the redirect
-  // pipeline — wiwi's own /cline/oauth/callback is the callback_url (guarded by
-  // a single-use state token minted by /admin/cline/oauth/auto-connect). If
-  // Cline honours callback_url, the new tab returns here with
-  // ?cline_connected=1 and the banner above connects the account by itself.
-  // Cline's Google OAuth currently ignores callback_url and lands on its own
-  // /auth/callback page, so the paste-code fallback below remains the reliable
-  // path (it accepts the full callback URL and handles truncated codes).
-  const autoConnect = useMutation({
-    mutationFn: () => clineAutoConnect(props.p.name, returnPath),
-    onSuccess: (d) => {
-      setLocalError(null);
-      setShowManual(true);
-      window.open(d.auth_url, "_blank", "noopener,noreferrer");
-    },
-    onError: (e) => setLocalError(e.message),
-  });
-
-  const connect = useMutation({
-    mutationFn: () => clineConnect(props.p.name, code.trim()),
-    onSuccess: () => {
-      setCode("");
-      setShowManual(false);
-      setLocalError(null);
-      void qc.invalidateQueries({ queryKey: qKey });
-      void qc.invalidateQueries({ queryKey: ["providers"] });
-    },
-    onError: (e) => setLocalError(e.message),
-  });
-
-  const refresh = useMutation({
-    mutationFn: () => clineRefresh(props.p.name),
-    onSuccess: () => {
-      setLocalError(null);
-      void qc.invalidateQueries({ queryKey: qKey });
-      void qc.invalidateQueries({ queryKey: ["providers"] });
-    },
-    onError: (e) => {
-      setLocalError(e.message);
-      // A 401 means the refresh token is dead — force a status recheck so the
-      // card flips back to the login flow.
-      if (e instanceof Error && e.message.includes("re-login")) {
-        void qc.invalidateQueries({ queryKey: qKey });
-      }
-    },
-  });
-
-  const disconnect = useMutation({
-    mutationFn: () => clineDisconnect(props.p.name),
-    onSuccess: () => {
-      setConfirmDisconnect(false);
-      setLocalError(null);
-      void qc.invalidateQueries({ queryKey: qKey });
-      void qc.invalidateQueries({ queryKey: ["providers"] });
-    },
-    onError: (e) => setLocalError(e.message),
-  });
-
-  const fmtExpiry = (iso: string | null | undefined) => {
-    if (!iso) return "—";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso;
-    return d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  };
-
-  return (
-    <Card>
-      <CardHeader
-        title="Cline OAuth"
-        subtitle="tokens live in the first key of the pool"
-        right={
-          statusQ.isLoading ? (
-            <Badge tone="gray">…</Badge>
-          ) : connected ? (
-            <Badge tone={needsRefresh ? "amber" : "green"}>
-              {needsRefresh ? "expires soon" : "connected"}
-            </Badge>
-          ) : (
-            <Badge tone="gray">not connected</Badge>
-          )
-        }
-      />
-      <div className="space-y-4 px-4 pb-4 pt-2">
-        {statusQ.isLoading && (
-          <div className="flex justify-center py-4"><Spinner /></div>
-        )}
-
-        {/* callback result banner — one-shot after redirect flow */}
-        {callbackResult && (
-          <div
-            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-[12px] ${
-              callbackResult.ok
-                ? "border-emerald-500/20 bg-emerald-500/[0.04] text-emerald-300"
-                : "border-red-500/20 bg-red-500/[0.04] text-red-300"
-            }`}
-          >
-            {callbackResult.ok ? (
-              <>
-                <CheckCircle2 size={14} />
-                Connected{callbackResult.email ? ` as ${callbackResult.email}` : ""}.
-              </>
-            ) : (
-              <>
-                <Link2 size={14} />
-                {callbackResult.error}
-              </>
-            )}
-          </div>
-        )}
-
-        {localError && <ErrorText>{localError}</ErrorText>}
-
-        {!hasKeys && !statusQ.isLoading && (
-          <div className="flex items-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.04] px-3 py-2 text-[12px] text-amber-300">
-            No pool keys — add a key below before connecting. The access token
-            replaces the secret of the first pool key.
-          </div>
-        )}
-
-        {/* connection status */}
-        {connected && (
-          <dl className="admin-dl">
-            <dt>Account</dt>
-            <dd className="font-mono text-[12px]">{status?.email ?? "—"}</dd>
-            <dt>Access token expires</dt>
-            <dd className="font-mono text-[12px] text-[var(--admin-text-muted)]">
-              {fmtExpiry(status?.expires_at)}
-            </dd>
-          </dl>
-        )}
-
-        {/* not connected: connect + paste section */}
-        {!connected && !statusQ.isLoading && (
-          <>
-            <div className="space-y-2">
-              <p className="text-[12px] text-[var(--admin-text-muted)]">
-                Click to open Cline's login page. After signing in, copy the
-                URL from your browser's address bar and paste it below.
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="primary"
-                  disabled={autoConnect.isPending || !hasKeys}
-                  onClick={() => autoConnect.mutate()}
-                >
-                  {autoConnect.isPending ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <LogIn size={14} />
-                  )}
-                  {autoConnect.isPending ? "Opening…" : "Connect with Cline"}
-                </Button>
-                <Button
-                  variant="ghost"
-                  onClick={() => setShowManual((s) => !s)}
-                >
-                  {showManual ? (
-                    <ChevronUp size={14} />
-                  ) : (
-                    <ChevronDown size={14} />
-                  )}
-                  Paste URL / code
-                </Button>
-              </div>
-            </div>
-
-            {/* collapsible paste section — accepts the full Cline callback URL or bare code */}
-            {showManual && (
-              <div className="space-y-2 border-t border-[var(--dash-line)] pt-3">
-                <p className="text-[12px] text-[var(--admin-text-muted)]">
-                  After logging in at Cline, copy the full URL from the
-                  address bar (it starts with https://app.cline.bot/auth/
-                  callback?…code=…) and paste it here.
-                </p>
-                <textarea
-                  className="admin-input min-h-20 resize-none font-mono text-[12px]"
-                  placeholder="https://app.cline.bot/auth/callback?…code=…"
-                  value={code}
-                  onChange={(e) => setCode(e.target.value)}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <div className="flex justify-end">
-                  <Button
-                    disabled={!code.trim() || connect.isPending || !hasKeys}
-                    onClick={() => connect.mutate()}
-                  >
-                    {connect.isPending ? "Connecting…" : "Connect"}
-                  </Button>
-                </div>
-              </div>
-            )}
-          </>
-        )}
-
-        {/* refresh + disconnect (only when connected) */}
-        {connected && (
-          <div className="space-y-2 border-t border-[var(--dash-line)] pt-3">
-            <p className="text-[12px] text-[var(--admin-text-muted)]">
-              Refresh rotates the access token and the single-use refresh
-              token. Cline tokens auto-refresh in the final 5 minutes before
-              expiry; use this to force a rotation now.
-            </p>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                disabled={refresh.isPending}
-                onClick={() => refresh.mutate()}
-              >
-                <RefreshCw size={14} className={refresh.isPending ? "animate-spin" : ""} />
-                {refresh.isPending ? "Refreshing…" : "Refresh token now"}
-              </Button>
-              <Button variant="ghost" onClick={() => void statusQ.refetch()}>
-                <RefreshCw size={14} /> Recheck status
-              </Button>
-              <Button
-                variant="danger"
-                disabled={disconnect.isPending}
-                onClick={() => setConfirmDisconnect(true)}
-              >
-                <Unlink size={14} /> Disconnect
-              </Button>
-            </div>
-          </div>
-        )}
-
-        <Dialog
-          open={confirmDisconnect}
-          title={`Disconnect Cline OAuth for ${props.p.name}?`}
-          onClose={() => setConfirmDisconnect(false)}
-        >
-          <p className="text-[13px] text-[var(--admin-text-muted)]">
-            Clears the stored OAuth tokens. The pool key keeps its last access
-            token until you reconnect or replace it.
-          </p>
-          <div className="flex justify-end gap-2 pt-4">
-            <Button variant="ghost" onClick={() => setConfirmDisconnect(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              disabled={disconnect.isPending}
-              onClick={() => disconnect.mutate()}
-            >
-              {disconnect.isPending ? "Disconnecting…" : "Disconnect"}
-            </Button>
-          </div>
-        </Dialog>
-
-        <p className="text-[11px] leading-relaxed text-[var(--admin-text-dim)]">
-          Cline uses WorkOS-backed OAuth with no client_id or PKCE. The
-          automatic flow redirects through wiwi's own callback; the manual
-          paste-code flow is a fallback. The access token replaces the
-          secret of this provider's first pool key; refresh tokens are
-          stored server-side and rotate on each refresh.
-        </p>
-      </div>
-    </Card>
-  );
-}
-
 // Hermes OAuth card — the device-code connect flow, right where the account is
 // managed. Reuses the shared HermesConnectDialog so the poll loop is defined
 // once (also used on /console/hermes-oauth), and the shared HermesAccountList so
@@ -2210,7 +1865,6 @@ export function ProviderDetailPage() {
       <SectionHeading label="Account" />
       <div className="admin-stagger grid grid-cols-1 gap-4">
         <AccountSettingsCard p={p} onError={setError} />
-        {p.provider_type === "cline" && <ClineOAuthCard p={p} onError={setError} />}
         {p.provider_type === "hermes" && <HermesOAuthCard p={p} onError={setError} />}
       </div>
     </div>

@@ -6,8 +6,7 @@ Sending a stale pinned version risks an upstream minimum-version gate, so the
 adapter reads the version live at request-build time from this module's cache.
 
 The npm registry is the CLI's distribution source of truth (the endpoint
-opencode's own ``Installation.latest`` uses for npm/bun/pnpm installs, and the
-one the Cline and WorkBuddy version helpers already read)::
+opencode's own ``Installation.latest`` uses for npm/bun/pnpm installs)::
 
     GET https://registry.npmjs.org/opencode-ai/latest
     -> {"version": "x.y.z"}
@@ -50,7 +49,7 @@ FETCH_TIMEOUT_S = 10.0
 FALLBACK_VERSION = "1.19.0"
 
 # Header-injection guard: a version string reaches a header value, and the
-# registry response is remote input. Same rule as the Cline/WorkBuddy helpers.
+# registry response is remote input.
 _HEADER_VALUE_RE = re.compile(r"[^\r\n\x00]")
 _MAX_HEADER_LEN = 256
 
@@ -158,7 +157,7 @@ def _set_cached_for_tests(version: str | None, fetched_at: float) -> None:
 class OpencodeVersionRefresh:
     """Background task refreshing the cached OpenCode version every 5 min.
 
-    Mirrors ``ClineAutoRefresh``/``WorkBuddyAutoRefresh`` lifecycle
+    Follows the ``HermesAutoRefresh`` lifecycle
     (``start()``/``stop()`` wired in ``wiwi.server.app.lifespan``) so header
     versions stay live without a server restart or reload.
     """

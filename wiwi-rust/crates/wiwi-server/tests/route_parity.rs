@@ -287,11 +287,6 @@ async fn multi_segment_path_params_reach_their_handlers() {
             true,
         ),
         ("PATCH", "/admin/model-groups/team/a/deployments", true),
-        (
-            "DELETE",
-            "/admin/cline/settings/default-models/openai/gpt-4o",
-            true,
-        ),
     ] {
         let req = Request::builder()
             .method(Method::from_bytes(method.as_bytes()).unwrap())

@@ -2,7 +2,7 @@
 
 **Nothing here has been committed or pushed.** The working tree holds every fix from
 this round plus your pre-existing uncommitted work (`AGENTS.md`, `UPDATE.md`,
-`wiwi/providers/workbuddy_adapter.py`, `tests/test_fix_round53.py`), which was left
+`wiwi/providers/legacy_adapter.py`, `tests/test_fix_round53.py`), which was left
 untouched throughout.
 
 Update this file as items are done. Delete a line when it is finished; the list is the
@@ -67,18 +67,18 @@ Each fixer was scoped to code only, so these doc lines still describe the old be
 All four were deliberately **kept** this round, so these test files need no edit:
 
 - [x] `StreamTape.replay_thinking` — kept (test-pinned). Still has no production caller.
-- [x] `ClineAdapter.set_header_context` — **KEPT, decision recorded (round 85).** The
+- [x] `LegacyAdapter.set_header_context` — **KEPT, decision recorded (round 85).** The
       wiring was investigated and deliberately NOT added. `X-Task-ID` is *optional*
       client-identity context: `headers()` already emits it whenever `_context["task_id"]`
-      is set, and the adapter's module docstring lists the headers Cline actually
+      is set, and the adapter's module docstring lists the headers Legacy actually
       *requires* (`HTTP-Referer`, `X-Title`, `X-CLIENT-*`, `X-PLATFORM*`) — `X-Task-ID` is
-      not among them. Nothing in `docs/`, `AUDIT.md` or the Cline upstream contract
+      not among them. Nothing in `docs/`, `AUDIT.md` or the Legacy upstream contract
       indicates it is needed for a request to succeed, and `AUDIT_REPORT.md` records the
       method as "tests only" without a demonstrated failure from its absence. Wiring it
       would also require a codec change (no inbound-header path into `RequestContext`
       exists — `forward_headers` is allowlisted to `anthropic-beta` only), so it is a
       feature, not a fix. Left as-is: test-pinned, no production caller, no user-visible
-      defect. Revisit only if a real Cline request is observed to fail without it.
+      defect. Revisit only if a real Legacy request is observed to fail without it.
 - [x] `DBSink.invalidate_cache` — kept and now **called** from `write_requests`/`write_audit`,
       so a freshly logged request is immediately visible to `/admin/stats/*` and
       `/admin/logs/*` instead of for up to 5 s.
@@ -99,18 +99,18 @@ All four were deliberately **kept** this round, so these test files need no edit
       `web/src/pages/AuditLog.tsx` renders it (`AuditLogPage`, routed in
       `web/src/main.tsx`, backed by `getAuditLogs` at `web/src/api/client.ts:649`)
       — nothing remains undecided.
-- [x] **`POST /admin/cline/oauth/auto-connect`** — **KEPT as dormant (decision round 85).**
-      It is implemented and tested (5 tests in `tests/test_admin_cline_oauth.py`), and the
-      route is correct; it simply cannot complete end-to-end today because Cline's Google
+- [x] **`POST /admin/legacy/oauth/auto-connect`** — **KEPT as dormant (decision round 85).**
+      It is implemented and tested (5 tests in `tests/test_admin_legacy_oauth.py`), and the
+      route is correct; it simply cannot complete end-to-end today because Legacy's Google
       OAuth ignores the `callback_url` parameter, so the redirect never carries the `?code=`
       back. Kept rather than deleted because it needs no maintenance and becomes live the
-      moment Cline honours `callback_url` — at which point it is the better UX (no
-      copy-paste). **Wired 2026-11-05:** both Cline UIs now mint the login URL through it
-      (`clineAutoConnect` in `web/src/api/client.ts`; the provider-detail card and the
-      connect dialog open its `auth_url` in a new tab), so the day Cline honours
+      moment Legacy honours `callback_url` — at which point it is the better UX (no
+      copy-paste). **Wired 2026-11-05:** both Legacy UIs now mint the login URL through it
+      (`legacyAutoConnect` in `web/src/api/client.ts`; the provider-detail card and the
+      connect dialog open its `auth_url` in a new tab), so the day Legacy honours
       `callback_url` the existing button goes one-click with no further UI change. The
       paste-code fallback remains the working path. `login-url` lost its last SPA caller;
-      its TS binding was removed. If Cline never fixes it, deleting the route is a
+      its TS binding was removed. If Legacy never fixes it, deleting the route is a
       one-commit change.
 - [x] **31 unimported `web/src` modules** — **RESOLVED (verified round 85).** An import
       sweep over all 74 `web/src` `.ts`/`.tsx` files finds **0** modules whose basename is

@@ -41,7 +41,6 @@ pub const PROVIDER_TYPES: &[&str] = &[
     "gmicloud",
     "bai",
     "nvidia-nim",
-    "cline",
     "opencode",
     "hermes",
     "ifm",
@@ -67,8 +66,6 @@ pub enum ProviderType {
     Bai,
     #[serde(rename = "nvidia-nim")]
     NvidiaNim,
-    #[serde(rename = "cline")]
-    Cline,
     #[serde(rename = "opencode")]
     Opencode,
     #[serde(rename = "hermes")]
@@ -88,7 +85,6 @@ impl ProviderType {
             ProviderType::Gmicloud => "gmicloud",
             ProviderType::Bai => "bai",
             ProviderType::NvidiaNim => "nvidia-nim",
-            ProviderType::Cline => "cline",
             ProviderType::Opencode => "opencode",
             ProviderType::Hermes => "hermes",
             ProviderType::Ifm => "ifm",
@@ -107,7 +103,6 @@ impl ProviderType {
             "gmicloud" => ProviderType::Gmicloud,
             "bai" => ProviderType::Bai,
             "nvidia-nim" => ProviderType::NvidiaNim,
-            "cline" => ProviderType::Cline,
             "opencode" => ProviderType::Opencode,
             "hermes" => ProviderType::Hermes,
             "ifm" => ProviderType::Ifm,
@@ -1438,7 +1433,7 @@ mod tests {
 
     #[test]
     fn provider_types_roundtrip() {
-        assert_eq!(PROVIDER_TYPES.len(), 12);
+        assert_eq!(PROVIDER_TYPES.len(), 11);
         for name in PROVIDER_TYPES {
             let t = ProviderType::parse(name).expect(name);
             assert_eq!(t.as_str(), *name);

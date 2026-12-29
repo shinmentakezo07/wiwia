@@ -119,7 +119,7 @@ the Import Rules scope, invisible to any module-header scan.
   `prompt_includes_cached` table) passes unchanged.
 
 **Files**: `wiwi/providers/base.py` (protocol), `wiwi/providers/registry.py`
-(dispatch), `wiwi/providers/{anthropic,opencode,openai,gemini,openrouter,nim,cline}_adapter.py`
+(dispatch), `wiwi/providers/{anthropic,opencode,openai,gemini,openrouter,nim,legacy}_adapter.py`
 (explicit answers), `wiwi/core/gateway.py`, `wiwi/logging_core/db_sink.py`
 (delegation), `CLAUDE.md` (Import Rules note), `AUDIT.md` #630.
 
@@ -325,7 +325,7 @@ legible only by knowing how four fields interact. Now:
   retirement ("revives in 540s") is distinguishable from a dead credential
   ("until an operator or the healer resets it").
 - The five OAuth-grant resets (`server/app.py` ×2 and
-  `cline`/`hermes`/`workbuddy_auto_refresh.py`) now call
+  `legacy`/`hermes`/`legacy_auto_refresh.py`) now call
   `recover(force=True)` instead of hand-setting `status`/`cooldown_until`. The
   hand-rolled form omitted the `err_count` reset that makes a revival survive
   the next failure — the exact defect AUDIT #199 fixed on the admin path but

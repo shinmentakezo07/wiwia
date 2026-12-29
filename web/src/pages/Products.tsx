@@ -51,8 +51,8 @@ const GATEWAY_FEATURES: Feature[] = [
   },
   {
     icon: Layers,
-    title: "Twelve provider types",
-    body: "OpenAI, Anthropic, Gemini, OpenRouter, NVIDIA NIM, GMI Cloud, B.AI, OpenCode, Cline, Hermes, IFM, and any OpenAI-compatible endpoint.",
+    title: "Eleven provider types",
+    body: "OpenAI, Anthropic, Gemini, OpenRouter, NVIDIA NIM, GMI Cloud, B.AI, OpenCode, Hermes, IFM, and any OpenAI-compatible endpoint.",
   },
   {
     icon: KeyRound,

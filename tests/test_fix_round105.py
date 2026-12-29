@@ -1,5 +1,5 @@
-"""Round 105 — playground bearer-cache lifetime, per-actor key ownership, and
-the Cline OAuth callback URL's scheme.
+"""Round 105 — playground bearer-cache lifetime and per-actor key ownership.
+
 
 The Playground wrapper (round 103) shipped two defects:
 
@@ -18,11 +18,6 @@ The synthetic master actor keeps an un-owned key deliberately: it has no
 ``users`` row, and the auth owner check fails closed on a missing owner, so an
 owned master key would never authenticate.
 
-Separately, ``_request_base`` composed the Cline auto-connect ``callback_url``
-from ``request.url.scheme``. That is the same untrusted input as the session
-cookie's ``Secure`` flag (round 106, ``tests/test_fix_round106.py``): behind an
-external TLS terminator the scheme is http, so the authorization code came back
-over plaintext.
 """
 
 import pytest
@@ -232,42 +227,3 @@ async def test_admin_playground_calls_do_not_collapse_to_one_key(tmp_path, count
         await client.aclose()
 
 
-# -- the OAuth callback URL must not be built from the ASGI scheme -----------
-
-
-async def _auto_connect_callback(tmp_path, trusted: list[str] | None,
-                                 headers: dict[str, str]) -> str:
-    """Return the callback_url embedded in the auto-connect auth_url."""
-    from urllib.parse import parse_qs, urlparse
-
-    _app, client = await _client(tmp_path, trusted, provider="cline",
-                                 name="cline-prov", model="z-ai/glm-5.2")
-    try:
-        r = await client.post("/admin/cline/oauth/auto-connect",
-                              headers={**headers,
-                                       "Authorization": f"Bearer {MASTER}"},
-                              json={"provider": "cline-prov"})
-        assert r.status_code == 200, r.text
-        qs = parse_qs(urlparse(r.json()["auth_url"]).query)
-        callback = qs.get("callback_url", [""])[0]
-        assert callback, r.text
-        return callback
-    finally:
-        await client.aclose()
-
-
-async def test_callback_url_uses_https_behind_a_trusted_proxy(tmp_path):
-    """A TLS terminator in trusted_proxies must yield an https callback URL —
-    an http one would send the OAuth authorization code back in cleartext."""
-    cb = await _auto_connect_callback(
-        tmp_path, trusted=["127.0.0.1/32"],
-        headers={"X-Forwarded-Proto": "https"})
-    assert cb.startswith("https://"), cb
-    assert "/cline/oauth/callback" in cb
-
-
-async def test_callback_url_stays_http_without_trusted_proxies(tmp_path):
-    """Untrusted peers cannot mint an https callback either."""
-    cb = await _auto_connect_callback(
-        tmp_path, trusted=[], headers={"X-Forwarded-Proto": "https"})
-    assert cb.startswith("http://"), cb

@@ -10,7 +10,7 @@ valid only through an implicit contract: every group-membership mutation calls
 ``Router.rebuild_cross_provider_pools``, which recreates the ``_CrossProviderWRR``
 object (and so its cursor dict) from scratch. All eight current mutation sites
 honour it, so there is no live bug — but the contract is unenforced and spread
-across the admin API, the Cline default-model reconciler, the startup loader and
+across the admin API, the removed default-model reconciler, the startup loader and
 the provider importer. A future membership edit that forgot to rebuild would:
 
 * leak one ``_dep_cursors`` entry per detached deployment for the process

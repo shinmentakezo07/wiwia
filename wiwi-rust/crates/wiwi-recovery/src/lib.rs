@@ -1,7 +1,7 @@
 //! Port of `wiwi/core/recovery.py` — shared recovery primitives: backoff,
 //! circuit breakers, probe verdicts.
 //!
-//! Used by the router retry loop, the Cline/Hermes auto-refresh services, and
+//! Used by the router retry loop, the Hermes auto-refresh service, and
 //! the HealthHealer. Contracts only — no dialect or provider branching.
 //!
 //! Porting note (crate-graph): in Python this module also imports
@@ -154,7 +154,7 @@ pub enum ProbeVerdict {
 /// provider may ride business errors on HTTP 200 as a `{"code": N, "msg":
 /// …}` envelope — a dead session would otherwise be declared healthy and
 /// restored into rotation (AUDIT #96). `allow_unframed` gates the lenient
-/// SSE parser used for envelope providers (Cline): every other provider gets
+/// SSE parser used for envelope providers (OpenCode): every other provider gets
 /// the strict parser (round 194).
 pub fn probe_verdict(
     status: Option<u16>,

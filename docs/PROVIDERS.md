@@ -1,6 +1,6 @@
 # wiwi — Provider Setup Guide
 
-wiwi ships **12 provider types** (`PROVIDER_TYPES` in `wiwi/config.py`): `openai`, `anthropic`, `gemini`, `openai-compatible`, `openrouter`, `gmicloud`, `bai`, `nvidia-nim`, `cline`, `opencode`, `hermes`, `ifm`. Each maps to an adapter in `wiwi/providers/` that encodes IR → provider wire format and decodes responses/stream events back to IR.
+wiwi ships **11 provider types** (`PROVIDER_TYPES` in `wiwi/config.py`): `openai`, `anthropic`, `gemini`, `openai-compatible`, `openrouter`, `gmicloud`, `bai`, `nvidia-nim`, `opencode`, `hermes`, `ifm`. Each maps to an adapter in `wiwi/providers/` that encodes IR → provider wire format and decodes responses/stream events back to IR.
 
 Adding a provider = new adapter module + one branch in `get_adapter()` (`wiwi/providers/registry.py`) + the entry in `PROVIDER_TYPES`. The registry has an import-time assert that fails loudly if a type has no branch.
 
@@ -16,7 +16,6 @@ Adding a provider = new adapter module + one branch in `get_adapter()` (`wiwi/pr
 | `gmicloud` | Chat Completions | Bearer key | OpenAI-format endpoint |
 | `bai` | Chat Completions | Bearer key | B.AI unified gateway; one key, three protocols — wiwi speaks Chat to it |
 | `nvidia-nim` | Chat Completions | Bearer key | vLLM-backed quirks: reasoning via `chat_template_kwargs`, tool-schema rewrite |
-| `cline` | Chat Completions | WorkOS OAuth bearer (`workos:` prefix) | OAuth + live Cline CLI/core fingerprint + auto-refresh |
 | `opencode` | Per-model: 4 upstream protocols | Bearer key | Multi-protocol routing, live User-Agent refresh |
 | `hermes` | Chat Completions | Nous API key **or** OAuth device-code token (`hermes:` prefix) | Nous Portal (`inference-api.nousresearch.com`); no Realtime WS surface |
 | `ifm` | Chat Completions | Bearer key | IFM / MBZUAI: `reasoning_content` replay, effort via `chat_template_kwargs`, `X-Session-ID` affinity, text-only |
@@ -147,36 +146,12 @@ providers:
       - {label: main, key: os.environ/NVIDIA_NIM_API_KEY}
 ```
 
-## `cline`
-
-Cline (`api.cline.bot`) — OpenAI Chat Completions-compatible with three quirks:
-
-1. **Auth**: WorkOS OAuth tokens sent as `Authorization: Bearer workos:<token>` — the `workos:` prefix is mandatory (auto-prepended when missing).
-2. **Fingerprint**: every request carries a client-identification header. A background worker
-   refreshes the live Cline CLI version from npm (`cline`) and the separate core version from npm
-   (`@cline/core`) every five minutes. The CLI version fills `User-Agent`, `X-CLIENT-VERSION`, and
-   `X-PLATFORM-VERSION`; `X-CORE-VERSION` uses the core version. Header construction reads only the
-   cache, so registry failures never block a request.
-3. **OAuth lifecycle**: tokens refresh on demand; auto-refresh runs as a background service.
-
-There is **no** `client_id` / `client_secret` in config — `cline_oauth.py` states "no client_id / no PKCE", and the OAuth flow needs no pre-registered app credentials. Register the account instead, which stores the resulting token in the key pool:
-
-```yaml
-providers:
-  - name: cline-main
-    provider: cline
-    base_url: https://api.cline.bot/api/v1   # default
-    keys: []                                  # filled in by the OAuth flow
-```
-
-Connect via the admin UI (Providers → Cline → Connect) or the OAuth endpoints (`/admin/cline/oauth/*`). The callback lands on `/cline/oauth/callback`.
-
 ## `opencode`
 
 OpenCode Zen (`opencode.ai/zen`) — a multi-protocol gateway: four upstream wire formats, each published on its own canonical base URL and chosen per model (see the Zen endpoints table: responses/chat `https://opencode.ai/inference/openai/v1`, messages `https://opencode.ai/inference/anthropic/v1`, gemini `https://opencode.ai/inference/google/v1beta`). A deployment-set `base_url` overrides them all. The adapter:
 
 - Routes each model to its correct upstream protocol.
-- Declares `force_stream` (the same `transport.forceStream: true` OpenCode's own provider entry carries): Zen answers as an event stream, so every upstream request asks for SSE and a non-streaming caller's reply is reassembled by the gateway's pump — like `cline`. The `gemini` route selects its wire from the URL (`:streamGenerateContent?alt=sse`), so its body carries no `stream` field. Also forces `stream_options.include_usage` on chat requests so an aggregated turn prices on real usage rather than the estimator.
+- Declares `force_stream` (the same `transport.forceStream: true` OpenCode's own provider entry carries): Zen answers as an event stream, so every upstream request asks for SSE and a non-streaming caller's reply is reassembled by the gateway's pump. The `gemini` route selects its wire from the URL (`:streamGenerateContent?alt=sse`), so its body carries no `stream` field. Also forces `stream_options.include_usage` on chat requests so an aggregated turn prices on real usage rather than the estimator.
 - Carries the official client's metadata headers (`x-opencode-session` + `x-opencode-session-id`, `x-opencode-client`, `x-opencode-project`), with `x-opencode-session` **reused per credential** rather than minted per request, and refreshes its `opencode/<version>` User-Agent live (`opencode_version.py`) so the upstream sees a current client version (below ~1.19 is `426 UpgradeRequired`; the cold-cache fallback is a real version, because `opencode/unknown` is a `403`).
 
 **The free tier is a request-shape gate, and the shape is the client's.** `*-free` models (and the stealth `big-pickle`) answer `200` only for a request presenting the current client's fingerprint. The adapter supplies it, derived by capturing the real client and bisecting its request (2026-10-14): the tool payload must contain `read` and `shell` **carrying the client's real parameter schemas** (v1's pair was `bash`/`read`; v2 renamed `bash`), `Authorization` must be present (`Bearer public` when anonymous), `x-opencode-session-id` must ride alongside `x-opencode-session`, and `HTTP-Referer`/`x-opencode-request` must be absent — the client sends neither and each one alone turns a 200 into a 403. The `User-Agent` must carry a version the upstream still accepts (`opencode/unknown` 403s, below ~1.19 is `426`); the version helper's cold-cache fallback is therefore a real version, not a placeholder. A policy refusal still surfaces as `402 … requires billing (403)` and leaves the key pool alone, so the request fails over instead of retiring healthy keys.
@@ -413,7 +388,7 @@ with `realtime_url(base_url)`, derived from the deployment's configured base URL
 
 The capability is per adapter, not per wire shape. The four OpenAI-shaped
 providers (`openai`, `openai-compatible`, `gmicloud`, `bai`) implement it;
-`openrouter`, `nvidia-nim` and `cline` share the chat wire shape but **not**
+`openrouter` and `nvidia-nim` share the chat wire shape but **not**
 the realtime protocol, and answer `501` rather than inheriting a URL
 that would 404 mid-session. `anthropic`, `gemini`, `opencode` and `hermes` have
 no realtime surface at all.

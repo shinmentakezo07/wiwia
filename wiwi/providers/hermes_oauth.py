@@ -252,8 +252,8 @@ def encode_credential(access_token: str, refresh_token: str | None,
     Each Nous account is a separate OAuth identity with its own rotating
     refresh token and its own rate-limit bucket, so wiwi stores one account per
     provider pool key. The blob is self-contained (access + refresh + expiry +
-    a human label), mirroring how WorkBuddy stores a per-key auth blob, so the
-    auto-refresh can rotate a single account without touching its siblings.
+    a human label), so the auto-refresh can rotate a single account without
+    touching its siblings.
     """
     blob = {"access_token": access_token,
             "refresh_token": refresh_token,

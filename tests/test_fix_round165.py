@@ -171,7 +171,7 @@ def test_parser_does_not_emit_an_id_line_as_its_own_data_event():
 
 
 def test_parser_still_accepts_a_bare_json_object_per_line():
-    """The envelope providers (Cline, WorkBuddy) must keep working.
+    """The envelope providers must keep working.
 
     `allow_unframed` exists for them: one whole JSON object per line, with
     no `data:` prefix. Narrowing the unframed branch must not break them.

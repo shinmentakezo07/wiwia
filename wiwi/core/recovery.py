@@ -1,6 +1,6 @@
 """Shared recovery primitives: backoff, circuit breakers.
 
-Used by the router retry loop, the Cline auto-refresh service, and
+Used by the router retry loop, the Hermes auto-refresh service, and
 the HealthHealer background service. Contracts only — no dialect or provider
 branching (invariant: those live in wiwi/wire/ and wiwi/providers/). This
 module must never import wiwi.router or wiwi.core.gateway: they import from
@@ -75,8 +75,8 @@ class CircuitBreaker:
     """Per-target failure streak with exponential backoff and a permanent-dead state.
 
     Replaces the ``{"streak": n, "until": t}`` dict idiom previously duplicated
-    in cline_auto_refresh (streak >= 99 / until=inf
-    meant permanently dead; that is ``mark_dead`` here). After a backoff window
+    in the auto-refresh workers (streak >= 99 / until=inf meant permanently
+    dead; that is ``mark_dead`` here). After a backoff window
     elapses the target is unblocked but its streak persists, so the next trip
     waits longer. Targets must be hashable.
     """
@@ -144,7 +144,7 @@ def probe_verdict(status: int | None, body: bytes | str | None = None,
     healthy and restored into rotation (AUDIT #96).
 
     ``allow_unframed`` gates the lenient SSE parser used for envelope
-    providers (Cline): without it an error envelope in the
+    providers (OpenCode): without it an error envelope in the
     one-JSON-object-per-line shape is not classified as an error and the
     key is declared HEALTHY. Every other provider gets the strict parser
     (round 194), so a stray unframed line is never misread as a completion.
@@ -170,7 +170,7 @@ def _body_is_error_envelope(body: bytes | str | None,
     HTTP 200 uses its own dialect's error object, not a shared envelope:
 
     * the ``{"code": <non-zero>, "msg": …}`` envelope some providers
-      (WorkBuddy) use for dead sessions / exhausted credit, and
+      use for dead sessions / exhausted credit, and
     * the dialect error bodies an Anthropic- or OpenAI-shaped upstream returns —
       ``{"type": "error", "error": {...}}`` and ``{"error": {...}}``. Those
       decode into an *empty but successful* turn with no exception, so before
@@ -327,11 +327,11 @@ class HealthHealer:
     through the adapter seam (fresh_adapter -> encode_request -> build_url ->
     POST) on this service's own short-timeout httpx client — no RequestContext,
     no retries, no rate-limit or billing interaction, no client-request
-    rewriting. Streaming-only upstreams (force_stream adapters: Cline)
+    rewriting. Streaming-only upstreams (force_stream adapters: OpenCode)
     are probed with stream=True; HTTP 200 is the healthy signal in
     every case (the body is never decoded). A restore puts the target into
     probation; see the design spec for the verdict table. Lifecycle contract
-    matches ClineAutoRefresh: start()/stop() around a named, cancellable task.
+    matches HermesAutoRefresh: start()/stop() around a named, cancellable task.
     """
 
     def __init__(self, router: Any, settings: HealerSettings,

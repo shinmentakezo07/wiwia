@@ -161,7 +161,7 @@ request-log row is written per session.
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/admin/provider-catalog` | GET | Catalog of the 12 provider types (from `PROVIDER_TYPES`) with required fields. |
+| `/admin/provider-catalog` | GET | Catalog of the 11 provider types (from `PROVIDER_TYPES`) with required fields. |
 | `/admin/providers` | GET | List configured providers + key pools + health states. |
 | `/admin/providers` | POST | Add a provider account. |
 | `/admin/providers/{name}` | PATCH | Edit provider (name/type/base_url/timeout). |
@@ -189,7 +189,7 @@ providers. The logic is `wiwi/server/backup.py`; the console surfaces it at
 
 | Param | Default | Description |
 |---|---|---|
-| `include_secrets` | off | Include plaintext provider key secrets and Cline refresh tokens. The only live credentials in the file. |
+| `include_secrets` | off | Include plaintext provider key secrets and Hermes OAuth refresh tokens. The only live credentials in the file. |
 | `include_bodies` | off | Include `request_body`/`response_body`. A **separate** opt-in, so pulling credentials can never also pull user prompts. |
 | `sections` | all non-bulk | Comma-separated subset of `providers,keys,deployments,aliases,settings,prices,users,vkeys,logs,rollups,audit,responses`. Bulk sections are excluded by default — the request log grows without limit. |
 | `log_days` | `30` | Age bound on log sections. `0` = all time. |
@@ -229,24 +229,9 @@ Four things a backup deliberately does not do:
   removed is removed here too, but nothing is ever dropped merely for being
   absent from the file.
 
-### OAuth providers (Cline)
-
-| Endpoint | Method | Description |
-|---|---|---|
-| `/admin/cline/models` | GET | Models available to the connected Cline account. |
-| `/admin/cline/settings` | GET / PUT | Cline account settings. |
-| `/admin/cline/settings/default-models/{model_id}` | DELETE | Remove a default-model mapping. |
-| `/admin/cline/oauth/login-url` | POST | Get OAuth login URL. (No SPA caller — the console mints its URL via `auto-connect`; kept for external callers.) |
-| `/admin/cline/oauth/connect` | POST | Complete OAuth connect. |
-| `/admin/cline/oauth/auto-connect` | POST | Initiate the redirect-based connect; both Cline UIs open the returned `auth_url` in a new tab (the pending session's `callback_url` is wiwi's own `/cline/oauth/callback`). **Still dormant end-to-end:** Cline's Google OAuth ignores `callback_url`, so the redirect never returns a `?code=`; the paste-code flow (`connect`) is the working path until Cline honours it. The route works and is tested; it becomes usable if Cline honours `callback_url`. |
-| `/admin/cline/oauth/status` | GET | Connection/refresh state. |
-| `/admin/cline/oauth/refresh` | POST | Force token refresh. |
-| `/admin/cline/oauth/disconnect` | DELETE | Disconnect account. |
-| `/cline/oauth/callback` | GET | OAuth redirect target (browser). |
-
 ### OAuth providers (Hermes / Nous Portal — device-code flow)
 
-Hermes uses OAuth 2.0 device authorization (RFC 8628). Unlike Cline's paste-code flow there is no callback URL: wiwi mints a device code and verification URL, the operator approves in a browser, and wiwi polls the token endpoint. On approval the account is **appended as its own pool key** holding a `hermes:<json>` credential blob (the adapter resolves the `Authorization: Bearer` from it), so multiple Nous accounts share one provider's key pool and round-robin — each account has its own rotating refresh token and its own rate-limit bucket. **No API key is required** — the device-code call bootstraps the account (creating it with a placeholder key if it does not exist). Tokens are rotated automatically by a background sweeper (~2 min before expiry) and on a mid-session `401`; the refresh endpoints below force one.
+Hermes uses OAuth 2.0 device authorization (RFC 8628). There is no callback URL: wiwi mints a device code and verification URL, the operator approves in a browser, and wiwi polls the token endpoint. On approval the account is **appended as its own pool key** holding a `hermes:<json>` credential blob (the adapter resolves the `Authorization: Bearer` from it), so multiple Nous accounts share one provider's key pool and round-robin — each account has its own rotating refresh token and its own rate-limit bucket. **No API key is required** — the device-code call bootstraps the account (creating it with a placeholder key if it does not exist). Tokens are rotated automatically by a background sweeper (~2 min before expiry) and on a mid-session `401`; the refresh endpoints below force one.
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -424,22 +409,9 @@ curl localhost:4000/auth/me
 curl -X POST localhost:4000/auth/playground-key       # the session's 24h key (reused)
 ```
 
-### OAuth providers (Cline / Hermes)
+### OAuth providers (Hermes)
 
 ```bash
-# Cline
-curl -X POST localhost:4000/admin/cline/oauth/login-url -H "$MK" -d '{}'   # {auth_url}
-curl -X POST localhost:4000/admin/cline/oauth/connect -H "$MK" -d '{"code": "..."}'
-curl -X POST localhost:4000/admin/cline/oauth/auto-connect -H "$MK" -d '{}'
-curl localhost:4000/admin/cline/oauth/status -H "$MK"
-curl -X POST localhost:4000/admin/cline/oauth/refresh -H "$MK" -d '{"provider": "cline-main"}'
-curl -X DELETE localhost:4000/admin/cline/oauth/disconnect -H "$MK" -d '{"provider": "cline-main"}'
-
-# Cline global model list — pick ids once, auto-deploy to every Cline account
-curl localhost:4000/admin/cline/models -H "$MK"
-curl -X PUT localhost:4000/admin/cline/settings -H "$MK" \
-  -d '{"default_models": ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"]}'
-
 # Hermes (Nous Portal) — device-code OAuth. No API key needed: the first call
 # bootstraps the account. Open verification_uri_complete in a browser, approve,
 # then poll until it returns connected:true. Each approval ADDS an account as a

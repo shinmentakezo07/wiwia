@@ -24,13 +24,8 @@ from wiwi.server.observability import audit_admin, elapsed_ms
 _backup_log = structlog.get_logger("wiwi.admin.backup")
 
 
-def make_router(state, config, *, json_body, _err, _apply_cline_default_models):
-    """Build the /admin/backup router bound to the per-app helpers.
-
-    ``_apply_cline_default_models`` is the module-level Cline reconciler
-    from ``server/app.py``, handed in so the import path can re-target the
-    router's deployments exactly as it did inline.
-    """
+def make_router(state, config, *, json_body, _err):
+    """Build the /admin/backup router bound to the per-app helpers."""
     api = APIRouter(tags=["admin-backup"])
 
     # -- whole-gateway backup / restore ---------------------------------------
@@ -52,7 +47,7 @@ def make_router(state, config, *, json_body, _err, _apply_cline_default_models):
         """Export every persisted table as one merge-restorable JSON document.
 
         Query parameters (all optional):
-          ?include_secrets=1   provider key plaintexts and Cline refresh
+          ?include_secrets=1   provider key plaintexts and OAuth refresh
                                tokens. The only live credentials in the file.
           ?include_bodies=1    request/response payload text — a SECOND,
                                independent opt-in, so pulling credentials can
@@ -148,12 +143,6 @@ def make_router(state, config, *, json_body, _err, _apply_cline_default_models):
             _backup_log.warning("backup_import_rejected", status=exc.status,
                                 error_type=exc.etype, dry_run=dry_run)
             return _err(exc.status, exc.etype, exc.message, request)
-        cline_models = result.pop("cline_default_models", None)
-        if cline_models is not None and "settings" in sections:
-            # Reconciling Cline default models is an app.py-owned reconciler
-            # that mutates the router; backup.py must not reach across. It is
-            # part of the settings section and never runs when deselected.
-            await _apply_cline_default_models(state, cline_models)
         await audit_admin(state, actor=actor.username, action="backup.import", target="",
                           diff=result, sections=len(sections),
                           duration_ms=elapsed_ms(started))

@@ -290,41 +290,6 @@ export const GUIDES: Guide[] = [
     ],
   },
   {
-    slug: "cline",
-    title: "Cline",
-    description: "Integrate the gateway with Cline for AI-powered coding assistance directly in VS Code.",
-    category: "IDE",
-    minutes: 3,
-    protocol: "OpenAI",
-    line: '"openAiBaseUrl": "' + GW + '"',
-    base: "http://localhost:4000/v1",
-    logo: "/logos/latest/cline.svg",
-    intro:
-      "Configure Cline with an OpenAI-compatible provider pointing at the gateway for AI-powered coding assistance directly in VS Code.",
-    steps: [
-      {
-        title: "Open Cline settings",
-        body: "In VS Code, open the Cline extension settings and pick API Provider → OpenAI Compatible.",
-      },
-      {
-        title: "Enter the gateway endpoint",
-        body: "Set the base URL and paste a virtual key. Cline sends standard Chat Completions requests.",
-        code: {
-          code: [
-            "Base URL:  http://localhost:4000/v1",
-            "API Key:   sk-wiwi-…",
-            "Model ID:  gpt-4o   # any model in your wiwi model list",
-          ].join("\n"),
-          label: "cline settings",
-        },
-      },
-      {
-        title: "Verify",
-        body: "Send a test prompt. The request shows up in wiwi's request logs (Console → Request logs) with model, tokens, and cost.",
-      },
-    ],
-  },
-  {
     slug: "continue",
     title: "Continue",
     description: "Use the gateway with Continue's open-source assistant for VS Code, JetBrains and the CLI.",

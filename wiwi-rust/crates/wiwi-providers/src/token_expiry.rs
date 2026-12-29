@@ -1,11 +1,11 @@
 //! Port of `wiwi/providers/token_expiry.py` — resolve an OAuth token
 //! response's expiry into an absolute `expires_at`.
 //!
-//! Every OAuth provider wiwi supports (Cline, Hermes) hits the
+//! Every OAuth provider wiwi supports (Hermes) hits the
 //! same trap: the wire contract for an access-token lifetime is *not*
 //! guaranteed. A response that omits `expires_in` — or returns `0` / a
-//! non-number — must never be recorded as *already expired* (AUDIT #425 and
-//! its siblings): `time.time() + 0` lands in the past and the sweeper
+//! non-number — must never be recorded as *already expired* (AUDIT #425):
+//! `time.time() + 0` lands in the past and the sweeper
 //! re-presents the **single-use** refresh grant on every tick until the
 //! upstream finally answers `invalid_grant` and the provider is marked dead.
 //!

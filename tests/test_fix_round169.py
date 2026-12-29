@@ -9,7 +9,7 @@ something else.
 
 1. **A no-secrets export still wrote Hermes OAuth tokens in clear text**
    (AUDIT #509). The export redacts credential-bearing settings by matching
-   a single prefix, ``"cline_oauth:"``. The Hermes OAuth record is stored
+   a single prefix, the legacy OAuth prefix. The Hermes OAuth record is stored
    under ``"hermes_oauth:<provider>"``, so it never matched the rule and
    went into the downloaded file verbatim — refresh token and all — even
    though the console says the file "carry[s] no secrets" when the toggle is
@@ -130,11 +130,10 @@ async def _count(client, table):
 
 
 async def test_no_secrets_export_redacts_hermes_oauth_record(client):
-    """A Hermes OAuth record must be redacted like a Cline one.
+    """A Hermes OAuth record must be redacted.
 
-    The redaction rule keyed on ONE prefix (``cline_oauth:``), so the
-    Hermes record — stored under ``hermes_oauth:<provider>`` — was written
-    into the downloaded file with its refresh token intact, even with the
+    The redaction rule keys on the credential-bearing settings prefixes so a
+    refresh token is never written into a no-secrets export, even with the
     "Include plaintext provider keys" toggle off.
     """
     await client.wiwi.config_store.set_setting(
@@ -142,10 +141,6 @@ async def test_no_secrets_export_redacts_hermes_oauth_record(client):
         {"connected": True, "email": "a@b.c",
          "refresh_token": "REFRESH-SECRET-abc123",
          "access_token": "ACCESS-SECRET-def456"})
-    await client.wiwi.config_store.set_setting(
-        "cline_oauth:mycline",
-        {"connected": True, "email": "a@b.c",
-         "refresh_token": "CLINE-REFRESH-xyz789"})
 
     doc = await _export(client, sections="settings")
 

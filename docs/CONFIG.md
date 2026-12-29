@@ -52,7 +52,7 @@ general_settings:
 | `reservation_stale_s` | `600.0` | Shared-database horizon for reclaiming a crashed process's budget reservation. A live sibling refreshes `reserved_at` on every reserve/release/settle, so its rows survive another replica's startup. Ignored when `shared_database: false`. |
 | `redis_url` | `""` | Redis for the shared response cache **and** the rate limiter; requires the `[redis]` extra. `REDIS_URL` env overrides. When set, `RedisRateLimiter` replaces the in-process limiter, so per-key and global rpm/tpm caps are shared across workers. If Redis is unreachable, both backends degrade rather than failing requests. |
 | `max_keys_per_user` | `50` | Ceiling on live virtual keys per owner. Applies to real accounts, admins included; only the synthetic master (no `users` row) mints un-owned keys. |
-| `trusted_proxies` | `[]` | CIDRs of reverse-proxy peers whose `X-Forwarded-For` may key the abuse throttles **and** whose `X-Forwarded-Proto: https` may set the session cookie's `Secure` flag and the Cline OAuth callback scheme. Empty means those headers are never trusted. Put your proxy here when TLS terminates in front of wiwi. `WIWI_TRUSTED_PROXIES` env overrides, comma- or whitespace-separated. |
+| `trusted_proxies` | `[]` | CIDRs of reverse-proxy peers whose `X-Forwarded-For` may key the abuse throttles **and** whose `X-Forwarded-Proto: https` may set the session cookie's `Secure` flag. Empty means those headers are never trusted. Put your proxy here when TLS terminates in front of wiwi. `WIWI_TRUSTED_PROXIES` env overrides, comma- or whitespace-separated. |
 | `unpriced_model_policy` | `"warn"` | What a virtual key's `max_budget` means when the resolved model has no pricing row. `warn` (default) serves and tags the request `unpriced_model` in the request log; `admit` serves silently (pre-#323 behaviour); `reject` refuses budget-capped keys with **503** `unpriced_model_error` until an admin prices the model. Uncapped keys and the master key are never affected. |
 
 > **TLS-terminating proxies need `trusted_proxies`.** Uvicorn only maps
@@ -510,7 +510,6 @@ There is no `api_key` field and no `budget_cap` field on a provider — keys liv
 | `gmicloud` | `https://api.gmi-serving.com/v1` | `Authorization: Bearer` |
 | `bai` | `https://api.b.ai/v1` | `Authorization: Bearer` |
 | `nvidia-nim` | `https://integrate.api.nvidia.com/v1` | `Authorization: Bearer` |
-| `cline` | `https://api.cline.bot/api/v1` | OAuth → `Bearer workos:<token>` |
 | `opencode` | `https://opencode.ai/inference/openai/v1` | per-wire (Bearer / `x-api-key` / `x-goog-api-key`) |
 | `hermes` | `https://inference-api.nousresearch.com/v1` | `Authorization: Bearer` (API key or OAuth device-code token) |
 | `ifm` | `https://api.ifm.ai/v1` | `Authorization: Bearer` (+ `X-Session-ID` conversation affinity) |
@@ -529,7 +528,7 @@ providers:
 
 **`nvidia-nim`** has JSON Schema quirks: it rejects boolean subschemas (`"additionalProperties": true`) and parameters named `type`. wiwi adapts tool schemas automatically via `nim_tool_schema.py` / `nim_native_tools.py`. See [PROVIDERS.md](PROVIDERS.md).
 
-**`cline`** is OAuth, and there is **no** `client_id` / `client_secret` in config — `cline_oauth.py` states "no client_id / no PKCE". Connect through the admin UI or the OAuth endpoints, then the access/refresh token lands in the key pool. Tokens refresh on demand, which is what makes requests survive a 401. **`hermes`** (Nous Portal) connects the same way, but via OAuth 2.0 device authorization (`/console/hermes-oauth`); the device-code call bootstraps the account, so no key is needed up front. Each Hermes account is stored as its own pool key, so connecting several gives them a shared round-robin pool (each account has its own refresh token and rate-limit bucket); a background sweeper rotates each token before it expires, and a mid-session `401` rotates it on demand and retries once. See [PROVIDERS.md](PROVIDERS.md).
+**`hermes`** (Nous Portal) connects via OAuth 2.0 device authorization (`/console/hermes-oauth`); the device-code call bootstraps the account, so no key is needed up front. Each Hermes account is stored as its own pool key, so connecting several gives them a shared round-robin pool (each account has its own refresh token and rate-limit bucket); a background sweeper rotates each token before it expires, and a mid-session `401` rotates on demand and retries once. See [PROVIDERS.md](PROVIDERS.md).
 
 **`opencode`** routes per-model across four upstream protocols and refreshes its `opencode/<version>` User-Agent live.
 

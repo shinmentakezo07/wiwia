@@ -6,7 +6,7 @@ are measured from the tree (production code = blank lines, `#`/`//` comments and
 docstrings stripped), not estimates.
 
 Status: **shipped.** Of the five gaps §5 listed when the port landed, items 2–5
-(backup `rollups`/`responses`, Cline OAuth, Redis rate limiting, `/v1/realtime`)
+(backup `rollups`/`responses`, Redis rate limiting, `/v1/realtime`)
 were closed by the 2026-12-25→27 parity batches (AUDIT #728–#799); item 1 — Rust
 test depth versus the Python regression corpus — remains open. At port time:
 `cargo check --workspace --all-targets` clean, `cargo test --workspace
@@ -30,7 +30,7 @@ fallible call, owned clones where Python shares references. Module boundaries ar
 1:1 — no logic was duplicated or invented.
 
 Feature parity for anything a client can call is measured, not estimated:
-**70/70 routes**, **12/12 provider types**, **6/6 inbound surfaces**, verified
+**64/64 routes**, **11/11 provider types**, **6/6 inbound surfaces**, verified
 live against a SQLite DB and a mock upstream. The remaining ~5% is §6.
 
 ---
@@ -117,12 +117,12 @@ Notable work and fixes found while porting:
   histogram percentile, retention sweep, SSE broadcast, loss counters.
 
 ### Wave 2 — providers, router, gateway
-* **`wiwi-providers` (143 tests)** — all 12 types. The four OpenAI-wire types
+* **`wiwi-providers` (143 tests)** — all 11 types. The four OpenAI-wire types
   (`openai`, `openai-compatible`, `gmicloud`, `bai`) delegate to `OpenAIAdapter`
   (stream state `pub(crate)`), plus anthropic, gemini, openrouter, nvidia-nim,
-  opencode (with version probe), cline (version probe), hermes (device-code
-  OAuth), ifm (`reasoning_content` replay, `chat_template_kwargs`, session
-  affinity). `registry.rs` keeps `OPENAI_WIRE_TYPES` and a coverage test against
+  opencode (with version probe), hermes (device-code OAuth), ifm
+  (`reasoning_content` replay, `chat_template_kwargs`, session affinity).
+  `registry.rs` keeps `OPENAI_WIRE_TYPES` and a coverage test against
   `PROVIDER_TYPES`.
 * **`wiwi-router` (32 tests)** — smooth weighted round-robin for keys and
   deployments, sequential mode, per-deployment rpm/tpm windows, p95 latency,
@@ -146,10 +146,10 @@ Notable work and fixes found while porting:
   gateway → spend → store → log), and the streaming path (first-delta pull so a
   connect failure is still JSON, then encoder pump with `id:` tagging and
   terminal frames per dialect).
-* **`routers/`** — all 54 admin routes (providers incl. key CRUD/reveal/test,
+* **`routers/`** — all 47 admin routes (providers incl. key CRUD/reveal/test,
   virtual keys, models/deployments/aliases, logs + live `/admin/stream` SSE,
-  stats, pricing, alert rules, users, backup, Cline settings, Cline/Hermes
-  OAuth), the 9 `/v1` routes, `/auth/*`, `/public/models`, `/health`, and the
+  stats, pricing, alert rules, users, backup, Hermes OAuth), the 9 `/v1`
+  routes, `/auth/*`, `/public/models`, `/health`, and the
   configurable Prometheus path (404 with an explanation when the exporter is off).
 * **`metrics.rs` / `stats.rs`** — Prometheus exposition and the ring-buffer
   rollups, including the `counter` vs `gauge` split that keeps `rate()` honest
@@ -198,9 +198,8 @@ Notable work and fixes found while porting:
 |---|---|---|---|
 | 1 | **Test depth.** 13.3k Rust test lines vs 51.6k Python. ~2.6k Python regression tests (`test_fix_round1..205`) not re-expressed. | Maintenance risk: AUDIT #1–#600 fixes are encoded in those tests; only a fraction have Rust equivalents. Runtime behaviour is not obviously broken. | **Large** — the single biggest item |
 | 2 | **Backup: `rollups` and `responses` sections** are not exported/imported (`providers`, `keys`, `deployments`, `aliases`, `settings`, `prices`, `users`, `vkeys`, `logs`, `audit` are). | A restore into a fresh gateway loses stored Responses and aggregate rollups. | Small–medium (~1–2k lines) |
-| 3 | **Cline OAuth** is token-paste (`connect` accepts the access/refresh token; `login-url` returns the configured URL) instead of the browser code-exchange, because `wiwi-providers` has no `cline_oauth` module. Hermes OAuth is complete. | Cline connect means an extra manual step; the rest of the Cline surface works. | Medium |
-| 4 | **Redis rate-limit backend** is a fallback stub: with `redis_url` set, caps stay per-process. | Multi-worker deployments multiply rpm/tpm caps, exactly the failure Python's Redis backend prevents. | Small (dep already declared) |
-| 5 | **`/v1/realtime` WebSocket** not registered. | Only affects a client that uses the OpenAI Realtime surface; outside the dashboard inventory. | Small–medium |
+| 3 | **Redis rate-limit backend** is a fallback stub: with `redis_url` set, caps stay per-process. | Multi-worker deployments multiply rpm/tpm caps, exactly the failure Python's Redis backend prevents. | Small (dep already declared) |
+| 4 | **`/v1/realtime` WebSocket** not registered. | Only affects a client that uses the OpenAI Realtime surface; outside the dashboard inventory. | Small–medium |
 
 Also worth knowing (not gaps in the port, but of the environment): the Studio's
 git is older than 2.46, so pushes print a credentials warning and fall back;
@@ -210,7 +209,7 @@ they still succeed today.
 
 ## 6. How much is "done"
 
-* **Measured, client-facing:** 70/70 routes, 12/12 providers, 6/6 inbound
+* **Measured, client-facing:** 64/64 routes, 11/11 providers, 6/6 inbound
   surfaces, 734/734 tests green, live smoke on every major surface, persistence
   across restart. That is **100%** of the contract the SPA, Claude Code and Codex
   CLI exercise.
@@ -225,13 +224,11 @@ they still succeed today.
 
 1. Port `backup.py`'s `rollups` + `responses` sections (self-contained, testable
    with a fixture document).
-2. Add `cline_oauth` to `wiwi-providers` and wire the browser exchange into
-   `routers/oauth.rs`.
-3. Implement `RedisRateLimiter` against the declared `redis` dependency; keep the
+2. Implement `RedisRateLimiter` against the declared `redis` dependency; keep the
    memory path as the fallback.
-4. Register `/v1/realtime` with `WebSocketUpgrade` and the existing
+3. Register `/v1/realtime` with `WebSocketUpgrade` and the existing
    `realtime_url` hook on the adapter trait.
-5. Sweep `tests/test_fix_round*.py`, keep the regressions that still describe
+4. Sweep `tests/test_fix_round*.py`, keep the regressions that still describe
    current behaviour, and re-encode them as Rust tests in the same round-numbered
    file convention. Expect this to roughly double the Rust test suite.
 

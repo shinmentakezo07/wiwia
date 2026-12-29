@@ -1,9 +1,8 @@
 //! HTTP-level parity tests for the admin REST surfaces against Python's
 //! `admin_keys` / `key_admin`, `admin_providers`, `admin_pricing`,
 //! `admin_users`, `admin_logs`, `admin_stats`, `admin_cache` and
-//! `admin_cline_settings` contracts.
+//! admin route contracts.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
@@ -11,7 +10,6 @@ use axum::http::{Method, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use wiwi_router::{Deployment, ProviderAccount};
 use wiwi_server::app::create_app;
 use wiwi_server::state::AppState;
 
@@ -922,86 +920,3 @@ async fn logs_stats_cache_backup_query_validation() {
     assert_eq!(msg(&b), "invalid literal for int() with base 10: 'abc'");
 }
 
-#[tokio::test]
-async fn cline_defaults_apply_to_every_cline_account_and_preserve_others() {
-    let (app, state) = live_state("cline").await;
-    for name in ["cline-a", "cline-b"] {
-        state.router.upsert_provider(Arc::new(ProviderAccount::new(
-            name,
-            "cline",
-            "http://127.0.0.1:9/v1",
-            120.0,
-            HashMap::new(),
-            true,
-            true,
-            vec![],
-            None,
-        )));
-    }
-
-    let (st, b) = req(
-        &app,
-        Method::PUT,
-        "/admin/cline/settings",
-        Some(json!({"default_models": ["model-x", "  model-x  "]})),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{b}");
-    assert_eq!(
-        b,
-        json!({"default_models": ["model-x"], "applied": 2, "skipped": 0})
-    );
-    assert_eq!(state.router.group("cline:model-x").len(), 2);
-
-    let (st, b) = req(
-        &app,
-        Method::PUT,
-        "/admin/cline/settings",
-        Some(json!({"default_models": ["model-x"]})),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        b,
-        json!({"default_models": ["model-x"], "applied": 0, "skipped": 2})
-    );
-
-    // A hand-attached non-Cline deployment in the same group is left alone.
-    let openai_acct = state.router.provider("openai-main").unwrap();
-    state.router.add_deployment(Arc::new(Deployment::new(
-        "cline:model-x",
-        openai_acct,
-        "model-x",
-        1,
-        None,
-        None,
-        None,
-        None,
-        Default::default(),
-        serde_json::Map::new(),
-        false,
-        None,
-        true,
-        None,
-    )));
-
-    let (st, b) = req(
-        &app,
-        Method::DELETE,
-        "/admin/cline/settings/default-models/model-x",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{b}");
-    assert_eq!(b, json!({"deleted": "model-x", "removed_deployments": 2}));
-    let remaining = state.router.group("cline:model-x");
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].provider.name, "openai-main");
-
-    let (st, b) = req(&app, Method::GET, "/admin/cline/settings", None, None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(b, json!({"default_models": []}));
-}

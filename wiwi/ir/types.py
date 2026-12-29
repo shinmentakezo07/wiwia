@@ -316,7 +316,7 @@ class GenParams:
         "enabled"}`` produced no reasoning control at all on those backends —
         thinking silently off for a caller who turned it on. "adaptive" stays
         None: it is model-driven by definition, and pinning a named level
-        overrode the provider's own default (round-53's WorkBuddy "max").
+        overrode the provider's own default.
 
         The order above is the code's order. It was previously documented as
         effort-before-mode while the code checked ``disabled`` first; the two

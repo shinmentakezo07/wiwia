@@ -135,11 +135,6 @@ import type {
   AlertRule,
   AuditLogEntry,
   BuiltinProvider,
-  ClineAutoConnectResponse,
-  ClineConnectResponse,
-  ClineDisconnectResponse,
-  ClineRefreshResponse,
-  ClineStatusResponse,
   DeploymentInfo,
   HermesDeviceCodeResponse,
   HermesDisconnectResponse,
@@ -269,29 +264,6 @@ export const patchModelGroup = (
 export const fetchProviderModels = (provider: string) =>
   api<{ models: UpstreamModel[] }>(
     `/admin/providers/${encodeURIComponent(provider)}/models`,
-  );
-
-export const fetchClineModels = () =>
-  api<{ models: UpstreamModel[] }>("/admin/cline/models");
-
-// Global Cline default-model settings — a list of model ids that should
-// be auto-deployed to every Cline account. Persists across restarts and
-// auto-applies to providers added at runtime. See backend
-// ``/admin/cline/settings`` and tests/test_cline_global_model.py.
-export interface ClineSettingsResponse {
-  default_models: string[];
-}
-export const getClineSettings = () =>
-  api<ClineSettingsResponse>("/admin/cline/settings");
-export const putClineSettings = (default_models: string[]) =>
-  api<ClineSettingsResponse>("/admin/cline/settings", {
-    method: "PUT",
-    body: JSON.stringify({ default_models }),
-  });
-export const deleteClineDefaultModel = (modelId: string) =>
-  api<{ default_models: string[] }>(
-    `/admin/cline/settings/default-models/${encodeURIComponent(modelId)}`,
-    { method: "DELETE" },
   );
 
 export const addDeployment = (
@@ -555,45 +527,6 @@ export const getPublicModels = () =>
   api<{ groups: PublicModelGroup[]; aliases: Record<string, string | ModelAliasEntry> }>(
     "/public/models",
   );
-// -- Cline OAuth --------------------------------------------------------------
-// The connect UIs open the login page through the redirect pipeline:
-// POST /admin/cline/oauth/auto-connect mints an auth_url whose callback_url is
-// wiwi's own /cline/oauth/callback, guarded by a single-use state token. If
-// Cline honours callback_url, the browser returns to `returnPath` with
-// ?cline_connected=1 (banner hooks on the accounts and provider-detail pages
-// read it). Cline's Google OAuth currently ignores callback_url and lands on
-// app.cline.bot/auth/callback?code=… instead — the paste-code fallback in the
-// same dialogs still completes the connect, which is why it is always shown.
-// POST /admin/cline/oauth/login-url (plain link, no pending session) remains
-// backend-side but has no SPA caller.
-export const clineAutoConnect = (provider: string, returnPath: string) =>
-  api<ClineAutoConnectResponse>("/admin/cline/oauth/auto-connect", {
-    method: "POST",
-    body: JSON.stringify({ provider, return_path: returnPath }),
-  });
-
-export const clineConnect = (provider: string, code: string) =>
-  api<ClineConnectResponse>("/admin/cline/oauth/connect", {
-    method: "POST",
-    body: JSON.stringify({ provider, code }),
-  });
-
-export const clineStatus = (provider: string) =>
-  api<ClineStatusResponse>(
-    `/admin/cline/oauth/status?provider=${encodeURIComponent(provider)}`,
-  );
-
-export const clineRefresh = (provider: string) =>
-  api<ClineRefreshResponse>("/admin/cline/oauth/refresh", {
-    method: "POST",
-    body: JSON.stringify({ provider }),
-  });
-
-export const clineDisconnect = (provider: string) =>
-  api<ClineDisconnectResponse>("/admin/cline/oauth/disconnect", {
-    method: "DELETE",
-    body: JSON.stringify({ provider }),
-  });
 // -- Hermes (Nous Portal) OAuth (device-code flow) ---------------------------
 export const hermesDeviceCode = (provider: string) =>
   api<HermesDeviceCodeResponse>(

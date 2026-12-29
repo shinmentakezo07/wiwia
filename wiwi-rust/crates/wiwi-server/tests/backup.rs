@@ -147,14 +147,14 @@ async fn oauth_settings_are_redacted_field_by_field() {
         "expires_at": 1234.0
     });
     store
-        .set_setting("cline_oauth:acct1", &record)
+        .set_setting("hermes_oauth:acct1", &record)
         .await
         .expect("setting stored");
 
     let redacted = build_backup(&state, opts(vec!["settings".into()], false, false))
         .await
         .expect("export");
-    let v = &redacted["settings"]["cline_oauth:acct1"];
+    let v = &redacted["settings"]["hermes_oauth:acct1"];
     assert!(v.get("access_token").is_none(), "token leaked: {v}");
     assert!(v.get("refresh_token").is_none(), "token leaked: {v}");
     assert!(v.get("client_secret").is_none(), "secret leaked: {v}");
@@ -167,10 +167,10 @@ async fn oauth_settings_are_redacted_field_by_field() {
         .await
         .expect("export with secrets");
     assert_eq!(
-        full["settings"]["cline_oauth:acct1"]["access_token"],
+        full["settings"]["hermes_oauth:acct1"]["access_token"],
         json!("tok-secret")
     );
-    assert!(full["settings"]["cline_oauth:acct1"]
+    assert!(full["settings"]["hermes_oauth:acct1"]
         .get("redacted")
         .is_none());
 }

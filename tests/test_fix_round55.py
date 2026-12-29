@@ -417,9 +417,9 @@ async def test_rename_does_not_strand_an_alias_for_a_reused_name(tmp_path):
 # ---------------------------------------------------------------------------
 
 def _force_stream_config(db_path: str) -> WiwiConfig:
-    """Cline is ``force_stream``: its upstream has no non-streaming mode."""
+    """OpenCode is ``force_stream``: its upstream has no non-streaming mode."""
     return WiwiConfig(
-        providers=[ProviderDef(name="wb", provider="cline",
+        providers=[ProviderDef(name="wb", provider="opencode",
                                base_url="https://api.example.com/v1",
                                keys=[KeyDef(label="k1", key="tok")])],
         model_list=[ModelEntry(
@@ -522,7 +522,7 @@ def test_force_stream_transport_error_becomes_a_retryable_wiwi_error():
 
 
 def test_force_stream_prices_estimated_usage_when_upstream_omits_it():
-    """Cline pops ``stream_options``, so no-usage is the normal case.
+    """Streaming-only upstreams pop ``stream_options``, so no-usage is normal.
 
     Pre-fix this path priced the zeros directly and reported
     ``estimated=False``, presenting $0.00 as provider-reported fact
@@ -544,7 +544,7 @@ def test_force_stream_prices_estimated_usage_when_upstream_omits_it():
         cfg = _force_stream_config(":memory:")
         router = Router(cfg)
         cost = CostEngine({})
-        cost.prices["cline/m"] = {"input_cost_per_token": 1e-6,
+        cost.prices["opencode/m"] = {"input_cost_per_token": 1e-6,
                                       "output_cost_per_token": 1e-6}
         gw = Gateway(router, cost, drop_params=True)
         try:

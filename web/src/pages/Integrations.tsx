@@ -28,7 +28,6 @@ const INTEGRATIONS: Integration[] = [
   { name: "Gemini CLI", description: "Google's open-source terminal agent, routed through the gateway's OpenAI-compatible endpoint.", slug: "gemini-cli", category: "Terminal", logo: L("gemini.svg") },
   { name: "Aider", description: "Pair-programming in your terminal. Set OPENAI_API_BASE to the gateway and use any model.", slug: "aider", category: "Terminal", logo: L("aider.png") },
   { name: "Cursor", description: "Use gateway models in Cursor's chat, plan and agent modes. Tab and inline edit stay on Cursor's backend.", slug: "cursor", category: "IDE", logo: L("cursor.svg") },
-  { name: "Cline", description: "Autonomous coding agent for VS Code. Choose the OpenAI-compatible provider and enter the gateway URL.", slug: "cline", category: "IDE", logo: L("cline.svg") },
   { name: "Continue", description: "Open-source assistant for VS Code and JetBrains. Add the gateway as an OpenAI provider in config.", slug: "continue", category: "IDE", logo: L("continue.png") },
   { name: "Roo Code", description: "Multi-mode coding agent for VS Code with an OpenAI-compatible provider option.", slug: "roo-code", category: "IDE", logo: L("roo-code.svg") },
   { name: "Kilo Code", description: "Open-source VS Code agent. Select the OpenAI-compatible provider and use your gateway key.", slug: "kilo-code", category: "IDE", logo: L("kilo-code.svg") },

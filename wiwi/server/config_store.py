@@ -451,8 +451,7 @@ class ConfigStore:
             # string is the provider name, so a provider later created under
             # the freed name would inherit rates negotiated with a different
             # upstream (AUDIT #149). Same leak class the alias_to_provider
-            # cleanup and the Cline OAuth setting delete already guard in the
-            # admin handler.
+            # cleanup already guards in the admin handler.
             await conn.execute(sa.text("DELETE FROM model_price_scopes WHERE scope = :n"),
                                {"n": name})
             await conn.execute(sa.text("DELETE FROM providers WHERE name = :n"),

@@ -46,6 +46,14 @@ fn ident_key(provider: &str, label: &str) -> String {
     format!("{provider}\u{1}{label}")
 }
 
+/// Outcome of an on-demand refresh request from the admin surface.
+#[derive(Debug, Clone)]
+pub struct RefreshNowOutcome {
+    pub ok: bool,
+    pub relogin_required: bool,
+    pub error: String,
+}
+
 /// Everything the worker needs from the app without depending on
 /// `wiwi-server` (crate-graph: this crate feeds `wiwi-core`, which
 /// `wiwi-server` depends on -- the reverse edge would cycle).
@@ -242,8 +250,7 @@ impl HermesAutoRefresh {
         &self,
         name: &str,
         label: &str,
-    ) -> crate::cline_auto_refresh::RefreshNowOutcome {
-        use crate::cline_auto_refresh::RefreshNowOutcome;
+    ) -> RefreshNowOutcome {
         if self.refresh_locked(name, label, false, true).await {
             return RefreshNowOutcome {
                 ok: true,
@@ -375,8 +382,7 @@ impl HermesAutoRefresh {
     }
 
     /// Drop all per-account state for one `(provider, key_label)`. A
-    /// refresh that is *in flight* keeps its entry (AUDIT #169 -- see
-    /// `cline_auto_refresh::forget` for the full rationale).
+    /// refresh that is *in flight* keeps its entry (AUDIT #169).
     pub async fn forget(&self, provider: &str, label: &str) {
         let ident = ident_key(provider, label);
         let states = self.states.lock().await;
@@ -461,7 +467,7 @@ mod tests {
             ],
         );
         let w = make_worker(
-            vec![("h".into(), "hermes".into()), ("x".into(), "cline".into())],
+            vec![("h".into(), "hermes".into()), ("x".into(), "opencode".into())],
             keys,
         );
         // Only `acct` is a managed account, and its far-future expiry means no network call.

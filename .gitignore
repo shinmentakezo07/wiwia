@@ -40,7 +40,6 @@ opencode.jsonc
 # never be committed. The `*` also covers the browser's duplicate-name suffix
 # (`wiwi-providers-2026-09-16 (1).json`).
 wiwi-providers-*.json
-workbuddy-auths-*.json
 
 # Local scratch project (not part of wiwi)
 tryproxy/
@@ -84,7 +83,6 @@ kye
 .playwright-mcp/
 
 # Separate local checkout, not part of this repo
-workbuddy2api-hub/
 
 # Local agent tooling (machine-specific paths)
 .perch/

@@ -102,11 +102,11 @@ is not fixed in the same change.
 
 **Section status:** fixed — #800–#801 (documentation and CI workflow only; no runtime defect, so no regression test, per the #727 precedent).
 
-### 800. Root docs still described the removed WorkBuddy provider and stale measured facts
+### 800. Root docs still described the removed Legacy provider and stale measured facts
 
 **Severity:** ⚪ Low · **Status:** fixed — 2026-12-28 (commit "Refresh repository docs and OAuth expiry comments")
 **Files:** `knowledge.md` (provider list, round numbering, suite baseline, page counts); `wiwi/providers/token_expiry.py:3` and `wiwi-rust/crates/wiwi-providers/src/token_expiry.rs:4` (present-tense OAuth-provider lists); `rs.md` (port status line, §5 gap table).
-**Trigger & fix:** WorkBuddy was removed in `e97ce21`, but `knowledge.md` still advertised "13 outbound provider types … workbuddy" and both `token_expiry` docstrings said every OAuth provider wiwi supports is "(Cline, WorkBuddy, Hermes)" in the present tense; `knowledge.md` also pinned a stale round number (`test_fix_round194` → next 195; actual 238 → 239), a stale suite baseline (~4,000 tests; actual 4935 passed, 12 skipped, 2026-12-24) and volatile page counts; `rs.md`'s status line still said "apart from the five gaps in §6" although §5's items 2–5 were closed by the 2026-12-25→27 parity batches (AUDIT #728–#799). Fixed: all corrected; the `token_expiry` docstrings keep the *historical* WorkBuddy mention (the AUDIT #425-class defect was found there) while dropping the present-tense claim.
+**Trigger & fix:** Legacy was removed in `e97ce21`, but `knowledge.md` still advertised "13 outbound provider types … legacy" and both `token_expiry` docstrings said every OAuth provider wiwi supports is "(Legacy, Legacy, Hermes)" in the present tense; `knowledge.md` also pinned a stale round number (`test_fix_round194` → next 195; actual 238 → 239), a stale suite baseline (~4,000 tests; actual 4935 passed, 12 skipped, 2026-12-24) and volatile page counts; `rs.md`'s status line still said "apart from the five gaps in §6" although §5's items 2–5 were closed by the 2026-12-25→27 parity batches (AUDIT #728–#799). Fixed: all corrected; the `token_expiry` docstrings keep the *historical* Legacy mention (the AUDIT #425-class defect was found there) while dropping the present-tense claim.
 
 ### 801. No cargo job in CI for the Rust backend
 
@@ -176,19 +176,19 @@ is not fixed in the same change.
 **Trigger:** (a) `resp_model` hardcoded to `ir_req.model`, ignoring `ModelAliasEntry(force_mapping=False)` rewriting `resp_model = group` (`app.py:2506-2515`). (b) Core populated `translation_warnings`/`tool_args_violations` in metadata but server never emitted `x-wiwi-translation-warnings` or `x-wiwi-tool-args-warnings` headers (`_with_warnings`, `app.py:736-742`). (c) Server defined a divergent `estimate_request_tokens` skipping `ToolUse`/`Document` text and pre-converting base64 before `estimate_media_tokens` divided by 4/3 again (~25% low media estimates), used by both `count_tokens` and empty-body admission fallback, while `wiwi-core` had the faithful estimator. (d) `?session_id=` query fallback (`app.py:1762-1763`) never passed. (e) Resume attempt span hardcoded `attempt_offset: 0` reporting `wiwi.attempt = 1` on every resumed attempt instead of `len(ctx.attempts) + 1`.
 **Fix:** compute `resp_model` from first-hop `AliasValue::Entry` with `!force_mapping`; add Python-equivalent `_with_warnings` header formatting (latin-1 coercion, 900-char cap, space join rules) on non-stream and live stream success responses; delete server estimator and call `wiwi_core::gateway::estimate_request_tokens` (`count_tokens` `.max(1)` per `v1_api.py:159`); parse `session_id` query fallback in `run_chat_like_with_query` wired from `v1.rs` (header wins, Python bounds); pass `prior_attempt_count` offset for resume pump spans. Also `parser.flush()` now routes deltas through the same loop detector / char-count `text_len` / content-flag logic as the main pump loop and pump `text_len` uses `.chars().count()` (Python `len(str)`). Regressions: `tests/gateway_gap_parity.rs` `force_mapping_false_uses_first_hop_alias_for_response_model`, `count_tokens_matches_core_estimate_request_tokens_with_tools_and_thinking`, `app_gap_tests` `session_id_header_authority_query_fallback_and_bounds`, `warning_header_join_filter_latin1_and_truncation`.
 
-### 792. Backup restore lacked transactions, swallowed store errors, and dropped `cline_default_models` live reconciliation
+### 792. Backup restore lacked transactions, swallowed store errors, and dropped `legacy_default_models` live reconciliation
 
 **Severity:** 🟠 High · **Status:** fixed — 2026-12-27
 **Files:** `wiwi-rust/crates/wiwi-server/src/backup.rs`, `wiwi-rust/crates/wiwi-server/src/routers/admin.rs`
-**Trigger:** `apply_bulk` ran row-by-row autocommits yet its error message claimed `"rolled back in full"`; per-row rollup/response failures on Postgres could abort subsequent statements; no `sink.invalidate_cache()` after import; `apply_users` committed partial user sets on failure. `apply_keys`/`apply_deployments`/`apply_aliases`/`apply_settings`/`apply_prices` discarded `store` write `Err`s via `let _ =` and counted rows `applied` while mutating in-memory state that would revert on restart. `apply_backup` omitted `cline_default_models` from `result` so the route's reconciler was dead code and Cline default deployments only appeared after restart. New imported deployments passed `opencode_free_tier_cloak = false` instead of default `True` (`router.py:509`).
-**Fix:** wrap bulk sections in one `Db::begin()` transaction with per-row SQL `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`/`RELEASE` for rollups/responses matching Python `backup.py:1819-1864,2595,2645`, log insert failure rolling back the full transaction with Python's 500 message, call `sink.invalidate_cache()` after commit, and run `apply_users` in one transaction mapping errors to Python's 500 message. Propagate all store write errors (`?`) before in-memory mutation so failures return 500 and never report false `applied`. Insert `cline_default_models` into `result` under Python's exact condition so `admin.rs` pops and applies it live. Pass `opencode_free_tier_cloak = true`. Regressions: `tests/admin_gap_parity.rs` `bulk_log_failure_rolls_back_earlier_sections_and_returns_500`, `rollup_and_response_bad_rows_fail_alone_via_savepoints`, `users_section_error_rolls_back_whole_section_and_returns_500`, `cline_default_models_reconciled_via_route_and_cloak_defaults_true`, `backup_section_store_write_errors_propagate_not_reported_applied`.
+**Trigger:** `apply_bulk` ran row-by-row autocommits yet its error message claimed `"rolled back in full"`; per-row rollup/response failures on Postgres could abort subsequent statements; no `sink.invalidate_cache()` after import; `apply_users` committed partial user sets on failure. `apply_keys`/`apply_deployments`/`apply_aliases`/`apply_settings`/`apply_prices` discarded `store` write `Err`s via `let _ =` and counted rows `applied` while mutating in-memory state that would revert on restart. `apply_backup` omitted `legacy_default_models` from `result` so the route's reconciler was dead code and Legacy default deployments only appeared after restart. New imported deployments passed `opencode_free_tier_cloak = false` instead of default `True` (`router.py:509`).
+**Fix:** wrap bulk sections in one `Db::begin()` transaction with per-row SQL `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`/`RELEASE` for rollups/responses matching Python `backup.py:1819-1864,2595,2645`, log insert failure rolling back the full transaction with Python's 500 message, call `sink.invalidate_cache()` after commit, and run `apply_users` in one transaction mapping errors to Python's 500 message. Propagate all store write errors (`?`) before in-memory mutation so failures return 500 and never report false `applied`. Insert `legacy_default_models` into `result` under Python's exact condition so `admin.rs` pops and applies it live. Pass `opencode_free_tier_cloak = true`. Regressions: `tests/admin_gap_parity.rs` `bulk_log_failure_rolls_back_earlier_sections_and_returns_500`, `rollup_and_response_bad_rows_fail_alone_via_savepoints`, `users_section_error_rolls_back_whole_section_and_returns_500`, `legacy_default_models_reconciled_via_route_and_cloak_defaults_true`, `backup_section_store_write_errors_propagate_not_reported_applied`.
 
-### 793. Admin mutations and Cline single-use OAuth grant writes swallowed ConfigStore DB errors
+### 793. Admin mutations and Legacy single-use OAuth grant writes swallowed ConfigStore DB errors
 
 **Severity:** 🟠 High · **Status:** fixed — 2026-12-27
 **Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs`, `wiwi-rust/crates/wiwi-server/src/routers/oauth.rs`
-**Trigger:** `add_deployment`/`delete_deployment` ignored `store` errors after mutating router and returned 200/201; `put_alert_rules` mutated in-memory `alert_rules` before ignoring `set_setting` failure. Cline `connect`, OAuth callback and `disconnect` discarded `set_setting`/`delete_setting` failures via `let _ =`, then overwrote pool keys and returned 200 — losing the only durable copy of a rotated single-use refresh token when the DB write failed (Python `cline_oauth.py:196-203,308-310,432-434` persists unguarded before touching pool keys). `ConfigStore` `update_provider_renamed`/`delete_provider`/`delete_price`/`update_key` and `AuthService::expire_keys` also ran multi-statement writes as separate autocommits in Rust.
-**Fix:** persist admin deployment/alert-rule changes to `ConfigStore` before live memory mutation and propagate DB errors as 500; propagate Cline OAuth `set_setting`/`delete_setting` failures before pool-key mutation (`500 api_error`); wrap `ConfigStore` multi-statement methods and `expire_keys` in `Db::begin()` transactions with awaited `tx.rollback()` on every failure/non-applied path (avoiding sqlx's async drop-rollback race) and cache eviction only after commit. Left best-effort paths matching Python's explicit `try/except` (Hermes `delete_setting`, `apply_cline_defaults`, `delete_cline_default`) unchanged. Regressions: `tests/admin_gap_parity.rs` `admin_handlers_propagate_store_errors_without_mutating_memory`, `cline_connect_and_disconnect_abort_on_grant_db_failure`, `state::parity_fix_tests::failed_rename_rolls_back_tombstone_cleanup_and_limit_clear`, `wiwi-auth` `expire_keys_rolls_back_partial_updates_on_failure`.
+**Trigger:** `add_deployment`/`delete_deployment` ignored `store` errors after mutating router and returned 200/201; `put_alert_rules` mutated in-memory `alert_rules` before ignoring `set_setting` failure. Legacy `connect`, OAuth callback and `disconnect` discarded `set_setting`/`delete_setting` failures via `let _ =`, then overwrote pool keys and returned 200 — losing the only durable copy of a rotated single-use refresh token when the DB write failed (Python `legacy_oauth.py:196-203,308-310,432-434` persists unguarded before touching pool keys). `ConfigStore` `update_provider_renamed`/`delete_provider`/`delete_price`/`update_key` and `AuthService::expire_keys` also ran multi-statement writes as separate autocommits in Rust.
+**Fix:** persist admin deployment/alert-rule changes to `ConfigStore` before live memory mutation and propagate DB errors as 500; propagate Legacy OAuth `set_setting`/`delete_setting` failures before pool-key mutation (`500 api_error`); wrap `ConfigStore` multi-statement methods and `expire_keys` in `Db::begin()` transactions with awaited `tx.rollback()` on every failure/non-applied path (avoiding sqlx's async drop-rollback race) and cache eviction only after commit. Left best-effort paths matching Python's explicit `try/except` (Hermes `delete_setting`, `apply_legacy_defaults`, `delete_legacy_default`) unchanged. Regressions: `tests/admin_gap_parity.rs` `admin_handlers_propagate_store_errors_without_mutating_memory`, `legacy_connect_and_disconnect_abort_on_grant_db_failure`, `state::parity_fix_tests::failed_rename_rolls_back_tombstone_cleanup_and_limit_clear`, `wiwi-auth` `expire_keys_rolls_back_partial_updates_on_failure`.
 
 ### 794. Route method-mismatch and `/v1/realtime` non-WebSocket responses diverged from FastAPI/Starlette
 
@@ -197,11 +197,11 @@ is not fixed in the same change.
 **Trigger:** wildcard `/admin/model-groups/{*rest}` returned 404 for `POST`/`DELETE` `/admin/model-groups/{group}` without `/deployments` where Python returns 405, and custom 405 for group names ending in `/deployments` where Python matches `{name:path}` and returns handler 404 `unknown model group` (verified live: `PATCH /admin/model-groups/team/a/deployments` → 404 `unknown model group 'team/a/deployments'`). Axum default 405 had empty body instead of Python's `{"detail":"Method Not Allowed"}`. `/v1/realtime` was registered with `any(...)` and extracted `WebSocketUpgrade` before admission, returning 400 extractor rejection on plain HTTP where Python's WebSocket-only route returns 404 on GET (and 405 on POST via StaticFiles — verified via Python `TestClient`).
 **Fix:** return 405 JSON `{"detail":"Method Not Allowed"}` on non-`/deployments` model-group POST/DELETE, remove `patch_model_group_path` custom 405, add `method_not_allowed_fallback` returning `405` `{"detail":"Method Not Allowed"}` on admin/oauth routers, and make `/v1/realtime` return Python's exact plain-HTTP 404 `not_found_error` envelope with `cache-control: no-store` (GET/HEAD) or 405 JSON (other non-upgrade methods) while preserving upgrade admission. Regressions: `tests/admin_gap_parity.rs` `model_group_and_admin_wrong_method_return_python_405`, `realtime_plain_http_returns_404_like_websocket_only_route`; updated `tests/realtime.rs` and `tests/route_parity.rs` assertions to Python-verified behavior.
 
-### 795. `speaks_messages` adapter overrides missing, Cline platform header and base64/ISO decode narrower than Python
+### 795. `speaks_messages` adapter overrides missing, Legacy platform header and base64/ISO decode narrower than Python
 
 **Severity:** 🟡 Medium · **Status:** fixed — 2026-12-27
-**Files:** `wiwi-rust/crates/wiwi-providers/src/{anthropic_adapter,opencode_adapter,registry,cline_adapter,cline_oauth}.rs`
-**Trigger:** `AnthropicAdapter` and `OpencodeAdapter` didn't override the `speaks_messages` trait method so it defaulted to `false` (masked only because callers used a hardcoded helper); `registry::speaks_messages` hardcoded provider types instead of dispatching to the adapter. Cline `X-PLATFORM` used Rust `std::env::consts::OS` (`"macos"`/`"windows"`) instead of Python/Node `sys.platform` (`"darwin"`/`"win32"`), breaking Cline fingerprint checks on macOS/Windows. Cline `exchange_code` base64 used strict `STANDARD`/`URL_SAFE` rejecting whitespace and mixed alphabets that Python's `b64decode(..., altchars=b"-_", validate=False)` accepts; `parse_expires_at` rejected date-only ISO strings and space-separated `+HH:MM` offsets accepted by `datetime.fromisoformat`.
+**Files:** `wiwi-rust/crates/wiwi-providers/src/{anthropic_adapter,opencode_adapter,registry,legacy_adapter,legacy_oauth}.rs`
+**Trigger:** `AnthropicAdapter` and `OpencodeAdapter` didn't override the `speaks_messages` trait method so it defaulted to `false` (masked only because callers used a hardcoded helper); `registry::speaks_messages` hardcoded provider types instead of dispatching to the adapter. Legacy `X-PLATFORM` used Rust `std::env::consts::OS` (`"macos"`/`"windows"`) instead of Python/Node `sys.platform` (`"darwin"`/`"win32"`), breaking Legacy fingerprint checks on macOS/Windows. Legacy `exchange_code` base64 used strict `STANDARD`/`URL_SAFE` rejecting whitespace and mixed alphabets that Python's `b64decode(..., altchars=b"-_", validate=False)` accepts; `parse_expires_at` rejected date-only ISO strings and space-separated `+HH:MM` offsets accepted by `datetime.fromisoformat`.
 **Fix:** add `speaks_messages` overrides (`true` on Anthropic; `route_for_model(model_id) == Route::Messages` on OpenCode) and make `registry::speaks_messages` delegate to the adapter; map OS to `darwin`/`win32`/`linux`; port non-strict two-pass base64 decode with `validate=False` character filtering and trailing-bit tolerance; extend `parse_expires_at` for date-only midnight UTC and space-separated offsets. Regressions: provider unit tests `speaks_messages_and_unknown_types`, `b64_decode_matches_python_non_strict_alphabets_and_padding`, platform/expiry unit tests.
 
 ### 796. Provider small-behavior divergences: NIM ints/ids/whitespace, OpenCode session pin/etype/file_id, OpenRouter warnings, Anthropic bool min_tokens
@@ -338,11 +338,11 @@ Multi-pass audit over `wiwi/ir/` and `wiwi/server/` (cross-checked against `wiwi
 **Files:** `wiwi/server/backup.py:1040-1127, 1869-1931` (`_validate_providers`, `_apply_providers`).
 **Trigger & fix:** (a) Moving `alias_id` between providers in alphabetical order `[b-prov(alias=X), a-prov(alias=None)]` claimed `X` on `b` before clearing `a`, hit swallowed `ValueError` and ended with both aliases `None` in memory and DB despite 200. (b) `alias_id` equal to another live provider's name passed validation. Fix: clear claims for all `alias_id_set` imported providers first, then apply claims and persist actual `acct.alias_id`, raise `BackupError(409)` on conflict instead of swallowing, and reject `alias_id` colliding with another provider's name. **Verification:** Cross-account alias move lands on `b-prov` in memory and DB after restart; name-collision alias rejected 400/409.
 
-### 702. Deselected `settings` section still creates and persists Cline default deployments
+### 702. Deselected `settings` section still creates and persists Legacy default deployments
 
 **Severity:** 🟡 Medium · **Status:** fixed — round 235
 **Files:** `wiwi/server/backup.py:1811`, `wiwi/server/routers/admin_backup.py:151-156`.
-**Trigger & fix:** `_validate_settings` populated `plan['cline_default_models']` from the document even when `settings` was not in `sections`, and `apply_backup` returned it (popped and applied by the route), so `POST /admin/backup/import?sections=providers` created and persisted `cline:*` model-group deployments invisibly — not shown in dry-run preview counts or response. Fix: gate `cline_default_models` production/application on `'settings' in selected` (plus only validating selected sections, #719). **Verification:** Deselecting `settings` leaves Cline groups, `deployments` rows and `cline_settings` untouched.
+**Trigger & fix:** `_validate_settings` populated `plan['legacy_default_models']` from the document even when `settings` was not in `sections`, and `apply_backup` returned it (popped and applied by the route), so `POST /admin/backup/import?sections=providers` created and persisted `legacy:*` model-group deployments invisibly — not shown in dry-run preview counts or response. Fix: gate `legacy_default_models` production/application on `'settings' in selected` (plus only validating selected sections, #719). **Verification:** Deselecting `settings` leaves Legacy groups, `deployments` rows and `legacy_settings` untouched.
 
 ### 703. `include_secrets=False` backup export leaks `extra_headers` credentials
 
@@ -362,11 +362,11 @@ Multi-pass audit over `wiwi/ir/` and `wiwi/server/` (cross-checked against `wiwi
 **Files:** `wiwi/server/services/playground.py:34-44, 128-134` (`playground_bearer`).
 **Trigger & fix:** Cold-cache playground key lookup ran count → drop → mint across awaits without per-user serialization, so 20 concurrent `POST /auth/playground-key` requests minted 20 distinct live `playground` keys (all 200), breaking `MAX_PLAYGROUND_KEYS_PER_USER = 1` and splitting per-key budget/RPM accounting. Fix: per-actor lock via weak-valued `WeakValueDictionary` (same pattern as `AuthService._owner_lock`) around re-check and mint. **Verification:** 20 concurrent requests return one shared plaintext and exactly one live playground `vkeys` row.
 
-### 706. Cline OAuth connect/auto-connect overwrites non-Cline provider pool secrets
+### 706. Legacy OAuth connect/auto-connect overwrites non-Legacy provider pool secrets
 
 **Severity:** 🟡 Medium · **Status:** fixed — round 235
-**Files:** `wiwi/server/routers/cline_oauth.py:175-178, 237-239, 293-295`.
-**Trigger & fix:** `POST /admin/cline/oauth/connect` and `auto-connect` checked only provider existence — running Cline connect on an `openai` provider overwrote its pool key in memory and DB with a Cline OAuth access token, sending that Cline token to `api.openai.com` on subsequent requests. Fix: reject `provider_type != 'cline'` with 400 in `connect`/`auto-connect` and guard `/cline/oauth/callback` before token exchange/storage. **Verification:** Cline connect on `openai` provider returns 400 with original pool and DB secret untouched; real Cline flow unaffected.
+**Files:** `wiwi/server/routers/legacy_oauth.py:175-178, 237-239, 293-295`.
+**Trigger & fix:** `POST /admin/legacy/oauth/connect` and `auto-connect` checked only provider existence — running Legacy connect on an `openai` provider overwrote its pool key in memory and DB with a Legacy OAuth access token, sending that Legacy token to `api.openai.com` on subsequent requests. Fix: reject `provider_type != 'legacy'` with 400 in `connect`/`auto-connect` and guard `/legacy/oauth/callback` before token exchange/storage. **Verification:** Legacy connect on `openai` provider returns 400 with original pool and DB secret untouched; real Legacy flow unaffected.
 
 ### 707. Hermes `/poll` ignores `single_poll=True` on slow_down/429/5xx and loops forever
 
@@ -744,7 +744,7 @@ complete parse returning `None` is still a sentinel leak and still fails.
 ### 663. Admin mutations had a durable audit row but no structured operational log
 
 **Severity:** 🟡 Medium · **Status: fixed** — round 228
-**Files:** `wiwi/server/observability.py:21-65` (`get_logger`, `request_fields`, `elapsed_ms`, `audit_admin`); `wiwi/server/routers/admin_*.py`, `cline_oauth.py`, `hermes_oauth.py`.
+**Files:** `wiwi/server/observability.py:21-65` (`get_logger`, `request_fields`, `elapsed_ms`, `audit_admin`); `wiwi/server/routers/admin_*.py`, `legacy_oauth.py`, `hermes_oauth.py`.
 **Trigger:** every admin route called `state.logs.log_audit(...)` directly, so stdout had no correlated `admin_action` event and a naive replacement would have logged full diffs (secret values, emails, operator data). **Fix:** add `audit_admin`, which keeps the durable full diff and emits an `admin_action` log carrying only `diff_keys` plus explicit safe fields; adopt it across the admin/OAuth routers and add safe request fields that deliberately exclude query strings.
 
 ### 664. Auth lifecycle events had no structured logs
@@ -762,8 +762,8 @@ complete parse returning `None` is still a sentinel leak and still fails.
 ### 666. Admin upstream fetch, backup and realtime failures were only HTTP errors
 
 **Severity:** ⚪ Low · **Status: fixed** — round 228
-**Files:** `wiwi/server/routers/admin_providers.py:1153`, `wiwi/server/routers/admin_cline_settings.py:94`, `wiwi/server/routers/admin_backup.py:86`, `wiwi/server/routers/realtime.py:59`, `wiwi/server/services/realtime.py:238`.
-**Trigger:** provider/Cline model-list failures, rejected backup imports/exports, realtime refusals and realtime session start/billing/usage gaps had no structured success/failure logs, so operator troubleshooting required inferring them from response bodies or the request log. **Fix:** add component-scoped `wiwi.admin.providers`, `wiwi.admin.cline`, `wiwi.admin.backup` and `wiwi.realtime` events with safe provider/status/duration/usage fields; never log secrets or upstream credential-bearing URLs.
+**Files:** `wiwi/server/routers/admin_providers.py:1153`, `wiwi/server/routers/admin_legacy_settings.py:94`, `wiwi/server/routers/admin_backup.py:86`, `wiwi/server/routers/realtime.py:59`, `wiwi/server/services/realtime.py:238`.
+**Trigger:** provider/Legacy model-list failures, rejected backup imports/exports, realtime refusals and realtime session start/billing/usage gaps had no structured success/failure logs, so operator troubleshooting required inferring them from response bodies or the request log. **Fix:** add component-scoped `wiwi.admin.providers`, `wiwi.admin.legacy`, `wiwi.admin.backup` and `wiwi.realtime` events with safe provider/status/duration/usage fields; never log secrets or upstream credential-bearing URLs.
 
 ---
 
@@ -817,7 +817,7 @@ complete parse returning `None` is still a sentinel leak and still fails.
 
 **Severity:** 🟡 Medium · **Status: fixed** — round 227
 **Files:** `wiwi/server/app.py:804` (`_parse_models_response`), `wiwi/server/routers/admin_providers.py:169`.
-**Trigger:** a 200 response with malformed JSON or a non-list `data`/`models` field made `_parse_models_response` raise out of the admin models routes; the key-test route hard-coded `("cline", "opencode")` beside the registry constant. **Fix:** return `[]` for malformed bodies and skip malformed entries; import `UNFRAMED_STREAM_PROVIDERS` from the provider registry.
+**Trigger:** a 200 response with malformed JSON or a non-list `data`/`models` field made `_parse_models_response` raise out of the admin models routes; the key-test route hard-coded `("legacy", "opencode")` beside the registry constant. **Fix:** return `[]` for malformed bodies and skip malformed entries; import `UNFRAMED_STREAM_PROVIDERS` from the provider registry.
 
 ### 661. Corrupt stored Responses rows raised on read, and non-string deletes hit the driver
 
@@ -1143,7 +1143,7 @@ complete parse returning `None` is still a sentinel leak and still fails.
 
 **Severity:** 🟠 High · **Status:** fixed
 **Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs` (model-group/alias slice), `wiwi-rust/crates/wiwi-server/src/state.rs` (`ConfigStore` CRUD and `apply_stored_config`)
-**Trigger:** (a) FastAPI `:path` parameters (`/admin/model-groups/{name:path}`, `.../deployments`, `/admin/pricing/{model_id:path}`, `/admin/cline/settings/default-models/{model_id:path}`) only matched single segments in Rust so slash-containing names/model ids (`openai/gpt-5`) 404'd at the router. (b) `PATCH /admin/model-groups/{name}` weights mutated router state non-atomically / rebuilt deployments losing cooldown/limits/pool state, and group strategy changes didn't validate or call `set_strategy`. (c) Alias batch validation missed Python's `_validate_alias_batch` validation order, exact messages and cycle detection, and persisted diffs didn't emit null tombstones against the YAML base. (d) `ConfigStore` CRUD diverged on `detached` tombstones vs hard deletes, rename cleanup, `update_key`/`upsert_key_routing`/`add_deployment` preserving unspecified limits/secrets, and `_load_db_config` applying tombstones/limits/weights/aliases in place.
+**Trigger:** (a) FastAPI `:path` parameters (`/admin/model-groups/{name:path}`, `.../deployments`, `/admin/pricing/{model_id:path}`, `/admin/legacy/settings/default-models/{model_id:path}`) only matched single segments in Rust so slash-containing names/model ids (`openai/gpt-5`) 404'd at the router. (b) `PATCH /admin/model-groups/{name}` weights mutated router state non-atomically / rebuilt deployments losing cooldown/limits/pool state, and group strategy changes didn't validate or call `set_strategy`. (c) Alias batch validation missed Python's `_validate_alias_batch` validation order, exact messages and cycle detection, and persisted diffs didn't emit null tombstones against the YAML base. (d) `ConfigStore` CRUD diverged on `detached` tombstones vs hard deletes, rename cleanup, `update_key`/`upsert_key_routing`/`add_deployment` preserving unspecified limits/secrets, and `_load_db_config` applying tombstones/limits/weights/aliases in place.
 **Fix:** Added `{*rest}` catch-all routes with suffix parsing returning Python's 405 (`allow: POST, DELETE`) / 404 bodies; `patch_model_group` validates all weights then persists then updates weights in place (`router.update_deployment_weight`) and calls `router.set_strategy` with `current_strategy()`/`effective_aliases()` in views; ported `_validate_alias_batch` (exact messages, order, cycle check, `live` `IndexMap`) and `overlay` diff against `alias_yaml_base` with null tombstones (`alias_yaml_base` snapshot initialized at startup); ported `ConfigStore` `_load_db_config` (`apply_stored_config`) and Python-exact `add_provider`/`upsert_provider_row`/`update_provider_renamed`/`delete_provider`/`add_key`/`update_key`/`update_key_secret`/`upsert_key_routing`/`delete_key_with_hard`/`add_deployment`/`upsert_deployment`/`delete_deployment`. Regression: `admin::alias_batch_tests`, `route_parity::multi_segment_path_params_reach_their_handlers`.
 
 ---
@@ -1211,12 +1211,12 @@ complete parse returning `None` is still a sentinel leak and still fails.
 
 ---
 
-### 752. Rust `main.rs` skipped Python `lifespan` background workers (OAuth refresh + 401 hooks, version refreshers, journal TTL loop, Cline defaults)
+### 752. Rust `main.rs` skipped Python `lifespan` background workers (OAuth refresh + 401 hooks, version refreshers, journal TTL loop, Legacy defaults)
 
 **Severity:** 🟠 High · **Status:** fixed
 **Files:** `wiwi-rust/crates/wiwi-server/src/main.rs`, `wiwi-rust/crates/wiwi-server/src/state.rs`, `wiwi-rust/crates/wiwi-streaming/src/tape_store.rs`
-**Trigger:** Python `lifespan` starts `ClineAutoRefresh` and `HermesAutoRefresh` AND registers their on-demand gateway 401 refresh hooks, runs `OpencodeVersionRefresh` and `ClineVersionRefresh`, sweeps stale stream journals at boot, probes the journal dir's writability (logging `stream_journal_dir_unwritable` non-fatally), starts the journal TTL sweeper (`min(60, max(1, ttl/4))`), and reconciles stored `cline_settings:default_models` across all Cline accounts. Rust `main.rs` called only `init_db` and `create_app` — tokens expired mid-session with no 401 rotation, user agents/fingerprints went stale, and journal sweeper `start()` was never called. `shutdown` also left version-refresh tasks running.
-**Fix:** `main.rs` now runs the journal startup sweep + `.writable` writability probe + `journals.start(...)` (when `stream_journal_enabled`), calls `state.start_oauth_refreshers().await` (which wires the gateway 401 hooks), starts and stores `OpencodeVersionRefresh`/`ClineVersionRefresh` on `AppState`, and runs `apply_stored_cline_defaults()` (one deployment per Cline account under `cline:<model_id>`, persisted via `ConfigStore::add_deployment`). Added `JournalStore::dir()`/`ttl_s()` getters; `shutdown` stops journal sweeper and both version refreshers. Also closes `RedisRateLimiter` on shutdown.
+**Trigger:** Python `lifespan` starts `LegacyAutoRefresh` and `HermesAutoRefresh` AND registers their on-demand gateway 401 refresh hooks, runs `OpencodeVersionRefresh` and `LegacyVersionRefresh`, sweeps stale stream journals at boot, probes the journal dir's writability (logging `stream_journal_dir_unwritable` non-fatally), starts the journal TTL sweeper (`min(60, max(1, ttl/4))`), and reconciles stored `legacy_settings:default_models` across all Legacy accounts. Rust `main.rs` called only `init_db` and `create_app` — tokens expired mid-session with no 401 rotation, user agents/fingerprints went stale, and journal sweeper `start()` was never called. `shutdown` also left version-refresh tasks running.
+**Fix:** `main.rs` now runs the journal startup sweep + `.writable` writability probe + `journals.start(...)` (when `stream_journal_enabled`), calls `state.start_oauth_refreshers().await` (which wires the gateway 401 hooks), starts and stores `OpencodeVersionRefresh`/`LegacyVersionRefresh` on `AppState`, and runs `apply_stored_legacy_defaults()` (one deployment per Legacy account under `legacy:<model_id>`, persisted via `ConfigStore::add_deployment`). Added `JournalStore::dir()`/`ttl_s()` getters; `shutdown` stops journal sweeper and both version refreshers. Also closes `RedisRateLimiter` on shutdown.
 
 ---
 
@@ -1292,12 +1292,12 @@ complete parse returning `None` is still a sentinel leak and still fails.
 
 ---
 
-### 761. Rust admin pricing/provider/provider-key CRUD and Cline default deployment helpers diverged from Python
+### 761. Rust admin pricing/provider/provider-key CRUD and Legacy default deployment helpers diverged from Python
 
 **Severity:** 🟠 High · **Status:** fixed
-**Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs` (pricing, providers, keys sub-routes, Cline defaults)
-**Trigger:** Pricing rounding helpers used non-banker's rounding (`round1/3/6/12` now use `wiwi_cost::py_round`, verified against Python `round` on 5,000 random cases with 0 mismatches); scope validation error listed account names instead of `sorted(PROVIDER_TYPES)`. Provider POST ignored `provider_create_lock`, wrong default `timeout_s=120.0`/`round_robin=true` and returned wrong status/shape. PATCH renamed providers without updating live price-scope keys and tombstones consistently or preserving `alias_id` when omitted; DELETE didn't delete `cline_oauth:<name>` settings and left un-tombstoned deployments/price scopes. Provider keys `patch` partially mutated state before failing later validation. `export`/`import` missed secret-bearing `extra_headers` export, `?provider=` filter/audit order, whole-batch per-index validation messages and alias future-map claims. Provider `test`/`models` lacked `_parse_models_response` (Gemini `models[].name` tail handling, malformed JSON → `[]`, sorted ids), 30s/15s timeouts with 5s connect timeout, integer `latency_ms`, redacted URLs and Python error etypes/statuses. `apply_cline_defaults` only deployed to the FIRST Cline account, skipped DB persistence and forced `prompt_cache=true`; `delete_cline_default` deleted bogus `-{i}` rows.
-**Fix:** Full Python parity ports for pricing, provider POST/PATCH/DELETE (including `update_provider_renamed` + YAML `ConfigStoreNotFound` fallback + rename tombstones, live `router.rename_provider`, per-deployment tombstones, `detached=1` tombstone on delete, `{"deleted":true,"name":...,"detached_deployments":[...]}` response), key add/patch/delete (`upsert_key_routing` secret preservation on routing edits), `export`/`import`, `test`/`models`, and `apply_cline_defaults` looping every Cline account with `store.add_deployment`, `prompt_cache: false` and proper `delete_cline_default` tombstones. Regression: `tests/admin_rest_parity.rs` and existing `backup` tests all pass.
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs` (pricing, providers, keys sub-routes, Legacy defaults)
+**Trigger:** Pricing rounding helpers used non-banker's rounding (`round1/3/6/12` now use `wiwi_cost::py_round`, verified against Python `round` on 5,000 random cases with 0 mismatches); scope validation error listed account names instead of `sorted(PROVIDER_TYPES)`. Provider POST ignored `provider_create_lock`, wrong default `timeout_s=120.0`/`round_robin=true` and returned wrong status/shape. PATCH renamed providers without updating live price-scope keys and tombstones consistently or preserving `alias_id` when omitted; DELETE didn't delete `legacy_oauth:<name>` settings and left un-tombstoned deployments/price scopes. Provider keys `patch` partially mutated state before failing later validation. `export`/`import` missed secret-bearing `extra_headers` export, `?provider=` filter/audit order, whole-batch per-index validation messages and alias future-map claims. Provider `test`/`models` lacked `_parse_models_response` (Gemini `models[].name` tail handling, malformed JSON → `[]`, sorted ids), 30s/15s timeouts with 5s connect timeout, integer `latency_ms`, redacted URLs and Python error etypes/statuses. `apply_legacy_defaults` only deployed to the FIRST Legacy account, skipped DB persistence and forced `prompt_cache=true`; `delete_legacy_default` deleted bogus `-{i}` rows.
+**Fix:** Full Python parity ports for pricing, provider POST/PATCH/DELETE (including `update_provider_renamed` + YAML `ConfigStoreNotFound` fallback + rename tombstones, live `router.rename_provider`, per-deployment tombstones, `detached=1` tombstone on delete, `{"deleted":true,"name":...,"detached_deployments":[...]}` response), key add/patch/delete (`upsert_key_routing` secret preservation on routing edits), `export`/`import`, `test`/`models`, and `apply_legacy_defaults` looping every Legacy account with `store.add_deployment`, `prompt_cache: false` and proper `delete_legacy_default` tombstones. Regression: `tests/admin_rest_parity.rs` and existing `backup` tests all pass.
 
 ---
 
@@ -1305,8 +1305,8 @@ complete parse returning `None` is still a sentinel leak and still fails.
 
 **Severity:** 🟡 Medium · **Status:** fixed
 **Files:** `wiwi-rust/crates/wiwi-server/src/routers/admin.rs`
-**Trigger:** Non-integer `minutes`/`limit`/`hours` query params silently fell back to defaults instead of Python's 400 error body; `timeseries` checked `bucket`/`metric` after choosing the DB branch so invalid buckets queried the DB; `cache_invalidate` accepted arbitrary truthy strings for `all` instead of Pydantic's strict bool set (`true`/`false`/`1`/`0`/bool); backup import `log_days`/`log_limit` error text didn't match Python `int()` `invalid literal for int()`; import body size cap wasn't raised to `max(200, 4*max_request_body_mb)`; import applied `cline_default_models` even when `settings` was not a selected section and left it in the result body.
-**Fix:** Ported exact query/body parsing and 400 messages, `timeseries` validation order, Pydantic bool set for `all`, backup `log_days`/`log_limit` messages, import body limit `max(200, 4*max_request_body_mb)`, sorted unknown-section error message, and `cline_default_models` pop + apply only when `settings` selected. Regression: `admin_rest_parity`, `backup` and `route_parity` tests green.
+**Trigger:** Non-integer `minutes`/`limit`/`hours` query params silently fell back to defaults instead of Python's 400 error body; `timeseries` checked `bucket`/`metric` after choosing the DB branch so invalid buckets queried the DB; `cache_invalidate` accepted arbitrary truthy strings for `all` instead of Pydantic's strict bool set (`true`/`false`/`1`/`0`/bool); backup import `log_days`/`log_limit` error text didn't match Python `int()` `invalid literal for int()`; import body size cap wasn't raised to `max(200, 4*max_request_body_mb)`; import applied `legacy_default_models` even when `settings` was not a selected section and left it in the result body.
+**Fix:** Ported exact query/body parsing and 400 messages, `timeseries` validation order, Pydantic bool set for `all`, backup `log_days`/`log_limit` messages, import body limit `max(200, 4*max_request_body_mb)`, sorted unknown-section error message, and `legacy_default_models` pop + apply only when `settings` selected. Regression: `admin_rest_parity`, `backup` and `route_parity` tests green.
 
 ---
 
@@ -1323,7 +1323,7 @@ complete parse returning `None` is still a sentinel leak and still fails.
 
 **Severity:** 🟠 High · **Status:** fixed
 **Files:** `wiwi-rust/crates/wiwi-server/src/backup.rs`
-**Trigger:** Export leaked credential-bearing `extra_headers` (`authorization`, `x-api-key`, `cookie`, case-insensitive) even with `include_secrets=false`; emitted explicit `prompt_cache: false` (Python emits only when `true`); omitted scope-only-priced models from `prices` export; returned wrong error when DB uninitialized (Python 503 `api_error` `"no database engine is initialised"`); `read_all` OFFSET pagination stopped after page 1 whenever caller requested `id` (e.g. `audit`); validated/counted unselected sections (violating AUDIT #510); skipped Python numeric bounds (`rpm`/`tpm`/`max_tokens` ≥ 1, `timeout` > 0, rates ≥ 0) and treated `prompt_cache: null` as `false` instead of leaving target untouched. Apply replaced target `extra_headers` (losing target secret headers), applied provider alias claims order-dependently, overwrote secrets or skipped routing updates on secret-less key merges, removed+re-added deployments losing live health/inflight state, wrote 0-rate base price rows for pure scoped prices (and replaced whole scope objects instead of merging fields), failed user PK collisions instead of re-keying `bk<username>`, and returned extra/wrong response keys (`sections`, `cline_default_models` in result map, `users` count when unselected).
+**Trigger:** Export leaked credential-bearing `extra_headers` (`authorization`, `x-api-key`, `cookie`, case-insensitive) even with `include_secrets=false`; emitted explicit `prompt_cache: false` (Python emits only when `true`); omitted scope-only-priced models from `prices` export; returned wrong error when DB uninitialized (Python 503 `api_error` `"no database engine is initialised"`); `read_all` OFFSET pagination stopped after page 1 whenever caller requested `id` (e.g. `audit`); validated/counted unselected sections (violating AUDIT #510); skipped Python numeric bounds (`rpm`/`tpm`/`max_tokens` ≥ 1, `timeout` > 0, rates ≥ 0) and treated `prompt_cache: null` as `false` instead of leaving target untouched. Apply replaced target `extra_headers` (losing target secret headers), applied provider alias claims order-dependently, overwrote secrets or skipped routing updates on secret-less key merges, removed+re-added deployments losing live health/inflight state, wrote 0-rate base price rows for pure scoped prices (and replaced whole scope objects instead of merging fields), failed user PK collisions instead of re-keying `bk<username>`, and returned extra/wrong response keys (`sections`, `legacy_default_models` in result map, `users` count when unselected).
 **Fix:** Ported Python export redaction/shapes/pagination, selected-only validation/counts with shared `validation` bounds (`allow_string=True`, `MAX_INT64`), full `validate_aliases` checks on merged live map (`fork=true` rejection, cycles, group/provider-alias shadowing), two-pass order-independent `set_provider_alias` release/re-apply (409 `BackupError` on conflicts) with `extra_headers` merge, `apply_keys` via `upsert_key_routing` (secret-less) vs `add_key` (with secret), `apply_deployments` in-place `update_deployment_weight`/`update_deployment_limits` + `upsert_deployment` verbatim null/absent semantics, `apply_prices` merging scope fields without 0-default base rows, `apply_users` collision re-keying, and exact HTTP result map keys. Regression: `tests/backup.rs` (6 tests) and `tests/v1_backup_parity.rs` (8 tests) green.
 
 ---
@@ -1355,21 +1355,21 @@ complete parse returning `None` is still a sentinel leak and still fails.
 
 ---
 
-### 768. Rust Cline/Hermes auto-refresh and OpenCode/Cline version refreshers diverged from Python worker logic
+### 768. Rust Legacy/Hermes auto-refresh and OpenCode/Legacy version refreshers diverged from Python worker logic
 
 **Severity:** 🟠 High · **Status:** fixed
-**Files:** `wiwi-rust/crates/wiwi-providers/src/cline_auto_refresh.rs`, `hermes_auto_refresh.rs`, `opencode_version.rs`, `cline_version.rs`
-**Trigger:** Now that `main.rs` starts these workers (previously never started, AUDIT #752), their internal bugs mattered: (a) Cline `do_refresh` stored the raw `expires_at` string from the refresh response verbatim when present instead of `resolve_expires_at(expires_in)` — keeping tokens expiring inside the lead window perpetually due so they re-rotated on every sweep. (b) Cline `_owned_keys` treated `owned = Some("")` as a real fingerprint (matching no keys → rotating only `keys[0]`) instead of Python's falsy `if not owned` (all keys); empty dead error codes rendered `code: ` instead of `invalid_grant`; `start()` refused to restart after a finished task. (c) Hermes `do_refresh` accepted empty `access_token` (writing an empty bearer credential), overwrote a valid stored `refresh_token` with an empty rotated `refresh_token` instead of `result.get("refresh_token") or cred.get("refresh_token")`, and treated numeric-string `expires_at` (`"9999999999"`) as unparseable → due, causing needless single-use grant rotation. (d) `opencode_version`/`cline_version` `is_stale(now)` ignored or mixed `Instant` elapsed with the passed `now` argument instead of Python `(now - fetched_at) >= TTL_S` with `_fetched_at` default `0.0`; `get_cached_*` returned `""` instead of the fallback version on empty cached strings; `stop()` used `notify_waiters()` (lost wakeups when the loop was mid-fetch, hanging `stop`) instead of `notify_one()` (sticky permit like `asyncio.Event`).
+**Files:** `wiwi-rust/crates/wiwi-providers/src/legacy_auto_refresh.rs`, `hermes_auto_refresh.rs`, `opencode_version.rs`, `legacy_version.rs`
+**Trigger:** Now that `main.rs` starts these workers (previously never started, AUDIT #752), their internal bugs mattered: (a) Legacy `do_refresh` stored the raw `expires_at` string from the refresh response verbatim when present instead of `resolve_expires_at(expires_in)` — keeping tokens expiring inside the lead window perpetually due so they re-rotated on every sweep. (b) Legacy `_owned_keys` treated `owned = Some("")` as a real fingerprint (matching no keys → rotating only `keys[0]`) instead of Python's falsy `if not owned` (all keys); empty dead error codes rendered `code: ` instead of `invalid_grant`; `start()` refused to restart after a finished task. (c) Hermes `do_refresh` accepted empty `access_token` (writing an empty bearer credential), overwrote a valid stored `refresh_token` with an empty rotated `refresh_token` instead of `result.get("refresh_token") or cred.get("refresh_token")`, and treated numeric-string `expires_at` (`"9999999999"`) as unparseable → due, causing needless single-use grant rotation. (d) `opencode_version`/`legacy_version` `is_stale(now)` ignored or mixed `Instant` elapsed with the passed `now` argument instead of Python `(now - fetched_at) >= TTL_S` with `_fetched_at` default `0.0`; `get_cached_*` returned `""` instead of the fallback version on empty cached strings; `stop()` used `notify_waiters()` (lost wakeups when the loop was mid-fetch, hanging `stop`) instead of `notify_one()` (sticky permit like `asyncio.Event`).
 **Fix:** All four files aligned with Python (expiry always resolved via `resolve_expires_at`, empty-fingerprint falsy handling, non-empty `access_token` and refresh-token fallback, numeric-string `expires_at` parse, `start()` restart when finished handle, `f64` monotonic staleness timestamps honoring `now`, `or FALLBACK` on empty cached versions, `notify_one()` stop signal). Test-only `set_cached_for_tests` timestamp param changed from `Option<Instant>` to `Option<f64>` (zero external callers). Regression: `wiwi-providers` 180 lib tests pass and clippy clean.
 
 ---
 
-### 769. Rust Cline OAuth rotation persistence swallowed DB errors and re-enabled disabled keys; error-code/ISO helpers mismatched Python
+### 769. Rust Legacy OAuth rotation persistence swallowed DB errors and re-enabled disabled keys; error-code/ISO helpers mismatched Python
 
 **Severity:** 🟠 High · **Status:** fixed
-**Files:** `wiwi-rust/crates/wiwi-providers/src/cline_auto_refresh.rs`, `cline_oauth.rs`, `wiwi-rust/crates/wiwi-server/src/state.rs` (`cline_refresh_deps`)
-**Trigger:** (a) `ClineRefreshDeps::set_setting` returned `()` and its `state.rs` closure discarded `store.set_setting` `Err`, so when the DB write of a fresh rotated grant failed, `do_refresh` still wrote the pool keys, bumped the generation and cleared the circuit instead of taking Python's AUDIT #462 path: retain `_pending` in memory, leave pool keys alone (their fingerprints belong to the last durable record), return `False`, and re-persist on the next tick. `persist_pending` likewise ignored write failures. (b) `store_key_credential` in `state.rs` forced `k.enabled = true` in memory and `enabled=Some(true)` in `update_key` — a background token refresh silently re-enabled a Cline key an admin had disabled. Python `store_access_token` only sets `k.secret`, calls `k.recover(force=True)` and calls `update_key_secret(..., weight=k.weight, enabled=k.enabled)` preserving `enabled`. (c) `cline_oauth::extract_error_code` checked top-level `"code"` (which Python ignores) and failed on nested `{"error": {"code": ..., "type": ...}}` envelopes (Python: `err = err.get("code") or err.get("type")`, returning `str(err)` only if final `err` is a string), misclassifying Cline refresh `invalid_grant` vs transient failures. `parse_expires_at` only accepted strict RFC 3339 (`DateTime::parse_from_rfc3339`) and dropped fractional seconds, missing Python `datetime.fromisoformat` space-separated naive dates and `+0200` offsets.
-**Fix:** `ClineRefreshDeps.set_setting` now returns `Future<Output = Result<(), String>>`; `state.rs` closure maps `store.set_setting` `Err` to `Err(String)`; `persist_pending` returns `None` (retaining `_pending` without touching pool keys/generation/circuit) on `Err` and `do_refresh` stores `Pending { record, access_token, owned }` and returns `false` on `Err` (both with Python log event names). `store_key_credential` preserves `k.enabled`/`k.weight` via `update_key_secret` (no `enabled = true`). `extract_error_code` ports exact Python truthiness/nested rules; `parse_expires_at` (and `refresh_token` `expiresAt` handling) accepts RFC 3339 plus space/T-separated naive ISO with fractional seconds (UTC) and `+HHMM` offsets with sub-second precision. Regression: new unit tests `pending_record_db_failure_keeps_grant_and_skips_pool_writes_until_retry`, `extract_error_code_matches_python_nested_rules`, `parse_expires_at_accepts_python_fromisoformat_forms` — all pass in the 180-test `wiwi-providers` run.
+**Files:** `wiwi-rust/crates/wiwi-providers/src/legacy_auto_refresh.rs`, `legacy_oauth.rs`, `wiwi-rust/crates/wiwi-server/src/state.rs` (`legacy_refresh_deps`)
+**Trigger:** (a) `LegacyRefreshDeps::set_setting` returned `()` and its `state.rs` closure discarded `store.set_setting` `Err`, so when the DB write of a fresh rotated grant failed, `do_refresh` still wrote the pool keys, bumped the generation and cleared the circuit instead of taking Python's AUDIT #462 path: retain `_pending` in memory, leave pool keys alone (their fingerprints belong to the last durable record), return `False`, and re-persist on the next tick. `persist_pending` likewise ignored write failures. (b) `store_key_credential` in `state.rs` forced `k.enabled = true` in memory and `enabled=Some(true)` in `update_key` — a background token refresh silently re-enabled a Legacy key an admin had disabled. Python `store_access_token` only sets `k.secret`, calls `k.recover(force=True)` and calls `update_key_secret(..., weight=k.weight, enabled=k.enabled)` preserving `enabled`. (c) `legacy_oauth::extract_error_code` checked top-level `"code"` (which Python ignores) and failed on nested `{"error": {"code": ..., "type": ...}}` envelopes (Python: `err = err.get("code") or err.get("type")`, returning `str(err)` only if final `err` is a string), misclassifying Legacy refresh `invalid_grant` vs transient failures. `parse_expires_at` only accepted strict RFC 3339 (`DateTime::parse_from_rfc3339`) and dropped fractional seconds, missing Python `datetime.fromisoformat` space-separated naive dates and `+0200` offsets.
+**Fix:** `LegacyRefreshDeps.set_setting` now returns `Future<Output = Result<(), String>>`; `state.rs` closure maps `store.set_setting` `Err` to `Err(String)`; `persist_pending` returns `None` (retaining `_pending` without touching pool keys/generation/circuit) on `Err` and `do_refresh` stores `Pending { record, access_token, owned }` and returns `false` on `Err` (both with Python log event names). `store_key_credential` preserves `k.enabled`/`k.weight` via `update_key_secret` (no `enabled = true`). `extract_error_code` ports exact Python truthiness/nested rules; `parse_expires_at` (and `refresh_token` `expiresAt` handling) accepts RFC 3339 plus space/T-separated naive ISO with fractional seconds (UTC) and `+HHMM` offsets with sub-second precision. Regression: new unit tests `pending_record_db_failure_keeps_grant_and_skips_pool_writes_until_retry`, `extract_error_code_matches_python_nested_rules`, `parse_expires_at_accepts_python_fromisoformat_forms` — all pass in the 180-test `wiwi-providers` run.
 
 ---
 
@@ -1446,7 +1446,7 @@ complete parse returning `None` is still a sentinel leak and still fails.
 
 **Severity:** 🟠 High · **Status:** fixed
 **Files:** `wiwi-rust/crates/wiwi-core/src/gateway.rs`
-**Trigger:** Python `wiwi/core/gateway.py:2126-2206` (`_pump_once`, AUDIT #91) on an initial HTTP 401 calls the gateway's on-demand refresh hook (`_refresh_for_401`), and if a fresh credential is obtained rebuilds headers from the live key, retries `client.send` stream connect once, records the initial `http_401` and retry `http_<status>`/`ok_after_refresh` attempt outcomes (reusing the same attempt span on rebuilt retry headers, whose `propagation_headers` derive from the span). Rust `pump_once` returned the initial 401 immediately without invoking the refresh hook — so an expired single-use Cline/Hermes access token recovered for non-streaming requests failed outright on streaming requests.
+**Trigger:** Python `wiwi/core/gateway.py:2126-2206` (`_pump_once`, AUDIT #91) on an initial HTTP 401 calls the gateway's on-demand refresh hook (`_refresh_for_401`), and if a fresh credential is obtained rebuilds headers from the live key, retries `client.send` stream connect once, records the initial `http_401` and retry `http_<status>`/`ok_after_refresh` attempt outcomes (reusing the same attempt span on rebuilt retry headers, whose `propagation_headers` derive from the span). Rust `pump_once` returned the initial 401 immediately without invoking the refresh hook — so an expired single-use Legacy/Hermes access token recovered for non-streaming requests failed outright on streaming requests.
 **Fix:** Implemented on-demand 401 refresh + single stream-connect retry inside `pump_once` (initial and retry paths both handle body-read/transport errors per Python `aread()`), recording `http_401` then `http_<retry_status>` on failure or `ok_after_refresh` success status, rebuilding headers from live key + same attempt span `traceparent` (verified by `pump_401_refresh_records_both_attempts_and_ok_after_refresh` and `telemetry_stream_401_refresh_reuses_one_attempt_span_with_ok_after_refresh`).
 
 ---
@@ -1953,7 +1953,7 @@ three separate machines were implemented to it. None of them was *checkable*:
    Two of those states are both `status == "invalid"` and differ only by
    `cooldown_until` (timed retirement vs terminal dead credential), so reading
    a key's state meant knowing the interaction between four fields. Six sites
-   (`server/app.py` ×2, `cline/hermes/workbuddy_auto_refresh.py` ×3) reset the
+   (`server/app.py` ×2, `legacy/hermes/legacy_auto_refresh.py` ×3) reset the
    key by hand —
 
    ```python
@@ -1998,13 +1998,13 @@ fact already ended.
 - ✅ Fixed — round 176: tape accounting let logprobs deltas grow the tape unbounded (2026-10-29)
 - ✅ Fixed — round 170: four IR carriers the translation was inferring or dropping (2026-10-22)
 - ✅ Fixed — log-table responsiveness at 375px, and the transparent overlays (2026-10-18)
-- ✅ Fixed — Cline/WorkBuddy OAuth + backup/restore audit (2026-10-14)
+- ✅ Fixed — Legacy/Legacy OAuth + backup/restore audit (2026-10-14)
 - ✅ Fixed — multi-account Hermes + realtime follow-up (2026-10-13)
 - ✅ Fixed — round 68: legacy model-id recovery corrupts slash-bearing groups (2026-09-16)
 - ✅ Fixed — round 66: rate-limiter RPM refunds and the unbounded sweep (2026-09-16)
 - ✅ Fixed — round 65: retroactive pricing keyed on a truncated model id (2026-09-16)
 - ✅ Fixed — DB-layer audit (2026-09-15)
-- ✅ Fixed — Cline live version fingerprint
+- ✅ Fixed — Legacy live version fingerprint
 - ✅ Fixed — round 46
 - ✅ Fixed — round 45
 - ✅ Fixed — round 44
@@ -2049,8 +2049,8 @@ fact already ended.
 - ✅ Fixed — rounds 155/156: the TPS meter, and the tool-call churn behind it (2026-10-16)
 - ✅ Fixed — rounds 157: an upstream 529 reached the caller as an opaque `api_error` (2026-10-18)
 - ✅ Fixed — round 158: an inbound-surface audit sweep across eight divergences (2026-10-18)
-- ✅ Fixed — round 159: WorkBuddy accounts could not be created without an out-of-band auth file (2026-10-18)
-- ✅ Fixed — round 160: WorkBuddy refused every Codex / Claude Code request (2026-10-18)
+- ✅ Fixed — round 159: Legacy accounts could not be created without an out-of-band auth file (2026-10-18)
+- ✅ Fixed — round 160: Legacy refused every Codex / Claude Code request (2026-10-18)
 - ✅ Fixed — round 161: the /console/settings Import merge (2026-10-19)
 - ✅ Fixed — round 162: the delta / chunk flow (2026-10-19)
 - ✅ Fixed — round 163: the replay cursor's unit (2026-10-19)
@@ -2217,26 +2217,26 @@ time in isolation.
 Found by reading the whole Hermes surface end to end (`hermes_adapter.py`,
 `hermes_oauth.py`, the `/admin/hermes/oauth/*` routes, the connect/refresh/
 disconnect handlers, and the catalog/registry wiring) and comparing each against
-how Cline and WorkBuddy handle the same shape. Registry dispatch, the OpenAI
+how Legacy and Legacy handle the same shape. Registry dispatch, the OpenAI
 wire reuse, the adapter's `hermes:`-prefix stripping, the device-code connect
 flow, and the round-134 auto-refresh were all verified correct; the entries
 below are what the sweep found still wrong. Entries #424-#426.
 
-### 424. Hermes OAuth sessions reuse the Cline pending map and share its eviction, so a Cline sweep can drop a live Hermes login
+### 424. Hermes OAuth sessions reuse the Legacy pending map and share its eviction, so a Legacy sweep can drop a live Hermes login
 
 **Severity:** 🟠 Medium · **Status: fixed** — round 180 (`tests/test_fix_round180.py`)
 **Files:** `wiwi/server/app.py` (`AppState.oauth_pending` + `evict_expired_pending`), the three connect flows
 
-The Hermes device-code session used to be stashed in `state.cline_pending[token]` with
+The Hermes device-code session used to be stashed in `state.legacy_pending[token]` with
 `kind: "hermes_device_code"`, and the eviction sweep iterates every entry in
 that map with a single `created_at > 600s` rule. Functionally correct today (the
 10-minute window matches Nous's `expires_in`, and the `kind` discriminator keeps
-the poll from cross-using a Cline session), but it couples two unrelated OAuth
-providers to one dict whose comment still says "Pending Cline OAuth sessions."
-The next provider added will land here too, and any Cline-specific change to the
+the poll from cross-using a Legacy session), but it couples two unrelated OAuth
+providers to one dict whose comment still says "Pending Legacy OAuth sessions."
+The next provider added will land here too, and any Legacy-specific change to the
 TTL or eviction silently changes Hermes's. This is the "no second convention
 beside an existing one" rule applied in reverse — the shared map is the
-*Cline* convention, and Hermes is piggybacking on it.
+*Legacy* convention, and Hermes is piggybacking on it.
 
 **Fix sketch:** give Hermes its own `state.hermes_pending` dict (or a generic
 `state.oauth_pending: dict[str, dict]` keyed by a `kind` field that every OAuth
@@ -2760,7 +2760,7 @@ admin path that sets the field without coercion. Medium rather than high because
 entry point is guarded, not because the helper is safe.
 
 **Consequence when reached:** `effective_reasoning_effort()` runs inside `encode_request`
-on six adapters (`openai`, `bai`, `nim`, `opencode`, `openrouter`, `workbuddy`), so the
+on six adapters (`openai`, `bai`, `nim`, `opencode`, `openrouter`, `legacy`), so the
 `TypeError` surfaces as a 500 before any upstream call.
 
 **Why not a known finding:** #351 covers only the forward direction; #83/#187 cover
@@ -2781,7 +2781,7 @@ Found while verifying the #388 fix end to end, not in the original sweep: with o
 
 ```
 budget='8000'  -> openai:ok bai:ok nvidia-nim:ok opencode:ok
-                  openrouter:TypeError workbuddy:ok anthropic:TypeError gemini:ok
+                  openrouter:TypeError legacy:ok anthropic:TypeError gemini:ok
 ```
 
 Two independent reads of the same unvalidated field:
@@ -2862,7 +2862,7 @@ with a call still open would otherwise lose the model's own words.
 (`tests/test_fix_round208.py`)
 **Files:** `wiwi/router/router.py` (`ProviderKey.available`),
 `wiwi/server/app.py` (`GET /admin/providers/{name}/models`,
-`GET /admin/cline/models`, `_key_view`)
+`GET /admin/legacy/models`, `_key_view`)
 
 **Trigger:** a pool whose only keys have an empty `secret` — the placeholder
 shape a secret-less backup import creates — and an admin clicking the
@@ -3270,12 +3270,12 @@ point. Regression: `oversized_body_is_a_dialect_413_not_the_extractor_default`.
 
 **Severity:** 🟡 Low · **Status: fixed**
 **Files:** `wiwi-rust/crates/wiwi-server/src/route_inventory.rs`,
-`wiwi-rust/crates/wiwi-providers/src/{cline_version,opencode_version}.rs`,
+`wiwi-rust/crates/wiwi-providers/src/{legacy_version,opencode_version}.rs`,
 `.github/workflows/ci.yml`
 
 **Trigger:** `cargo test --workspace` failed two tests. The route tripwire
 asserted 54 `/admin` routes while Python, the inventory and the app all served
-55 (`/admin/stats/keys-usage`). `cline_version`'s tests seeded and reset one
+55 (`/admin/stats/keys-usage`). `legacy_version`'s tests seeded and reset one
 process-wide cache concurrently, failing only in a full-crate run. No cargo job
 existed in CI, so neither could be caught.
 **Fix:** the tripwire and README carry 55 (71 routes); the cache tests in both

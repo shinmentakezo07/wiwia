@@ -322,7 +322,7 @@ async fn main() {
     }
     // Lifespan startup sequence (`wiwi/server/app.py` `lifespan`): journal
     // sweep/writability probe/TTL loop, OAuth auto-refreshers + 401 hooks,
-    // version refreshers, and Cline default-model reconciliation.
+    // and version refreshers.
     {
         let journals = state.journals.clone();
         journals.sweep_async(None).await;
@@ -361,11 +361,7 @@ async fn main() {
         let mut ov = wiwi_providers::opencode_version::OpencodeVersionRefresh::new();
         ov.start();
         *state.opencode_version_refresh.lock() = Some(ov);
-        let mut cv = wiwi_providers::cline_version::ClineVersionRefresh::new();
-        cv.start();
-        *state.cline_version_refresh.lock() = Some(cv);
     }
-    state.apply_stored_cline_defaults().await;
     {
         let healer_settings = state.config.read().await.healer.clone();
         let logs = state.logs.clone();

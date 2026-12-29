@@ -387,7 +387,7 @@ export function BackupTab() {
             />
             <p className="text-[11px] leading-relaxed text-[var(--admin-text-dim)]">
               {includeSecrets
-                ? "The file will contain every provider key, and any connected Cline refresh token, in clear text. Treat it as a credential."
+                ? "The file will contain every provider key, and any connected OAuth refresh token, in clear text. Treat it as a credential."
                 : "Off. The file will list key labels and their weights but carry no secrets."}
             </p>
             <div className="h-px bg-[var(--admin-border)]" />
@@ -565,7 +565,7 @@ export function BackupTab() {
             <span>
               <strong className="text-[var(--admin-text)]">OAuth accounts need the secrets
               toggle.</strong>{" "}
-              A connected Cline or Hermes account keeps its access token on a
+              A connected Hermes account keeps its access token on a
               provider key, and its refresh token in a gateway setting. Both are withheld
               unless plaintext secrets are included: without the toggle the file records that
               the account exists, but not the tokens — so a restore keeps your live accounts

@@ -3,10 +3,6 @@
 pub mod anthropic_adapter;
 pub mod bai_adapter;
 pub mod base;
-pub mod cline_adapter;
-pub mod cline_auto_refresh;
-pub mod cline_oauth;
-pub mod cline_version;
 pub mod deepseek;
 pub mod gemini_adapter;
 pub mod hermes_adapter;
@@ -27,7 +23,6 @@ pub mod token_expiry;
 pub use anthropic_adapter::AnthropicAdapter;
 pub use bai_adapter::BAIAdapter;
 pub use base::*;
-pub use cline_adapter::ClineAdapter;
 pub use gemini_adapter::GeminiAdapter;
 pub use hermes_adapter::HermesAdapter;
 pub use ifm_adapter::IFMAdapter;

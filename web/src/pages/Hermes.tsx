@@ -1,7 +1,7 @@
 // Hermes (Nous Portal) — manage Hermes provider accounts.
 //
 // Hermes is OpenAI Chat Completions-compatible (no OAuth, no per-account auth
-// surface), so there is no credential-import flow like WorkBuddy's. This page
+// surface), so there is no credential-import flow. This page
 // is a focused management surface over the generic provider API: it lists every
 // configured Hermes account with its key pool health, offers a shortcut to add
 // one (delegating to the shared Add-provider dialog via /console/providers?type=hermes),

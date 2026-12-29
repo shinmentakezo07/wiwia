@@ -190,7 +190,7 @@ def test_thinking_type_enabled_derives_effort_and_budget():
 
 def test_thinking_type_adaptive_and_disabled():
     """Adaptive is model-driven: no level derived (the provider's own default
-    applies — round-53 pins that for WorkBuddy); disabled maps to none."""
+    applies — round-53 pins that for the removed provider); disabled maps to none."""
     assert ir.GenParams(thinking_type="adaptive").effective_reasoning_effort() \
         is None
     assert ir.GenParams(thinking_type="disabled").effective_reasoning_effort() \

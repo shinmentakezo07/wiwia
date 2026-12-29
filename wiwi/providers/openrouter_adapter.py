@@ -372,8 +372,7 @@ class OpenRouterAdapter(OpenAIAdapter):
         if top_error:
             # ``top_error.get("message", ...)`` defaults only a *missing* key,
             # so a null message reached the client as a contract-invalid
-            # ``"message": null`` frame. Coerce like ClineAdapter's arm
-            # (AUDIT #200).
+            # ``"message": null`` frame (AUDIT #200).
             msg = str(top_error.get("message") or "OpenRouter stream error")
             # Close any open tool calls BEFORE the error, in every shape.
             #

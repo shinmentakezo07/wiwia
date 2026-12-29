@@ -14,7 +14,7 @@ sending ``User-Agent: opencode/unknown`` — the stale-fingerprint case the
 live refresh exists to prevent.
 
 The npm registry — the CLI's own distribution source, and the endpoint the
-sibling Cline/WorkBuddy version helpers already read — publishes the same
+sibling version helpers already read — publishes the same
 version with no comparable per-IP budget.
 """
 from __future__ import annotations

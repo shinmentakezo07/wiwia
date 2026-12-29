@@ -11,7 +11,7 @@
 > coverage test). F6 is resolved: CI gained a `rust`
 > job running all three gates (AUDIT #801). F2/F7 are largely resolved — the
 > router's lock-unwraps were already migrated to parking_lot, the gateway's
-> remaining std locks (`live_metadata`, `cline_refresh`/`refresh_hooks`, pump
+> remaining std locks (`live_metadata`, `refresh_hooks`, pump
 > `pending`) are finished in the 2026-12-28 pass — including the three
 > multi-line `.lock()` chains the first pass missed, which only surfaced when
 > clippy failed — and the guarded bare `unwrap()`s now carry `expect`
@@ -74,9 +74,9 @@ The dominant form is **lock().unwrap() on std::sync::Mutex/RwLock** — a poison
 
 Two sites are guarded and defensible — annotate rather than refactor: router.rs:309 (keys().next().unwrap() behind an is_empty() early return) and gateway.rs:2455 (Router::new(&cfg).unwrap() at construction, config already validated).
 
-### 🟡 F3 — Stringly-typed errors: 12 Result<_, String> sites; anyhow declared but unused; thiserror in only 4 of 98 files
+### 🟡 F3 — Stringly-typed errors: 11 Result<_, String> sites; anyhow declared but unused; thiserror in only 4 of 98 files
 
-- **12 Result<_, String> production sites**: wiwi-server/src/state.rs ×4 (open_db, pg_options, …), wiwi-router/src/router.rs ×3, wiwi-server/src/playground.rs ×2, wiwi-providers/src/cline_oauth.rs ×1, wiwi-server/src/main.rs ×1, wiwi-server/src/stats.rs ×1. Stringly errors cannot be matched by callers — only substring-matched.
+- **11 Result<_, String> production sites**: wiwi-server/src/state.rs ×4 (open_db, pg_options, …), wiwi-router/src/router.rs ×3, wiwi-server/src/playground.rs ×2, wiwi-server/src/main.rs ×1, wiwi-server/src/stats.rs ×1. Stringly errors cannot be matched by callers — only substring-matched.
 - anyhow is in [workspace.dependencies] but used nowhere in src/.
 - thiserror appears in only 4 src files, so most crates have no typed error enum at all.
 

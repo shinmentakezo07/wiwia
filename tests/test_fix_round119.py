@@ -554,7 +554,7 @@ async def test_the_keep_alive_fires_while_the_upstream_has_sent_nothing(
 # ---------------------------------------------------------------------------
 
 class _ScriptedForceStreamAdapter:
-    """Minimal ``force_stream`` adapter (Cline/OpenCode/WorkBuddy shape).
+    """Minimal ``force_stream`` adapter (streaming-only upstream shape).
 
     ``force_stream = True`` is what makes ``_call_once`` route a non-streaming
     caller through ``_complete_via_stream``, so the arm under test is reached
@@ -604,7 +604,7 @@ async def test_complete_via_stream_tolerates_a_long_pre_content_phase(tmp_path):
     """The non-streaming arm ran the same single-budget watchdog.
 
     ``_complete_via_stream`` is how a non-streaming caller reaches a
-    streaming-only upstream (Cline, OpenCode, WorkBuddy), and it had the same
+    streaming-only upstream, and it had the same
     30 s ceiling on the pre-content phase — so a reasoning turn through one of
     those was cut even though the caller never asked for a stream.
     """

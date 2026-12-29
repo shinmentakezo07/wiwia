@@ -77,7 +77,7 @@ class TestProbeRequestCarriesTheDeploymentModel:
     @pytest.mark.parametrize(
         "provider_type",
         ["openai", "anthropic", "openrouter", "bai", "gmicloud",
-         "nvidia-nim", "cline", "opencode"],
+         "nvidia-nim", "opencode"],
     )
     def test_encode_request_uses_its_own_argument_not_the_request_field(
             self, provider_type):
@@ -173,7 +173,7 @@ class TestAnthropicAndOpenAI200ErrorEnvelopesAreNotHealthy:
         assert probe_verdict(200, None) is ProbeVerdict.HEALTHY
         assert probe_verdict(200, b"") is ProbeVerdict.HEALTHY
 
-    # Force-stream providers (cline, opencode) answer the probe with
+    # Force-stream providers (opencode) answer the probe with
     # SSE even on HTTP 200, so the error object arrives inside a ``data:`` frame
     # rather than as a bare JSON body. That arm is a *separate* branch in
     # ``_body_is_error_envelope`` — it has its own parse loop — and the four

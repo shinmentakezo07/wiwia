@@ -14,7 +14,7 @@ from `wiwi/server/static` with SPA history fallback, exactly as the Python does.
 | `wiwi-recovery` | `wiwi/core/recovery.py` |
 | `wiwi-streaming` | `wiwi/streaming/` — deltas, SSE, journals, resume |
 | `wiwi-wire` | `wiwi/wire/` — inbound codecs + encoders |
-| `wiwi-providers` | `wiwi/providers/` — 12 provider types + registry |
+| `wiwi-providers` | `wiwi/providers/` — 11 provider types + registry |
 | `wiwi-router` | `wiwi/router/` — WRR, cooldowns, retries, deployment lanes |
 | `wiwi-core` | `wiwi/core/gateway.py` — execution engine, pricing, log events |
 | `wiwi-auth` | `wiwi/auth/` — virtual keys, users, sessions, spend buffer |
@@ -26,8 +26,8 @@ from `wiwi/server/static` with SPA history fallback, exactly as the Python does.
 | `wiwi-server` | `wiwi/server/` + `wiwi/main.py` (binary `wiwi`) |
 
 `crates/wiwi-server/src/route_inventory.rs` is the binding route truth: 10 `/v1`
-(9 HTTP + the realtime WebSocket endpoint), 57 `/admin`, 5 `/auth`,
-`/public/models`, `/health` and `/cline/oauth/callback` = 75 routes. The
+(9 HTTP + the realtime WebSocket endpoint), 47 `/admin`, 5 `/auth`,
+`/public/models` and `/health` = 64 routes. The
 `tests/route_parity.rs` integration test drives every one of them through the
 real axum app.
 
@@ -68,12 +68,8 @@ locally too before shipping — CI is a backstop, not a substitute.
 
 ## Port status and known gaps versus the Python
 
-* **Cline OAuth** — complete: paste-code `connect` runs the offline code
-  exchange, `auto-connect` mints a single-use redirect session and returns
-  Cline's `auth_url`, the browser returns to `/cline/oauth/callback`, and
-  `refresh`/`disconnect` share the auto-refresh worker. Hermes OAuth is
-  complete (device code → poll → refresh → disconnect) on top of
-  `wiwi_providers::hermes_oauth`.
+* **Hermes OAuth** — complete (device code → poll → refresh → disconnect) on
+  top of `wiwi_providers::hermes_oauth`.
 * **`/v1/realtime`** WebSocket relay is complete: full admission before the
   101 upgrade, bidirectional byte-faithful relay via the adapter's
   `realtime_url()`, peak-usage session billing, and `realtime_usage_missing`
@@ -137,18 +133,16 @@ locally too before shipping — CI is a backstop, not a substitute.
   `master_key` is set (`create_app`/startup session-secret guard).
 * **Background lifespan workers** started by `src/main.rs` and stopped on
   graceful shutdown mirror Python's `lifespan`/`init_db`:
-  - `ClineAutoRefresh` and `HermesAutoRefresh` (started via
-    `start_oauth_refreshers` and wired to the gateway's on-demand 401 refresh
-    hooks, sharing locks and circuits so single-use grants aren't reused).
-  - `OpencodeVersionRefresh` and `ClineVersionRefresh` npm fingerprint workers.
+  - `HermesAutoRefresh` (started via `start_oauth_refreshers` and wired to the
+    gateway's on-demand 401 refresh hook, sharing locks and circuits so
+    single-use grants aren't reused).
+  - `OpencodeVersionRefresh` npm fingerprint worker.
   - `LogRetention` periodic `request_logs`/`audit_logs` rollup+prune into
     `request_rollups` under the cross-process sweep lock (`log_retention_days`,
     `log_max_rows`, `log_prune_interval_s`).
   - `SpendBuffer` batched spend settlement under
     `wiwi_settings.spend_batching_enabled` with live `spend_flush_failures`.
-  - Stream journal startup sweep + writability probe + TTL loop, and startup
-    reconciliation of stored `cline_settings:default_models` across every
-    Cline account.
+  - Stream journal startup sweep + writability probe + TTL loop.
   - `HealthHealer` (`src/healer.rs`) under `healer.enabled` (off by default):
     probes cooling/invalid keys and cooled deployments with 1-token requests
     and restores them into probation.

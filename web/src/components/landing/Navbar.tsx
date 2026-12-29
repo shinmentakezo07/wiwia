@@ -75,7 +75,7 @@ const resourcesLinks: NavLink[] = [
   { title: "Documentation", href: "/docs", description: "Quickstart, endpoints, configuration, and streaming.", icon: BookOpen, gradient: "hover:from-blue-500/20 hover:to-indigo-600/30 group-hover/product:text-blue-400" },
   { title: "Models", href: "/models", description: "The public model catalog served by this gateway.", icon: Boxes, gradient: "hover:from-purple-500/20 hover:to-fuchsia-600/30 group-hover/product:text-purple-400" },
   { title: "Integrations", href: "/integrations", description: "Clients and tools that work with the gateway.", icon: Blocks, gradient: "hover:from-indigo-500/20 hover:to-blue-600/30 group-hover/product:text-indigo-400" },
-  { title: "Guides", href: "/guides", description: "Step-by-step setup for Claude Code, Cursor, Cline, and more.", icon: BookOpen, gradient: "hover:from-emerald-500/20 hover:to-teal-600/30 group-hover/product:text-emerald-400" },
+  { title: "Guides", href: "/guides", description: "Step-by-step setup for Claude Code, Cursor, and more.", icon: BookOpen, gradient: "hover:from-emerald-500/20 hover:to-teal-600/30 group-hover/product:text-emerald-400" },
   { title: "Migration", href: "/migration", description: "Move from OpenRouter, LiteLLM, Portkey, or another gateway.", icon: GitCompare, gradient: "hover:from-cyan-500/20 hover:to-blue-600/30 group-hover/product:text-cyan-400" },
   { title: "Reliability", href: "/reliability", description: "Retries, cooldowns, fallbacks, and the optional health healer.", icon: ShieldCheck, gradient: "hover:from-emerald-500/20 hover:to-teal-600/30 group-hover/product:text-emerald-400" },
   { title: "Compare", href: "/compare", description: "How the gateway differs from OpenRouter, LiteLLM, and Portkey.", icon: GitCompare, gradient: "hover:from-sky-500/20 hover:to-blue-600/30 group-hover/product:text-sky-400" },
@@ -88,7 +88,6 @@ const aiLinks: NavLink[] = [
   { title: "Claude Code", href: "/guides/claude-code", description: "Anthropic Messages in, any provider out.", icon: Bot, gradient: "hover:from-violet-500/20 hover:to-purple-600/30 group-hover/product:text-violet-400" },
   { title: "Codex CLI", href: "/guides/codex-cli", description: "OpenAI Responses in, any provider out.", icon: Zap, gradient: "hover:from-amber-500/20 hover:to-orange-600/30 group-hover/product:text-amber-400" },
   { title: "OpenCode", href: "/guides/opencode", description: "Point the OpenCode CLI at the gateway.", icon: Network, gradient: "hover:from-cyan-500/20 hover:to-blue-600/30 group-hover/product:text-cyan-400" },
-  { title: "Cline", href: "/guides/cline", description: "OpenAI-compatible provider setup in VS Code.", icon: Blocks, gradient: "hover:from-indigo-500/20 hover:to-blue-600/30 group-hover/product:text-indigo-400" },
   { title: "Cursor", href: "/guides/cursor", description: "Override the OpenAI base URL in Cursor.", icon: LayoutGrid, gradient: "hover:from-pink-500/20 hover:to-rose-600/30 group-hover/product:text-pink-400" },
   { title: "GitHub Copilot", href: "/guides/github-copilot", description: "Use the gateway as a BYOK provider in the Copilot app.", icon: Sparkles, gradient: "hover:from-emerald-500/20 hover:to-teal-600/30 group-hover/product:text-emerald-400" },
 ];

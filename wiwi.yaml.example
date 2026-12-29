@@ -221,7 +221,7 @@ general_settings:
   # Reverse-proxy peers whose X-Forwarded-* headers wiwi may trust. Set this
   # when TLS terminates in front of wiwi (a load balancer, ingress, or CDN):
   # it gates (a) X-Forwarded-For keying of the login/signup abuse throttles,
-  # (b) the session cookie's Secure flag, and (c) the scheme of Cline OAuth
+  # (b) the session cookie's Secure flag, and (c) the scheme of OAuth
   # callback URLs. Empty means those headers are never trusted. The env var
   # takes a comma- or whitespace-separated list, e.g.
   # WIWI_TRUSTED_PROXIES="127.0.0.1/32,10.0.0.0/8" — the usual way to set it

@@ -5,7 +5,7 @@ round, see AUDIT.md addendum):
 
 - ``Gateway._complete_via_stream`` dropped ``UsageFinal.cache_creation`` when
   folding stream deltas into an ``AssistantTurn`` for force_stream providers
-  (Cline / WorkBuddy). Anthropic cache-write tokens therefore never reached
+  Anthropic cache-write tokens therefore never reached
   pricing or the request log for those providers.
 - ``build_log_event`` never persisted ``cache_creation_tokens``: the LogEvent,
   the ``request_logs`` column, and every aggregate derived from them had no

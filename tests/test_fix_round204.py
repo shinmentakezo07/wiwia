@@ -135,11 +135,10 @@ def test_oauth_resets_go_through_recover_force_not_hand_setting():
     failure streak."""
     import inspect
 
-    from wiwi.providers import cline_auto_refresh, hermes_auto_refresh
-    for mod in (cline_auto_refresh, hermes_auto_refresh):
-        src = inspect.getsource(mod)
-        assert 'status = "active"' not in src, mod.__name__
-        assert "recover(force=True)" in src, mod.__name__
+    from wiwi.providers import hermes_auto_refresh
+    src = inspect.getsource(hermes_auto_refresh)
+    assert 'status = "active"' not in src
+    assert "recover(force=True)" in src
 
 
 @pytest.mark.parametrize("setup,needle", [

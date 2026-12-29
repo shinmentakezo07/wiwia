@@ -18,7 +18,6 @@ from wiwi.config import PROVIDER_TYPES
 from wiwi.providers.anthropic_adapter import AnthropicAdapter
 from wiwi.providers.bai_adapter import BAIAdapter
 from wiwi.providers.base import ProviderAdapter
-from wiwi.providers.cline_adapter import ClineAdapter
 from wiwi.providers.gemini_adapter import GeminiAdapter
 from wiwi.providers.hermes_adapter import HermesAdapter
 from wiwi.providers.ifm_adapter import IFMAdapter
@@ -35,7 +34,7 @@ _OPENAI_WIRE_TYPES = frozenset({"openai", "openai-compatible", "gmicloud", "bai"
 # Providers whose upstream answers a "streaming" request with one whole JSON
 # object per line rather than framed SSE. Shared by the gateway pump and the
 # health-healer probe so the two parsers cannot drift.
-UNFRAMED_STREAM_PROVIDERS = frozenset({"cline", "opencode"})
+UNFRAMED_STREAM_PROVIDERS = frozenset({"opencode"})
 
 _SINGLETONS: dict[str, ProviderAdapter] = {
     "anthropic": AnthropicAdapter(),
@@ -43,7 +42,6 @@ _SINGLETONS: dict[str, ProviderAdapter] = {
     "gemini": GeminiAdapter(),
     "openrouter": OpenRouterAdapter(),
     "nvidia-nim": NimAdapter(),
-    "cline": ClineAdapter(),
     "openai": OpenAIAdapter(),
     "bai": BAIAdapter(),
     "opencode": OpencodeAdapter(),
@@ -85,8 +83,6 @@ def fresh_adapter(provider_type: str) -> ProviderAdapter:
         return OpenRouterAdapter()
     if provider_type == "nvidia-nim":
         return NimAdapter()
-    if provider_type == "cline":
-        return ClineAdapter()
     if provider_type == "opencode":
         return OpencodeAdapter()
     if provider_type == "bai":
@@ -126,7 +122,7 @@ def speaks_messages(provider_type: str, model_id: str) -> bool:
 # get_adapter — either via an explicit branch or the OpenAI wire-format
 # fallback. Catches drift at import time.
 _unhandled = set(PROVIDER_TYPES) - _OPENAI_WIRE_TYPES - {
-    "anthropic", "gemini", "openrouter", "nvidia-nim", "cline",
+    "anthropic", "gemini", "openrouter", "nvidia-nim",
     "opencode", "hermes", "ifm"}
 assert not _unhandled, (
     f"provider types {_unhandled} are in PROVIDER_TYPES but have no adapter "

@@ -15,7 +15,7 @@ The window is therefore bounded by the first content-bearing delta (including
 ``ToolCallOpen``) and the last one of any kind. Tool-call args are excluded
 from the ``last_token_at`` bound because each fragment is one SSE frame, not a
 model token — timestamping them would stretch the window to cover transport
-time. Arguably debatable for NIM and Cline (whose frames are OpenAI-shaped and
+time. Arguably debatable for NIM (whose frames are OpenAI-shaped and
 inter-token), but not for Anthropic, which sends the whole ``input`` as one
 frame; the conservative choice is to timestamp at Open/Close only.
 """

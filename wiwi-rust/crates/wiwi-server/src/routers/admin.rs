@@ -1,6 +1,6 @@
 //! Port of the `/admin/*` routers: providers, virtual keys, models,
-//! deployments, aliases, logs, stats, pricing, users, backup, Cline settings
-//! and the Cline/Hermes OAuth surfaces.
+//! deployments, aliases, logs, stats, pricing, users, backup and the
+//! Hermes OAuth surface.
 //!
 //! The route set and response shapes are the dashboard's contract; see
 //! `crate::route_inventory` for the binding inventory.
@@ -123,42 +123,8 @@ pub fn router() -> Router<SharedState> {
         // -- backup ----------------------------------------------------------
         .route("/admin/backup", get(export_backup))
         .route("/admin/backup/import", post(import_backup))
-        // -- cline settings --------------------------------------------------
-        .route("/admin/cline/models", get(cline_models))
-        .route(
-            "/admin/cline/settings",
-            get(get_cline_settings).put(put_cline_settings),
-        )
-        .route(
-            "/admin/cline/settings/default-models/{*model_id}",
-            delete(delete_cline_default),
-        )
         // -- oauth (status/connect live in `oauth.rs`; these are the settings
         //    surfaces the dashboard calls on the same router) ----------------
-        .route(
-            "/admin/cline/oauth/status",
-            get(crate::routers::oauth::cline_status),
-        )
-        .route(
-            "/admin/cline/oauth/connect",
-            post(crate::routers::oauth::cline_connect),
-        )
-        .route(
-            "/admin/cline/oauth/auto-connect",
-            post(crate::routers::oauth::cline_auto_connect),
-        )
-        .route(
-            "/admin/cline/oauth/login-url",
-            post(crate::routers::oauth::cline_login_url),
-        )
-        .route(
-            "/admin/cline/oauth/disconnect",
-            delete(crate::routers::oauth::cline_disconnect),
-        )
-        .route(
-            "/admin/cline/oauth/refresh",
-            post(crate::routers::oauth::cline_refresh),
-        )
         .route(
             "/admin/hermes/oauth/status",
             get(crate::routers::oauth::hermes_status),
@@ -729,7 +695,7 @@ async fn test_provider_key(
         .json(&Value::Object(payload))
         .send()
         .await;
-    let allow_unframed = matches!(acct.provider_type.as_str(), "cline" | "opencode");
+    let allow_unframed = acct.provider_type.as_str() == "opencode";
     let (verdict, status_val, detail): (&str, Value, String) = match resp {
         Ok(r) => {
             let status = r.status().as_u16();
@@ -986,11 +952,6 @@ async fn delete_provider_key(
         .filter(|k| k.label != label)
         .collect();
     acct.set_keys(keys);
-    if acct.provider_type == "cline" {
-        if let Some(worker) = state.cline_refresh.read().await.clone() {
-            worker.forget(&name).await;
-        }
-    }
     audit_extra(
         &state,
         &actor.username,
@@ -1143,22 +1104,6 @@ async fn add_provider(
         ));
         state.router.upsert_provider(acct);
     }
-    if ptype == "cline" {
-        if let Some(store) = store_of(&state).await {
-            if let Ok(Some(Value::Array(defaults))) =
-                store.get_setting("cline_settings:default_models").await
-            {
-                let ids: Vec<String> = defaults
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-                if !ids.is_empty() {
-                    apply_cline_defaults(&state, &ids).await;
-                }
-            }
-        }
-    }
     audit_extra(
         &state,
         &actor.username,
@@ -1205,9 +1150,6 @@ async fn delete_provider(
         if let Err(e) = store.delete_provider(&name).await {
             return map_db_err(e);
         }
-        if let Err(e) = store.delete_setting(&format!("cline_oauth:{name}")).await {
-            return map_db_err(e);
-        }
         let old_alias = acct.alias_id.lock().clone();
         if let Err(e) = store
             .upsert_provider_row(
@@ -1224,11 +1166,6 @@ async fn delete_provider(
             .await
         {
             return map_db_err(e);
-        }
-    }
-    if acct.provider_type == "cline" {
-        if let Some(worker) = state.cline_refresh.read().await.clone() {
-            worker.forget(&name).await;
         }
     }
     {
@@ -4774,19 +4711,10 @@ async fn import_backup(
             &[],
         );
     }
-    let mut result = match crate::backup::apply_backup(&state, &plan).await {
+    let result = match crate::backup::apply_backup(&state, &plan).await {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    let cline_models = result.remove("cline_default_models");
-    if let Some(models_val) = cline_models {
-        if sections.iter().any(|s| s == "settings") {
-            if let Some(arr) = models_val.as_array() {
-                let models: Vec<String> = arr.iter().map(py_str_of).collect();
-                apply_cline_defaults(&state, &models).await;
-            }
-        }
-    }
     audit_extra(
         &state,
         &actor.username,
@@ -4800,315 +4728,6 @@ async fn import_backup(
     )
     .await;
     json_response(200, Value::Object(result), &[])
-}
-
-// -- cline settings ----------------------------------------------------------
-
-#[derive(Default, Clone)]
-pub struct ClineModelsCache {
-    models: Vec<Value>,
-    ts: f64,
-}
-
-async fn cline_models(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    Query(q): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    if let Err(e) = require_admin(&state, &headers).await {
-        return e.into_response();
-    }
-    let want_refresh = q
-        .get("refresh")
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    if !want_refresh {
-        if let Some(c) = state.cline_models_cache.read().await.clone() {
-            if wiwi_recovery::wall_clock() - c.ts < 300.0 {
-                return json_response(200, json!({"models": c.models}), &[]);
-            }
-        }
-    }
-    let mut chosen = None;
-    for name in state.router.provider_names() {
-        let Some(acct) = state.router.provider(&name) else {
-            continue;
-        };
-        if acct.provider_type != "cline" {
-            continue;
-        }
-        if let Some(key) = acct.keys().into_iter().find(|k| k.available()) {
-            chosen = Some((acct, key));
-            break;
-        }
-    }
-    let Some((acct, key)) = chosen else {
-        return err(
-            409,
-            "invalid_request_error",
-            "no available Cline key — connect a Cline account first",
-        );
-    };
-    let Some(adapter) = fresh_adapter("cline") else {
-        return err(500, "api_error", "cline adapter unavailable");
-    };
-    let url = provider_models_url("cline", &acct.base_url);
-    let client = probe_client(15);
-    let mut rb = client.get(&url);
-    for (k, v) in adapter.headers(&ProviderKeyRef::new(&key.label, &key.secret)) {
-        rb = rb.header(k, v);
-    }
-    let r = match rb.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return err(
-                502,
-                "api_connection_error",
-                format!("could not reach Cline ({url}): {}", reqwest_exc_name(&e)),
-            );
-        }
-    };
-    let status = r.status().as_u16();
-    let bytes = r.bytes().await.unwrap_or_default();
-    if status != 200 {
-        let etype = if status == 429 {
-            "rate_limit_error"
-        } else if status == 401 || status == 403 {
-            "authentication_error"
-        } else {
-            "api_error"
-        };
-        return err(
-            if status < 500 { status } else { 502 },
-            etype,
-            format!(
-                "Cline returned HTTP {status}: {}",
-                text_300(&String::from_utf8_lossy(&bytes))
-            ),
-        );
-    }
-    let mut ids = parse_models_response("cline", &bytes);
-    ids.sort();
-    let models: Vec<Value> = ids.into_iter().map(|id| json!({"id": id})).collect();
-    *state.cline_models_cache.write().await = Some(ClineModelsCache {
-        models: models.clone(),
-        ts: wiwi_recovery::wall_clock(),
-    });
-    json_response(200, json!({"models": models}), &[])
-}
-
-async fn cline_default_models(state: &SharedState) -> Vec<String> {
-    match state.config_store().await {
-        Some(store) => match store.get_setting("cline_settings:default_models").await {
-            Ok(Some(Value::Array(a))) => a.iter().map(py_str_of).collect(),
-            _ => Vec::new(),
-        },
-        None => Vec::new(),
-    }
-}
-
-async fn get_cline_settings(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_admin(&state, &headers).await {
-        return e.into_response();
-    }
-    json_response(
-        200,
-        json!({"default_models": cline_default_models(&state).await}),
-        &[],
-    )
-}
-
-async fn put_cline_settings(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let actor = match require_admin(&state, &headers).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    let body = match json_body(&state, &headers, "/admin/cline/settings", body, None).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
-    let Some(raw) = body.get("default_models").and_then(Value::as_array) else {
-        return err(
-            400,
-            "invalid_request_error",
-            "default_models must be a list",
-        );
-    };
-    let mut cleaned: Vec<String> = Vec::new();
-    for x in raw {
-        let Some(s) = x.as_str() else {
-            return err(
-                400,
-                "invalid_request_error",
-                "default_models entries must be strings",
-            );
-        };
-        let mid = s.trim();
-        if !mid.is_empty() && !cleaned.iter().any(|c| c == mid) {
-            cleaned.push(mid.to_string());
-        }
-    }
-    if cleaned.len() > 32 {
-        return err(
-            400,
-            "invalid_request_error",
-            "default_models is capped at 32 entries",
-        );
-    }
-    if let Some(store) = state.config_store().await {
-        if let Err(e) = store
-            .set_setting("cline_settings:default_models", &json!(cleaned))
-            .await
-        {
-            return map_db_err(e);
-        }
-    }
-    let (applied, skipped) = apply_cline_defaults(&state, &cleaned).await;
-    audit_extra(
-        &state,
-        &actor.username,
-        "cline_settings.apply",
-        "default_models",
-        json!({"applied": applied, "skipped": skipped, "models": cleaned}),
-        extra_map(json!({"models": cleaned.len()})),
-    )
-    .await;
-    json_response(
-        200,
-        json!({
-            "default_models": cleaned,
-            "applied": applied,
-            "skipped": skipped,
-        }),
-        &[],
-    )
-}
-
-/// Port of `app.py::_apply_cline_default_models` — ensure a deployment in
-/// `cline:<mid>` for EVERY Cline account (not just the first), persist new
-/// ones, and report `(applied, skipped)` counts.
-async fn apply_cline_defaults(state: &SharedState, models: &[String]) -> (usize, usize) {
-    let mut applied = 0;
-    let mut skipped = 0;
-    let cline_accts: Vec<Arc<ProviderAccount>> = state
-        .router
-        .providers_snapshot()
-        .into_iter()
-        .filter(|a| a.provider_type == "cline")
-        .collect();
-    let store = state.config_store().await;
-    for mid in models {
-        let gname = format!("cline:{mid}");
-        for acct in &cline_accts {
-            if state
-                .router
-                .group(&gname)
-                .iter()
-                .any(|d| d.provider.name == acct.name && d.model_id == *mid)
-            {
-                skipped += 1;
-                continue;
-            }
-            let dep = Deployment::new(
-                &gname,
-                acct.clone(),
-                mid,
-                1,
-                None,
-                None,
-                None,
-                None,
-                Default::default(),
-                Map::new(),
-                false,
-                None,
-                true,
-                None,
-            );
-            state.router.add_deployment(Arc::new(dep));
-            if let Some(store) = &store {
-                // Best-effort like Python: an existing row is logged and ignored.
-                let _ = store
-                    .add_deployment(&gname, &acct.name, mid, 1, None, None, None, None, None)
-                    .await;
-            }
-            applied += 1;
-        }
-    }
-    if applied > 0 || skipped > 0 {
-        state.router.rebuild_cross_provider_pools();
-    }
-    (applied, skipped)
-}
-
-async fn delete_cline_default(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    Path(model_id): Path<String>,
-) -> Response {
-    let actor = match require_admin(&state, &headers).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    let mid = model_id.trim().to_string();
-    if mid.is_empty() {
-        return err(400, "invalid_request_error", "model_id is required");
-    }
-    if let Some(store) = state.config_store().await {
-        let current: Vec<Value> = match store.get_setting("cline_settings:default_models").await {
-            Ok(Some(Value::Array(a))) => a,
-            _ => Vec::new(),
-        };
-        let remaining: Vec<Value> = current
-            .into_iter()
-            .filter(|x| py_str_of(x).trim() != mid)
-            .collect();
-        if let Err(e) = store
-            .set_setting("cline_settings:default_models", &json!(remaining))
-            .await
-        {
-            return map_db_err(e);
-        }
-    }
-    let group = format!("cline:{mid}");
-    let cline_deps: Vec<Arc<Deployment>> = state
-        .router
-        .group(&group)
-        .into_iter()
-        .filter(|d| d.provider.provider_type == "cline")
-        .collect();
-    let removed = cline_deps.len();
-    if removed > 0 {
-        state
-            .router
-            .remove_deployments(&group, |d| d.provider.provider_type == "cline");
-        if let Some(store) = state.config_store().await {
-            for d in &cline_deps {
-                let _ = store
-                    .delete_deployment(&group, &d.provider.name, &d.model_id)
-                    .await;
-            }
-        }
-        state.router.rebuild_cross_provider_pools();
-    }
-    audit_extra(
-        &state,
-        &actor.username,
-        "cline_settings.default_models.delete",
-        &mid,
-        json!({"removed_deployments": removed}),
-        extra_map(json!({"removed_deployments": removed})),
-    )
-    .await;
-    json_response(
-        200,
-        json!({"deleted": mid, "removed_deployments": removed}),
-        &[],
-    )
 }
 
 #[cfg(test)]

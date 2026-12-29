@@ -336,7 +336,6 @@ from wiwi.server.errors import validation_message as _validation_message
 from wiwi.server.observability import request_fields
 from wiwi.server.routers import admin_backup as admin_backup_router
 from wiwi.server.routers import admin_cache as admin_cache_router
-from wiwi.server.routers import admin_cline_settings as admin_cline_settings_router
 from wiwi.server.routers import admin_keys as admin_keys_router
 from wiwi.server.routers import admin_logs as admin_logs_router
 from wiwi.server.routers import admin_models as admin_models_router
@@ -345,7 +344,6 @@ from wiwi.server.routers import admin_providers as admin_providers_router
 from wiwi.server.routers import admin_stats as admin_stats_router
 from wiwi.server.routers import admin_users as admin_users_router
 from wiwi.server.routers import auth as auth_router
-from wiwi.server.routers import cline_oauth as cline_oauth_router
 from wiwi.server.routers import hermes_oauth as hermes_oauth_router
 from wiwi.server.routers import public as public_router
 from wiwi.server.routers import realtime as realtime_router
@@ -886,50 +884,6 @@ def _parse_models_response(provider_type: str, body: bytes) -> list[dict[str, st
             if isinstance(m, dict) and "id" in m]
 
 
-async def _apply_cline_default_models(state, ids: list[str]) -> dict:
-    """Reconcile the router for a list of Cline default model ids.
-
-    For every Cline account in ``state.router.providers`` and every
-    ``model_id`` in ``ids``, ensure a Deployment exists in the group
-    ``cline:<model_id>``.  Idempotent: existing deployments are not
-    duplicated.  Calls ``rebuild_cross_provider_pools()`` so the
-    cross-account WRR cursor is built/updated.  Returns counts for
-    audit logging.
-    """
-    applied = 0
-    skipped = 0
-    for mid in ids:
-        gname = f"cline:{mid}"
-        for acct in state.router.providers.values():
-            if acct.provider_type != "cline":
-                continue
-            existing = state.router.groups.get(gname, [])
-            if any(d.provider is acct and d.model_id == mid
-                   for d in existing):
-                skipped += 1
-                continue
-            dep = Deployment(group=gname, provider=acct,
-                             model_id=mid, weight=1)
-            state.router.groups.setdefault(gname, []).append(dep)
-            if state.config_store is not None:
-                try:
-                    await state.config_store.add_deployment(
-                        gname, acct.name, mid, 1)
-                except Exception as e:  # noqa: BLE001 — DB row may exist
-                    # The DB row may already exist (in-memory providers
-                    # whose row was never persisted); in-memory state is
-                    # the source of truth, so ignore the duplicate insert.
-                    import structlog as _sl
-                    _sl.get_logger("wiwi.cline_defaults").debug(
-                        "cline_default_deployment_dup",
-                        group=gname, provider=acct.name, model=mid, err=str(e),
-                    )
-            applied += 1
-    if applied or skipped:
-        state.router.rebuild_cross_provider_pools()
-    return {"applied": applied, "skipped": skipped}
-
-
 class AppState:
     def __init__(self, config: WiwiConfig):
         self.config = config
@@ -977,12 +931,9 @@ class AppState:
         self.config_store: ConfigStore | None = None
         self.response_store: ResponseStore | None = None
         self.users: UserService | None = None
-        # Pending browser OAuth sessions for every connect flow — Cline's
-        # redirect connect, Hermes's device code and WorkBuddy's login:
+        # Pending browser OAuth sessions for every connect flow:
         # state_token → {kind, provider, created_at, ttl_s}. Each flow stamps
-        # its own TTL at creation so one sweep cannot shorten another's window
-        # (AUDIT #424: Hermes used to piggyback on the Cline map and its
-        # Cline-specific 10-minute rule).
+        # its own TTL at creation so one sweep cannot shorten another's window.
         self.oauth_pending: dict[str, dict[str, Any]] = {}
         # Serializes provider creation so the duplicate-name guard and the
         # insert cannot interleave across their await (AUDIT #373).
@@ -994,11 +945,9 @@ class AppState:
         # users table with zero admins (the synthetic master still worked, so
         # nothing noticed until an operator needed a session admin).
         self.user_mutation_lock = asyncio.Lock()
-        self.cline_refresh: Any = None
         self.hermes_refresh: Any = None
         self.opencode_refresh: Any = None
         self.log_retention: Any = None
-        self.cline_version_refresh: Any = None
         self.healer: Any = None
         # Durable stream journal (restart-safe SSE replay). Created eagerly so
         # handlers can reach it before init_db runs; sweep happens at startup.
@@ -1503,30 +1452,10 @@ async def lifespan(app: FastAPI):
             ttl = state.config.router_settings.stream_journal_ttl_s
             state.journals.start(interval_s=min(60.0, max(1.0, ttl / 4)))
     await state.logs.start()
-    # Background auto-refresh for Cline OAuth tokens (proactively rotates
-    # expiring access tokens so requests don't fail mid-flight).
-    from wiwi.providers.cline_auto_refresh import (
-        ClineAutoRefresh,
-        refresh_for_provider,
-    )
-    state.cline_refresh = ClineAutoRefresh(state)
-    state.cline_refresh.start()
-    # On-demand refresh hook: when a Cline request returns 401 mid-session
-    # (the background sweeper only refreshes inside the 5-minute lead
-    # window), the gateway uses this hook to rotate the token and retry
-    # once before surfacing the error.  See wiwi.core.gateway for the
-    # call site and tests/test_fix_round7.py for the regression coverage.
-    cline_refresh_hook = refresh_for_provider(state)
-    for gw in state.gateways.values():
-        gw._on_demand_cline_refresh = cline_refresh_hook  # type: ignore[attr-defined]
-    # Hermes (Nous Portal) OAuth token refresh: same two-path contract as
-    # Cline/WorkBuddy. Hermes shipped with a working refresh protocol but no
-    # automation, so a token that expired (or was invalidated upstream)
-    # mid-session produced a hard 401 with no rotation, and the 401 charged a
-    # healthy key's error streak under the default any_error failover (AUDIT
-    # #423). The sweeper rotates inside the lead window; the hook rotates on a
-    # gateway 401. Both share one worker (one lock, one circuit) via
-    # _worker_for so a rotating refresh token is never presented twice.
+    # Hermes (Nous Portal) OAuth token refresh: the sweeper rotates inside the
+    # lead window; the hook rotates on a gateway 401. Both share one worker
+    # (one lock, one circuit) via _worker_for so a rotating refresh token is
+    # never presented twice.
     from wiwi.providers.hermes_auto_refresh import HermesAutoRefresh
     from wiwi.providers.hermes_auto_refresh import (
         refresh_for_provider as hermes_refresh_for_provider,
@@ -1542,11 +1471,6 @@ async def lifespan(app: FastAPI):
     from wiwi.providers.opencode_version import OpencodeVersionRefresh
     state.opencode_refresh = OpencodeVersionRefresh()
     state.opencode_refresh.start()
-    # Cline's API expects live CLI/core fingerprints. Fetch both from npm in
-    # the background so the synchronous request path never performs I/O.
-    from wiwi.providers.cline_version import ClineVersionRefresh
-    state.cline_version_refresh = ClineVersionRefresh()
-    state.cline_version_refresh.start()
     # Health healer: probes cooling/invalid keys and cooled deployments and
     # restores them early into probation. Opt-in via the ``healer:`` config
     # section; start() is a no-op when disabled.
@@ -1562,19 +1486,6 @@ async def lifespan(app: FastAPI):
     # OTLP tracing: no-op unless ``telemetry.enabled`` and the ``[otel]`` extra
     # is installed, so this is safe to call unconditionally.
     tracer.configure(state.config.telemetry)
-    # Reconcile persisted Cline default-model settings (one global model
-    # id → one Deployment per Cline account under ``cline:<model_id>``).
-    if state.config_store is not None:
-        try:
-            saved = await state.config_store.get_setting(
-                "cline_settings:default_models")
-            if isinstance(saved, list) and saved:
-                await _apply_cline_default_models(state, [str(x) for x in saved])
-        except Exception as e:  # noqa: BLE001 — best-effort startup
-            import structlog as _sl
-            _sl.get_logger("wiwi.cline_defaults").warning(
-                "cline_default_apply_failed_at_startup", err=str(e),
-            )
     structlog.get_logger("wiwi.startup").info(
         "gateway_ready",
         startup_ms=round((time.monotonic() - _startup_t0) * 1000, 2),
@@ -1629,14 +1540,10 @@ async def lifespan(app: FastAPI):
             "tracer_shutdown_failed", error=str(e)[:200])
     if state.opencode_refresh is not None:
         await _stop("opencode_refresh", state.opencode_refresh.stop)
-    if state.cline_version_refresh is not None:
-        await _stop("cline_version_refresh", state.cline_version_refresh.stop)
     if state.hermes_refresh is not None:
         await _stop("hermes_refresh", state.hermes_refresh.stop)
     if state.log_retention is not None:
         await _stop("log_retention", state.log_retention.stop)
-    if state.cline_refresh is not None:
-        await _stop("cline_refresh", state.cline_refresh.stop)
     # The engine disposal is last: the workers above still touch the DB.
     try:
         await state.shutdown()
@@ -3701,7 +3608,7 @@ def create_app(config: WiwiConfig) -> FastAPI:
     # and GET {name}/models).
     app.include_router(admin_providers_router.make_router(
         state, json_body=json_body,
-        _err=_err, _apply_cline_default_models=_apply_cline_default_models,
+        _err=_err,
         _provider_models_url=_provider_models_url,
         _parse_models_response=_parse_models_response,
         _redact_url_secret=_redact_url_secret))
@@ -3710,26 +3617,13 @@ def create_app(config: WiwiConfig) -> FastAPI:
     # Extracted to ``wiwi/server/routers/admin_backup.py``; behaviour
     # unchanged. The logic lives in wiwi/server/backup.py; the routes are thin
     # wrappers so the admin-auth, audit, and error-shape conventions stay in
-    # one place. The Cline reconciler is passed in (app.py owns it — the
-    # lifespan calls it too).
+    # one place.
     app.include_router(admin_backup_router.make_router(
-        state, config, json_body=json_body, _err=_err,
-        _apply_cline_default_models=_apply_cline_default_models))
+        state, config, json_body=json_body, _err=_err))
 
     # GET /admin/providers/{name}/models lives in
     # ``wiwi/server/routers/admin_providers.py``, registered with the other
     # provider routes above.
-    # -- admin: Cline global default-model settings ------------------------------
-    # Extracted to ``wiwi/server/routers/admin_cline_settings.py``; behaviour
-    # unchanged (the global models fetch with its 5-minute cache, the
-    # default-models settings pair and the per-model delete). The reconciler
-    # stays in app.py (``_apply_cline_default_models``) — the lifespan calls
-    # it too, so it is passed in here.
-    app.include_router(admin_cline_settings_router.make_router(
-        state, json_body=json_body, _err=_err,
-        _apply_cline_default_models=_apply_cline_default_models,
-        _provider_models_url=_provider_models_url,
-        _parse_models_response=_parse_models_response))
     # -- admin: model groups, models & routing -----------------------------------
     # Extracted to ``wiwi/server/routers/admin_models.py``; behaviour
     # unchanged (deployments POST/DELETE, the models listing, the model-group
@@ -3762,13 +3656,6 @@ def create_app(config: WiwiConfig) -> FastAPI:
     app.include_router(auth_router.make_router(
         state, config, json_body=json_body,
         _err=_err))
-
-    # -- Cline OAuth (paste-code flow; tokens live in the provider key pool) -----
-    # Extracted to ``wiwi/server/routers/cline_oauth.py``; behaviour
-    # unchanged. The module also owns the public /cline/oauth/callback the
-    # browser returns to — one flow, one file.
-    app.include_router(cline_oauth_router.make_router(
-        state, config, json_body=json_body, _err=_err))
 
     # -- Hermes (Nous Portal) OAuth — device-code flow ------------------------
     # Extracted to ``wiwi/server/routers/hermes_oauth.py``; behaviour

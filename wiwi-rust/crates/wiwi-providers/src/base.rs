@@ -638,7 +638,7 @@ pub trait ProviderAdapter: Send {
         None
     }
 
-    /// Streaming-only upstreams (force_stream adapters, e.g. Cline).
+    /// Streaming-only upstreams (force_stream adapters, e.g. OpenCode).
     fn force_stream(&self) -> bool {
         false
     }

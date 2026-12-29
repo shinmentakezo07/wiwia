@@ -1,12 +1,11 @@
-//! Parity tests for backup transactions / store error propagation / Cline
-//! defaults, admin 405 & persistence behavior, Cline OAuth grant persistence
-//! failures, and `/v1/realtime` plain-HTTP scope behavior.
+//! Parity tests for backup transactions / store error propagation / imported
+//! deployment defaults, admin 405 & persistence behavior, and `/v1/realtime`
+//! plain-HTTP scope behavior.
 
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use base64::Engine as _;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use wiwi_auth::SqlVal;
@@ -38,10 +37,6 @@ fn yaml_for(path: &str, realtime_enabled: bool) -> String {
          \x20   provider: openai\n\
          \x20   base_url: http://127.0.0.1:9/v1\n\
          \x20   keys: [{{label: main, key: 'sk-test-openai-main'}}]\n\
-         \x20 - name: cline-main\n\
-         \x20   provider: cline\n\
-         \x20   base_url: https://api.cline.bot/v1\n\
-         \x20   keys: [{{label: k1, key: 'sk-cline-pool-original'}}]\n\
          model_list:\n\
          \x20 - model_name: gpt-4o\n\
          \x20   wiwi_params: {{provider: openai-main, model: gpt-4o}}\n\
@@ -230,7 +225,7 @@ async fn realtime_plain_http_returns_404_like_websocket_only_route() {
 }
 
 // ---------------------------------------------------------------------------
-// Backup bulk transactions, SAVEPOINTs, users transaction & cline defaults
+// Backup bulk transactions, SAVEPOINTs and users transaction
 // ---------------------------------------------------------------------------
 
 fn rollup_row(bucket_ts: Value, key_id: &str) -> serde_json::Map<String, Value> {
@@ -461,63 +456,24 @@ async fn users_section_error_rolls_back_whole_section_and_returns_500() {
 }
 
 #[tokio::test]
-async fn cline_default_models_reconciled_via_route_and_cloak_defaults_true() {
-    let (app, state) = live_app("cline-def", false).await;
+async fn backup_import_defaults_opencode_free_tier_cloak_true() {
+    let (app, state) = live_app("oc-def", false).await;
     let doc = json!({
         "kind": "wiwi.backup",
         "version": 1,
-        "settings": {"cline_settings:default_models": ["glm-5.2", "sonnet-4"]},
         "deployments": [
             {"group_name": "oc-grp", "provider_name": "openai-main", "model_id": "gpt-4o-oc"}
         ]
     });
-    // `deployments` and `settings` are both selected here, matching the console.
     let (status, _, _, body) =
         call(&app, Method::POST, "/admin/backup/import", Some(doc), &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(
-        body.get("cline_default_models").is_none(),
-        "route must pop cline_default_models before serializing: {body}"
-    );
-    assert_eq!(body["settings"], json!(1), "{body}");
-
-    for mid in ["glm-5.2", "sonnet-4"] {
-        let g = format!("cline:{mid}");
-        let deps = state.router.group(&g);
-        assert_eq!(deps.len(), 1, "expected deployment in {g}");
-        assert_eq!(deps[0].provider.name, "cline-main");
-        assert_eq!(deps[0].model_id, mid);
-    }
-
     let oc_deps = state.router.group("oc-grp");
     assert_eq!(oc_deps.len(), 1);
     assert!(
         oc_deps[0].opencode_free_tier_cloak,
         "imported Deployment must default opencode_free_tier_cloak to true like Python"
     );
-
-    // Direct `apply_backup` puts the key in `result` when settings is selected,
-    // and omits it when settings was deselected after planning.
-    let mut plan = validate_backup(
-        &state,
-        json!({
-            "kind": "wiwi.backup", "version": 1,
-            "settings": {"cline_settings:default_models": ["m-x"]}
-        })
-        .as_object()
-        .unwrap(),
-        vec!["settings".into()],
-    )
-    .await
-    .expect("settings plan");
-    let res = apply_backup(&state, &plan).await.expect("apply settings");
-    assert_eq!(res["cline_default_models"], json!(["m-x"]));
-
-    plan.sections = vec!["aliases".into()];
-    let res2 = apply_backup(&state, &plan)
-        .await
-        .expect("apply aliases only");
-    assert!(res2.get("cline_default_models").is_none(), "{res2:?}");
 }
 
 #[tokio::test]
@@ -655,116 +611,3 @@ async fn admin_handlers_propagate_store_errors_without_mutating_memory() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Cline OAuth grant persistence failures
-// ---------------------------------------------------------------------------
-
-fn cline_code(access: &str, refresh: &str) -> String {
-    let payload = json!({
-        "accessToken": access,
-        "refreshToken": refresh,
-        "expiresAt": "2030-01-01T00:00:00Z",
-        "email": "dev@example.com"
-    });
-    base64::engine::general_purpose::STANDARD.encode(payload.to_string())
-}
-
-async fn pool_key_secret(state: &AppState, provider: &str, label: &str) -> String {
-    state
-        .router
-        .provider(provider)
-        .expect("provider exists")
-        .get_key(label)
-        .expect("key exists")
-        .secret
-}
-
-#[tokio::test]
-async fn cline_connect_and_disconnect_abort_on_grant_db_failure() {
-    let (app, state) = live_app("cline-grant", false).await;
-    let code1 = cline_code("cline-access-token-one", "refresh-one");
-
-    // Control: healthy DB persists record then updates pool key.
-    let (status, _, _, body) = call(
-        &app,
-        Method::POST,
-        "/admin/cline/oauth/connect",
-        Some(json!({"provider": "cline-main", "code": code1})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        pool_key_secret(&state, "cline-main", "k1").await,
-        "cline-access-token-one"
-    );
-    assert!(setting_row_exists(&state, "cline_oauth:cline-main").await);
-
-    // Now make settings writes fail: the new single-use grant must NOT land on
-    // pool keys or report 200 when its record was never persisted.
-    // Avoid `:` inside SQL string literals: `Db::execute` scans raw SQL for
-    // `:name` bind markers without skipping string literals.
-    exec_sql(
-        &state,
-        "CREATE TRIGGER fail_cline_grant BEFORE INSERT ON settings \
-         WHEN substr(NEW.key, 1, 11) = 'cline_oauth' BEGIN SELECT RAISE(ABORT, 'forced grant write failure'); END",
-    )
-    .await;
-    exec_sql(
-        &state,
-        "CREATE TRIGGER fail_cline_grant_upd BEFORE UPDATE ON settings \
-         WHEN substr(OLD.key, 1, 11) = 'cline_oauth' BEGIN SELECT RAISE(ABORT, 'forced grant write failure'); END",
-    )
-    .await;
-    let code2 = cline_code("cline-access-token-two", "refresh-two");
-    let (status, _, _, _) = call(
-        &app,
-        Method::POST,
-        "/admin/cline/oauth/connect",
-        Some(json!({"provider": "cline-main", "code": code2})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        pool_key_secret(&state, "cline-main", "k1").await,
-        "cline-access-token-one",
-        "pool key must not be overwritten when the grant record failed to persist"
-    );
-
-    // Browser callback path: same rule — DB failure aborts before pool writes.
-    state.oauth_pending.write().await.insert(
-        "cb-state-1".to_string(),
-        json!({
-            "provider": "cline-main",
-            "return_path": "/console/oauth",
-            "created_at": wiwi_recovery::wall_clock(),
-            "ttl_s": 600.0
-        }),
-    );
-    let cb_uri = format!("/cline/oauth/callback?code={}&state=cb-state-1", code2);
-    let (status, _, _, _) = call(&app, Method::GET, &cb_uri, None, &[]).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        pool_key_secret(&state, "cline-main", "k1").await,
-        "cline-access-token-one"
-    );
-
-    // Disconnect: failing `delete_setting` must abort before reporting success.
-    exec_sql(
-        &state,
-        "CREATE TRIGGER fail_cline_grant_del BEFORE DELETE ON settings \
-         WHEN substr(OLD.key, 1, 11) = 'cline_oauth' BEGIN SELECT RAISE(ABORT, 'forced grant delete failure'); END",
-    )
-    .await;
-    let (status, _, _, _) = call(
-        &app,
-        Method::DELETE,
-        "/admin/cline/oauth/disconnect",
-        Some(json!({"provider": "cline-main"})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(setting_row_exists(&state, "cline_oauth:cline-main").await);
-}

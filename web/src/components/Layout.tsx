@@ -108,9 +108,9 @@ const ADMIN_ONLY_SECTIONS: NavSection[] = [
     items: [
       { to: "/console/providers", label: "Providers", icon: Server },
       // Every OAuth-backed account type is added and managed from this one
-      // page (Cline, Hermes). The dedicated Hermes OAuth
-      // page remain reachable by URL for bulk import-export
-      // and deep links, but they no longer each take a sidebar row.
+      // page (Hermes). The dedicated Hermes OAuth
+      // page remains reachable by URL for bulk import-export
+      // and deep links, but it no longer takes a sidebar row.
       { to: "/console/oauth", label: "Accounts", icon: Link2 },
       { to: "/console/hermes", label: "Hermes", icon: Hexagon },
       { to: "/console/builtin-providers", label: "Built-in Providers", icon: Boxes },
@@ -129,7 +129,6 @@ const ADMIN_ONLY_SECTIONS: NavSection[] = [
 ];
 
 const OAUTH_TITLES: Record<string, string> = {
-  cline: "Cline",
   hermes: "Hermes",
 };
 

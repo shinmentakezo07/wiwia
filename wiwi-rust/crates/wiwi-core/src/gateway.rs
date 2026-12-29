@@ -84,7 +84,7 @@ pub fn error_message_for_log(err: Option<&WiwiError>) -> String {
 
 /// Providers whose upstream answers a "streaming" request with one whole JSON
 /// object per line rather than framed SSE (`data:` / `event:` framing).
-pub const UNFRAMED_STREAM_PROVIDERS: &[&str] = &["cline", "opencode"];
+pub const UNFRAMED_STREAM_PROVIDERS: &[&str] = &["opencode"];
 
 /// Port of `_allow_unframed_for`.
 pub fn allow_unframed_for(provider_type: &str) -> bool {
@@ -736,7 +736,6 @@ pub struct Gateway {
     pub cost: SharedCostEngine,
     pub drop_params: bool,
     client: reqwest::Client,
-    cline_refresh: StdMutex<Option<RefreshHook>>,
     refresh_hooks: StdMutex<HashMap<String, RefreshHook>>,
 }
 
@@ -763,14 +762,8 @@ impl Gateway {
             cost,
             drop_params,
             client,
-            cline_refresh: StdMutex::new(None),
             refresh_hooks: StdMutex::new(HashMap::new()),
         })
-    }
-
-    /// Install the legacy Cline on-demand refresh hook.
-    pub fn set_cline_refresh(&self, hook: RefreshHook) {
-        *self.cline_refresh.lock() = Some(hook);
     }
 
     /// Install a provider-type-keyed on-demand refresh hook (e.g. "hermes").
@@ -781,11 +774,6 @@ impl Gateway {
     }
 
     fn resolve_refresh_hook(&self, dep: &Deployment) -> Option<RefreshHook> {
-        if dep.provider.provider_type == "cline" {
-            if let Some(hook) = self.cline_refresh.lock().as_ref() {
-                return Some(hook.clone());
-            }
-        }
         self.refresh_hooks
             .lock()
             .get(&dep.provider.provider_type)
@@ -4157,7 +4145,7 @@ mod tests {
         assert!(c.usage.is_none());
     }
 
-    fn cline_gateway_for(base_url: &str) -> Arc<Gateway> {
+    fn force_stream_gateway_for(base_url: &str) -> Arc<Gateway> {
         // The >4096-delta test deliberately repeats "x" thousands of times.
         let router_settings = wiwi_config::models::RouterSettings {
             stream_loop_detection: false,
@@ -4165,8 +4153,8 @@ mod tests {
         };
         let cfg = wiwi_config::models::WiwiConfig {
             providers: vec![wiwi_config::models::ProviderDef {
-                name: "cline_p".into(),
-                provider: wiwi_config::models::ProviderType::Cline,
+                name: "opencode_p".into(),
+                provider: wiwi_config::models::ProviderType::Opencode,
                 base_url: Some(base_url.to_string()),
                 timeout_s: Some(5.0),
                 extra_headers: Default::default(),
@@ -4178,8 +4166,8 @@ mod tests {
             model_list: vec![wiwi_config::models::ModelEntry {
                 model_name: "g".into(),
                 wiwi_params: serde_json::from_value(json!({
-                    "provider": "cline_p",
-                    "model": "gpt-test",
+                    "provider": "opencode_p",
+                    "model": "qwen3.8-max",
                 }))
                 .unwrap(),
             }],
@@ -4192,7 +4180,7 @@ mod tests {
             realtime: RealtimeSettings::default(),
         };
         let mut engine = CostEngine::new(None);
-        engine.register("cline/gpt-test", 1e-6, 2e-6);
+        engine.register("opencode/qwen3.8-max", 1e-6, 2e-6);
         Gateway::new(
             Arc::new(Router::new(&cfg).unwrap()),
             Arc::new(RwLock::new(engine)),
@@ -4252,7 +4240,7 @@ mod tests {
         }
         batches.push(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":6000}}\n\ndata: [DONE]\n\n".to_vec());
         let base = serve_sse_batches(batches).await;
-        let gw = cline_gateway_for(&base);
+        let gw = force_stream_gateway_for(&base);
         let (_, deps) = gw.router.resolve_group("g");
         let mut c = ctx(false);
         let turn = tokio::time::timeout(
@@ -4286,7 +4274,7 @@ mod tests {
         .join("\n")
         .into_bytes();
         let base = serve_once(200, vec![], sse).await;
-        let gw = cline_gateway_for(&base);
+        let gw = force_stream_gateway_for(&base);
         let (_, deps) = gw.router.resolve_group("g");
         let mut c = ctx(false);
         let err = gw
@@ -5388,7 +5376,7 @@ mod gateway_gap_tests {
         ));
     }
 
-    fn cline_chunk(text: &str) -> String {
+    fn chat_chunk(text: &str) -> String {
         format!(
             "data: {}\n\n",
             json!({
@@ -5402,7 +5390,7 @@ mod gateway_gap_tests {
     async fn via_stream_success_credits_key_once_without_pump_side_effects() {
         let body = format!(
             "{}data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-test\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":4,\"completion_tokens\":1}}}}\n\ndata: [DONE]\n\n",
-            cline_chunk("hi")
+            chat_chunk("hi")
         );
         let base = serve_many(vec![http_response(
             200,
@@ -5410,8 +5398,8 @@ mod gateway_gap_tests {
             body.as_bytes(),
         )])
         .await;
-        let router = router_with(ProviderType::Cline, &base, "gpt-test", |_| {});
-        let gw = Gateway::new(router, cost_for("cline", "gpt-test"), true);
+        let router = router_with(ProviderType::Opencode, &base, "qwen3.8-max", |_| {});
+        let gw = Gateway::new(router, cost_for("opencode", "qwen3.8-max"), true);
         let mut c = req_ctx(false);
         let turn = gw.complete(&mut c).await.expect("via-stream completes");
         assert_eq!(turn.text, "hi");
@@ -5433,11 +5421,11 @@ mod gateway_gap_tests {
 
     #[tokio::test]
     async fn via_stream_stream_error_maps_502_and_bills_partial_once() {
-        // Cline `error` object decodes to StreamError kind="status", which
+        // An SSE `error` object decodes to StreamError kind="status", which
         // Python maps to WiwiError(502, "api_error", msg, retryable=False).
         let body = format!(
             "{}data: {{\"error\":{{\"message\":\"quota refused\"}}}}\n\n",
-            cline_chunk("hello partial")
+            chat_chunk("hello partial")
         );
         let base = serve_many(vec![http_response(
             200,
@@ -5445,8 +5433,8 @@ mod gateway_gap_tests {
             body.as_bytes(),
         )])
         .await;
-        let router = router_with(ProviderType::Cline, &base, "gpt-test", |_| {});
-        let gw = Gateway::new(router, cost_for("cline", "gpt-test"), true);
+        let router = router_with(ProviderType::Opencode, &base, "qwen3.8-max", |_| {});
+        let gw = Gateway::new(router, cost_for("opencode", "qwen3.8-max"), true);
         let mut c = req_ctx(false);
         let err = gw.complete(&mut c).await.unwrap_err();
         assert_eq!((err.status, err.etype.as_str()), (502, "api_error"));
@@ -5465,11 +5453,11 @@ mod gateway_gap_tests {
         let trunc_base = serve_many(vec![http_response(
             200,
             &[("content-type", "text/event-stream")],
-            cline_chunk("partial text").as_bytes(),
+            chat_chunk("partial text").as_bytes(),
         )])
         .await;
-        let r1 = router_with(ProviderType::Cline, &trunc_base, "gpt-test", |_| {});
-        let gw1 = Gateway::new(r1, cost_for("cline", "gpt-test"), true);
+        let r1 = router_with(ProviderType::Opencode, &trunc_base, "qwen3.8-max", |_| {});
+        let gw1 = Gateway::new(r1, cost_for("opencode", "qwen3.8-max"), true);
         let mut c1 = req_ctx(false);
         let e1 = gw1.complete(&mut c1).await.unwrap_err();
         assert_eq!(
@@ -5482,7 +5470,7 @@ mod gateway_gap_tests {
         // 2. Repetition loop -> non-retryable 400 with exact message.
         let mut loop_body = String::new();
         for _ in 0..40 {
-            loop_body.push_str(&cline_chunk("repeat "));
+            loop_body.push_str(&chat_chunk("repeat "));
         }
         let loop_base = serve_many(vec![http_response(
             200,
@@ -5490,11 +5478,11 @@ mod gateway_gap_tests {
             loop_body.as_bytes(),
         )])
         .await;
-        let r2 = router_with(ProviderType::Cline, &loop_base, "gpt-test", |rs| {
+        let r2 = router_with(ProviderType::Opencode, &loop_base, "qwen3.8-max", |rs| {
             rs.stream_loop_detection = true;
             rs.stream_loop_limit = 10;
         });
-        let gw2 = Gateway::new(r2, cost_for("cline", "gpt-test"), true);
+        let gw2 = Gateway::new(r2, cost_for("opencode", "qwen3.8-max"), true);
         let mut c2 = req_ctx(false);
         let e2 = gw2.complete(&mut c2).await.unwrap_err();
         assert_eq!(
@@ -5518,15 +5506,15 @@ mod gateway_gap_tests {
             }
         });
         let r3 = router_with(
-            ProviderType::Cline,
+            ProviderType::Opencode,
             &format!("http://{addr}"),
-            "gpt-test",
+            "qwen3.8-max",
             |rs| {
                 rs.stream_first_chunk_timeout_s = 0.2;
                 rs.stream_idle_timeout_s = 0.3;
             },
         );
-        let gw3 = Gateway::new(r3, cost_for("cline", "gpt-test"), true);
+        let gw3 = Gateway::new(r3, cost_for("opencode", "qwen3.8-max"), true);
         let mut c3 = req_ctx(false);
         let t0 = Instant::now();
         let e3 = gw3.complete(&mut c3).await.unwrap_err();

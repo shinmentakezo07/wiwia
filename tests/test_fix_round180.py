@@ -13,11 +13,11 @@ Eight fixes, each with the defect it closes:
 4. A 429 with no ``Retry-After`` cooled the *key*, and the OpenCode free tier
    shares one ``anonymous`` sentinel, so one model's blip was a whole-tier
    outage (AUDIT #469).
-5. Hermes device-code sessions piggybacked on the Cline pending map and its
-   Cline-specific TTL (AUDIT #424).
+5. Hermes device-code sessions piggybacked on the shared pending map and its
+   provider-specific TTL (AUDIT #424).
 6. Per-deployment limits had no column, so they never round-tripped through the
    DB or a backup (AUDIT #461).
-7. A failed Cline OAuth *record* write dropped the replacement single-use grant,
+7. A failed OAuth *record* write dropped the replacement single-use grant,
    so the next tick presented a consumed token and retired the provider
    (AUDIT #462).
 8. Admin edits to a YAML-defined provider applied in memory only and reverted
@@ -30,7 +30,6 @@ import asyncio
 
 import httpx
 import pytest
-import respx
 from asgi_lifespan import LifespanManager
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -45,16 +44,12 @@ from wiwi.config import (
     WiwiConfig,
 )
 from wiwi.logging_core.events import LogEvent
-from wiwi.providers import cline_oauth
-from wiwi.providers.cline_auto_refresh import ClineAutoRefresh
-from wiwi.providers.cline_oauth import CLINE_API_BASE
-from wiwi.router.router import ProviderAccount, ProviderKey, Router, deployment_scoped_failure
+from wiwi.router.router import ProviderAccount, ProviderKey, deployment_scoped_failure
 from wiwi.server import stats
 from wiwi.server.config_store import ConfigStore
 
 MASTER = "sk-wiwi-master-test"
 AUTH = {"Authorization": f"Bearer {MASTER}"}
-REFRESH_URL = f"{CLINE_API_BASE}/auth/refresh"
 
 
 def _config(provider: str = "openai", key: str = "sk-live") -> WiwiConfig:
@@ -239,11 +234,12 @@ async def test_pending_oauth_sessions_are_one_store_with_per_flow_ttl():
     try:
         state = app.state.wiwi
         state.oauth_pending["tok1"] = {
-            "kind": "cline_redirect", "provider": "cline",
-            "return_path": "/console", "created_at": 0.0, "ttl_s": 600.0}
-        state.oauth_pending["tok2"] = {
             "kind": "hermes_device_code", "provider": "hermes",
             "device_code": "d", "interval": 5, "created_at": 0.0,
+            "ttl_s": 600.0}
+        state.oauth_pending["tok2"] = {
+            "kind": "hermes_device_code", "provider": "hermes",
+            "device_code": "e", "interval": 5, "created_at": 0.0,
             "ttl_s": 5000.0}
 
         state.evict_expired_pending(now=1000.0)
@@ -302,59 +298,6 @@ async def test_detach_keeps_the_stored_limits():
         assert (row["weight"], row["rpm"], row["max_tokens"]) == (3, 5, 99)
     finally:
         await cs.engine.dispose()
-
-
-# -- 7. a failed record write keeps the rotated grant -----------------------
-
-
-class _Mini:
-    def __init__(self, router: Router, config_store: ConfigStore) -> None:
-        self.router = router
-        self.config_store = config_store
-
-
-@respx.mock
-async def test_failed_record_write_is_retried_without_re_presenting_the_grant(
-        monkeypatch):
-    """The consumed grant must never be presented again (AUDIT #462)."""
-    router = Router(_config(provider="cline", key="workos:stale"))
-    cs = ConfigStore(create_async_engine("sqlite+aiosqlite:///:memory:"))
-    await cs.startup()
-    state = _Mini(router=router, config_store=cs)
-    worker = ClineAutoRefresh(state)  # type: ignore[arg-type]
-    record = {"refresh_token": "ref-1",
-              "expires_at": cline_oauth.resolve_expires_at(3600)}
-    await cs.set_setting("cline_oauth:p1", record)
-
-    failures = {"n": 1}
-    real_set = cs.set_setting
-
-    async def flaky_set(key, value):
-        if failures["n"]:
-            failures["n"] -= 1
-            raise RuntimeError("settings table is locked")
-        return await real_set(key, value)
-
-    monkeypatch.setattr(cs, "set_setting", flaky_set)
-
-    refresh = respx.post(REFRESH_URL).respond(json={"data": {
-        "accessToken": "acc-new-1234567890", "refreshToken": "ref-2",
-        "expiresAt": cline_oauth.resolve_expires_at(3600)}})
-
-    # First attempt: the rotation succeeds upstream, the record write fails.
-    assert await worker.refresh_now("p1") is False
-    assert refresh.call_count == 1
-
-    # Second attempt: the pending grant is persisted WITHOUT a new rotation.
-    assert await worker.flush_pending("p1") is True
-    assert refresh.call_count == 1, (
-        "the worker re-presented the consumed refresh token")
-
-    stored = await cs.get_setting("cline_oauth:p1")
-    assert stored["refresh_token"] == "ref-2"
-    assert worker._pending.get("p1") is None
-    assert router.providers["p1"].keys[0].secret == "acc-new-1234567890"
-    await cs.engine.dispose()
 
 
 # -- 8. DB rows override YAML ----------------------------------------------

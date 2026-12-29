@@ -330,21 +330,6 @@ def test_unframed_line_is_opt_in_and_off_by_default():
     assert evt is not None and evt.data == payload
 
 
-def test_unframed_line_reaches_the_adapter_as_a_finish():
-    """Envelope providers answer with a bare JSON line; parsed leniently it must
-    reach the adapter and yield its Finish/UsageFinal rather than vanishing."""
-    from wiwi.providers.cline_adapter import ClineAdapter
-    from wiwi.streaming.sse import LineSSEParser
-
-    payload = orjson.dumps({"id": "x", "choices": [
-        {"index": 0, "message": {"role": "assistant", "content": "hi"},
-         "finish_reason": "stop"}]}).decode()
-    evt = LineSSEParser(allow_unframed=True).feed_line(payload)
-    assert evt is not None
-    deltas = ClineAdapter().decode_stream_event(evt.event, evt.data)
-    assert any(isinstance(d, dl.Finish) for d in deltas)
-
-
 def test_all_envelope_call_sites_opt_in():
     """A missed call site silently drops the whole turn, so pin every one.
 
@@ -365,7 +350,6 @@ def test_all_envelope_call_sites_opt_in():
         rec._body_is_error_envelope)
 
     # The gate itself is the source of truth: envelope providers in, others out.
-    assert gw._allow_unframed_for("cline") is True
     assert gw._allow_unframed_for("openai") is False
     assert gw._allow_unframed_for("anthropic") is False
     # opencode (Zen) is force_stream and its chat route can answer a

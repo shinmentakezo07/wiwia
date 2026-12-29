@@ -4,7 +4,7 @@
 
 **Goal:** Add `wiwi/core/recovery.py` with shared backoff/circuit-breaker primitives (deduplicating 3 sites) and an opt-in `HealthHealer` background service that actively restores sick keys/deployments via 1-token probes, with graduated (probation) recovery.
 
-**Architecture:** One new core module holding `Backoff`, `CircuitBreaker`, `ProbeVerdict`/`probe_verdict`, `parse_retry_after`, `build_url`, and `HealthHealer`. Router dataclasses (`ProviderKey`, `Deployment`) gain probation semantics; the Cline/WorkBuddy auto-refresh services refactor onto `CircuitBreaker`; `lifespan` wires the healer exactly like the three existing refresh services. Config gains `HealerSettings` (default off).
+**Architecture:** One new core module holding `Backoff`, `CircuitBreaker`, `ProbeVerdict`/`probe_verdict`, `parse_retry_after`, `build_url`, and `HealthHealer`. Router dataclasses (`ProviderKey`, `Deployment`) gain probation semantics; the Legacy/Legacy auto-refresh services refactor onto `CircuitBreaker`; `lifespan` wires the healer exactly like the three existing refresh services. Config gains `HealerSettings` (default off).
 
 **Tech Stack:** Python 3.12, asyncio, httpx, structlog, pytest 8 + pytest-asyncio (`asyncio_mode = "auto"`), respx.
 
@@ -146,7 +146,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'wiwi.core.recovery'`
 ```python
 """Shared recovery primitives: backoff, circuit breakers.
 
-Used by the router retry loop, the Cline/WorkBuddy auto-refresh services, and
+Used by the router retry loop, the Legacy/Legacy auto-refresh services, and
 the HealthHealer background service. Contracts only — no dialect or provider
 branching (invariant: those live in wiwi/wire/ and wiwi/providers/). This
 module must never import wiwi.router or wiwi.core.gateway: they import from
@@ -191,7 +191,7 @@ class CircuitBreaker:
     """Per-target failure streak with exponential backoff and a permanent-dead state.
 
     Replaces the ``{"streak": n, "until": t}`` dict idiom previously duplicated
-    in cline_auto_refresh and workbuddy_auto_refresh (streak >= 99 / until=inf
+    in legacy_auto_refresh and legacy_auto_refresh (streak >= 99 / until=inf
     meant permanently dead; that is ``mark_dead`` here). After a backoff window
     elapses the target is unblocked but its streak persists, so the next trip
     waits longer. Targets must be hashable.
@@ -304,25 +304,25 @@ git commit -m "refactor: route router retry sleep through shared Backoff primiti
 
 ---
 
-### Task 3: Refactor Cline/WorkBuddy circuits onto `CircuitBreaker`
+### Task 3: Refactor Legacy/Legacy circuits onto `CircuitBreaker`
 
 **Files:**
-- Modify: `wiwi/providers/cline_auto_refresh.py`
-- Modify: `wiwi/providers/workbuddy_auto_refresh.py`
-- Modify: `tests/test_cline_auto_refresh.py` (3 assertions that poke `_circuit` dict internals)
+- Modify: `wiwi/providers/legacy_auto_refresh.py`
+- Modify: `wiwi/providers/legacy_auto_refresh.py`
+- Modify: `tests/test_legacy_auto_refresh.py` (3 assertions that poke `_circuit` dict internals)
 
 **Interfaces:**
 - Consumes: `CircuitBreaker` from `wiwi.core.recovery` (Task 1) with `clock=time.time` (wall clock — matches current behavior in both services).
 - Produces: `worker._circuit` is now a `CircuitBreaker`; external contract unchanged (blocked-while-backoff, permanent-dead on unrecoverable).
 
-- [ ] **Step 1: Refactor `cline_auto_refresh.py`.** Replace the import line `from wiwi.providers import cline_oauth` with:
+- [ ] **Step 1: Refactor `legacy_auto_refresh.py`.** Replace the import line `from wiwi.providers import legacy_oauth` with:
 
 ```python
 from wiwi.core.recovery import CircuitBreaker
-from wiwi.providers import cline_oauth
+from wiwi.providers import legacy_oauth
 ```
 
-In `ClineAutoRefresh.__init__`, replace:
+In `LegacyAutoRefresh.__init__`, replace:
 
 ```python
         self._circuit: dict[str, dict[str, Any]] = {}
@@ -373,7 +373,7 @@ Replace every `self._circuit.pop(name, None)` / `self._circuit.pop(provider_name
 
 (match the surrounding variable name). Fix the resulting `Any` import if now unused (`from typing import TYPE_CHECKING, Any` — `Any` is still used in the record dict type hints; leave as is if ruff is happy).
 
-- [ ] **Step 2: Refactor `workbuddy_auto_refresh.py` the same way.** Add the same `CircuitBreaker` import; constructor: replace `self._circuit: dict[tuple[str, str], dict[str, Any]] = {}` with:
+- [ ] **Step 2: Refactor `legacy_auto_refresh.py` the same way.** Add the same `CircuitBreaker` import; constructor: replace `self._circuit: dict[tuple[str, str], dict[str, Any]] = {}` with:
 
 ```python
         self._circuit = CircuitBreaker(base_s=CIRCUIT_BASE_S, cap_s=CIRCUIT_CAP_S,
@@ -387,26 +387,26 @@ Then apply the same three transformations at every site (line numbers in the cur
 - `self._circuit.pop(ident, None)` → `self._circuit.clear(ident)`
 - `_trip_circuit` body → `self._circuit.trip(ident)`
 
-- [ ] **Step 3: Update the 3 internal-poking assertions in `tests/test_cline_auto_refresh.py`:**
+- [ ] **Step 3: Update the 3 internal-poking assertions in `tests/test_legacy_auto_refresh.py`:**
 
 `test_unrecoverable_sets_circuit_breaker_forever` — replace:
 
 ```python
-    assert "cline-prov" in worker._circuit
-    assert worker._circuit["cline-prov"]["until"] == float("inf")
+    assert "legacy-prov" in worker._circuit
+    assert worker._circuit["legacy-prov"]["until"] == float("inf")
 ```
 
 with:
 
 ```python
-    assert worker._circuit.dead("cline-prov")
-    assert worker._circuit.blocked("cline-prov")
+    assert worker._circuit.dead("legacy-prov")
+    assert worker._circuit.blocked("legacy-prov")
 ```
 
 `test_transient_failure_trips_backoff` — replace:
 
 ```python
-    cb = worker._circuit["cline-prov"]
+    cb = worker._circuit["legacy-prov"]
     assert cb["streak"] == 1
     assert cb["until"] > time.time()
 ```
@@ -414,35 +414,35 @@ with:
 with:
 
 ```python
-    assert worker._circuit.streak("cline-prov") == 1
-    assert worker._circuit.blocked("cline-prov")
+    assert worker._circuit.streak("legacy-prov") == 1
+    assert worker._circuit.blocked("legacy-prov")
 ```
 
 `test_circuit_breaker_skips_when_in_backoff` — replace:
 
 ```python
-    worker._circuit["cline-prov"] = {"streak": 2, "until": time.time() + 9999}
+    worker._circuit["legacy-prov"] = {"streak": 2, "until": time.time() + 9999}
 ```
 
 with:
 
 ```python
-    worker._circuit.trip("cline-prov")
-    worker._circuit.trip("cline-prov")
+    worker._circuit.trip("legacy-prov")
+    worker._circuit.trip("legacy-prov")
 ```
 
 (two trips = streak 2, blocked for base 300s — longer than the sweep gap).
 
 - [ ] **Step 4: Run affected suites**
 
-Run: `python3 -m pytest tests/test_cline_auto_refresh.py tests/test_workbuddy_auto_refresh.py tests/test_recovery.py -q`
-Expected: all PASS (`_circuit` no longer appears in any workbuddy test — verified by grep — so that file needs no edits)
+Run: `python3 -m pytest tests/test_legacy_auto_refresh.py tests/test_legacy_auto_refresh.py tests/test_recovery.py -q`
+Expected: all PASS (`_circuit` no longer appears in any legacy test — verified by grep — so that file needs no edits)
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add wiwi/providers/cline_auto_refresh.py wiwi/providers/workbuddy_auto_refresh.py tests/test_cline_auto_refresh.py
-git commit -m "refactor: unify Cline/WorkBuddy circuit breakers onto CircuitBreaker"
+git add wiwi/providers/legacy_auto_refresh.py wiwi/providers/legacy_auto_refresh.py tests/test_legacy_auto_refresh.py
+git commit -m "refactor: unify Legacy/Legacy circuit breakers onto CircuitBreaker"
 ```
 
 ---
@@ -1040,7 +1040,7 @@ class TestHealthHealer:
     @respx.mock
     async def test_force_stream_probes_with_stream_true(self):
         cfg = WiwiConfig(
-            providers=[ProviderDef(name="cl", provider="cline",
+            providers=[ProviderDef(name="cl", provider="legacy",
                                    keys=[KeyDef(label="a", key="tok")])],
             model_list=[ModelEntry(model_name="g",
                                    wiwi_params=DeploymentParams(provider="cl",
@@ -1049,7 +1049,7 @@ class TestHealthHealer:
         r = Router(cfg)
         key = r.providers["cl"].keys[0]
         key.mark_cooling(999.0)
-        route = respx.post("https://api.cline.bot/api/v1/chat/completions").respond(
+        route = respx.post("https://api.legacy.bot/api/v1/chat/completions").respond(
             status_code=200, text="data: [DONE]\n\n")
         h = _healer(r, probes_to_restore=1)
         await h._sweep()
@@ -1100,7 +1100,7 @@ def build_url(adapter, base_url: str, model_id: str, provider_type: str,
               stream: bool, key) -> str:
     """Resolve the upstream URL for a call, appending the credential for
     providers that need it in the querystring (Gemini) and honoring adapter-
-    declared ``build_url_for_key`` (WorkBuddy CN vs global domains). Extracted
+    declared ``build_url_for_key`` (Legacy CN vs global domains). Extracted
     verbatim from gateway._build_url so the healer and the gateway share one
     implementation; the key argument is a ProviderKeyRef."""
     build = getattr(adapter, "build_url_for_key", None)
@@ -1160,11 +1160,11 @@ class HealthHealer:
     through the adapter seam (fresh_adapter -> encode_request -> build_url ->
     POST) on this service's own short-timeout httpx client — no RequestContext,
     no retries, no rate-limit or billing interaction, no client-request
-    rewriting. Streaming-only upstreams (force_stream adapters: Cline,
-    WorkBuddy) are probed with stream=True; HTTP 200 is the healthy signal in
+    rewriting. Streaming-only upstreams (force_stream adapters: Legacy,
+    Legacy) are probed with stream=True; HTTP 200 is the healthy signal in
     every case (the body is never decoded). A restore puts the target into
     probation; see the design spec for the verdict table. Lifecycle contract
-    matches ClineAutoRefresh: start()/stop() around a named, cancellable task.
+    matches LegacyAutoRefresh: start()/stop() around a named, cancellable task.
     """
 
     def __init__(self, router, settings: HealerSettings,
@@ -1420,8 +1420,8 @@ Expected: all PASS
 
 - [ ] **Step 5: Run the gateway suites too (build_url extraction is shared)**
 
-Run: `python3 -m pytest tests/test_gateway.py tests/test_gemini_adapter.py tests/test_workbuddy_adapter.py -q`
-Expected: all PASS (substitute the files that exist; `ls tests | grep -E "gateway|gemini|workbuddy"` to find them)
+Run: `python3 -m pytest tests/test_gateway.py tests/test_gemini_adapter.py tests/test_legacy_adapter.py -q`
+Expected: all PASS (substitute the files that exist; `ls tests | grep -E "gateway|gemini|legacy"` to find them)
 
 - [ ] **Step 6: Commit**
 
@@ -1466,7 +1466,7 @@ and add the top-level import next to the other `wiwi.core` imports at the top of
 from wiwi.core.recovery import HealthHealer
 ```
 
-- [ ] **Step 3: Stop in teardown.** In the `yield`-after teardown block, before `await state.cline_refresh.stop()` (line ~808), add:
+- [ ] **Step 3: Stop in teardown.** In the `yield`-after teardown block, before `await state.legacy_refresh.stop()` (line ~808), add:
 
 ```python
     if state.healer is not None:

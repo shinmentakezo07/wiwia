@@ -131,12 +131,9 @@ BODY_COLUMNS = ("request_body", "response_body")
 #:
 #: A prefix rule rather than an enumeration, so a new OAuth provider is covered
 #: the day it is added instead of the day someone remembers — BUT the rule has
-#: to name EVERY provider, and it did not (AUDIT #509). It listed only
-#: ``cline_oauth:``, so the Hermes record — stored under
-#: ``hermes_oauth:<provider>`` (``wiwi/server/routers/hermes_oauth.py``'s
-#: ``_hermes_oauth_setting_key``) — was written into a no-secrets export with
-#: its refresh token and access token in clear text, while the console told
-#: the operator the file "carry[s] no secrets".
+#: to name EVERY provider, and it did not (AUDIT #509). The Hermes record is
+#: stored under ``hermes_oauth:<provider>`` (``wiwi/server/routers/hermes_oauth.py``'s
+#: ``_hermes_oauth_setting_key``).
 #:
 #: The tuple is the defence, and a tuple has to be extended by hand. The
 #: structural fix is to mark a record secret at *write* time and redact on
@@ -144,7 +141,6 @@ BODY_COLUMNS = ("request_body", "response_body")
 #: credential-bearing prefix — and the test in
 #: ``tests/test_fix_round169.py`` fails if a new one appears unlisted.
 _SECRET_SETTING_PREFIXES: tuple[str, ...] = (
-    "cline_oauth:",
     "hermes_oauth:",
 )
 
@@ -154,8 +150,8 @@ def _is_secret_setting_key(key: str) -> bool:
 
     The rule is a prefix match against :data:`_SECRET_SETTING_PREFIXES`.
     It is deliberately prefix-based (not an enumeration of full keys) so a
-    per-account row — ``cline_oauth:<name>``, ``hermes_oauth:<name>`` — is
-    covered without naming the account.
+    per-account row — ``hermes_oauth:<name>`` — is covered without naming the
+    account.
     """
     return key.startswith(_SECRET_SETTING_PREFIXES)
 
@@ -363,8 +359,7 @@ async def build_backup(state, *, include_secrets: bool = False,
 
     *include_secrets* adds each provider key's plaintext ``secret``, the
     credential-bearing ``extra_headers`` entries omitted otherwise, and the
-    ``cline_oauth:*``/``hermes_oauth:*`` tokens — the live credentials in the
-    format.
+    ``hermes_oauth:*`` tokens — the live credentials in the format.
     *include_bodies* adds ``request_body``/``response_body`` to log rows. Both
     default off. *log_days* bounds the log window (0 = all time) and
     *log_limit* caps raw log rows (0 = no cap); a cap that bites is recorded in
@@ -561,10 +556,9 @@ async def _export_settings(state, include_secrets: bool) -> dict[str, Any]:
     """The ``settings`` key/value table, swept generically.
 
     The table is a dynamic namespace, not a fixed schema: ``alert_rules``,
-    ``routing_strategy``, ``model_group_alias``,
-    ``cline_settings:default_models`` and a ``cline_oauth:{name}`` row per
-    connected account all live in it. A hand-enumerated list goes stale the
-    moment a key is added, so read them all.
+    ``routing_strategy``, ``model_group_alias`` and a ``hermes_oauth:{name}``
+    row per connected account all live in it. A hand-enumerated list goes
+    stale the moment a key is added, so read them all.
     """
     engine = _engine(state)
     out: dict[str, Any] = {}
@@ -603,7 +597,7 @@ def _redact_oauth(value: Any) -> dict:
 
     Import skips a redacted record rather than writing the placeholder over a
     live token, so an operator restoring a secret-less backup does not
-    disconnect their own accounts (Cline, Hermes, …).
+    disconnect their own accounts (Hermes, …).
 
     The field list is a substring match, not an equality test. The previous
     version compared against exactly ``("refresh_token", "access_token",
@@ -975,7 +969,7 @@ async def validate_backup(state, doc: Any, *,
     plan: dict[str, Any] = {
         "_validated": True, "sections": sections, "counts": {},
         "providers": [], "keys": [], "deployments": [], "aliases": {},
-        "settings": {}, "cline_default_models": None, "prices": [],
+        "settings": {}, "prices": [],
         "users": [], "vkeys": [],
         "logs": {"request_logs": []}, "rollups": {"request_rollups": []},
         "audit": {"audit_logs": []}, "responses": {"stored_responses": []},
@@ -1347,14 +1341,12 @@ def _validate_settings(doc: dict, plan: dict) -> None:
     raw = doc.get("settings")
     if raw is None:
         plan["settings"] = {}
-        plan["cline_default_models"] = None
         return
     if not isinstance(raw, dict):
         msg = "'settings' must be a JSON object"
         raise BackupError(msg)
     strategies = ("simple-shuffle", "least-busy", "latency-based")
     out: dict[str, Any] = {}
-    cline_models: list[str] | None = None
     for key, value in raw.items():
         if not isinstance(key, str):
             msg = "settings keys must be strings"
@@ -1365,21 +1357,11 @@ def _validate_settings(doc: dict, plan: dict) -> None:
                     f"settings.routing_strategy must be one of "
                     f"{', '.join(strategies)}")
                 raise BackupError(msg)
-        elif key == "alert_rules":
-            if not isinstance(value, list):
-                msg = "settings.alert_rules must be a list"
-                raise BackupError(msg)
-        elif key == "cline_settings:default_models":
-            if not isinstance(value, list) or not all(
-                    isinstance(v, str) for v in value):
-                msg = (
-                    "settings.cline_settings:default_models must be a list "
-                    "of strings")
-                raise BackupError(msg)
-            cline_models = list(value)
+        elif key == "alert_rules" and not isinstance(value, list):
+            msg = "settings.alert_rules must be a list"
+            raise BackupError(msg)
         out[key] = value
     plan["settings"] = out
-    plan["cline_default_models"] = cline_models
 
 
 _PRICE_FIELDS = ("input_cost_per_token", "output_cost_per_token",
@@ -1808,11 +1790,6 @@ async def apply_backup(state, plan: dict) -> dict:
                                              user_id_map=user_id_map)
     if "audit" in selected:
         result["audit_skipped"] = len(plan["audit"]["audit_logs"])
-    if "settings" in selected and plan.get("cline_default_models") is not None:
-        # Reconciling the Cline default models touches the router in a way that
-        # belongs to app.py's helper, not here — the route calls it. Only when
-        # the settings section itself was selected.
-        result["cline_default_models"] = plan["cline_default_models"]
     return result
 
 
@@ -2165,11 +2142,11 @@ async def _apply_settings(state, entries: dict) -> tuple[int, int]:
     """Merge the ``settings`` key/value table.
 
     A **redacted** record is skipped rather than written. The export
-    redacts credential-bearing settings (``cline_oauth:*``) and marks the
+    redacts credential-bearing settings (``hermes_oauth:*``) and marks the
     result ``{"redacted": True}``; ``_redact_oauth``'s docstring says
     import "skips a redacted record rather than writing the placeholder
     over a live token", but nothing skipped it — so restoring a secret-less
-    backup replaced the target's working Cline refresh token with a record
+    backup replaced the target's working refresh token with a record
     carrying no token at all, disconnecting the account.
 
     A redacted record also carries no information worth storing: every

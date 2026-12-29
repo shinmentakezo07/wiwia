@@ -242,7 +242,7 @@ fn looks_like_payload(line: &str) -> bool {
 /// `SSEEvent` at blank-line boundaries.
 ///
 /// `allow_unframed` handles providers that answer a "streaming" request with
-/// one whole JSON object per line instead of framed SSE (Cline does this).
+/// one whole JSON object per line instead of framed SSE (OpenCode does this).
 /// Off by default: a strict caller keeps the old behaviour.
 #[derive(Debug)]
 pub struct LineSSEParser {

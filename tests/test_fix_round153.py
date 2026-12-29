@@ -2,7 +2,7 @@
 
 AUDIT #471. Hermes' `_worker_for` fallback cached a module-global
 `dict[int, HermesAutoRefresh]` keyed on `id(state)` — the shape AUDIT #451 had
-already moved Cline and WorkBuddy off. Two distinct failures, both reproduced
+already moved the earlier providers off. Two distinct failures, both reproduced
 before the fix:
 
 1. **Leak.** `HermesAutoRefresh.__init__` holds `self._state = state`, and the
@@ -20,7 +20,7 @@ before the fix:
    inherited generation counter is the one that guards the single-use refresh
    grant against double presentation (AUDIT #169).
 
-The fix anchors the fallback worker on the state object itself (WorkBuddy's
+The fix anchors the fallback worker on the state object itself (the earlier
 shape), so it dies with the state and `id()` never appears at all.
 """
 

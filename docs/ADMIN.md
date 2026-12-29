@@ -44,7 +44,6 @@ Admin-facing pages (under the guarded area; the sidebar is role-aware):
 | **Providers** | Card per provider; search box filtering accounts by name, provider type, base URL, alias, or key label (whitespace-separated terms AND together); key table (label, masked secret, weight, status badge `active/cooling/invalid/disabled`, req/err counters, last used); add provider/key dialogs; enable/disable keys; per-key delete; provider edit (name/type/base_url) and delete; export/import provider config |
 | **Built-in Providers** | Catalog of the provider types that ship with wiwi; search box filtering by type, label, description, endpoint, or configured account/key name |
 | **Provider Detail** | Per-provider account settings, key pool management, live model list (`/admin/providers/{name}/models`) |
-| **Cline** | OAuth connect flow (login URL → callback `/cline/oauth/callback`), status/refresh/disconnect, per-account settings |
 | **Hermes / Hermes OAuth** | Manage Hermes (Nous Portal) accounts; connect via OAuth 2.0 device-code (`/console/hermes-oauth`) — no API key needed — with status, refresh, and disconnect |
 | **Models** | Model groups + deployments; add/remove deployments; group patching; aliases (`/admin/aliases`) |
 | **Virtual Keys** | Mint (name, models, budget, rpm/tpm, expiry — plaintext shown once), patch, disable, delete |
@@ -66,7 +65,7 @@ Public front pages (unauthenticated, `PublicLayout`): Landing, Models catalog (`
 
 ## 5. Provider & key-pool management flow
 
-1. **Add provider**: Providers → Add (type from `/admin/provider-catalog`, name, base_url, credentials) → `POST /admin/providers`. For Cline/Hermes use the OAuth connect flow instead of raw keys.
+1. **Add provider**: Providers → Add (type from `/admin/provider-catalog`, name, base_url, credentials) → `POST /admin/providers`. For Hermes use the OAuth connect flow instead of raw keys.
 2. **Key pool**: add multiple keys per provider with labels + weights; toggle/patch/delete individually; reveal secret (audit-logged).
 3. **Health states**: `active | cooling | invalid | disabled`, updated live from request outcomes; Dashboard/Providers pages reflect cooldowns via SSE.
 4. **Model deployments**: Models → group → add deployment (provider + model_id + weight); WRR and failover pick these up on the next request. Edits are durable: weight changes and detaches are written to the `deployments` table (`detached=1` tombstones a detach), and a DB row overrides the YAML `model_list` entry for the same group/provider/model on restart.
@@ -102,9 +101,9 @@ Four things worth knowing before you rely on it:
   reports those rows as `audit_skipped` instead of applying them.
 - **The master key is not in the file.** Set `WIWI_MASTER_KEY` on the target
   separately, or it will refuse to start.
-- **OAuth accounts ride in the keys section.** Connected Cline, WorkBuddy, Hermes, and
-  OpenCode accounts are stored as provider keys, so they only appear when
-  plaintext secrets are included.
+- **OAuth accounts ride in the keys section.** Connected Hermes accounts are
+  stored as provider keys, so they only appear when plaintext secrets are
+  included.
 
 Implementation is `wiwi/server/backup.py`; the endpoint reference (including
 the per-section merge keys) is in `docs/API_REFERENCE.md` §3.

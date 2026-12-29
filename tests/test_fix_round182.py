@@ -11,14 +11,14 @@ again asymmetry: a guard that one exit path had and its sibling did not.
   rebuilt the account, plaintext key included.
 * **S3** a corrupt response-cache entry raised out of the hit path: a 500 with
   no request-log row and an un-refunded admission reservation.
-* **S4** the Cline OAuth callback never enforced its pending-session TTL.
+* **S4** the removed OAuth callback never enforced its pending-session TTL.
 * **S5** a stream aborted before ``UsageFinal`` never refunded its RPM /
   estimated-TPM slot.
 * **S6** ``/metrics`` was bearer-only while every other operator surface
   accepts a session cookie.
 * **S7** the last-admin guard was check-then-act across three awaits.
-* **S8** deleting one Cline default model popped the whole ``cline:<id>``
-  group, including deployments of other provider types.
+* **S8** deleting one default model popped the whole model group,
+  including deployments of other provider types.
 * **W1** ``context_window_exceeded`` encoded as ``finish_reason: "stop"``.
 * **W2** the legacy ``functions``/``function_call`` protocol was dropped.
 * **W3** ``/v1/completions`` rejected ``logprobs: false`` / ``echo: false``.
@@ -224,26 +224,6 @@ async def test_corrupt_cache_entry_degrades_to_a_miss():
 
 
 # ---------------------------------------------------------------------------
-# S4 — the Cline callback enforces its pending-session TTL
-# ---------------------------------------------------------------------------
-
-async def test_cline_callback_rejects_an_expired_state_token():
-    app = create_app(_config())
-    async with LifespanManager(app), _client(app) as c:
-        app.state.wiwi.oauth_pending["stale-token"] = {
-            "kind": "cline_redirect", "provider": "p1",
-            "return_path": "/console/oauth",
-            "created_at": time.time() - 3600.0, "ttl_s": 600.0,
-        }
-        r = await c.get("/cline/oauth/callback",
-                        params={"code": "abc", "state": "stale-token"})
-        assert r.status_code == 400, r.text
-        assert "expired" in r.text
-        # Single-use: the pop happened, so the token cannot be retried.
-        assert "stale-token" not in app.state.wiwi.oauth_pending
-
-
-# ---------------------------------------------------------------------------
 # S5 — an aborted stream refunds its RPM/estimated-TPM slot
 # ---------------------------------------------------------------------------
 
@@ -344,38 +324,6 @@ async def test_concurrent_demotions_cannot_leave_zero_admins():
         assert sorted([r1.status_code, r2.status_code]) == [200, 400], (
             f"both demotions were admitted: {r1.status_code} {r2.status_code}")
         assert await users.count_admins() == 1
-
-
-# ---------------------------------------------------------------------------
-# S8 — deleting a Cline default model leaves other providers alone
-# ---------------------------------------------------------------------------
-
-async def test_deleting_a_cline_default_model_keeps_other_providers():
-    app = create_app(_config())
-    async with LifespanManager(app), _client(app) as c:
-        r = await c.post("/admin/providers", headers=AUTH, json={
-            "name": "c1", "provider_type": "cline",
-            "base_url": "https://cline.example.com", "label": "a", "key": "k"})
-        assert r.status_code == 200, r.text
-        r = await c.post("/admin/providers", headers=AUTH, json={
-            "name": "o1", "provider_type": "openai",
-            "base_url": "https://api.openai.com/v1", "label": "a", "key": "k"})
-        assert r.status_code == 200, r.text
-        for prov in ("c1", "o1"):
-            r = await c.post("/admin/model-groups/cline:foo/deployments",
-                             headers=AUTH,
-                             json={"group": "cline:foo", "provider": prov,
-                                   "model_id": "foo"})
-            assert r.status_code == 201, r.text
-
-        r = await c.delete("/admin/cline/settings/default-models/foo", headers=AUTH)
-        assert r.status_code == 200, r.text
-        assert r.json()["removed_deployments"] == 1
-
-        models = (await c.get("/admin/models", headers=AUTH)).json()
-        by_name = {g["name"]: g["deployments"] for g in models["groups"]}
-        assert [d["provider"] for d in by_name.get("cline:foo", [])] == ["o1"], (
-            "the Cline delete removed a non-Cline deployment from the group")
 
 
 # ---------------------------------------------------------------------------

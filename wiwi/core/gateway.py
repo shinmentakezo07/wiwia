@@ -621,26 +621,12 @@ class Gateway:
         if http_limits is not None:
             client_kwargs["limits"] = http_limits
         self._client = httpx.AsyncClient(**client_kwargs)
-        # Optional on-demand Cline token refresh hook. Set by the app at
-        # startup when a Cline provider is configured. Signature:
-        #   hook(provider_name, key_label) -> bool
-        # Returns True when the access token was rotated and the caller
-        # should retry; False when no rotation happened (caller surfaces
-        # the original 401).
-        self._on_demand_cline_refresh = None
         # On-demand refresh hooks per provider type (e.g. "hermes"), set
-        # by the app at startup. Cline keeps its legacy attribute above for
-        # backward compatibility with existing wiring/tests.
+        # by the app at startup.
         self._on_demand_refresh_hooks: dict[str, Any] = {}
 
     def _resolve_refresh_hook(self, dep: Deployment):
-        """Return the on-demand 401-refresh hook for a deployment's provider.
-
-        Cline's hook wins when set (legacy seam); otherwise the
-        provider-type-keyed registry supplies the hook.
-        """
-        if dep.provider.provider_type == "cline":
-            return self._on_demand_cline_refresh
+        """Return the on-demand 401-refresh hook for a deployment's provider."""
         return self._on_demand_refresh_hooks.get(dep.provider.provider_type)
 
     def _request_params(self, dep: Deployment,
@@ -764,7 +750,7 @@ class Gateway:
         # back after the request await. A concurrent acquisition of the shared
         # singleton resets that state in between.
         adapter = fresh_adapter(dep.provider.provider_type)
-        # Streaming-only upstream (Cline): the upstream has no non-streaming
+        # Streaming-only upstream: the upstream has no non-streaming
         # mode, so use the streaming pump and reassemble the SSE deltas into
         # an AssistantTurn for the non-streaming caller.
         if getattr(adapter, "force_stream", False):
@@ -799,7 +785,7 @@ class Gateway:
             if ra is not None:
                 err.retry_after = ra
             # On-demand token refresh: 401 from an OAuth-backed provider
-            # (Cline, WorkBuddy) usually means the access token was rotated
+            # usually means the access token was rotated
             # upstream. Refresh and retry once before surfacing the error.
             refresh_hook = self._resolve_refresh_hook(dep)
             if resp.status_code == 401 and refresh_hook is not None:
@@ -904,7 +890,7 @@ class Gateway:
             err = error_from_provider_status(resp.status_code,
                                              raw.decode(errors="replace"),
                                              dep.provider.name)
-            # The force_stream path (OpenCode, Cline, WorkBuddy) lands here, so
+            # The force_stream path (OpenCode) lands here, so
             # without this line a structured refusal record would never exist for
             # exactly the providers whose refusals are hardest to diagnose.
             _log_upstream_refusal(err, dep)
@@ -1138,7 +1124,7 @@ class Gateway:
                 f"model loop detected ({loop_limit} repeating chunks)")
 
         try:
-            # `allow_unframed`: envelope providers (Cline) answer a
+            # `allow_unframed`: envelope providers answer a
             # "streaming" request with one whole JSON object per line rather
             # than framed SSE, and this arm must see those lines (AUDIT #284).
             # Gated on provider type (round 194): every other provider is
@@ -1186,7 +1172,7 @@ class Gateway:
                     # raises ``httpx.ReadError`` here. Letting it escape meant
                     # the retry loop — which catches only ``WiwiError`` — never
                     # retried, never failed over and never cooled the key, on
-                    # the path Cline and WorkBuddy always take for
+                    # the path streaming-only upstreams take for
                     # non-streaming callers (AUDIT_REPORT H2). Same shape as
                     # the connect-time wrap above and as ``_pump_once``: the
                     # error surfaces, the accounting stays with
@@ -1283,8 +1269,8 @@ class Gateway:
         # fused every thinking block into one unsigned part, so a replayed
         # multi-block trace lost its per-block signatures upstream.
         turn.thinking.extend(fold_thinking_parts(think_stream))
-        # Cline and WorkBuddy pop `stream_options`, so the upstream never sends
-        # usage on the path their non-streaming callers take: a zero prompt is
+        # Streaming-only upstreams pop `stream_options`, so the upstream never
+        # sends usage on the path their non-streaming callers take: a zero prompt is
         # the NORMAL case, not an anomaly. Pricing those zeros billed $0.00 and
         # reported `estimated=False`, presenting the gap as provider-reported
         # fact (AUDIT_REPORT H3, the AUDIT #131 mislabelling class). Shared with
@@ -2166,7 +2152,7 @@ class Gateway:
                 self._note_attempt(ctx, dep, key, f"http_{resp.status_code}",
                                    initial_latency)
                 # On-demand token refresh: a 401 from an OAuth-backed provider
-                # (Cline, WorkBuddy) usually means the access token was
+                # usually means the access token was
                 # rotated upstream. `_call_once` and `_complete_via_stream`
                 # already do this; without it the path that serves every
                 # streaming client request fails a recoverable auth error and
@@ -2238,7 +2224,7 @@ class Gateway:
             grace_deadline: float | None = None  # monotonic deadline for grace drain
             loop_limit = (self.router.settings.stream_loop_limit
                           if self.router.settings.stream_loop_detection else 0)
-            # `allow_unframed`: envelope providers (Cline) answer with
+            # `allow_unframed`: envelope providers answer with
             # one whole JSON object per line rather than framed SSE; without
             # this every content delta vanished and the client saw an empty
             # turn plus a spurious "ended without completion" (AUDIT #285).

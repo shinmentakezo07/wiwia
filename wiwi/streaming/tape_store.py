@@ -909,7 +909,7 @@ class JournalStore:
     def start(self, interval_s: float = 60.0) -> None:
         """Start the background TTL sweeper task (idempotent).
 
-        Same start/stop worker convention as ClineAutoRefresh / HealthHealer;
+        Same start/stop worker convention as HermesAutoRefresh / HealthHealer;
         driven by the lifespan in ``server/app.py``.
         """
         if self._sweeper is None or self._sweeper.done():

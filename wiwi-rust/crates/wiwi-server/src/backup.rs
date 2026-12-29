@@ -145,7 +145,7 @@ const ROLLUP_COLUMNS: &[&str] = &[
 const BODY_COLUMNS: &[&str] = &["request_body", "response_body"];
 
 /// Settings prefixes whose value is credential-bearing.
-const SECRET_SETTING_PREFIXES: &[&str] = &["cline_oauth:", "hermes_oauth:"];
+const SECRET_SETTING_PREFIXES: &[&str] = &["hermes_oauth:"];
 
 /// `extra_headers` header names (lower-cased) omitted when `include_secrets`
 /// is false. Omitted, never placeholder-filled, so a merge never writes a
@@ -1147,7 +1147,6 @@ pub struct Plan {
     pub rollups: Vec<Map<String, Value>>,
     pub audit: Vec<Map<String, Value>>,
     pub responses: Vec<Map<String, Value>>,
-    pub cline_default_models: Option<Vec<String>>,
 }
 
 impl Plan {
@@ -1337,10 +1336,10 @@ pub async fn validate_backup(
     } else {
         Map::new()
     };
-    let (settings, cline_default_models) = if selected.contains("settings") {
+    let settings = if selected.contains("settings") {
         validate_settings(doc)?
     } else {
-        (Map::new(), None)
+        Map::new()
     };
     let prices = if selected.contains("prices") {
         validate_prices(state, doc, &providers)?
@@ -1413,7 +1412,6 @@ pub async fn validate_backup(
         rollups,
         audit,
         responses,
-        cline_default_models,
     })
 }
 
@@ -1898,14 +1896,10 @@ fn validate_aliases(
     Ok(out)
 }
 
-/// `(validated settings, names of settings the import skipped)`.
-type ValidatedSettings = (Map<String, Value>, Option<Vec<String>>);
-
-fn validate_settings(doc: &Map<String, Value>) -> Result<ValidatedSettings, BackupError> {
+fn validate_settings(doc: &Map<String, Value>) -> Result<Map<String, Value>, BackupError> {
     let raw = object_section(doc, "settings")?;
     let strategies = ["simple-shuffle", "least-busy", "latency-based"];
     let mut out = Map::new();
-    let mut cline_models: Option<Vec<String>> = None;
     for (key, value) in raw {
         match key.as_str() {
             "routing_strategy" => {
@@ -1925,30 +1919,11 @@ fn validate_settings(doc: &Map<String, Value>) -> Result<ValidatedSettings, Back
                     return Err(BackupError::new("settings.alert_rules must be a list"));
                 }
             }
-            "cline_settings:default_models" => {
-                let arr = value.as_array().ok_or_else(|| {
-                    BackupError::new(
-                        "settings.cline_settings:default_models must be a list of strings",
-                    )
-                })?;
-                let mut models = Vec::new();
-                for v in arr {
-                    match v.as_str() {
-                        Some(s) => models.push(s.to_string()),
-                        None => {
-                            return Err(BackupError::new(
-                                "settings.cline_settings:default_models must be a list of strings",
-                            ))
-                        }
-                    }
-                }
-                cline_models = Some(models);
-            }
             _ => {}
         }
         out.insert(key, value);
     }
-    Ok((out, cline_models))
+    Ok(out)
 }
 
 fn valid_price_scopes(state: &AppState, providers: &[Map<String, Value>]) -> HashSet<String> {
@@ -2441,13 +2416,6 @@ pub async fn apply_backup(
     }
     if selected.contains("audit") {
         result.insert("audit_skipped".into(), json!(plan.audit.len()));
-    }
-    if selected.contains("settings") {
-        if let Some(models) = &plan.cline_default_models {
-            // The route pops this key to run the Cline reconciler before
-            // serializing `result`, matching `admin_backup.py`.
-            result.insert("cline_default_models".into(), json!(models));
-        }
     }
     Ok(result)
 }

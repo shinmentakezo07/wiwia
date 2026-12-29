@@ -248,8 +248,8 @@ def _extract_retry_window(body_text: str) -> float | None:
 # refused the *request* on a policy or billing ground. These apply to every
 # key on the account, so they must never be charged to key health. Billing
 # refusals are reported as 402 so a client does not render them as "re-enter
-# your API key" (Cline, for one, classes every 401/403 as an auth error);
-# policy refusals stay 403 but keep the non-auth ``permission_error`` etype.
+# your API key"; policy refusals stay 403 but keep the non-auth
+# ``permission_error`` etype.
 _BILLING_ERROR_TYPES = frozenset({
     "FreeTierError",        # OpenCode Zen: "free tier can only be used from within OpenCode"
     "CreditsError",         # no payment method / insufficient balance
@@ -309,12 +309,12 @@ _NETWORK_BLOCK_MARKERS = (
 # of this deployment, not of the key, and another deployment in the same model
 # group can serve the very same request.
 #
-# WorkBuddy refuses Claude Code and Codex this way, naming the system prompt
-# as the reason and telling the operator to "add another provider to this
-# group" — advice wiwi could not act on, because a bare 400 classified as a
+# Some upstreams refuse on channel this way, naming the system prompt as the
+# reason and telling the operator to "add another provider to this group" —
+# advice wiwi could not act on, because a bare 400 classified as a
 # non-retryable invalid_request_error is re-raised by the router *before* it
 # drains its fallback queue. Keyed on the vendor's wording rather than on the
-# provider name, so a second vendor refusing on channel is covered too
+# provider name, so any vendor refusing on channel is covered too
 # (AUDIT #487).
 _CHANNEL_REFUSAL_MARKERS = (
     "unapproved channel",

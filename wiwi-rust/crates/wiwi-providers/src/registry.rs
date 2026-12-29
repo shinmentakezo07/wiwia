@@ -7,7 +7,6 @@
 use crate::anthropic_adapter::AnthropicAdapter;
 use crate::bai_adapter::BAIAdapter;
 use crate::base::ProviderAdapter;
-use crate::cline_adapter::ClineAdapter;
 use crate::gemini_adapter::GeminiAdapter;
 use crate::hermes_adapter::HermesAdapter;
 use crate::ifm_adapter::IFMAdapter;
@@ -21,7 +20,7 @@ pub const OPENAI_WIRE_TYPES: &[&str] = &["openai", "openai-compatible", "gmiclou
 
 /// Port of `UNFRAMED_STREAM_PROVIDERS` — providers answering a streaming
 /// request with one whole JSON object per line rather than framed SSE.
-pub const UNFRAMED_STREAM_PROVIDERS: &[&str] = &["cline", "opencode"];
+pub const UNFRAMED_STREAM_PROVIDERS: &[&str] = &["opencode"];
 
 /// Port of `get_adapter` — an adapter for `provider_type`, reset before
 /// handing out. Mirrors Python's `_SINGLETONS.get` before the
@@ -39,7 +38,6 @@ pub fn fresh_adapter(provider_type: &str) -> Option<Box<dyn ProviderAdapter>> {
         "gemini" => Some(Box::new(GeminiAdapter::new())),
         "openrouter" => Some(Box::new(OpenRouterAdapter::new())),
         "nvidia-nim" => Some(Box::new(NimAdapter::new())),
-        "cline" => Some(Box::new(ClineAdapter::new())),
         "opencode" => Some(Box::new(OpencodeAdapter::new())),
         "hermes" => Some(Box::new(HermesAdapter::new())),
         "ifm" => Some(Box::new(IFMAdapter::new())),
@@ -93,7 +91,6 @@ mod tests {
             fresh_adapter("nvidia-nim").unwrap().provider_type(),
             "nvidia-nim"
         );
-        assert_eq!(fresh_adapter("cline").unwrap().provider_type(), "cline");
         assert_eq!(
             fresh_adapter("opencode").unwrap().provider_type(),
             "opencode"
@@ -131,12 +128,11 @@ mod tests {
         assert!(!speaks_messages("openai", "gpt-4o"));
         assert!(!speaks_messages("unknown", "m"));
         assert!(get_adapter("unknown").is_none());
-        assert_eq!(UNFRAMED_STREAM_PROVIDERS, &["cline", "opencode"]);
+        assert_eq!(UNFRAMED_STREAM_PROVIDERS, &["opencode"]);
     }
 
     #[test]
     fn force_stream_is_declared_where_the_upstream_needs_it() {
-        assert!(fresh_adapter("cline").unwrap().force_stream());
         assert!(fresh_adapter("opencode").unwrap().force_stream());
         assert!(!fresh_adapter("openai").unwrap().force_stream());
     }

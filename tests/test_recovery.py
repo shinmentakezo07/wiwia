@@ -444,7 +444,8 @@ class TestHealthHealer:
     async def test_force_stream_probes_with_stream_true(self):
         from wiwi.router.router import Router
         cfg = WiwiConfig(
-            providers=[ProviderDef(name="cl", provider="cline",
+            providers=[ProviderDef(name="cl", provider="opencode",
+                                   base_url="https://api.example.com/v1",
                                    keys=[KeyDef(label="a", key="tok")])],
             model_list=[ModelEntry(model_name="g",
                                    wiwi_params=DeploymentParams(provider="cl",
@@ -453,7 +454,7 @@ class TestHealthHealer:
         r = Router(cfg)
         key = r.providers["cl"].keys[0]
         key.mark_cooling(999.0)
-        route = respx.post("https://api.cline.bot/api/v1/chat/completions").respond(
+        route = respx.post("https://api.example.com/v1/chat/completions").respond(
             status_code=200, text="data: [DONE]\n\n")
         h = _healer(r, probes_to_restore=1)
         await h._sweep()

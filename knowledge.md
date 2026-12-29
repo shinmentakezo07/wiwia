@@ -4,9 +4,9 @@
 
 Self-hosted unified LLM gateway proxy (FastAPI + React admin SPA). Three inbound dialects
 (OpenAI Chat `/v1/chat/completions`, OpenAI Responses `/v1/responses`, Anthropic Messages
-`/v1/messages`) are decoded into one canonical IR (`wiwi/ir/`) and re-encoded to any of 12
+`/v1/messages`) are decoded into one canonical IR (`wiwi/ir/`) and re-encoded to any of 11
 outbound provider types (openai, anthropic, gemini, openai-compatible, openrouter, gmicloud,
-bai, nvidia-nim, cline, opencode, hermes, ifm) — always answered back in the
+bai, nvidia-nim, opencode, hermes, ifm) — always answered back in the
 caller's dialect. The gateway ships as two interchangeable backends — the Python `wiwi/`
 package (default) and a Rust port in `wiwi-rust/` (15 crates) — selected by `WIWI_BACKEND`.
 
@@ -23,7 +23,7 @@ package (default) and a Rust port in `wiwi-rust/` (15 crates) — selected by `W
 | `wiwi/core/gateway.py` | Surface-agnostic execution engine + pricing + log events |
 | `wiwi/streaming/` | IR stream delta taxonomy, SSE, coalesce, resume, validation |
 | `wiwi/auth/` | Virtual keys (SHA-256 at rest), budgets, users |
-| `wiwi/wire/` quirks | NVIDIA NIM tool-schema sanitizer, Cline OAuth refresh |
+| `wiwi/wire/` quirks | NVIDIA NIM tool-schema sanitizer, Hermes OAuth refresh |
 | `web/` | Admin SPA (React 19 + TS + Vite + Tailwind 4, **npm**) |
 | `tests/` | pytest suite; bugfix regressions in `test_fix_roundN.py` |
 

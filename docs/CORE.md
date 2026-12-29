@@ -35,7 +35,6 @@ wiwi/
 │   ├── registry.py       # get_adapter / fresh_adapter + import-time branch-coverage assert
 │   ├── openai_adapter.py # reference adapter (also serves openai-compatible/gmicloud/bai shapes)
 │   ├── anthropic_adapter.py · gemini_adapter.py · openrouter_adapter.py · nim_adapter.py · ifm_adapter.py
-│   ├── cline_adapter.py (+ cline_oauth.py, cline_auto_refresh.py)
 │   ├── hermes_adapter.py (+ hermes_oauth.py, hermes_auto_refresh.py)
 │   └── opencode_adapter.py (+ opencode_version.py)
 ├── streaming/            # delta taxonomy + guards + tape/journals (see STREAMING.md)
@@ -93,7 +92,7 @@ Surface-agnostic engine executing one IR request:
 Shared primitives (contracts only — no dialect/provider branching; must never import router/gateway to avoid a cycle):
 
 - `Backoff(base_s, cap_s, jitter_s)` — exponential delay + jitter honoring upstream `retry_after`: `min(cap, max(retry_after, base·2^attempt)) + jitter`.
-- `CircuitBreaker` — per-dependency open/half-open/closed states; used by the Cline/WorkBuddy auto-refresh services.
+- `CircuitBreaker` — per-dependency open/half-open/closed states; used by the Hermes auto-refresh service.
 - `parse_retry_after`, `build_url` — small shared helpers extracted from three deduplicated sites.
 - `HealthHealer` (opt-in via `HealerSettings`, default off) — background service: probes sick keys/deployments with 1-token requests, graduated probation recovery, wired in lifespan alongside the refresh services. Each target is isolated: a probe that raises is logged (`healer_probe_error`) and returns its deployment's restore credit instead of aborting the sweep.
 

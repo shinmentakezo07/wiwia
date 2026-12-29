@@ -5,10 +5,9 @@ status codes, same error bodies, same audit trail — every ``AUDIT #NNN``
 comment moved with its handler. The handlers close over per-app objects
 handed in by ``create_app`` (``state``, ``json_body`` and ``_err``) plus
 the app.py module-level helpers this cluster shares with the rest of the
-file (``_apply_cline_default_models``, ``_provider_models_url``,
-``_parse_models_response``, ``_redact_url_secret``), so the router is
-built once per app rather than at import time — the same convention as
-``wiwi/server/routers/cline_oauth.py``. Authorization is a module-level
+file (``_provider_models_url``, ``_parse_models_response``,
+``_redact_url_secret``), so the router is built once per app rather than at
+import time. Authorization is a module-level
 dependency: each handler declares ``actor: AdminUser`` from
 ``wiwi/server/dependencies``.
 
@@ -50,7 +49,6 @@ from wiwi.router.router import (
 from wiwi.server.config_store import ConfigStoreNotFound
 from wiwi.server.dependencies import AdminUser, ORJSONResponse
 from wiwi.server.observability import audit_admin
-from wiwi.server.routers import cline_oauth as cline_oauth_router
 from wiwi.server.validation import MAX_INT64, finite_float, integer
 
 _provider_log = structlog.get_logger("wiwi.admin.providers")
@@ -79,8 +77,8 @@ def _key_view(k, now_mono: float, now_wall: float) -> dict:
 
 
 def make_router(state, *, json_body, _err,
-                _apply_cline_default_models, _provider_models_url,
-                _parse_models_response, _redact_url_secret):
+                _provider_models_url, _parse_models_response,
+                _redact_url_secret):
     """Build the /admin/providers router bound to the per-app helpers."""
     api = APIRouter(tags=["admin-providers"])
 
@@ -347,15 +345,6 @@ def make_router(state, *, json_body, _err,
             # the store writes a ``detached`` tombstone that startup applies
             # (AUDIT #319) instead of the delete coming back on the next start.
             await state.config_store.delete_key(name, label)
-        # Same reclaim for Cline: the pool its OAuth record wrote into just
-        # changed shape, so a dead Cline circuit must not survive the key it
-        # belonged to. ``forget`` skips while a rotation holds the lock, so an
-        # in-flight single-use refresh keeps its generation bookkeeping.
-        if acct.provider_type == "cline":
-            from wiwi.providers.cline_auto_refresh import (
-                forget_provider as cline_forget_provider,
-            )
-            cline_forget_provider(state, name)
         await audit_admin(state, actor=actor.username, action="provider_key.delete",
                           target=f"{name}/{label}",
                           provider=name, label=label)
@@ -439,14 +428,6 @@ def make_router(state, *, json_body, _err,
                 alias_id=alias_id)
             if alias_id is not None:
                 state.router.alias_to_provider[alias_id] = name
-        # If a Cline provider was just added and global default models are
-        # persisted, auto-deploy them for the new account so it joins the
-        # cross-account WRR pool immediately (no manual setup required).
-        if ptype == "cline":
-            defaults = await state.config_store.get_setting(
-                "cline_settings:default_models") if state.config_store else None
-            if defaults:
-                await _apply_cline_default_models(state, defaults)
         await audit_admin(state, actor=actor.username, action="provider.create",
                           target=name,
                           diff={"provider_type": ptype, "base_url": base_url,
@@ -490,13 +471,10 @@ def make_router(state, *, json_body, _err,
         # either, so the mutation left no trace (AUDIT #181).
         if state.config_store:
             await state.config_store.delete_provider(name)
-            await state.config_store.delete_setting(
-                cline_oauth_router.cline_oauth_setting_key(name))
             # ``delete_provider`` matches zero rows for a YAML-defined
             # account (it has no DB row), so nothing above records the
             # decision — and on the next restart the YAML loader rebuilds
-            # the account, plaintext key included, and (for Cline) the
-            # lifespan re-applies the persisted default models, making the
+            # the account, plaintext key included, making the
             # "deleted" account routable again. Write the same ``detached``
             # tombstone the rename path writes for the old name (see the
             # PATCH handler's ``ConfigStoreNotFound`` fallback): startup's
@@ -509,18 +487,6 @@ def make_router(state, *, json_body, _err,
                 extra_headers=acct.extra_headers,
                 round_robin=acct.round_robin,
                 alias_id=acct.alias_id, detached=True)
-        # Deleting the account deletes the credential, so the Cline refresh
-        # state must go with it: the OAuth record is already being dropped, and
-        # ``CircuitBreaker._dead`` survives forever (nothing else popped it), so
-        # re-creating a Cline provider under the same name inherited the corpse
-        # and the sweeper reported "blocked by the refresh circuit breaker"
-        # permanently. Guarded on the provider type so a non-Cline delete does
-        # not manufacture a worker for it.
-        if acct.provider_type == "cline":
-            from wiwi.providers.cline_auto_refresh import (
-                forget_provider as cline_forget_provider,
-            )
-            cline_forget_provider(state, name)
         # drop any alias_id entry that points at this provider
         for k, v in list(state.router.alias_to_provider.items()):
             if v == name:

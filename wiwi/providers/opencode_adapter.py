@@ -34,8 +34,8 @@ The transport declares ``force_stream`` (OpenCode's own provider entry carries
 upstream request asks for SSE — ``encode_request`` forces ``stream: true`` on
 the bodies that carry the field — and a non-streaming caller's reply is
 pumped and reassembled into one ``AssistantTurn`` by
-``Gateway._complete_via_stream``, exactly as for the streaming-only Cline and
-WorkBuddy upstreams. The Gemini route is the exception: its wire is selected
+``Gateway._complete_via_stream``, exactly as for other streaming-only
+upstreams. The Gemini route is the exception: its wire is selected
 by the URL (``:streamGenerateContent?alt=sse``), so its body carries no
 ``stream`` field and none is added.
 
@@ -565,8 +565,7 @@ class OpencodeAdapter(WarningMixin):
     # flag is ignored there, so a non-streaming caller's reply arrives as SSE
     # and the plain JSON decode path reads it as an empty turn. Declared on the
     # transport (the official client's `forceStream`), so the gateway pumps the
-    # stream and reassembles the deltas into an AssistantTurn instead — exactly
-    # what Cline (`force_stream = True`) and WorkBuddy already do.
+    # stream and reassembles the deltas into an AssistantTurn instead.
     force_stream = True
 
     def speaks_messages(self, model_id: str) -> bool:
@@ -783,8 +782,7 @@ class OpencodeAdapter(WarningMixin):
         # force_stream transport: the declaration above only moves the gateway
         # onto the pump; the request still has to ask for SSE. The client's own
         # flag is irrelevant — the pump reassembles either way — so it is
-        # forced here rather than trusted, mirroring Cline/WorkBuddy, whose
-        # encoders overwrite the same field for the same reason. On the free
+        # forced here rather than trusted. On the free
         # tier a `stream: false` body is also the 403 FreeTierError trigger.
         streaming_forced = not req.stream
         body["stream"] = True

@@ -8,7 +8,7 @@ journals until restart; the TTL was never enforced after startup.
 
 Fixes under test:
 - ``JournalStore.sweep_forever()`` / ``start()`` / ``stop()`` — the
-  background sweeper, same worker convention as ClineAutoRefresh.
+  background sweeper, same worker convention as the earlier OAuth refresher.
 - The lifespan in ``server/app.py`` starts it when journaling is enabled
   and stops it at shutdown.
 """

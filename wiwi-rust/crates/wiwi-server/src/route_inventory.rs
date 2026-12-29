@@ -15,7 +15,7 @@
 //! * The v1 surface per AGENTS.md: 9 routes under /v1, plus the realtime
 //!   WebSocket endpoint (`WS /v1/realtime`, served on GET).
 //! * The SPA's calls (web/src): every /admin, /auth, /public path listed in
-//!   web/src/api/*, including the cline/hermes OAuth flows and
+//!   web/src/api/*, including the hermes OAuth flows and
 //!   /admin/stream (live SSE log tail).
 
 /// One expected route: (HTTP method, path pattern).
@@ -109,33 +109,12 @@ pub fn expected_routes() -> Vec<ExpectedRoute> {
         // ---- admin: backup (admin_backup.py) ----------------------------------
         route("GET", "/admin/backup"),
         route("POST", "/admin/backup/import"),
-        // ---- admin: cline settings (admin_cline_settings.py) ------------------
-        route("GET", "/admin/cline/models"),
-        route("GET", "/admin/cline/settings"),
-        route("PUT", "/admin/cline/settings"),
-        route(
-            "DELETE",
-            "/admin/cline/settings/default-models/{model_id:path}",
-        ),
-        // ---- admin: cline oauth (cline_oauth.py, SPA: /admin/cline/oauth/*) ---
-        route("GET", "/admin/cline/oauth/status"),
-        route("POST", "/admin/cline/oauth/connect"),
-        route("POST", "/admin/cline/oauth/auto-connect"),
-        route("POST", "/admin/cline/oauth/login-url"),
-        route("DELETE", "/admin/cline/oauth/disconnect"),
-        route("POST", "/admin/cline/oauth/refresh"),
         // ---- admin: hermes oauth (hermes_oauth.py, SPA: /admin/hermes/oauth/*)
         route("GET", "/admin/hermes/oauth/status"),
         route("POST", "/admin/hermes/oauth/device-code"),
         route("POST", "/admin/hermes/oauth/poll"),
         route("POST", "/admin/hermes/oauth/refresh"),
         route("DELETE", "/admin/hermes/oauth/disconnect"),
-        // ---- public: cline oauth browser redirect (cline_oauth.py) ------------
-        // Not admin-gated: the single-use `state` token in the query string is
-        // itself the secret. Registered by `routers::oauth::router`, merged
-        // separately in `app::create_app` (admin::router only carries the
-        // `/admin/cline/oauth/*` and `/admin/hermes/oauth/*` surfaces).
-        route("GET", "/cline/oauth/callback"),
     ];
     v
 }
@@ -158,7 +137,7 @@ mod tests {
     use super::*;
 
     /// Tripwire: the inventory must carry exactly the measured route counts
-    /// (10 v1 — 9 HTTP plus the realtime WebSocket endpoint — and 57 admin,
+    /// (10 v1 — 9 HTTP plus the realtime WebSocket endpoint — and 47 admin,
     /// per the Python parity script baseline). If a port adds or removes a
     /// route, this fails first — then update BOTH the Python inventory and
     /// this one in the same change.
@@ -167,12 +146,11 @@ mod tests {
         let (v1, admin) = expected_counts();
         assert_eq!(v1, 10, "v1 route count drifted from the Python baseline");
         assert_eq!(
-            admin, 57,
+            admin, 47,
             "admin route count drifted from the Python baseline"
         );
-        // Plus auth (5) + public (1) + health (1) + the public Cline OAuth
-        // browser-redirect callback (1, not admin-gated — see its push above).
-        assert_eq!(expected_routes().len(), 10 + 57 + 8);
+        // Plus auth (5) + public (1) + health (1).
+        assert_eq!(expected_routes().len(), 10 + 47 + 7);
     }
 
     /// No duplicate (method, path) pairs.

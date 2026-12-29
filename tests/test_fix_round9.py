@@ -273,16 +273,6 @@ def test_public_url_setting_exists():
     assert cfg.wiwi_settings.public_url == "https://wiwi.example.com"
 
 
-def test_request_base_does_not_honour_forwarded_host():
-    from wiwi.server.routers import cline_oauth as cline_oauth_router
-
-    src = inspect.getsource(cline_oauth_router)
-    block = src[src.index("def _request_base"):]
-    block = block[:block.index("def _cline_callback_redirect")]
-    assert "x-forwarded-host" not in block, (
-        "_request_base must not trust X-Forwarded-Host")
-
-
 # -- 7. playground keys bounded (#57) + password ceiling (#58) ---------------
 
 

@@ -6,7 +6,7 @@ admin starts a device-code session, opens the verification URL in a
 browser, and wiwi polls the token endpoint until approval. The access
 token lands on the provider's first pool key prefixed ``hermes:``
 (``HermesAdapter`` strips the prefix for the bearer); the refresh token is
-kept in the config store for on-demand refresh, mirroring the Cline flow.
+kept in the config store for on-demand refresh.
 
 Extracted verbatim from ``server/app.py`` (round 206): same paths, same
 status codes, same audit trail. The handlers close over per-app objects
@@ -179,8 +179,7 @@ def make_router(state, *, json_body, _err):
                     "hermes_oauth_bootstrap_db_write_failed provider=%s err=%s",
                     name, e)
             acct = state.router.providers[name]
-        # Stash the device code so /poll can exchange it; TTL 10 minutes,
-        # matching the Cline pending-session window.
+        # Stash the device code so /poll can exchange it; TTL 10 minutes.
         state.evict_expired_pending()
         token = secrets.token_urlsafe(24)
         state.oauth_pending[token] = {

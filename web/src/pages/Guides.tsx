@@ -192,7 +192,7 @@ export function GuidesPage() {
           <span className="bg-gradient-to-r from-white/70 to-white/20 bg-clip-text text-transparent">Every tool.</span>
         </h1>
         <p className="mt-6 max-w-2xl text-[15px] leading-relaxed text-[var(--admin-text-muted)]">
-          Swap the base URL, mint a virtual key, and the tools you already use — Claude Code, Cursor, Cline, LangChain —
+          Swap the base URL, mint a virtual key, and the tools you already use — Claude Code, Cursor, LangChain —
           speak to every model behind the gateway. Fastest setup: {fastest} minutes.
         </p>
         <div className="mt-8 max-w-2xl">

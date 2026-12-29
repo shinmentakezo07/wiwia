@@ -634,7 +634,6 @@ const PROVIDERS: { id: string; wire: Wire; note: string; src?: string }[] = [
   { id: "ifm", wire: "chat", note: "Replays reasoning_content on every assistant turn; effort rides chat_template_kwargs.", src: "/logos/ifm.svg" },
   { id: "anthropic", wire: "native", note: "Native Messages protocol, including opt-in prompt-cache breakpoints per deployment.", src: "/logos/anthropic.svg" },
   { id: "gemini", wire: "native", note: "Native generateContent.", src: "/logos/gemini.svg" },
-  { id: "cline", wire: "sse", note: "OAuth. The upstream has no non-streaming mode, so replies are reassembled for non-streaming callers.", src: "/logos/cline.svg" },
   { id: "opencode", wire: "sse", note: "OAuth or console key. Access depends on the request matching the current OpenCode client.", src: "/logos/opencode.svg" },
 ];
 
