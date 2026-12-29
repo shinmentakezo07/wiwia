@@ -1429,3 +1429,20 @@ and tool_result arms; Anthropic non-text system blocks
 turn (`anthropic_empty_message_dropped`); and the Responses decode-helper
 None-returns (`responses_unsupported_response_format`,
 `responses_unknown_tool_choice`). Tests: `tests/test_fix_round238.py`.
+
+**Rust twin (2026-12-29, AUDIT #807).** The `wiwi-rust` `wiwi-wire` crate
+now mirrors every arm as `tracing::debug!`/`tracing::warn!` with the same
+snake_case event names and structured fields (`block_type`/`reason`/
+`format_type`/`item_type`), so a decode drop is traceable on either backend.
+A new `test_capture.rs` module (`#[cfg(test)]`, the
+`structlog.testing.capture_logs` twin) records emitted events, and each
+Python event sequence was pinned empirically before the arms were ported.
+Regression tests: `openai_chat.rs` — 7 (`unknown_content_block_drop_is_logged`
+…), `anthropic_messages.rs` — 3 (`anthropic_prologue_drops_are_logged` …),
+`openai_responses.rs` — 3 (`responses_decode_drop_ladder_is_logged`,
+`responses_image_url_drop_reasons_match_python`,
+`responses_function_call_output_image_drops_are_logged`); `cargo test -p
+wiwi-wire` — 245 passed / 0 failed. Sites Python leaves silent stay silent in
+Rust (an item_images type-gate miss, a missing or explicit-null `tool_choice`,
+non-dict `text`/`format`), and the Completions codec remains loud on both
+sides — parity as designed.

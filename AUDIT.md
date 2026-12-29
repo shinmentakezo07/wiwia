@@ -50,6 +50,37 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — Rust wire codecs: UPDATE.md Round 238 drop logging ported (2026-12-29)
+
+**Section status:** fixed — #807 (found by the 2026-12-29 Python→Rust parity survey; the arms were ported the same day, with per-codec regression tests in the wiwi-wire crate).
+
+### 807. The Rust wire codecs have no twin of UPDATE.md Round 238's silent-drop debug logging
+
+**Severity:** ⚪ Low · **Status:** fixed — 2026-12-29
+**Files:** `wiwi/wire/openai_chat.py` (17 debug arms), `wiwi/wire/anthropic_messages.py` (19), `wiwi/wire/openai_responses.py` (13), `wiwi-rust/crates/wiwi-wire/src/openai_chat.rs:252` and `:334` (silent `continue; // malformed …` sites), `wiwi-rust/crates/wiwi-wire/src/anthropic_messages.rs:1331` (the crate's only Anthropic arm), `wiwi-rust/crates/wiwi-wire/src/openai_responses.rs:519,640,707,715,829` (the only ported arms)
+**Trigger & fix:** UPDATE.md Round 238 (commit 2486a81, 2026-12-24) named a per-codec structlog logger (`wiwi.wire.*`) and put a debug arm on every malformed or unsupported block drop in the Chat, Anthropic and Responses decoders, so silent None-drops became diagnosable. The Rust port kept the *dropping* behaviour (the None-drop contract is unchanged and correct) but not the logging: the whole wiwi-wire crate holds 4 `tracing::debug` + 2 `tracing::warn`, and `openai_chat.rs` — the busiest decoder — holds none, so a decode drop is invisible at any log level on the Rust backend while the same request through Python is traceable. The Completions codec stays loud on both sides (0 arms) — parity as designed. Fix sketch: mirror the ~40 missing arms as `tracing::debug!` with the same snake_case event names (`openai_chat_malformed_message_skipped`, `openai_chat_unsupported_content_block`, …) at each drop site — the crate already depends on `tracing`; behaviour changes by nothing.
+**Fix:** ported 2026-12-29. New `wiwi-rust/crates/wiwi-wire/src/test_capture.rs` (a thread-local tracing capture — the `structlog.testing.capture_logs` twin, behind `#[cfg(test)]` with a `tracing-subscriber` dev-dependency) made the Python event sequences empirically pinnable; the arms were then mirrored with the same event names and fields — Python-silent sites (a type-gate miss, a missing or explicit-null `tool_choice`, non-dict `text`/`format`) stay silent. Regression tests: `openai_chat.rs` 7 (`unknown_content_block_drop_is_logged` …), `anthropic_messages.rs` 3 (`anthropic_prologue_drops_are_logged` …), `openai_responses.rs` 3 (`responses_decode_drop_ladder_is_logged`, `responses_image_url_drop_reasons_match_python`, `responses_function_call_output_image_drops_are_logged`); `cargo test -p wiwi-wire` 245 passed / 0 failed, clippy `-D warnings` clean. The Completions codec stays loud on both sides — parity as designed.
+
+---
+
+## 🟡 Open — Python admin writes can leave live routing ahead of durable state (2026-12-29)
+
+**Section status:** open — #808, #809 (reproduced through the real HTTP surfaces with simulated `ConfigStore` failures; no fix has landed yet).
+
+### 808. Deployment, alias and provider-key mutations change live state before DB writes
+
+**Severity:** 🟡 Medium · **Status:** open
+**Files:** `wiwi/server/routers/admin_models.py:136-140,173-182,296-313`, `wiwi/server/routers/admin_providers.py:250-284,324-326,344-349`.
+**Trigger:** force `add_deployment`, `delete_deployment`, `set_setting("model_group_alias", ...)`, `update_key`, `add_key` or `delete_key` to raise after the request has been admitted. The corresponding handler returns 500 but has already attached/detached a deployment, replaced the live alias map, rotated/disabled/recovered a key, or added/removed a pool key. No audit row is written, a retry can return a misleading 409, and a restart restores the old database state. **Verification:** live ASGI repro returned 500 while `new-group` remained routable after failed add, disappeared after failed delete, the alias map contained `new-alias` instead of `old`, and key add/patch/delete all left their in-memory edits applied; restart reverted every case. Fix sketch: validate into locals, persist first, then mutate router/pool state (and only then audit), matching the provider PATCH path and the already-fixed #662 pattern.
+
+### 809. Deployment and provider-key add endpoints accept unbounded integer weights
+
+**Severity:** 🟡 Medium · **Status:** open
+**Files:** `wiwi/server/routers/admin_models.py:124-140`, `wiwi/server/routers/admin_providers.py:319-326`.
+**Trigger:** POST a deployment or provider key with `weight: 10**30`. `int()` accepts it, the live deployment/key is installed, then SQLite raises `OverflowError` binding the oversized SQL integer and the endpoint returns 500. The unpersisted deployment group remains live and blocks a corrected retry with 409; restart removes it. **Verification:** `POST /admin/model-groups/huge-group/deployments` with `weight: 10**30` returned 500 while `huge-group` remained in `router.groups` with weight `1000000000000000019884624838656`. Fix sketch: use the existing `integer(..., maximum=MAX_INT64)` validator before constructing or mutating the deployment/key, returning 400 and leaving no live side effect.
+
+---
+
 ## ✅ Fixed — wiwi-rust test flake: SWR stale_hits assertion raced the refresh store window (2026-12-29)
 
 **Section status:** fixed — #806 (test-only flakiness in the Rust port; the per-serve counter is product behavior and Python-parity — the hardened test is its own regression proof).

@@ -110,13 +110,45 @@ pub fn load_args(raw_args: &Value) -> Map<String, Value> {
 /// crash policy). An EMPTY url is not a reference to anything: returning an
 /// ImagePart for it sent a 4-byte "image" upstream (AUDIT #168).
 fn decode_image(url: &Value) -> Option<ir::ImagePart> {
-    let url = url.as_str()?;
+    let url = match url {
+        // The Python callers' or-ladder ends at "" (missing ⇒ empty); the
+        // Rust twins end at Null, so a missing url is an EMPTY reference,
+        // not a malformed one. Every drop is logged (round 238) so the
+        // loss is visible rather than silent.
+        Value::Null => {
+            tracing::debug!(
+                block_type = "image",
+                reason = "empty_url",
+                "responses_unsupported_content_block"
+            );
+            return None;
+        }
+        Value::String(s) => s.as_str(),
+        _ => {
+            tracing::debug!(
+                block_type = "image",
+                reason = "malformed_url",
+                "responses_unsupported_content_block"
+            );
+            return None;
+        }
+    };
     if url.is_empty() {
+        tracing::debug!(
+            block_type = "image",
+            reason = "empty_url",
+            "responses_unsupported_content_block"
+        );
         return None; // AUDIT #168
     }
     if let Some(rest) = url.strip_prefix("data:") {
         let (header, b64) = rest.split_once(',').unwrap_or((rest, ""));
         if b64.is_empty() {
+            tracing::debug!(
+                block_type = "image",
+                reason = "empty_data_url",
+                "responses_unsupported_content_block"
+            );
             return None; // empty data URL payload: not an image (AUDIT #168)
         }
         let mime = header.split(';').next().unwrap_or("");
@@ -148,14 +180,47 @@ fn decode_document(c: &Map<String, Value>) -> Option<ir::DocumentPart> {
     let raw = c
         .get("file_data")
         .filter(|v| truthy(v))
-        .or_else(|| c.get("file_url").filter(|v| truthy(v)))?;
-    let raw = raw.as_str()?; // non-string file ref: skip rather than 500
+        .or_else(|| c.get("file_url").filter(|v| truthy(v)));
+    let raw = match raw {
+        // The Python or-ladder ends at "" — a missing payload is "no
+        // payload", same as a non-string one (round 238).
+        None => {
+            tracing::debug!(
+                block_type = "input_file",
+                reason = "no_payload",
+                "responses_unsupported_content_block"
+            );
+            return None;
+        }
+        Some(v) => match v.as_str() {
+            Some(s) => s,
+            // non-string file ref: skip rather than 500
+            None => {
+                tracing::debug!(
+                    block_type = "input_file",
+                    reason = "no_payload",
+                    "responses_unsupported_content_block"
+                );
+                return None;
+            }
+        },
+    };
     if raw.is_empty() {
+        tracing::debug!(
+            block_type = "input_file",
+            reason = "no_payload",
+            "responses_unsupported_content_block"
+        );
         return None;
     }
     if let Some(rest) = raw.strip_prefix("data:") {
         let (header, b64) = rest.split_once(',').unwrap_or((rest, ""));
         if b64.is_empty() {
+            tracing::debug!(
+                block_type = "input_file",
+                reason = "empty_data_url",
+                "responses_unsupported_content_block"
+            );
             return None; // empty data URL payload: not a document
         }
         let mime = header.split(';').next().unwrap_or("");
@@ -217,7 +282,12 @@ fn item_images(item: &Map<String, Value>) -> Vec<ir::ImagePart> {
     for c in output {
         let co = match c.as_object() {
             Some(o) => o,
-            None => continue,
+            None => {
+                // Malformed block: skip rather than 500 on .get; the drop
+                // is logged so it is visible (round 238).
+                tracing::debug!("responses_malformed_content_block");
+                continue;
+            }
         };
         let ctype = co.get("type").and_then(Value::as_str);
         if !matches!(
@@ -383,7 +453,16 @@ fn decode_response_format(text_field: &Value) -> Option<ir::ResponseFormat> {
             })
         }
         Some("json_object") => Some(ir::ResponseFormat::JsonObject),
-        _ => None,
+        _ => {
+            // A structured-output format this codec cannot model is
+            // dropped: log it so the loss is visible rather than silent
+            // (round 238). A non-dict text/format never reaches here.
+            tracing::debug!(
+                format_type = ?fmt.get("type"),
+                "responses_unsupported_response_format"
+            );
+            None
+        }
     }
 }
 
@@ -494,8 +573,11 @@ pub fn decode_request(
         let item = match item {
             Value::Object(m) => m,
             // Malformed item: skip rather than 500 (same policy as the chat
-            // and anthropic codecs).
-            _ => continue,
+            // and anthropic codecs); the drop is logged (round 238).
+            _ => {
+                tracing::debug!("responses_malformed_input_item");
+                continue;
+            }
         };
         // `item.get("type", "message")` defaults only a MISSING key: a null
         // or non-string type matches no arm and lands in the warning branch,
@@ -528,11 +610,30 @@ pub fn decode_request(
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|t| t.as_object().map(decode_tool))
+                .filter_map(|t| {
+                    let to = match t.as_object() {
+                        Some(to) => to,
+                        None => {
+                            // A non-dict entry is not a tool: skip rather
+                            // than 500, and leave a trace (round 238).
+                            tracing::debug!("responses_malformed_tool_skipped");
+                            return None;
+                        }
+                    };
+                    Some(decode_tool(to))
+                })
                 .collect()
         })
         .unwrap_or_default();
-    let tool_choice = decode_tool_choice(get(body, "tool_choice"));
+    let tc_raw = get(body, "tool_choice");
+    let tool_choice = decode_tool_choice(tc_raw);
+    if tool_choice.is_none() && !tc_raw.is_null() {
+        // Nothing matched: the choice decodes to None, i.e. unconstrained,
+        // which is not what the caller asked for. Leave a trace (round 238).
+        // Missing and explicit-null both stay silent, like Python's
+        // 'tc_raw is not None' check.
+        tracing::debug!("responses_unknown_tool_choice");
+    }
 
     let raw_ptc = get(body, "parallel_tool_calls");
     let raw_reasoning = get(body, "reasoning");
@@ -621,7 +722,12 @@ fn decode_message_item(item: &Map<String, Value>, messages: &mut Vec<ir::Message
         for c in blocks {
             let co = match c.as_object() {
                 Some(o) => o,
-                None => continue, // malformed block: skip rather than 500
+                // Malformed block: skip rather than 500 on .get; the drop
+                // is logged so it is visible rather than silent (round 238).
+                None => {
+                    tracing::debug!("responses_malformed_content_block");
+                    continue;
+                }
             };
             // `c.get("type", default)` defaults only a MISSING key; a null
             // or non-string type matches no arm (Python's None).
@@ -2350,6 +2456,7 @@ impl Pipe<Option<i64>> for &Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_capture::{capture_events, CapturedEvent};
     use serde_json::json;
     use wiwi_streaming::deltas::*;
 
@@ -2450,6 +2557,172 @@ mod tests {
             ir::Part::Text(t) => &t.text,
             _ => panic!("expected a text part"),
         }
+    }
+
+    // -- decode: silent-drop logging (round 238 twin) ----------------------
+
+    /// Events whose tracing message equals `name`, in emission order.
+    fn logged<'e>(events: &'e [CapturedEvent], name: &str) -> Vec<&'e CapturedEvent> {
+        events.iter().filter(|e| e.message == name).collect()
+    }
+
+    /// The Python probe corpus for the drop ladder: one body touching every
+    /// silent-drop site. Field values mirror wiwi/wire/openai_responses.py
+    /// (block_type="image"/"input_file" plus reason=...; field-less
+    /// responses_malformed_* events).
+    #[test]
+    fn responses_decode_drop_ladder_is_logged() {
+        let body = m(json!({
+            "model": "m",
+            "input": [
+                7,
+                {"type": "banana"},
+                {"type": "message", "role": "user", "content": [
+                    7,
+                    {"type": "input_image", "image_url": 7},
+                    {"type": "input_image", "image_url": {"url": 7}},
+                    {"type": "input_image", "image_url": {"url": ""}},
+                    {"type": "input_image", "image_url": {"url": "data:image/png;base64,"}},
+                    {"type": "input_file", "file_data": 5},
+                    {"type": "input_file"},
+                    {"type": "input_file", "file_data": "data:application/pdf;base64,"},
+                    {"type": "input_audio", "input_audio": {"data": ""}},
+                    {"type": "future_block"},
+                ]},
+            ],
+            "tools": [7],
+            "tool_choice": "banana",
+            "text": {"format": {"type": "grammar"}},
+        }));
+        let (events, req) = capture_events(|| decode_request(&body, None).unwrap());
+        assert_eq!(req.messages.len(), 1);
+        let seq: Vec<&str> = events.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(
+            seq,
+            vec![
+                "responses_malformed_input_item",
+                "responses_unsupported_input_item",
+                "responses_malformed_content_block",
+                "responses_unsupported_content_block", // image x4
+                "responses_unsupported_content_block",
+                "responses_unsupported_content_block",
+                "responses_unsupported_content_block",
+                "responses_unsupported_content_block", // input_file x3
+                "responses_unsupported_content_block",
+                "responses_unsupported_content_block",
+                "responses_unsupported_content_block", // input_audio, future_block
+                "responses_unsupported_content_block",
+                "responses_malformed_tool_skipped",
+                "responses_unknown_tool_choice",
+                "responses_unsupported_response_format",
+            ]
+        );
+        // Four truthy non-string image_url values all log image/malformed_url.
+        let img: Vec<_> = logged(&events, "responses_unsupported_content_block")
+            .into_iter()
+            .filter(|e| e.field("reason") == Some("malformed_url"))
+            .collect();
+        assert_eq!(img.len(), 4);
+        assert!(img.iter().all(|e| e.field("block_type") == Some("image")));
+        // Documents: two no_payload then one empty_data_url, all input_file.
+        let docs: Vec<_> = logged(&events, "responses_unsupported_content_block")
+            .into_iter()
+            .filter(|e| e.field("block_type") == Some("input_file"))
+            .collect();
+        assert_eq!(docs.len(), 3);
+        let reasons: Vec<Option<&str>> = docs.iter().map(|e| e.field("reason")).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Some("no_payload"),
+                Some("no_payload"),
+                Some("empty_data_url")
+            ]
+        );
+        // The pre-existing audio/unknown-ctype arms fire WITHOUT a reason.
+        for bt in ["input_audio", "future_block"] {
+            let hits: Vec<_> = logged(&events, "responses_unsupported_content_block")
+                .into_iter()
+                .filter(|e| e.field("block_type") == Some(bt))
+                .collect();
+            assert_eq!(hits.len(), 1, "block_type {bt}");
+            assert!(hits[0].field("reason").is_none(), "block_type {bt}");
+        }
+        let warn = logged(&events, "responses_unsupported_input_item");
+        assert_eq!(warn.len(), 1);
+        assert!(warn[0].field("item_type").unwrap().contains("banana"));
+        for name in [
+            "responses_malformed_input_item",
+            "responses_malformed_content_block",
+            "responses_malformed_tool_skipped",
+            "responses_unknown_tool_choice",
+        ] {
+            assert_eq!(logged(&events, name).len(), 1, "{name}");
+        }
+        let rf = logged(&events, "responses_unsupported_response_format");
+        assert_eq!(rf.len(), 1);
+        assert!(rf[0].field("format_type").unwrap().contains("grammar"));
+    }
+
+    #[test]
+    fn responses_image_url_drop_reasons_match_python() {
+        let body = m(json!({
+            "model": "m",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image"},
+                {"type": "input_image", "image_url": ""},
+                {"type": "input_image", "image_url": "data:image/png;base64,"},
+                {"type": "input_image", "image_url": "https://x/y.png"},
+            ]}],
+        }));
+        let (events, req) = capture_events(|| decode_request(&body, None).unwrap());
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].parts.len(), 1);
+        assert!(matches!(req.messages[0].parts[0], ir::Part::Image(_)));
+        let hits = logged(&events, "responses_unsupported_content_block");
+        let reasons: Vec<Option<&str>> = hits.iter().map(|e| e.field("reason")).collect();
+        assert_eq!(
+            reasons,
+            vec![Some("empty_url"), Some("empty_url"), Some("empty_data_url")]
+        );
+        assert!(hits.iter().all(|e| e.field("block_type") == Some("image")));
+    }
+
+    #[test]
+    fn responses_function_call_output_image_drops_are_logged() {
+        let body = m(json!({
+            "model": "m",
+            "input": [{"type": "function_call_output", "call_id": "call_1", "output": [
+                7,
+                {"type": "input_image", "image_url": 7},
+                {"type": "input_image", "image_url": "data:image/png;base64,"},
+                {"type": "input_image"},
+            ]}],
+        }));
+        let (events, req) = capture_events(|| decode_request(&body, None).unwrap());
+        assert_eq!(req.messages.len(), 1);
+        let seq: Vec<&str> = events.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(
+            seq,
+            vec![
+                "responses_malformed_content_block",
+                "responses_unsupported_content_block",
+                "responses_unsupported_content_block",
+                "responses_unsupported_content_block",
+            ]
+        );
+        let reasons: Vec<Option<&str>> = events[1..].iter().map(|e| e.field("reason")).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Some("malformed_url"),
+                Some("empty_data_url"),
+                Some("empty_url")
+            ]
+        );
+        assert!(events[1..]
+            .iter()
+            .all(|e| e.field("block_type") == Some("image")));
     }
 
     // -- decode: shape ---------------------------------------------------

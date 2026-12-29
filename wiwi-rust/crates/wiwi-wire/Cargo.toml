@@ -13,3 +13,10 @@ thiserror = { workspace = true }
   tracing = { workspace = true }
   bytes = { workspace = true }
   parking_lot = { workspace = true }
+
+[dev-dependencies]
+# Test-only event capture — the Rust twin of structlog.testing.capture_logs
+# (round 238 / AUDIT #807).
+tracing-subscriber = { workspace = true }
+# Property-based stream-legality tests (the hypothesis twin).
+proptest = { workspace = true }

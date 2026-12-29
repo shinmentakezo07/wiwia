@@ -25,3 +25,9 @@ license.workspace = true
 
 [dev-dependencies]
   wiwi-config = { workspace = true }
+  # Property-based round-trip tests (the proptest twin of
+  # tests/test_property_roundtrip.py) decode what the adapters encode, so
+  # they need the wire codecs. Test-only: wiwi-wire does not depend on
+  # wiwi-providers, so there is no cycle.
+  wiwi-wire = { workspace = true }
+  proptest = { workspace = true }

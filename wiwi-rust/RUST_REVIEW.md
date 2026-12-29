@@ -7,8 +7,8 @@
 > (clippy noise + unused workspace deps) are resolved: `cargo fmt --check` and
 > `cargo clippy --workspace --all-targets -- -D warnings` are clean, anyhow
 > was dropped from the workspace manifest, and `wiwi-config` moved to
-> `wiwi-providers`' `[dev-dependencies]` (its only use there is the registry
-> coverage test). F6 is resolved: CI gained a `rust`
+> `wiwi-providers`' `[dev-dependencies]` (it now also carries the property
+> tests' `wiwi-wire` + `proptest`). F6 is resolved: CI gained a `rust`
 > job running all three gates (AUDIT #801). F2/F7 are largely resolved — the
 > router's lock-unwraps were already migrated to parking_lot, the gateway's
 > remaining std locks (`live_metadata`, `refresh_hooks`, pump

@@ -14,4 +14,7 @@ pub mod openai_chat;
 pub mod openai_completions;
 pub mod openai_responses;
 
+#[cfg(test)]
+pub mod test_capture;
+
 pub use common::*;

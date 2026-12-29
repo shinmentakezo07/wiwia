@@ -68,6 +68,22 @@ locally too before shipping — CI is a backstop, not a substitute.
 
 ## Port status and known gaps versus the Python
 
+* **Wire-codec drop logging (UPDATE.md Round 238 twin, AUDIT #807)** —
+  complete: every silent decode drop in the Chat, Anthropic and Responses
+  codecs emits a `tracing::debug!`/`warn!` carrying the same snake_case event
+  name and fields as the Python structlog arms (`block_type`/`reason`/
+  `format_type`/`item_type`); sites Python leaves silent stay silent, and the
+  Completions codec remains loud on both sides. Pinned by per-codec capture
+  tests — `src/test_capture.rs` is the `structlog.testing.capture_logs`
+  twin.
+* **Property-based round-trip tests (hypothesis twin)** — complete: the
+  Python `tests/test_property_roundtrip.py` invariants are ported to
+  proptest — `wiwi-wire/tests/prop_stream.rs` (property 6: stream-encoder
+  SSE legality) and `wiwi-providers/tests/prop_roundtrip.rs` (properties
+  1-5 and 7: text survives OpenAI/Anthropic encode→decode round-trips, no
+  `content: null` without `tool_calls`, OpenRouter's reasoning dialect and
+  `max_completion_tokens`, and a builtin tool never degrades to a
+  `function` entry on any provider surface).
 * **Hermes OAuth** — complete (device code → poll → refresh → disconnect) on
   top of `wiwi_providers::hermes_oauth`.
 * **`/v1/realtime`** WebSocket relay is complete: full admission before the

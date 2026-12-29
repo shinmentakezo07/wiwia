@@ -329,8 +329,22 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         Some(Value::Array(blocks)) => {
             let mut parts: Vec<ir::Part> = Vec::new();
             for b in blocks {
-                let Some(b) = b.as_object() else { continue };
+                let Some(b) = b.as_object() else {
+                    // Python twin (round 238): a dropped block must be visible.
+                    tracing::debug!(
+                        block_type = ?b.get("type"),
+                        "anthropic_unsupported_system_block"
+                    );
+                    continue;
+                };
                 if b.get("type").and_then(|v| v.as_str()) != Some("text") {
+                    // A non-text system block has no IR part and was
+                    // filtered out silently before; log the drop so it is
+                    // visible in a proxy log (round 238).
+                    tracing::debug!(
+                        block_type = ?b.get("type"),
+                        "anthropic_unsupported_system_block"
+                    );
                     continue;
                 }
                 parts.push(ir::Part::Text(ir::TextPart {
@@ -365,6 +379,8 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     let empty: Vec<Value> = Vec::new();
     for m in raw_messages.and_then(|v| v.as_array()).unwrap_or(&empty) {
         let Some(m) = m.as_object() else {
+            // Python twin (round 238): a dropped entry must be visible.
+            tracing::debug!("anthropic_malformed_message_skipped");
             continue; // malformed entry: skip rather than 500 on .get
         };
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
@@ -380,6 +396,8 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             Some(Value::Array(blocks)) => {
                 for b in blocks {
                     let Some(b) = b.as_object() else {
+                        // Python twin (round 238): reason="malformed".
+                        tracing::debug!(reason = "malformed", "anthropic_malformed_content_block");
                         continue; // malformed block: skip rather than 500 on .get
                     };
                     let Some(btype) = b.get("type").and_then(|v| v.as_str()) else {
@@ -388,6 +406,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                         // .endswith on it — which raised AttributeError and
                         // turned one junk block into a gateway 500. Skip like
                         // the guard above.
+                        tracing::debug!(
+                            reason = "malformed_type",
+                            "anthropic_malformed_content_block"
+                        );
                         continue;
                     };
                     decode_content_block(b, btype, &mut parts)?;
@@ -424,6 +446,11 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 role: ir::Role::Assistant,
                 parts: Vec::new(),
             });
+        } else {
+            // Nothing decoded from this entry and it is not the legal empty
+            // assistant turn: the whole message is dropped, so leave a trace
+            // rather than losing the turn invisibly (round 238).
+            tracing::debug!(role = role, "anthropic_empty_message_dropped");
         }
     }
 
@@ -437,6 +464,8 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     }
     for t in raw_tools.and_then(|v| v.as_array()).unwrap_or(&empty) {
         let Some(t) = t.as_object() else {
+            // Python twin (round 238): reason="malformed".
+            tracing::debug!(reason = "malformed", "anthropic_malformed_tool_skipped");
             continue; // junk entry: skip rather than crash the whole request
         };
         let ttype = t.get("type").and_then(|v| v.as_str());
@@ -446,7 +475,14 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // Only an absent or null type means "function tool with the
             // type omitted" (`ttype is None` in Python); any other
             // non-string is junk, so skip it.
-            Some(v) if !v.is_string() && !v.is_null() => continue,
+            Some(v) if !v.is_string() && !v.is_null() => {
+                // Python twin (round 238): reason="malformed_type".
+                tracing::debug!(
+                    reason = "malformed_type",
+                    "anthropic_malformed_tool_skipped"
+                );
+                continue;
+            }
             _ => {}
         }
         match ttype {
@@ -772,13 +808,26 @@ fn decode_content_block(
             }));
         }
         "image" => {
-            // `source or {}` only rescues falsy values; a falsy source yields
-            // an empty dict (which matches no source type) and a truthy
-            // non-dict source is skipped. Either way only an object source
-            // can emit an ImagePart.
-            if let Some(src) = b.get("source").and_then(|v| v.as_object()) {
-                decode_image_block(b, src, parts);
-            }
+            // Python: src = b.get("source") or {} — a falsy (or missing)
+            // source becomes an empty dict, which matches no source type and
+            // logs unknown_source_type; a truthy non-dict source is
+            // malformed_source (round 238).
+            let empty = Map::new();
+            let src = match b.get("source") {
+                Some(v) if py_truthy(v) => match v.as_object() {
+                    Some(o) => o,
+                    None => {
+                        tracing::debug!(
+                            block_type = "image",
+                            reason = "malformed_source",
+                            "anthropic_unsupported_content_block"
+                        );
+                        return Ok(());
+                    }
+                },
+                _ => &empty,
+            };
+            decode_image_block(b, src, parts);
         }
         "document" => {
             let empty = Map::new();
@@ -804,6 +853,12 @@ fn decode_content_block(
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                     else {
+                        // Python twin (round 238): the drop must be visible.
+                        tracing::debug!(
+                            block_type = "document",
+                            reason = "no_payload",
+                            "anthropic_unsupported_content_block"
+                        );
                         return Ok(()); // no payload: same junk as the image arm
                     };
                     let mime = match src.get("media_type") {
@@ -826,6 +881,12 @@ fn decode_content_block(
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                     else {
+                        // Python twin (round 238): the drop must be visible.
+                        tracing::debug!(
+                            block_type = "document",
+                            reason = "no_url",
+                            "anthropic_unsupported_content_block"
+                        );
                         return Ok(());
                     };
                     parts.push(ir::Part::Document(ir::DocumentPart {
@@ -868,7 +929,15 @@ fn decode_content_block(
                         cache_control: cache_control_of(b.get("cache_control")),
                     }));
                 }
-                _ => {}
+                _ => {
+                    // Python twin (round 238): an unknown document source
+                    // type has no IR part.
+                    tracing::debug!(
+                        block_type = "document",
+                        reason = "unknown_source_type",
+                        "anthropic_unsupported_content_block"
+                    );
+                }
             }
         }
         "tool_use" => {
@@ -1032,13 +1101,35 @@ fn decode_content_block(
             };
             if let Some(Value::Array(items)) = b.get("content") {
                 for blk in items {
-                    let Some(blk) = blk.as_object() else { continue };
+                    let Some(blk) = blk.as_object() else {
+                        // Python twin (round 238): reason="malformed".
+                        tracing::debug!(
+                            block_type = "tool_result",
+                            reason = "malformed",
+                            "anthropic_unsupported_content_block"
+                        );
+                        continue;
+                    };
                     // Multimodal tool results: collect image blocks
                     // (base64/url/file sources) so providers with native
                     // image support can re-emit them.
                     if blk.get("type").and_then(|v| v.as_str()) == Some("image") {
                         let src = match blk.get("source") {
-                            Some(v) if py_truthy(v) => v.as_object(),
+                            Some(v) if py_truthy(v) => match v.as_object() {
+                                Some(o) => Some(o),
+                                None => {
+                                    // Python twin (round 238): a truthy
+                                    // non-dict source is malformed; the falsy
+                                    // path is the empty dict, which matches
+                                    // no source type and stays silent.
+                                    tracing::debug!(
+                                        block_type = "tool_result",
+                                        reason = "malformed_source",
+                                        "anthropic_unsupported_content_block"
+                                    );
+                                    continue;
+                                }
+                            },
                             _ => None,
                         };
                         let Some(src) = src else {
@@ -1071,6 +1162,12 @@ fn decode_content_block(
                                     .and_then(|v| v.as_str())
                                     .filter(|s| !s.is_empty())
                                 else {
+                                    // Python twin (round 238).
+                                    tracing::debug!(
+                                        block_type = "tool_result",
+                                        reason = "no_url",
+                                        "anthropic_unsupported_content_block"
+                                    );
                                     continue; // no URL: same junk as above
                                 };
                                 images.push(ir::ImagePart {
@@ -1085,6 +1182,12 @@ fn decode_content_block(
                                     .and_then(|v| v.as_str())
                                     .filter(|s| !s.is_empty())
                                 else {
+                                    // Python twin (round 238).
+                                    tracing::debug!(
+                                        block_type = "tool_result",
+                                        reason = "no_file_id",
+                                        "anthropic_unsupported_content_block"
+                                    );
                                     continue; // no file_id: no source at all
                                 };
                                 images.push(ir::ImagePart {
@@ -1168,7 +1271,12 @@ fn decode_content_block(
                 ..Default::default()
             }));
         }
-        _ => {}
+        _ => {
+            // Unknown content block type: the chain above has no catch-all,
+            // so a future beta block was dropped with no trace. Mirror the
+            // Responses codec's debug log (round 238).
+            tracing::debug!(block_type = btype, "anthropic_unsupported_content_block");
+        }
     }
     Ok(())
 }
@@ -1207,6 +1315,12 @@ fn decode_image_block(b: &Map<String, Value>, src: &Map<String, Value>, parts: &
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             else {
+                // Python twin (round 238): the drop must be visible.
+                tracing::debug!(
+                    block_type = "image",
+                    reason = "no_url",
+                    "anthropic_unsupported_content_block"
+                );
                 return; // no URL to fetch: same junk as above
             };
             parts.push(ir::Part::Image(ir::ImagePart {
@@ -1232,7 +1346,15 @@ fn decode_image_block(b: &Map<String, Value>, src: &Map<String, Value>, parts: &
                 ..ir::ImagePart::new()
             }));
         }
-        _ => {}
+        _ => {
+            // Python twin (round 238): an unknown source type — including
+            // the empty dict the falsy-source path yields — has no IR part.
+            tracing::debug!(
+                block_type = "image",
+                reason = "unknown_source_type",
+                "anthropic_unsupported_content_block"
+            );
+        }
     }
 }
 
@@ -2689,6 +2811,171 @@ mod tests {
     /// Decode a json! body into a Map and run decode_request.
     fn decode(v: Value) -> Result<ir::Request, DialectError> {
         decode_request(&map(v))
+    }
+
+    // -- tracing capture (round 238 / AUDIT #807) --------------------------
+
+    use crate::test_capture::capture_events;
+
+    #[test]
+    fn anthropic_prologue_drops_are_logged() {
+        // The prologue's Python events: a non-text system block, a non-dict
+        // system block, a non-dict message entry, and the empty non-assistant
+        // turn drop (round 238; sequence verified against
+        // wiwi/wire/anthropic_messages.py).
+        let (events, req) = capture_events(|| {
+            decode(json!({
+                "model": "m",
+                "system": [{"type": "future_block"}, 7],
+                "messages": ["junk", {"role": "user", "content": []}],
+            }))
+            .expect("well-formed body")
+        });
+        assert!(req.messages.is_empty(), "{:?}", req.messages);
+        let names: Vec<&str> = events.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "anthropic_unsupported_system_block",
+                "anthropic_unsupported_system_block",
+                "anthropic_malformed_message_skipped",
+                "anthropic_empty_message_dropped",
+            ],
+            "got: {events:?}"
+        );
+        assert!(events[0]
+            .field("block_type")
+            .is_some_and(|v| v.contains("future_block")));
+        assert!(events[1]
+            .field("block_type")
+            .is_some_and(|v| v.contains("None")));
+        assert!(events[3].field("role").is_some_and(|v| v.contains("user")));
+    }
+
+    #[test]
+    fn anthropic_content_block_drops_are_logged() {
+        // The block-decode ladder: malformed, malformed_type, then the
+        // image/document source dispatch. A missing image source logs
+        // unknown_source_type (Python's 'or {}' reaches the dispatch), a
+        // truthy non-dict source logs malformed_source; the base64-empty and
+        // file-no-file_id guards stay silent, as in Python (round 238).
+        let (events, req) = capture_events(|| {
+            decode(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    7,
+                    {"type": 5},
+                    {"type": "image", "source": 7},
+                    {"type": "image"},
+                    {"type": "image", "source": {"type": "url"}},
+                    {"type": "image", "source": {"type": "base64", "data": ""}},
+                    {"type": "image", "source": {"type": "file"}},
+                    {"type": "document", "source": 7},
+                    {"type": "document", "source": {"type": "base64"}},
+                    {"type": "document", "source": {"type": "url"}},
+                    {"type": "document", "source": {"type": "banana"}},
+                    {"type": "future_block"},
+                ]}],
+            }))
+            .expect("well-formed body")
+        });
+        // Every block dropped, so the turn itself is dropped too.
+        assert!(req.messages.is_empty(), "{:?}", req.messages);
+        let names: Vec<&str> = events.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "anthropic_malformed_content_block",
+                "anthropic_malformed_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_empty_message_dropped",
+            ],
+            "got: {events:?}"
+        );
+        assert_eq!(events[0].field("reason"), Some("malformed"));
+        assert_eq!(events[1].field("reason"), Some("malformed_type"));
+        for e in &events[2..5] {
+            assert!(e.field("block_type").is_some_and(|v| v.contains("image")));
+        }
+        assert_eq!(events[2].field("reason"), Some("malformed_source"));
+        assert_eq!(events[3].field("reason"), Some("unknown_source_type"));
+        assert_eq!(events[4].field("reason"), Some("no_url"));
+        for e in &events[5..8] {
+            assert!(e
+                .field("block_type")
+                .is_some_and(|v| v.contains("document")));
+        }
+        assert_eq!(events[5].field("reason"), Some("no_payload"));
+        assert_eq!(events[6].field("reason"), Some("no_url"));
+        assert_eq!(events[7].field("reason"), Some("unknown_source_type"));
+        assert!(events[8]
+            .field("block_type")
+            .is_some_and(|v| v.contains("future_block")));
+        assert_eq!(events[8].field("reason"), None);
+        assert!(events[9].field("role").is_some_and(|v| v.contains("user")));
+    }
+
+    #[test]
+    fn anthropic_tool_result_and_tools_drops_are_logged() {
+        // The tool_result inner image ladder and the tools-loop guards. The
+        // base64-empty and unknown-source-type guards stay silent here
+        // (Python's tool_result arm has no else), and the ToolResultPart
+        // still decodes (round 238).
+        let (events, req) = capture_events(|| {
+            decode(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        7,
+                        {"type": "image", "source": 7},
+                        {"type": "image", "source": {"type": "url"}},
+                        {"type": "image", "source": {"type": "file"}},
+                        {"type": "image", "source": {"type": "base64", "data": ""}},
+                        {"type": "image", "source": {"type": "banana"}}
+                    ]}
+                ]}],
+                "tools": ["junk", {"type": 7}],
+            }))
+            .expect("well-formed body")
+        });
+        assert_eq!(req.messages.len(), 1, "{:?}", req.messages);
+        let names: Vec<&str> = events.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_unsupported_content_block",
+                "anthropic_malformed_tool_skipped",
+                "anthropic_malformed_tool_skipped",
+            ],
+            "got: {events:?}"
+        );
+        let reasons: Vec<Option<&str>> = events[0..4].iter().map(|e| e.field("reason")).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Some("malformed"),
+                Some("malformed_source"),
+                Some("no_url"),
+                Some("no_file_id"),
+            ],
+            "got: {events:?}"
+        );
+        for e in &events[0..4] {
+            assert!(e
+                .field("block_type")
+                .is_some_and(|v| v.contains("tool_result")));
+        }
+        assert_eq!(events[4].field("reason"), Some("malformed"));
+        assert_eq!(events[5].field("reason"), Some("malformed_type"));
     }
 
     /// Parse encoder output into (event, data) pairs.

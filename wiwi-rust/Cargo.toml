@@ -44,6 +44,9 @@ clap = { version = "4", features = ["derive"] }
 sha2 = "0.10"
 hmac = "0.12"
 rand = "0.8"
+# Property-based tests — the proptest twin of the Python hypothesis suite
+# (tests/test_property_roundtrip.py).
+proptest = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 regex = "1"
 futures = "0.3"

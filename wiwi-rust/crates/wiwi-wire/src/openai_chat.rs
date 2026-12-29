@@ -147,31 +147,62 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
             }));
         }
         Some("image_url") => {
-            let url = c
-                .get("image_url")
-                .and_then(Value::as_object)
-                .and_then(|i| i.get("url"))
-                .and_then(Value::as_str);
-            let Some(url) = url else { return };
+            // Python: url = ia.get("url", "") if isinstance(ia, dict) else
+            // "" — a non-dict image_url object reads as an empty url, not a
+            // malformed one; only a present-but-non-string url is malformed
+            // (round 238).
+            let url: &str = match c.get("image_url").and_then(Value::as_object) {
+                Some(o) => match o.get("url") {
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(_) => {
+                        tracing::debug!(
+                            block_type = "image_url",
+                            reason = "malformed",
+                            "openai_chat_unsupported_content_block"
+                        );
+                        return;
+                    }
+                    None => "",
+                },
+                None => "",
+            };
             if url.starts_with("data:") {
-                if let Some((b64, mime)) = data_url(url, "image/png") {
-                    parts.push(ir::Part::Image(ir::ImagePart {
+                match data_url(url, "image/png") {
+                    Some((b64, mime)) => parts.push(ir::Part::Image(ir::ImagePart {
                         b64: Some(b64),
                         mime,
                         ..ir::ImagePart::new()
-                    }));
+                    })),
+                    None => tracing::debug!(
+                        block_type = "image_url",
+                        reason = "empty_data_url",
+                        "openai_chat_unsupported_content_block"
+                    ),
                 }
             } else if !url.is_empty() {
                 parts.push(ir::Part::Image(ir::ImagePart {
                     url: Some(url.to_string()),
                     ..ir::ImagePart::new()
                 }));
+            } else {
+                tracing::debug!(
+                    block_type = "image_url",
+                    reason = "empty_url",
+                    "openai_chat_unsupported_content_block"
+                );
             }
         }
         Some("input_audio") => {
             let ia = c.get("input_audio").and_then(Value::as_object);
             let data = ia.and_then(|a| a.get("data")).and_then(Value::as_str);
             let Some(data) = data.filter(|d| !d.is_empty()) else {
+                // Python: a non-dict input_audio object, or a payload that is
+                // not a non-empty string, is malformed (round 238).
+                tracing::debug!(
+                    block_type = "input_audio",
+                    reason = "malformed",
+                    "openai_chat_unsupported_content_block"
+                );
                 return;
             };
             let fmt = ia
@@ -202,6 +233,12 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
             // The Chat surface's own outbound document form. file_data may be
             // a data URL, a remote URL, or (files API) a bare file_id.
             let Some(cf) = c.get("file").and_then(Value::as_object) else {
+                // Python: a non-dict file object is malformed (round 238).
+                tracing::debug!(
+                    block_type = "file",
+                    reason = "malformed",
+                    "openai_chat_unsupported_content_block"
+                );
                 return;
             };
             if let Some(fid) = cf
@@ -220,15 +257,27 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             else {
+                // Python: neither file_id nor a usable payload → no_payload
+                // (round 238).
+                tracing::debug!(
+                    block_type = "file",
+                    reason = "no_payload",
+                    "openai_chat_unsupported_content_block"
+                );
                 return;
             };
             if fraw.starts_with("data:") {
-                if let Some((b64, mime)) = data_url(fraw, "application/pdf") {
-                    parts.push(ir::Part::Document(ir::DocumentPart {
+                match data_url(fraw, "application/pdf") {
+                    Some((b64, mime)) => parts.push(ir::Part::Document(ir::DocumentPart {
                         b64: Some(b64),
                         mime,
                         ..ir::DocumentPart::new()
-                    }));
+                    })),
+                    None => tracing::debug!(
+                        block_type = "file",
+                        reason = "empty_data_url",
+                        "openai_chat_unsupported_content_block"
+                    ),
                 }
             } else {
                 parts.push(ir::Part::Document(ir::DocumentPart {
@@ -237,7 +286,16 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
                 }));
             }
         }
-        _ => {}
+        _ => {
+            // Unknown content block type: dropped before, with no trace.
+            // Log it (debug, like the Responses codec's
+            // ``responses_unsupported_content_block``) so a future wire
+            // addition is visible instead of silently missing.
+            tracing::debug!(
+                block_type = ?c.get("type"),
+                "openai_chat_unsupported_content_block"
+            );
+        }
     }
 }
 
@@ -249,6 +307,8 @@ fn decode_tool_calls(
 ) -> Result<(), DialectError> {
     for tc in tool_calls {
         let Some(f) = tc.get("function").and_then(Value::as_object) else {
+            // Python twin (round 238): a dropped entry must be visible.
+            tracing::debug!("openai_chat_malformed_tool_call_skipped");
             continue; // malformed tool_call: skip rather than 500 on .get
         };
         // Some OpenAI-compatible gateways emit `arguments` as a JSON OBJECT
@@ -331,6 +391,8 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     let mut messages: Vec<ir::Message> = Vec::with_capacity(raw_messages.len());
     for m in &raw_messages {
         let Some(m) = m.as_object() else {
+            // Python twin (round 238): a dropped entry must be visible.
+            tracing::debug!("openai_chat_malformed_message_skipped");
             continue; // malformed entry: skip rather than 500 on .get
         };
         let role = role_of(m.get("role"));
@@ -369,8 +431,15 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             })),
             Some(Value::Array(items)) => {
                 for c in items {
-                    if let Some(c) = c.as_object() {
-                        decode_content_part(c, &mut parts);
+                    if let Some(co) = c.as_object() {
+                        decode_content_part(co, &mut parts);
+                    } else {
+                        // Python twin (round 238): block_type=None.
+                        tracing::debug!(
+                            block_type = ?c.get("type"),
+                            reason = "malformed",
+                            "openai_chat_unsupported_content_block"
+                        );
                     }
                 }
             }
@@ -433,29 +502,60 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                         .filter_map(|b| b.get("text").and_then(Value::as_str))
                         .collect();
                     for b in items {
-                        let Some(b) = b.as_object() else { continue };
+                        let Some(b) = b.as_object() else {
+                            // Python twin (round 238): block_type=None.
+                            tracing::debug!(
+                                block_type = ?b.get("type"),
+                                reason = "malformed",
+                                "openai_chat_unsupported_content_block"
+                            );
+                            continue;
+                        };
                         if b.get("type").and_then(Value::as_str) != Some("image_url") {
                             continue;
                         }
-                        let url = b
-                            .get("image_url")
-                            .and_then(Value::as_object)
-                            .and_then(|i| i.get("url"))
-                            .and_then(Value::as_str);
-                        let Some(url) = url else { continue };
+                        // The same ladder as the main image_url arm (round
+                        // 238): a non-dict image_url reads as empty, a
+                        // present-but-non-string url is malformed.
+                        let url: &str = match b.get("image_url").and_then(Value::as_object) {
+                            Some(o) => match o.get("url") {
+                                Some(Value::String(s)) => s.as_str(),
+                                Some(_) => {
+                                    tracing::debug!(
+                                        block_type = "image_url",
+                                        reason = "malformed",
+                                        "openai_chat_unsupported_content_block"
+                                    );
+                                    continue;
+                                }
+                                None => "",
+                            },
+                            None => "",
+                        };
                         if url.starts_with("data:") {
-                            if let Some((b64, mime)) = data_url(url, "image/png") {
-                                tool_images.push(ir::ImagePart {
+                            match data_url(url, "image/png") {
+                                Some((b64, mime)) => tool_images.push(ir::ImagePart {
                                     b64: Some(b64),
                                     mime,
                                     ..ir::ImagePart::new()
-                                });
+                                }),
+                                None => tracing::debug!(
+                                    block_type = "image_url",
+                                    reason = "empty_data_url",
+                                    "openai_chat_unsupported_content_block"
+                                ),
                             }
                         } else if !url.is_empty() {
                             tool_images.push(ir::ImagePart {
                                 url: Some(url.to_string()),
                                 ..ir::ImagePart::new()
                             });
+                        } else {
+                            tracing::debug!(
+                                block_type = "image_url",
+                                reason = "empty_url",
+                                "openai_chat_unsupported_content_block"
+                            );
                         }
                     }
                     if pieces.is_empty() {
@@ -532,9 +632,19 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // function object inline).
             None | Some(Value::Null) => "function",
             Some(Value::String(s)) => s.as_str(),
-            _ => continue,
+            // Python (round 238): tool_type=ttype if isinstance(ttype, str)
+            // else None — a non-string type logs None, not a repr. The lookup
+            // is hoisted out of the macro: a bare Value:: path inside a
+            // tracing field expression resolves against the macro's own
+            // tracing::field::Value trait, not serde_json's struct.
+            _ => {
+                let ttype = t.get("type").and_then(Value::as_str);
+                tracing::debug!(tool_type = ?ttype, "openai_chat_unsupported_tool_skipped");
+                continue;
+            }
         };
         if ttype != "function" {
+            tracing::debug!(tool_type = ttype, "openai_chat_unsupported_tool_skipped");
             continue;
         }
         let fn_ = match t.get("function").and_then(Value::as_object) {
@@ -543,7 +653,11 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             None if t.get("name").is_some_and(Value::is_string) => Some(t.clone()),
             None => None,
         };
-        let Some(fn_) = fn_ else { continue };
+        let Some(fn_) = fn_ else {
+            // Python twin (round 238): a dropped entry must be visible.
+            tracing::debug!("openai_chat_malformed_tool_skipped");
+            continue;
+        };
         let parameters = match fn_.get("parameters") {
             Some(Value::Object(o)) => o.clone(),
             _ => {
@@ -1167,6 +1281,251 @@ mod tests {
                 serde_json::from_str::<Value>(&data).expect("frame json")
             })
             .collect()
+    }
+
+    // -- tracing capture (round 238 / AUDIT #807) --------------------------
+
+    use crate::test_capture::{capture_events, CapturedEvent};
+
+    /// The captured events whose event name (the tracing message) matches.
+    fn logged<'e>(events: &'e [CapturedEvent], name: &str) -> Vec<&'e CapturedEvent> {
+        events.iter().filter(|e| e.message == name).collect()
+    }
+
+    #[test]
+    fn unknown_content_block_drop_is_logged() {
+        // The Python twin (test_fix_round238.py) asserts an unknown content
+        // block is logged rather than dropped silently; this is its Rust
+        // mirror over the tracing capture helper.
+        let (events, req) = capture_events(|| {
+            decode_request(&m(json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": [{"type": "future_block", "x": 1}]}
+                ],
+            })))
+            .expect("well-formed body")
+        });
+        assert_eq!(req.messages.len(), 1);
+        let hits = logged(&events, "openai_chat_unsupported_content_block");
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected exactly one drop trace, got: {events:?}"
+        );
+        assert_eq!(hits[0].level, tracing::Level::DEBUG);
+        assert_eq!(hits[0].target, "wiwi_wire::openai_chat");
+        assert!(
+            hits[0]
+                .field("block_type")
+                .is_some_and(|v| v.contains("future_block")),
+            "block_type must name the dropped block: {events:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_message_entry_is_logged() {
+        // Python twin: a non-dict entry in `messages` is skipped with a
+        // debug trace rather than 500ing on .get (round 238).
+        let (events, req) = capture_events(|| {
+            decode_request(&m(json!({
+                "model": "m",
+                "messages": ["junk", {"role": "user", "content": "hi"}],
+            })))
+            .expect("well-formed body")
+        });
+        assert_eq!(req.messages.len(), 1);
+        let hits = logged(&events, "openai_chat_malformed_message_skipped");
+        assert_eq!(hits.len(), 1, "expected one skip trace, got: {events:?}");
+    }
+
+    #[test]
+    fn image_url_drop_reasons_match_python() {
+        // Python's decode distinguishes an empty url, a non-dict image_url
+        // (which reads as url=""), a dict whose url is not a string, and a
+        // data URL with an empty payload: empty_url, empty_url, malformed,
+        // empty_data_url, in that order (round 238).
+        let (events, req) = capture_events(|| {
+            decode_request(&m(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": ""}},
+                    {"type": "image_url", "image_url": 7},
+                    {"type": "image_url", "image_url": {"url": 7}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
+                ]}]
+            })))
+            .expect("well-formed body")
+        });
+        // All four blocks drop; the empty-turn filler (the Python codec's
+        // "if not parts and role != 'assistant'" twin) is the only part.
+        assert_eq!(
+            req.messages[0].parts.len(),
+            1,
+            "{:?}",
+            req.messages[0].parts
+        );
+        match &req.messages[0].parts[0] {
+            ir::Part::Text(t) => assert!(t.text.is_empty()),
+            other => panic!("expected the empty-turn filler, got {other:?}"),
+        }
+        let hits = logged(&events, "openai_chat_unsupported_content_block");
+        assert_eq!(hits.len(), 4, "got: {events:?}");
+        let reasons: Vec<Option<&str>> = hits.iter().map(|e| e.field("reason")).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Some("empty_url"),
+                Some("empty_url"),
+                Some("malformed"),
+                Some("empty_data_url")
+            ],
+            "got: {events:?}"
+        );
+        for h in &hits {
+            assert!(h
+                .field("block_type")
+                .is_some_and(|v| v.contains("image_url")));
+        }
+    }
+
+    #[test]
+    fn malformed_content_item_is_logged() {
+        let (events, req) = capture_events(|| {
+            decode_request(&m(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [7, {"type": "text", "text": "hi"}]}]
+            })))
+            .expect("well-formed body")
+        });
+        let parts: usize = req.messages.iter().map(|m| m.parts.len()).sum();
+        assert_eq!(parts, 1, "the text part survives");
+        let hits = logged(&events, "openai_chat_unsupported_content_block");
+        assert_eq!(hits.len(), 1, "got: {events:?}");
+        assert_eq!(hits[0].field("reason"), Some("malformed"));
+        assert!(hits[0]
+            .field("block_type")
+            .is_some_and(|v| v.contains("None")));
+    }
+
+    #[test]
+    fn audio_and_file_drop_reasons_are_logged() {
+        // input_audio with a non-string payload, input_audio that is not an
+        // object, file that is not an object, file with no payload, and a
+        // file data URL with an empty payload (round 238).
+        let (events, req) = capture_events(|| {
+            decode_request(&m(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": 5}},
+                    {"type": "input_audio", "input_audio": 7},
+                    {"type": "file", "file": 7},
+                    {"type": "file", "file": {}},
+                    {"type": "file", "file": {"file_data": "data:application/pdf;base64,"}}
+                ]}]
+            })))
+            .expect("well-formed body")
+        });
+        // All five blocks drop; the empty-turn filler is the only part.
+        assert_eq!(
+            req.messages[0].parts.len(),
+            1,
+            "{:?}",
+            req.messages[0].parts
+        );
+        match &req.messages[0].parts[0] {
+            ir::Part::Text(t) => assert!(t.text.is_empty()),
+            other => panic!("expected the empty-turn filler, got {other:?}"),
+        }
+        let hits = logged(&events, "openai_chat_unsupported_content_block");
+        assert_eq!(hits.len(), 5, "got: {events:?}");
+        let reasons: Vec<Option<&str>> = hits.iter().map(|e| e.field("reason")).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Some("malformed"),
+                Some("malformed"),
+                Some("malformed"),
+                Some("no_payload"),
+                Some("empty_data_url")
+            ],
+            "got: {events:?}"
+        );
+    }
+
+    #[test]
+    fn tools_and_tool_calls_drops_are_logged() {
+        let (events, req) = capture_events(|| {
+            decode_request(&m(json!({
+                "model": "m",
+                "messages": [
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "function": 7}]}
+                ],
+                "tools": [{"type": 7}, {"type": "banana"}, {"type": "function"}]
+            })))
+            .expect("well-formed body")
+        });
+        assert!(req.tools.is_empty(), "all three tools must drop");
+        let unsupported = logged(&events, "openai_chat_unsupported_tool_skipped");
+        assert_eq!(unsupported.len(), 2, "got: {events:?}");
+        // A non-string type logs tool_type=None; a string logs it verbatim.
+        assert!(unsupported[0]
+            .field("tool_type")
+            .is_some_and(|v| v.contains("None")));
+        assert!(unsupported[1]
+            .field("tool_type")
+            .is_some_and(|v| v.contains("banana")));
+        assert_eq!(
+            logged(&events, "openai_chat_malformed_tool_skipped").len(),
+            1
+        );
+        assert_eq!(
+            logged(&events, "openai_chat_malformed_tool_call_skipped").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn tool_message_image_drops_are_logged() {
+        // The tool-message content loop's image blocks mirror the main
+        // image_url arm's reasons; a non-dict block logs block_type=None
+        // (Python round 238).
+        let (events, req) = capture_events(|| {
+            decode_request(&m(json!({
+                "model": "m",
+                "messages": [{"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "image_url", "image_url": {"url": ""}},
+                    {"type": "image_url", "image_url": {"url": 7}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}},
+                    7
+                ]}]
+            })))
+            .expect("well-formed body")
+        });
+        // The ToolResultPart is the only part; the four blocks dropped.
+        // Python scans tool-message list content twice — once in the generic
+        // content loop, once in the tool-specific image loop before "parts"
+        // is replaced — so the same 4-reason sequence appears twice (this
+        // ordering was verified against the Python twin, round 238).
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].parts.len(), 1);
+        let hits = logged(&events, "openai_chat_unsupported_content_block");
+        assert_eq!(hits.len(), 8, "got: {events:?}");
+        let seq = [
+            Some("empty_url"),
+            Some("malformed"),
+            Some("empty_data_url"),
+            Some("malformed"),
+        ];
+        let reasons: Vec<Option<&str>> = hits.iter().map(|e| e.field("reason")).collect();
+        for (i, r) in reasons.iter().enumerate() {
+            assert_eq!(*r, seq[i % 4], "got: {events:?}");
+        }
+        for (i, h) in hits.iter().enumerate() {
+            let bt = h.field("block_type").unwrap_or("");
+            let want = if i % 4 == 3 { "None" } else { "image_url" };
+            assert!(bt.contains(want), "got: {events:?}");
+        }
     }
 
     #[test]
