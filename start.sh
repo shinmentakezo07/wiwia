@@ -321,13 +321,16 @@ if [ "$BACKEND" = "rust" ]; then
     # as the Python CLI; `cargo run` would add its own noise, so run the binary
     # directly and keep the prefixed log stream.
     #
-    # wiwi-rust/.cargo/config.toml keeps the build cache under
-    # ~/.cache/cargo-target/wiwi-rust because Lightning Studio restarts wipe
-    # every directory named `target`. Prefer that binary; machines without
-    # the config fall back to the default ./target location.
+    # Where the build cache lives is machine-specific and intentionally not
+    # tracked in the repo: on this Studio the untracked global
+    # ~/.cargo/config.toml redirects builds to ~/.cache/cargo-target/_shared
+    # (Lightning restarts wipe every directory named `target`), anywhere else
+    # cargo uses the default ./target. Ask cargo where the binary landed
+    # instead of hardcoding a path; fall back to ./target if metadata fails.
     echo "==> Building Rust backend (cargo build -p wiwi-server --bin wiwi) ..."
     ( cd "$SCRIPT_DIR/wiwi-rust" && "$CARGO_BIN" build -p wiwi-server --bin wiwi )
-    RUST_BIN="$HOME/.cache/cargo-target/wiwi-rust/debug/wiwi"
+    RUST_TARGET_DIR="$(cd "$SCRIPT_DIR/wiwi-rust" && "$CARGO_BIN" metadata --format-version 1 --no-deps 2>/dev/null | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4 || true)"
+    RUST_BIN="${RUST_TARGET_DIR:-$SCRIPT_DIR/wiwi-rust/target}/debug/wiwi"
     if [ ! -x "$RUST_BIN" ]; then
         RUST_BIN="$SCRIPT_DIR/wiwi-rust/target/debug/wiwi"
     fi

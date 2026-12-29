@@ -50,6 +50,24 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — CI red on GitHub runners: Studio-absolute cargo target-dir, unfixable orjson advisories (2026-12-29)
+
+**Section status:** fixed — #804–#805 (CI workflow + cargo config only; no runtime defect in either backend).
+
+### 804. Tracked cargo config pinned build.target-dir to a Studio-absolute path, breaking every off-Studio build
+
+**Severity:** 🟠 High · **Status:** fixed — 2026-12-29
+**Files:** `wiwi-rust/.cargo/config.toml` (deleted), `start.sh:324`, `Dockerfile:56`
+**Trigger & fix:** the tracked `[build] target-dir = "/teamspace/studios/this_studio/.cache/cargo-target/wiwi-rust"` (from 0917e25) made every fresh clone try to create that absolute path — the new CI rust job (AUDIT #801) died at its clippy step with `failed to create directory /teamspace/... (Permission denied)` on the GitHub runner (`cargo fmt` passed because fmt never touches the target dir), and any non-root build off this Studio fails the same way; Docker builds only survived because the Dockerfile passes `--target-dir /src/target` explicitly. One dead end worth recording: rewriting the value to `~/.cache/...` does not work — cargo treats a `~`-prefixed `target-dir` as a literal relative path and builds into `./~/.cache/...` (verified via `cargo metadata` reporting `target_directory`); cargo does not expand `~` to `$HOME`. Fixed by deleting the tracked override entirely: restart safety on this Studio comes from the untracked global `$HOME/.cargo/config.toml`, which redirects every build to `.cache/cargo-target/_shared` (a path Lightning restarts do not wipe), and off-Studio the cargo default `wiwi-rust/target/` is correct. `start.sh` now asks `cargo metadata` for the target directory instead of hardcoding the old cache path (keeping the `wiwi-rust/target/debug/wiwi` fallback), and the Dockerfile comment no longer describes the deleted file.
+
+### 805. pip-audit failed the python CI gate on orjson advisories that have no fixed release, masking pytest
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-29
+**Files:** `.github/workflows/ci.yml:44` (python job, "Vulnerability audit (pip-audit)" step)
+**Trigger & fix:** orjson 3.13.0 — the newest release on PyPI, and what `pip install -e ".[dev]"` resolves to — carries eight advisories with **no fixed version published** (PYSEC-2026-4403/4404/4405/4406 plus GHSA-8w9h-qcf8-jg86/GHSA-gxwc-9pfr-x84p/GHSA-x24x-6cph-g679/GHSA-xx49-6mph-j9xm: hash-collision key substitution, two `dumps` heap-buffer overflows, a `loads` use-after-free); the locked 3.12.0 is affected identically, so there is nothing to upgrade to. The audit step went red in every run since 2026-12-27 and, running before pytest in the same job, masked the entire Python gate. Fixed: the step passes `--ignore-vuln` for exactly those eight ids with a comment; drop the flags as soon as a fixed orjson release ships. Every other advisory still fails the step.
+
+---
+
 ## ✅ Fixed — wiwi-rust test flakes: global heal counters, tracing interest-cache race (2026-12-28)
 
 **Section status:** fixed — #802–#803 (test-only flakiness in the Rust port; no runtime defect — the hardened tests are their own regression proof).

@@ -53,9 +53,9 @@ WORKDIR /src
 COPY wiwi-rust/ /src/
 # Build the Rust binary only when the requested backend is rust; otherwise the
 # stage still runs (the final stage COPYs from it unconditionally) but produces
-# an empty /out directory. wiwi-rust/.cargo/config.toml pins build.target-dir
-# to an absolute host path (the Lightning studio's cargo cache), so pass
-# --target-dir explicitly or the binary lands outside /src.
+# an empty /out directory. Pass --target-dir explicitly so the binary always
+# lands inside /src, even when the builder environment carries a global
+# cargo config that redirects the build cache elsewhere.
 RUN backend="$(printf '%s' "${WIWI_BACKEND:-python}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"; \
     case "$backend" in \
       rust|rs) cargo build --release --target-dir /src/target -p wiwi-server --bin wiwi ;; \

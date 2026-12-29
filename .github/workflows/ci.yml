@@ -41,8 +41,23 @@ jobs:
       - name: Dependency hygiene (deptry)
         run: deptry wiwi
 
+      # orjson 3.13.0 - the newest published release - carries eight
+      # advisories with no fixed version released yet (PYSEC-2026-4403/4404/
+      # 4405/4406 plus their GHSA aliases), so there is nothing to upgrade
+      # to: every installable orjson, including the 3.12.0 in uv.lock, is
+      # affected. Ignore exactly these eight ids until a fixed release lands,
+      # then drop the flags (AUDIT #805). Any other advisory still fails.
       - name: Vulnerability audit (pip-audit)
-        run: pip-audit --skip-editable
+        run: >
+          pip-audit --skip-editable
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln GHSA-8w9h-qcf8-jg86
+          --ignore-vuln GHSA-gxwc-9pfr-x84p
+          --ignore-vuln GHSA-x24x-6cph-g679
+          --ignore-vuln GHSA-xx49-6mph-j9xm
 
       - name: Pytest (parallel, random order)
         run: python3 -m pytest tests/ -q -n auto --benchmark-disable
