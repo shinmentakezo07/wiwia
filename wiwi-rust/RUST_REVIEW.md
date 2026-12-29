@@ -3,6 +3,31 @@
 **Date:** 2026-11-29 · **Method:** ecc:rust-patterns skill pass — all four cargo gates plus rubric-pattern greps
 **Reviewed:** the wiwi-rust workspace (16 members: 15 library crates + the wiwi bin; 98 src files, ~61k lines) at main @ cc379ec **plus the uncommitted WIP** (3 modified files, 2 new test dirs).
 
+> **Update 2026-12-28 — where the findings below stand now.** F1 (fmt) and F5
+> (clippy noise + unused workspace deps) are resolved: `cargo fmt --check` and
+> `cargo clippy --workspace --all-targets -- -D warnings` are clean, anyhow
+> was dropped from the workspace manifest, and `wiwi-config` moved to
+> `wiwi-providers`' `[dev-dependencies]` (its only use there is the registry
+> coverage test). F6 is resolved: CI gained a `rust`
+> job running all three gates (AUDIT #801). F2/F7 are largely resolved — the
+> router's lock-unwraps were already migrated to parking_lot, the gateway's
+> remaining std locks (`live_metadata`, `cline_refresh`/`refresh_hooks`, pump
+> `pending`) are finished in the 2026-12-28 pass — including the three
+> multi-line `.lock()` chains the first pass missed, which only surfaced when
+> clippy failed — and the guarded bare `unwrap()`s now carry `expect`
+> reasons. The surviving population is 23 sites, all safe-by-construction:
+> regex literal `LazyLock`s, `json!(...).as_object()` literals,
+> `HeaderValue::from_str` on numeric strings, all-static `Response::builder`
+> chains, and the `rposition`-guarded `events.remove(pos)` site. F3 was examined and deliberately left: every
+> `Result<_, String>` site terminates in a log line or an HTTP error body, and
+> no production code matches on those strings (the one substring-match in the
+> tree — signup's 409-vs-400 on `AuthError::Invalid("username already taken")`,
+> `routers/auth.rs:140` — mirrors the Python twin and is not one of these
+> signatures). While gating this pass, three flaky tests surfaced in
+> `wiwi-streaming` (process-global heal counters plus a tracing
+> interest-cache race) — fixed under AUDIT #802–#803. F4/F9 remain
+> opportunistic as written.
+
 ## Method note: the tree changed during the review
 
 state.rs was edited at 09:48 while the gates were running. Mid-review, state::tests::pooler_flag_and_scheme_aliases was red because normalize_db_url did not rewrite plain postgresql:// while the test demanded postgres://. The concurrent edit relaxed the assertion to a postgres *prefix* check — sqlx parses postgresql:// natively and open_db only branches on the prefix — and the final gate run is green. **Every number below is from the final, post-edit tree.**
