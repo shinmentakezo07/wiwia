@@ -50,6 +50,26 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — pushed CI red: Rust gate drift in 39a914a, and Python tests that pass only on a dev machine (2026-12-29)
+
+**Section status:** fixed — #810–#811 (test/tooling hygiene, no runtime defect in either backend — but the last four pushes to `main` all ran red CI because of them: the python job every time, the rust job starting with 39a914a).
+
+### 810. Commit 39a914a shipped unformatted Rust plus a clippy error, reddening the CI rust job
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-29
+**Files:** `wiwi-rust/crates/wiwi-server/src/backup.rs:1918` (clippy `collapsible_match` in `validate_settings`), `wiwi-rust/crates/wiwi-providers/src/hermes_auto_refresh.rs`, `wiwi-rust/crates/wiwi-server/tests/admin_gap_parity.rs`, `wiwi-rust/crates/wiwi-server/tests/admin_rest_parity.rs` (rustfmt drift).
+**Trigger:** the `rust` CI job runs `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` before any test. Commit 39a914a ("Remove Cline and WorkBuddy providers") was pushed with rustfmt drift in three files it touched (e.g. `refresh_key_now` needing re-collapse, the provider-name vec needing re-wrap) and a clippy 1.100 `collapsible_match` error in `validate_settings` (`"alert_rules" => { if !value.is_array() { … } }` — clippy wants the guard form). CI run 52468400806 for that push: **rust failure**, the job dying at the fmt/clippy gate before a single test executes, on a commit whose runtime behavior is fine.
+**Fix:** `cargo fmt` applied (the three drifted files reformatted, nothing semantic) and the `alert_rules` arm collapsed to a match guard — `"alert_rules" if !value.is_array() => { return Err(BackupError::new("settings.alert_rules must be a list")); }`. Full workspace gate re-verified after the fix: `cargo fmt --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` green including the new proptest suites (`wiwi-wire/tests/prop_stream.rs`, `wiwi-providers/tests/prop_roundtrip.rs`).
+
+### 811. Nine Python tests pass only on a dev machine: six need the gitignored SPA build, three need the redis extra CI never installs
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-29
+**Files:** `tests/test_fix_round171.py` (4 CI failures), `tests/test_fix_round197.py` (2), `tests/test_fix_round177.py:125,135` (3); root dependencies `.gitignore:66` (`wiwi/server/static/` — the built SPA is untracked, a clean checkout mounts only the committed logo) and `.github/workflows/ci.yml` (the python job installs `pip install -e ".[dev]"`, no `.[redis]` extra — so `build_response_cache`'s `import redis.asyncio` probe fails and it falls back to the memory backend with a warning).
+**Trigger:** the python CI job was red on every recent push while the suite was green on the dev machine — two independent hermeticity leaks. (a) round171/round197 mount the SPA through the default `wiwi/server/static/` and assert on its serving policy; a clean checkout has no `index.html`, so SPA routes answer a JSON 404 and the tests fail (`assert 404 == 200`, `'text/html' in 'application/json'`, or an empty assert). (b) round177's three backend-selection tests assert `isinstance(backend, RedisResponseCache)` after `create_app(..., redis_url="redis://127.0.0.1:6379/0")`; without the redis package the probe selects memory and the assert fails. Both pass locally only because this machine has a built SPA and the redis extra installed.
+**Fix:** the behaviors under test never depended on the bundle content or a live Redis, so the tests are now hermetic. round171's and round197's `client` fixtures build a synthetic static shell (`index.html` + `assets/app-abc123.js`) under `tmp_path` and point `WIWI_STATIC_DIR` at it — the same idiom as `tests/test_admin_api.py`; round171's `test_real_asset_keeps_default_cache_control` dropped its copytree-of-the-repo-build + skip (which never fired on CI: the directory exists there, only `index.html` doesn't) and now uses the fixture. round177's three redis-selection tests carry the `requires_redis_extra` skipif — the round 34 idiom (parent-first `importlib.util.find_spec` probe, because `find_spec("redis.asyncio")` raises when the parent is absent) — so they still run wherever the extra is installed and skip with a reason on CI. Verified both ways: with the real build parked out (exact clean-checkout conditions) the three files pass 28/28, and with the build restored they stay green.
+
+---
+
 ## ✅ Fixed — Rust wire codecs: UPDATE.md Round 238 drop logging ported (2026-12-29)
 
 **Section status:** fixed — #807 (found by the 2026-12-29 Python→Rust parity survey; the arms were ported the same day, with per-codec regression tests in the wiwi-wire crate).

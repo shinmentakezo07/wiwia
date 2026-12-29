@@ -45,7 +45,19 @@ model_list:
 
 
 @pytest.fixture
-async def client():
+async def client(tmp_path, monkeypatch):
+    # Hermetic static dir. The real build under wiwi/server/static is
+    # gitignored (only the logo is committed), so a clean checkout — the CI
+    # runner — mounts a static tree with no index.html and every test below
+    # 404s. The behavior under test is SPAStaticFiles serving policy
+    # (entry/fallback no-cache, asset 404), none of which depends on the
+    # bundle content, so a synthetic shell pins it everywhere (the same
+    # WIWI_STATIC_DIR idiom as tests/test_admin_api.py).
+    static = tmp_path / "static"
+    (static / "assets").mkdir(parents=True)
+    (static / "index.html").write_text("<html><body>wiwi spa shell</body></html>")
+    (static / "assets" / "app-abc123.js").write_text("console.log(1);")
+    monkeypatch.setenv("WIWI_STATIC_DIR", str(static))
     app = create_app(load_config_from_string(RELAY_CFG))
     async with LifespanManager(app):
         transport = httpx.ASGITransport(app=app)
@@ -103,39 +115,13 @@ async def test_missing_asset_is_a_real_404_not_the_html_fallback(client):
     assert "<html" not in r.text.lower()
 
 
-async def test_real_asset_keeps_default_cache_control(client, tmp_path):
+async def test_real_asset_keeps_default_cache_control(client):
     """Serve a real file next to a real asset and confirm only the HTML
     entry gets ``no-cache`` — the static machinery is untouched."""
-    import shutil
-    from pathlib import Path
+    entry = await client.get("/")
+    asset = await client.get("/assets/app-abc123.js")
 
-    static_src = Path(__file__).parent.parent / "wiwi" / "server" / "static"
-    if not static_src.is_dir():
-        pytest.skip("SPA build not present (wiwi/server/static)")
-
-    work = tmp_path / "static"
-    shutil.copytree(static_src, work)
-    (work / "assets").mkdir(exist_ok=True)
-    (work / "assets" / "app-abc123.js").write_text("console.log(1);")
-
-    import os
-
-    old = os.environ.get("WIWI_STATIC_DIR")
-    os.environ["WIWI_STATIC_DIR"] = str(work)
-    try:
-        app = create_app(load_config_from_string(RELAY_CFG))
-        async with LifespanManager(app):
-            transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport,
-                                         base_url="http://test") as c:
-                entry = await c.get("/")
-                asset = await c.get("/assets/app-abc123.js")
-    finally:
-        if old is None:
-            del os.environ["WIWI_STATIC_DIR"]
-        else:
-            os.environ["WIWI_STATIC_DIR"] = old
-
+    assert entry.status_code == 200, entry.text
     assert "no-cache" in _cc(entry), _cc(entry)
     assert "no-cache" not in _cc(asset), (
         f"hashed asset forced to revalidate: '{_cc(asset)}'")

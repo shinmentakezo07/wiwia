@@ -25,6 +25,7 @@ Two defects found auditing ``wiwi/cache/``:
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import time
 
 import httpx
@@ -99,11 +100,27 @@ def _entry(payload: bytes = b"{}") -> CacheEntry:
     return CacheEntry(payload=payload, stored_at=time.time())
 
 
+def _redis_extra_installed() -> bool:
+    # find_spec("redis.asyncio") raises when the parent package is absent,
+    # so probe the parent first.
+    try:
+        return (importlib.util.find_spec("redis") is not None
+                and importlib.util.find_spec("redis.asyncio") is not None)
+    except (ImportError, ValueError):
+        return False
+
+
+requires_redis_extra = pytest.mark.skipif(
+    not _redis_extra_installed(),
+    reason="requires the optional 'redis' extra (uv pip install -e '.[redis]')")
+
+
 # ---------------------------------------------------------------------------
 # 1. A non-positive TTL must not be fatal, and must mean "disabled"
 # ---------------------------------------------------------------------------
 
 
+@requires_redis_extra
 @pytest.mark.parametrize("ttl_s", [0, -5])
 def test_create_app_survives_nonpositive_ttl_with_redis(ttl_s):
     # The regression: this raised ValueError("ttl_s must be positive") before,
@@ -114,6 +131,7 @@ def test_create_app_survives_nonpositive_ttl_with_redis(ttl_s):
     assert backend.disabled is True
 
 
+@requires_redis_extra
 def test_control_positive_ttl_still_selects_redis():
     app = create_app(_cfg(60, redis_url="redis://127.0.0.1:6379/0"))
     backend = app.state.wiwi.response_cache
