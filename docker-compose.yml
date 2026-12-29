@@ -36,7 +36,13 @@ services:
       args:
         WIWI_BACKEND: ${WIWI_BACKEND:-python}
     ports: ["4000:4000"]
-    env_file: [.env]
+    # .env is gitignored, so a fresh clone has none: mark it optional or
+    # `docker compose up --build` fails before building ("env file ... not
+    # found"). When present it still passes every provider key through to the
+    # container; the explicit `environment:` entries below cover the defaults.
+    env_file:
+      - path: .env
+        required: false
     environment:
       # Which backend serves the gateway: `python` (default) or `rust`.
       # Switching backends needs a rebuild (`docker compose build`) because the
