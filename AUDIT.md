@@ -50,6 +50,42 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — wiwi-rust test flakes: global heal counters, tracing interest-cache race (2026-12-28)
+
+**Section status:** fixed — #802–#803 (test-only flakiness in the Rust port; no runtime defect — the hardened tests are their own regression proof).
+
+### 802. Process-global heal counters made the two heal-stats tests order-dependent in cargo's parallel harness
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-28
+**Files:** `wiwi-rust/crates/wiwi-streaming/src/partial_json.rs` (`record_heal`, new `#[cfg(test)]` `RECORD_HEAL_STATS` + `HealStatsRecorder`; tests `heal_stats_match_python_differential_table`, `heal_stats_overflow_records_once`)
+**Trigger & fix:** `record_heal` mutates a process-global counter while the two heal-stats tests assert on `reset_heal_stats(); repair_to_object(input); heal_stats()` — and every other repair-calling test in the crate writes the same global from cargo's parallel test threads without holding `HEAL_TEST_LOCK`. Measured 2/40 full-crate runs failing with foreign categories (`comma`, `trailing_garbage`) in the assertions. Rust-port-only: pytest runs tests sequentially in one thread, so the Python twin cannot hit it. Fixed: in test builds `record_heal` is thread-local opt-in (`RECORD_HEAL_STATS`, default off, RAII `HealStatsRecorder` held by the two stats tests alongside `HEAL_TEST_LOCK`); production builds record unconditionally.
+
+### 803. Tracing callsite interest-cache race could capture zero repair events
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-28
+**Files:** `wiwi-rust/crates/wiwi-streaming/src/partial_json.rs` (test `repair_to_object_emits_tool_args_repaired_debug_event`)
+**Trigger & fix:** tracing-core caches a callsite's `Interest` at its first fire, and with a single registered dispatcher the evaluation runs against the *firing thread's* default (`Rebuilder::JustOne`, tracing-core 0.1.36 `callsite.rs`). A parallel test firing the `tool_args_repaired` `debug!` callsite for the first time inside the window after this test's `set_default` caches `Interest::never` against that thread's `NoSubscriber`, so the event short-circuits and the test asserts on 0 events. Observed once across gate runs (142 passed, 1 failed). Fixed: the test's `Capture` subscriber answers `register_callsite` with `Interest::always()`, and the test calls `tracing::callsite::rebuild_interest_cache()` right after `set_default` so the callsite re-evaluates while `Capture` is the thread default.
+
+---
+
+## ✅ Fixed — docs and CI drift: stale provider lists, round numbering, Rust-port status, cargo CI job (2026-12-28)
+
+**Section status:** fixed — #800–#801 (documentation and CI workflow only; no runtime defect, so no regression test, per the #727 precedent).
+
+### 800. Root docs still described the removed WorkBuddy provider and stale measured facts
+
+**Severity:** ⚪ Low · **Status:** fixed — 2026-12-28 (commit "Refresh repository docs and OAuth expiry comments")
+**Files:** `knowledge.md` (provider list, round numbering, suite baseline, page counts); `wiwi/providers/token_expiry.py:3` and `wiwi-rust/crates/wiwi-providers/src/token_expiry.rs:4` (present-tense OAuth-provider lists); `rs.md` (port status line, §5 gap table).
+**Trigger & fix:** WorkBuddy was removed in `e97ce21`, but `knowledge.md` still advertised "13 outbound provider types … workbuddy" and both `token_expiry` docstrings said every OAuth provider wiwi supports is "(Cline, WorkBuddy, Hermes)" in the present tense; `knowledge.md` also pinned a stale round number (`test_fix_round194` → next 195; actual 238 → 239), a stale suite baseline (~4,000 tests; actual 4935 passed, 12 skipped, 2026-12-24) and volatile page counts; `rs.md`'s status line still said "apart from the five gaps in §6" although §5's items 2–5 were closed by the 2026-12-25→27 parity batches (AUDIT #728–#799). Fixed: all corrected; the `token_expiry` docstrings keep the *historical* WorkBuddy mention (the AUDIT #425-class defect was found there) while dropping the present-tense claim.
+
+### 801. No cargo job in CI for the Rust backend
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-28 (commit "Add Rust CI job and document its gates")
+**Files:** `.github/workflows/ci.yml` (new `rust` job); `wiwi-rust/README.md` (gates-in-CI note); `wiwi-rust/RUST_REVIEW.md` F6 (process finding).
+**Trigger & fix:** CI ran only the `python` and `web` jobs — `cargo fmt`/`clippy`/`test` never executed for a 15-crate, ~33k-line backend with ~1,100 tests, which is how F1-class drift (1,238 rustfmt hunks at the 2026-11-29 review) and F5-class clippy noise shipped unnoticed. Fixed: a `rust` job runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --no-fail-fast` on every push/PR. Both static gates verified locally on the pre-addition tree (fmt clean, clippy zero warnings — the 2026-12-27 parity batches had already cleared both).
+
+---
+
 ## ✅ Fixed — Rust port deep parity audit: gateway, settlement, backup, config and adapters (2026-12-27)
 
 **Section status:** fixed — #784–#799. Cargo fmt, clippy `-D warnings`, and workspace tests verified.

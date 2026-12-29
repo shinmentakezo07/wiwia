@@ -23,10 +23,51 @@ fn heal_counts() -> &'static Mutex<BTreeMap<String, i64>> {
     &HEAL_COUNTS
 }
 
+// Test-build opt-in for the process-wide heal counters. Cargo's parallel
+// harness runs sibling repair tests on other threads of this same process,
+// and their `record_heal` writes leak into the reset-then-assert windows
+// of the two heal-stats tests below (AUDIT #802). In test builds recording
+// is per-thread opt-in (default off); production builds record
+// unconditionally - everything in this block is `#[cfg(test)]`.
+#[cfg(test)]
+thread_local! {
+    static RECORD_HEAL_STATS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// RAII opt-in guard for `RECORD_HEAL_STATS`: the heal-stats tests hold
+/// this alongside `HEAL_TEST_LOCK` so only their own repairs reach the
+/// counters.
+#[cfg(test)]
+struct HealStatsRecorder;
+
+#[cfg(test)]
+impl HealStatsRecorder {
+    fn enable() -> Self {
+        RECORD_HEAL_STATS.with(|f| f.set(true));
+        HealStatsRecorder
+    }
+}
+
+#[cfg(test)]
+impl Drop for HealStatsRecorder {
+    fn drop(&mut self) {
+        RECORD_HEAL_STATS.with(|f| f.set(false));
+    }
+}
+
 /// Port of `_record_heal` — increment each distinct category by 1 per repair
 /// attempt (never per occurrence).
 fn record_heal(categories: &BTreeSet<String>) {
     if categories.is_empty() {
+        return;
+    }
+    // AUDIT #802: in test builds only threads holding HealStatsRecorder
+    // record (see RECORD_HEAL_STATS above), so parallel repair tests cannot
+    // pollute the heal-stats assertions; production builds record
+    // unconditionally.
+    #[cfg(test)]
+    if !RECORD_HEAL_STATS.with(|f| f.get()) {
         return;
     }
     let mut counts = heal_counts().lock();
@@ -1536,6 +1577,7 @@ mod tests {
     #[test]
     fn heal_stats_match_python_differential_table() {
         let _guard = HEAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rec = HealStatsRecorder::enable();
         // Differential expectations from Python `repair_to_object` +
         // `heal_stats()` (one fresh reset per input).
         let cases: &[(&str, &[(&str, i64)])] = &[
@@ -1641,6 +1683,13 @@ mod tests {
             }
         }
         impl tracing::Subscriber for Capture {
+            fn register_callsite(
+                &self,
+                _metadata: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::always()
+            }
+
             fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
                 metadata.level() <= &tracing::Level::DEBUG
             }
@@ -1665,6 +1714,14 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         {
             let _guard = set_default(Capture(Arc::clone(&events)));
+            // AUDIT #803: a callsite's interest is cached at its first
+            // fire, and with a single registered dispatcher the evaluation
+            // runs against the firing thread's default (tracing-core
+            // Rebuilder::JustOne). A parallel test firing this callsite for
+            // the first time inside the window after set_default therefore
+            // caches Interest::never against its own thread's NoSubscriber.
+            // Re-evaluate here, where Capture is the default.
+            tracing::callsite::rebuild_interest_cache();
             assert!(repair_to_object("{'é': 1}").is_some());
             assert!(repair_to_object("{\"a\": 1}").is_some());
         }
@@ -1686,6 +1743,7 @@ mod tests {
     #[test]
     fn heal_stats_overflow_records_once() {
         let _guard = HEAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rec = HealStatsRecorder::enable();
         reset_heal_stats();
         // Exceed a tiny injected heal budget while accumulating categories.
         let src = r#"{'a': 1, 'b': 2, 'c': 3, 'd': 4}"#;
