@@ -50,6 +50,18 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — wiwi-rust test flake: SWR stale_hits assertion raced the refresh store window (2026-12-29)
+
+**Section status:** fixed — #806 (test-only flakiness in the Rust port; the per-serve counter is product behavior and Python-parity — the hardened test is its own regression proof).
+
+### 806. cache_wiring SWR test pinned the per-serve stale_hits counter to exactly 1
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-29
+**Files:** `wiwi-rust/crates/wiwi-server/tests/cache_wiring.rs:365` (test `stale_entry_is_served_and_refreshed_once_in_the_background`)
+**Trigger & fix:** `stale_hits` counts every stale serve, not every stale entry — product behavior and Python parity (`wiwi/cache/response_cache.py:80` and `redis_cache.py:201` increment per serve; the Rust mirrors are `wiwi-rust/crates/wiwi-cache/src/response_cache.rs:130` and `redis_cache.rs:324`). The test serves one STALE response, then waits for the background refresh's *upstream call* (`up.calls == 2` — the mock counts at handler entry), then polls every 20 ms until it sees a HIT. But the entry only becomes fresh when the refresh *stores*, a moment after that call: a poll landing in between finds the old entry, is legitimately served STALE again, and bumps the counter to 2 while the per-key in-flight guard (`state.cache_refreshing` at `app.rs:1681`, mirroring Python's `state_._cache_refreshing` at `app.py:2831`) correctly dedupes so no second upstream call happens. The hardcoded `== 1` therefore holds only when the store wins the race against the first poll — under cargo's parallel harness it lost once (`left: Number(2)`, both load-bearing invariants green: `up.calls == 2` at 349/362 and the eventual HIT). Both isolated re-runs of the target passed 6/6 — the AUDIT #802–#803 harness class. Python's twin (`tests/test_fix_round237.py:235`) waits for the refresh worker to finish (`not state._cache_refreshing`) and never asserts the counter, so pytest is unaffected. Fixed: the assertion is now `stale_hits >= 1` — the first STALE serve is guaranteed by the header assertion above, and the counter-wiring coverage (that the stale path records the hit) is preserved — with the per-serve semantics documented at the site.
+
+---
+
 ## ✅ Fixed — CI red on GitHub runners: Studio-absolute cargo target-dir, unfixable orjson advisories (2026-12-29)
 
 **Section status:** fixed — #804–#805 (CI workflow + cargo config only; no runtime defect in either backend).

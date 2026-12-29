@@ -25,8 +25,10 @@
 > `routers/auth.rs:140` — mirrors the Python twin and is not one of these
 > signatures). While gating this pass, three flaky tests surfaced in
 > `wiwi-streaming` (process-global heal counters plus a tracing
-> interest-cache race) — fixed under AUDIT #802–#803. F4/F9 remain
-> opportunistic as written.
+> interest-cache race) — fixed under AUDIT #802–#803; a later gating pass
+> surfaced one more in `wiwi-server` (the SWR test's per-serve `stale_hits`
+> pin, which raced the refresh-store window) — fixed under AUDIT #806.
+> F4/F9 remain opportunistic as written.
 
 ## Method note: the tree changed during the review
 

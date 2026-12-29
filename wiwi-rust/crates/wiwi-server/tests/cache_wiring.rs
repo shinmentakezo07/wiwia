@@ -362,7 +362,15 @@ async fn stale_entry_is_served_and_refreshed_once_in_the_background() {
     assert_eq!(up.calls.load(Ordering::SeqCst), 2);
 
     let (_, stats) = admin(addr, Method::GET, "/admin/cache/stats", &[]).await;
-    assert_eq!(stats["stats"]["stale_hits"], 1);
+    // `stale_hits` is per-serve (Python parity: every stale serve counts),
+    // so a poll landing between the refresh's upstream call and its store
+    // is legitimately served STALE again — only the serve asserted above is
+    // guaranteed (AUDIT #806: `== 1` here was racy under cargo's parallel
+    // harness).
+    assert!(
+        stats["stats"]["stale_hits"].as_u64().unwrap_or(0) >= 1,
+        "the STALE serve must be recorded"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
