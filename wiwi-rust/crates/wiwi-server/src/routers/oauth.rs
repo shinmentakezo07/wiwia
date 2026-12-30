@@ -196,6 +196,67 @@ fn validate_hermes_device(device: &Map<String, Value>) -> Result<ValidatedDevice
     })
 }
 
+/// Create the placeholder Hermes account for a device-code login.
+///
+/// Persists the provider row and its placeholder pool key BEFORE the account
+/// enters the live router, matching `POST /admin/providers` (AUDIT #364):
+/// adding a provider must never be runtime-only. A failed DB write rolls the
+/// provider row back and answers 500, so no ghost account is left in memory
+/// to silently vanish on the next restart. Port of the bootstrap in
+/// `wiwi/server/routers/hermes_oauth.py`.
+async fn bootstrap_hermes_provider(state: &SharedState, provider: &str) -> Result<(), Response> {
+    let base_url = wiwi_router::default_base_url("hermes");
+    if let Some(store) = state.config_store().await {
+        if let Err(e) = store
+            .add_provider(
+                provider,
+                "hermes",
+                &base_url,
+                120.0,
+                &Map::new(),
+                true,
+                true,
+                None,
+            )
+            .await
+        {
+            return Err(err(500, "api_error", e.to_string()));
+        }
+        if let Err(e) = store
+            .add_key(
+                provider,
+                "default",
+                hermes_oauth::HERMES_PLACEHOLDER_SECRET,
+                1,
+                true,
+            )
+            .await
+        {
+            // Do not leave a keyless provider row behind either.
+            let _ = store.delete_provider(provider).await;
+            return Err(err(500, "api_error", e.to_string()));
+        }
+    }
+    let acct = Arc::new(ProviderAccount::new(
+        provider,
+        "hermes",
+        &base_url,
+        120.0,
+        Default::default(),
+        true,
+        true,
+        vec![ProviderKey::new(
+            "default",
+            hermes_oauth::HERMES_PLACEHOLDER_SECRET,
+            1,
+            true,
+        )],
+        None,
+    ));
+    state.router.upsert_provider(acct);
+    Ok(())
+}
+
 pub async fn hermes_device_code(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -254,48 +315,8 @@ pub async fn hermes_device_code(
         }
     };
     if existing.is_none() {
-        {
-            let base_url = wiwi_router::default_base_url("hermes");
-            let acct = Arc::new(ProviderAccount::new(
-                &provider,
-                "hermes",
-                &base_url,
-                120.0,
-                Default::default(),
-                true,
-                true,
-                vec![ProviderKey::new(
-                    "default",
-                    hermes_oauth::HERMES_PLACEHOLDER_SECRET,
-                    1,
-                    true,
-                )],
-                None,
-            ));
-            state.router.upsert_provider(acct.clone());
-            if let Some(store) = state.config_store().await {
-                let _ = store
-                    .add_provider(
-                        &provider,
-                        "hermes",
-                        &base_url,
-                        120.0,
-                        &Map::new(),
-                        true,
-                        true,
-                        None,
-                    )
-                    .await;
-                let _ = store
-                    .add_key(
-                        &provider,
-                        "default",
-                        hermes_oauth::HERMES_PLACEHOLDER_SECRET,
-                        1,
-                        true,
-                    )
-                    .await;
-            }
+        if let Err(resp) = bootstrap_hermes_provider(&state, &provider).await {
+            return resp;
         }
     }
     // Evict every expired pending session, whichever flow owns it.
@@ -751,5 +772,150 @@ mod hermes_validation_tests {
         let ok = validate_hermes_device(&d).unwrap();
         assert_eq!(ok.interval, 3);
         assert_eq!(ok.expires_in, 300);
+    }
+}
+
+#[cfg(test)]
+mod hermes_bootstrap_tests {
+    //! The device-code bootstrap must write the provider row and its
+    //! placeholder key to the DB BEFORE the account goes live: adding a
+    //! provider is never runtime-only, and a failed write leaves no ghost.
+
+    use super::bootstrap_hermes_provider;
+    use crate::app::SharedState;
+    use crate::state::AppState;
+
+    fn unique_db(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!(
+                "wiwi-oauth-bootstrap-{tag}-{}-{nanos}.db",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    async fn state_for(db_path: &str) -> SharedState {
+        let raw = format!(
+            "general_settings:\n\
+             \x20\x20master_key: 'sk-wiwi-master-test'\n\
+             \x20\x20database_url: 'sqlite+aiosqlite:///{db_path}'\n"
+        );
+        let config = wiwi_config::load_config_from_string(&raw).expect("config parses");
+        let state = AppState::new(config).expect("state builds");
+        state.init_db().await.expect("db initialises");
+        state
+    }
+
+    async fn names(state: &SharedState, sql: &str) -> Vec<String> {
+        let db = state.db().await.expect("db open");
+        db.fetch_all(sql, &[])
+            .await
+            .expect("query succeeds")
+            .into_iter()
+            .filter_map(|r| r.opt_text(0).ok().flatten())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bootstrap_persists_provider_and_key_before_going_live() {
+        let db = unique_db("ok");
+        let state = state_for(&db).await;
+        bootstrap_hermes_provider(&state, "hermes-new")
+            .await
+            .expect("bootstrap succeeds");
+
+        // Live immediately...
+        let acct = state
+            .router
+            .provider("hermes-new")
+            .expect("account is routable");
+        assert_eq!(acct.provider_type, "hermes");
+        assert_eq!(
+            acct.keys()[0].secret,
+            wiwi_providers::hermes_oauth::HERMES_PLACEHOLDER_SECRET
+        );
+
+        // ...and durable immediately — the rows exist without any restart.
+        assert_eq!(
+            names(
+                &state,
+                "SELECT name FROM providers WHERE name = 'hermes-new'"
+            )
+            .await,
+            vec!["hermes-new".to_string()]
+        );
+        assert_eq!(
+            names(
+                &state,
+                "SELECT label FROM provider_keys WHERE provider_name = 'hermes-new'"
+            )
+            .await,
+            vec!["default".to_string()]
+        );
+
+        // A fresh process over the same DB restores the account from those rows.
+        let restarted = state_for(&db).await;
+        let restored = restarted
+            .router
+            .provider("hermes-new")
+            .expect("restored after restart");
+        assert_eq!(restored.provider_type, "hermes");
+        assert_eq!(
+            restored.keys()[0].secret,
+            wiwi_providers::hermes_oauth::HERMES_PLACEHOLDER_SECRET
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_db_failure_leaves_no_ghost_provider() {
+        let db = unique_db("fail");
+        let state = state_for(&db).await;
+        state
+            .db()
+            .await
+            .expect("db open")
+            .execute(
+                "CREATE TRIGGER fail_provider_ins BEFORE INSERT ON providers \
+                 BEGIN SELECT RAISE(ABORT, 'forced provider insert failure'); END",
+                &[],
+            )
+            .await
+            .expect("trigger installs");
+
+        let status = bootstrap_hermes_provider(&state, "hermes-ghost")
+            .await
+            .expect_err("DB failure must be surfaced, not swallowed")
+            .status();
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            state.router.provider("hermes-ghost").is_none(),
+            "a failed persist must not leave a runtime-only provider behind"
+        );
+
+        state
+            .db()
+            .await
+            .expect("db open")
+            .execute("DROP TRIGGER fail_provider_ins", &[])
+            .await
+            .expect("trigger drops");
+        bootstrap_hermes_provider(&state, "hermes-ghost")
+            .await
+            .expect("retry succeeds");
+        assert!(state.router.provider("hermes-ghost").is_some());
+        assert_eq!(
+            names(
+                &state,
+                "SELECT name FROM providers WHERE name = 'hermes-ghost'"
+            )
+            .await
+            .len(),
+            1
+        );
     }
 }

@@ -645,6 +645,8 @@ export function ProvidersPage() {
       setBaseUrl("");
       setSecret("");
       void qc.invalidateQueries({ queryKey: ["providers"] });
+      void qc.invalidateQueries({ queryKey: ["provider-catalog"] });
+      void qc.invalidateQueries({ queryKey: ["model-groups"] });
     },
     onError: (e) => setError(e.message),
   });
@@ -1067,7 +1069,8 @@ export function ProvidersPage() {
             <Input value={secret} onChange={(e) => setSecret(e.target.value)} placeholder="sk-…" />
           </Field>
           <p className="text-[11px] text-[var(--admin-text-dim)]">
-            Runtime-only until restart: point a model group at this account in wiwi.yaml to persist it.
+            Saved to the database immediately — the account, its first key, and its routing
+            survive a restart.
           </p>
           {addProvider_.error && <ErrorText>{addProvider_.error.message}</ErrorText>}
           <div className="flex justify-end gap-2 pt-2">

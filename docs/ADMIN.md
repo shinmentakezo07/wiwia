@@ -65,7 +65,7 @@ Public front pages (unauthenticated, `PublicLayout`): Landing, Models catalog (`
 
 ## 5. Provider & key-pool management flow
 
-1. **Add provider**: Providers → Add (type from `/admin/provider-catalog`, name, base_url, credentials) → `POST /admin/providers`. For Hermes use the OAuth connect flow instead of raw keys.
+1. **Add provider**: Providers → Add (type from `/admin/provider-catalog`, name, base_url, credentials) → `POST /admin/providers`. The account row and its first key are written to the `providers`/`provider_keys` tables **before** the account becomes routable, so a created provider is durable immediately and survives a restart — a failed DB write answers 500 and leaves no in-memory account behind. For Hermes use the OAuth connect flow instead of raw keys (its device-code bootstrap persists the placeholder account the same way).
 2. **Key pool**: add multiple keys per provider with labels + weights; toggle/patch/delete individually; reveal secret (audit-logged).
 3. **Health states**: `active | cooling | invalid | disabled`, updated live from request outcomes; Dashboard/Providers pages reflect cooldowns via SSE.
 4. **Model deployments**: Models → group → add deployment (provider + model_id + weight); WRR and failover pick these up on the next request. Edits are durable: weight changes and detaches are written to the `deployments` table (`detached=1` tombstones a detach), and a DB row overrides the YAML `model_list` entry for the same group/provider/model on restart.

@@ -63,6 +63,19 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — adding a provider always persists to the database immediately (2026-12-30)
+
+**Section status:** fixed — #814 (the Hermes OAuth bootstrap could leave a runtime-only provider behind, and the console still told operators new accounts were "Runtime-only until restart").
+
+### 814. Provider creation could stay runtime-only: Hermes OAuth bootstrap swallowed DB failures and the console claimed runtime-only persistence
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-30
+**Files:** `wiwi/server/routers/hermes_oauth.py:152-183` (bootstrap inserted the placeholder `ProviderAccount` into `state.router.providers` first, then wrote the DB inside a `try/except Exception` that only logged `hermes_oauth_bootstrap_db_write_failed`), `wiwi-rust/crates/wiwi-server/src/routers/oauth.rs:207-264` (same order, with `let _ = store.add_provider(...)` / `add_key(...)` discarding the `Result`), `web/src/pages/Providers.tsx:1071-1073` (the Add-provider dialog said "Runtime-only until restart: point a model group at this account in wiwi.yaml to persist it", contradicting `POST /admin/providers`, which has persisted first since AUDIT #364).
+**Trigger:** `POST /admin/hermes/oauth/device-code?provider=<new>` for a provider name not yet in the router while a `ConfigStore` write fails (`add_provider`, or the follow-up `add_key`). The handler answered 200 and left the placeholder account live in the router while the DB held no provider row — or a keyless provider row when only the key write failed — so the account vanished on the next restart and the operator had no signal. Separately, the Add-provider dialog told operators the same thing was expected even for the already-durable `POST /admin/providers` path.
+**Fix:** both backends' bootstrap now persists the provider row + placeholder key BEFORE the account enters the live router (Python inline block in `hermes_oauth.py`; Rust `bootstrap_hermes_provider` in `oauth.rs`), rolling the provider row back and failing the request with 500 if either write fails — no ghost account, no runtime-only provider. `web/src/pages/Providers.tsx` now states the account, its first key and its routing are saved to the database immediately, and the add mutation invalidates `providers`, `provider-catalog` and `model-groups` so the ledger and catalog reflect it at once. `docs/ADMIN.md` §5 step 1 documents the ordering. Regression: `tests/test_fix_round241.py` (created-provider rows read straight from SQLite while the app still runs and survive a restart; Hermes bootstrap `add_provider`/`add_key` failure leaves no in-memory or DB provider; console copy no longer claims runtime-only) and the `hermes_bootstrap_tests` unit tests in `wiwi-rust/crates/wiwi-server/src/routers/oauth.rs`.
+
+---
+
 ## ✅ Fixed — clippy version skew reddened the local Rust gate in the ported property test (2026-12-30)
 
 **Section status:** fixed — #812 (tooling hygiene, no runtime defect in either backend; the committed expression fails clippy 1.93's nonminimal_bool while CI's newer clippy accepts it, so the gate is red only on the 1.93-class toolchain).

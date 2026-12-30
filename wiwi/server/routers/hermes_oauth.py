@@ -159,25 +159,32 @@ def make_router(state, *, json_body, _err):
             # to no credential, so it would send ``Authorization: Bearer
             # pending`` — one guaranteed upstream 401 per cycle, forever.
             name = provider
-            base_url = None
+            base_url = _default_base_url("hermes")
             label = "default"
             secret = hermes_oauth.HERMES_PLACEHOLDER_SECRET
+            # Persist the account and its placeholder key BEFORE the account
+            # becomes routable, matching POST /admin/providers (AUDIT #364):
+            # adding a provider must never be runtime-only. A failed DB write
+            # rolls the provider row back and fails the request, so no ghost
+            # account (with a plaintext placeholder key) is left in memory to
+            # silently vanish on the next restart. This branch only runs when
+            # the account is absent from the router, which is built from the
+            # DB at startup — so the DB has no such row and this is a genuinely
+            # new account.
+            if state.config_store:
+                try:
+                    await state.config_store.add_provider(
+                        name, "hermes", base_url)
+                    await state.config_store.add_key(name, label, secret)
+                except Exception:
+                    # Do not leave a keyless provider row behind either.
+                    with contextlib.suppress(Exception):
+                        await state.config_store.delete_provider(name)
+                    raise
             state.router.providers[name] = ProviderAccount(
                 name=name, provider_type="hermes",
-                base_url=base_url or _default_base_url("hermes"),
+                base_url=base_url,
                 keys=[ProviderKey(label=label, secret=secret)])
-            try:
-                if state.config_store:
-                    # This branch only runs when the account is absent from the
-                    # router, which is built from the DB at startup — so the DB
-                    # has no such row and this is a genuinely new account.
-                    await state.config_store.add_provider(
-                        name, "hermes", base_url or _default_base_url("hermes"))
-                    await state.config_store.add_key(name, label, secret)
-            except Exception as e:  # noqa: BLE001 — YAML/DB path varies; in-memory is enough
-                structlog.get_logger("wiwi.hermes_oauth").warning(
-                    "hermes_oauth_bootstrap_db_write_failed provider=%s err=%s",
-                    name, e)
             acct = state.router.providers[name]
         # Stash the device code so /poll can exchange it; TTL 10 minutes.
         state.evict_expired_pending()
