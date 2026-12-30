@@ -50,6 +50,19 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — Rust IR arithmetic panicked on overflow (2026-12-30)
+
+**Section status:** fixed — #815 (latent panic in the Rust IR port; no Python twin defect, and no live request could reach it, but it contradicted the helpers' documented totality contract).
+
+### 815. Rust `inclusive_prompt`/`exclusive_prompt` panic on i64 overflow, violating their documented totality contract
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-30 (saturating arithmetic; regression in `wiwi-rust/crates/wiwi-ir/tests/prop_totality.rs::prompt_rebase_is_total`)
+**Files:** `wiwi-rust/crates/wiwi-ir/src/translation.rs:375-393` (`inclusive_prompt`, `exclusive_prompt`).
+**Trigger:** both helpers are documented "total by construction (AUDIT #682) ... junk degrades to 0 rather than raising mid-encode", and the Python twin honours that because Python ints are arbitrary-precision. The Rust port used bare `prompt + cached` / `prompt - cached` on `i64`, so any pair whose sum/difference leaves the i64 range aborts the request in a debug build (`attempt to add with overflow`) instead of returning. Only a synthetic `i64::MIN`/`i64::MAX` pair reaches it — real token counts are bounded by a context window — so this was latent, but it is the one place in `wiwi-ir` where the arithmetic contract and the code disagreed. Found by the new `prop_totality` proptest suite on its first run.
+**Fix:** `saturating_add`/`saturating_sub`. Saturation clamps a result that is already meaningless, which is strictly better than aborting the encode; no real input changes behaviour. The Python twin needed no change (it cannot overflow), and the golden conformance fixture records the in-range vectors both sides agree on.
+
+---
+
 ## ✅ Fixed — clippy version skew reddened the local Rust gate in the ported property test (2026-12-30)
 
 **Section status:** fixed — #812 (tooling hygiene, no runtime defect in either backend; the committed expression fails clippy 1.93's nonminimal_bool while CI's newer clippy accepts it, so the gate is red only on the 1.93-class toolchain).
