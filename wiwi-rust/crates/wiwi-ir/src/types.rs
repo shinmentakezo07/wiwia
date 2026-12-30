@@ -146,7 +146,7 @@ pub struct TextPart {
 }
 
 /// Port of `ImagePart`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImagePart {
     pub url: Option<String>,
     pub b64: Option<String>,
@@ -163,6 +163,28 @@ impl ImagePart {
         ImagePart {
             mime: "image/png".to_string(),
             ..Default::default()
+        }
+    }
+}
+
+impl Default for ImagePart {
+    /// Python's dataclass default is `mime="image/png"`, not `""`. The derive
+    /// cannot see that (it is a string literal, not `Default::default()`), so
+    /// it is written by hand here — the same reason `ToolResultPart` and
+    /// `GenParams` carry hand-written impls below.
+    ///
+    /// This matters because `ImagePart` is a `pub` struct: `..Default::default()`
+    /// at a construction site that forgot `mime` used to produce an empty mime,
+    /// which a wire encoder renders as `"mime": ""` and the upstream rejects.
+    /// Every in-tree site sets `mime` explicitly today, so this changes no
+    /// behaviour; it removes the landmine for the next caller.
+    fn default() -> Self {
+        ImagePart {
+            url: None,
+            b64: None,
+            mime: "image/png".to_string(),
+            file_id: None,
+            cache_control: None,
         }
     }
 }
@@ -270,7 +292,7 @@ pub struct ThinkingPart {
 }
 
 /// Port of `AudioPart` (reserved multimodal kind).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioPart {
     pub b64: Option<String>,
     pub mime: String,
@@ -285,8 +307,19 @@ impl AudioPart {
     }
 }
 
+impl Default for AudioPart {
+    /// Python's dataclass default is `mime="audio/wav"`; see `ImagePart`'s
+    /// hand-written impl for why the derive is not enough.
+    fn default() -> Self {
+        AudioPart {
+            b64: None,
+            mime: "audio/wav".to_string(),
+        }
+    }
+}
+
 /// Port of `DocumentPart`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentPart {
     pub b64: Option<String>,
     pub url: Option<String>,
@@ -305,6 +338,22 @@ impl DocumentPart {
         DocumentPart {
             mime: "application/pdf".to_string(),
             ..Default::default()
+        }
+    }
+}
+
+impl Default for DocumentPart {
+    /// Python's dataclass default is `mime="application/pdf"`; see
+    /// `ImagePart`'s hand-written impl for why the derive is not enough.
+    fn default() -> Self {
+        DocumentPart {
+            b64: None,
+            url: None,
+            mime: "application/pdf".to_string(),
+            name: None,
+            context: None,
+            file_id: None,
+            cache_control: None,
         }
     }
 }
@@ -351,7 +400,7 @@ impl Message {
 }
 
 /// Port of `Tool`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tool {
     pub name: String,
     pub description: String,
@@ -382,6 +431,29 @@ impl Tool {
             description: description.into(),
             parameters_json_schema,
             ..Default::default()
+        }
+    }
+}
+
+impl Default for Tool {
+    /// Python's dataclass default is `{"type": "object"}`, not an empty map.
+    /// The derive cannot express it, so it is written by hand — the same
+    /// reason `Tool::new` seeds the map. `wire/openai_responses.rs:363`
+    /// already documents this trap ("NOT `{}` — `Tool::default()`'s derive
+    /// would give an empty map").
+    fn default() -> Self {
+        let mut parameters_json_schema = Map::new();
+        parameters_json_schema.insert("type".to_string(), Value::String("object".to_string()));
+        Tool {
+            name: String::new(),
+            description: String::new(),
+            parameters_json_schema,
+            strict: None,
+            input_examples: None,
+            cache_control: None,
+            builtin: None,
+            builtin_config: None,
+            defer_loading: None,
         }
     }
 }
@@ -480,7 +552,7 @@ impl GenParams {
         {
             return None;
         }
-        if let Some(b) = coerce_int_value(self.thinking_budget) {
+        if let Some(b) = self.thinking_budget {
             return Some(b);
         }
         if let Some(e) = self.reasoning_effort.as_ref() {
@@ -568,12 +640,6 @@ pub fn coerce_int(value: &Value) -> Option<i64> {
         }
         _ => None,
     }
-}
-
-/// `coerce_int` over an already-typed optional integer (the IR-internal
-/// callsites): fractional floats are unusable, per the Python docstring.
-pub fn coerce_int_value(value: Option<i64>) -> Option<i64> {
-    value
 }
 
 /// Port of `thinking_budget_to_effort` — map a thinking token budget to the
@@ -767,5 +833,63 @@ mod tests {
         assert_eq!(coerce_int(&serde_json::json!(5)), Some(5));
         assert_eq!(coerce_int(&serde_json::json!(8000.0)), Some(8000));
         assert_eq!(coerce_int(&serde_json::json!(7.5)), None);
+    }
+
+    /// The four hand-written `Default` impls must match Python's dataclass
+    /// defaults. The derive would give `""` for each mime and `{}` for the
+    /// tool schema, which a wire encoder renders verbatim into an upstream
+    /// body the provider rejects. Python's values, for reference:
+    /// `ImagePart.mime="image/png"`, `AudioPart.mime="audio/wav"`,
+    /// `DocumentPart.mime="application/pdf"`, `Tool.parameters_json_schema=
+    /// {"type": "object"}`.
+    #[test]
+    fn defaults_match_python_dataclass_defaults() {
+        let image = ImagePart::default();
+        assert_eq!(image.mime, "image/png");
+        assert_eq!(image.url, None);
+        assert_eq!(image.b64, None);
+        assert_eq!(image.file_id, None);
+        assert!(image.cache_control.is_none());
+
+        let audio = AudioPart::default();
+        assert_eq!(audio.mime, "audio/wav");
+        assert_eq!(audio.b64, None);
+
+        let document = DocumentPart::default();
+        assert_eq!(document.mime, "application/pdf");
+        assert_eq!(document.name, None);
+        assert_eq!(document.context, None);
+
+        let tool = Tool::default();
+        assert_eq!(
+            tool.parameters_json_schema.get("type"),
+            Some(&Value::String("object".to_string())),
+            "Python defaults the schema to {{\"type\": \"object\"}}, not an empty map"
+        );
+        assert_eq!(tool.parameters_json_schema.len(), 1);
+        assert_eq!(tool.name, "");
+        assert_eq!(tool.description, "");
+        assert!(tool.strict.is_none());
+        assert!(tool.builtin.is_none());
+    }
+
+    /// `::new()` and `::default()` must not diverge — `new()` forwards to
+    /// `Default::default()` through struct update syntax, so a future edit to
+    /// one alone would silently split the two.
+    #[test]
+    fn constructors_agree_with_default() {
+        assert_eq!(ImagePart::new().mime, ImagePart::default().mime);
+        assert_eq!(AudioPart::new().mime, AudioPart::default().mime);
+        assert_eq!(DocumentPart::new().mime, DocumentPart::default().mime);
+        let via_new = Tool::new("t", "d");
+        let via_default = Tool {
+            name: "t".to_string(),
+            description: "d".to_string(),
+            ..Tool::default()
+        };
+        assert_eq!(
+            via_new.parameters_json_schema,
+            via_default.parameters_json_schema
+        );
     }
 }

@@ -191,8 +191,19 @@ Notable work and fixes found while porting:
 
 ## 5. Gaps — what was missing when the port landed
 
-> **Update 2026-12-28:** items 2–5 below are closed (the 2026-12-25→27 parity
-> batches, AUDIT #728–#799). Item 1 — test depth — remains open.
+> **Update 2026-12-30:** items 2–5 below are closed (the 2026-12-25→27 parity
+> batches, AUDIT #728–#799; re-verified against the tree on 2026-12-30 —
+> `wiwi-ratelimit` ships a real `RedisRateLimiter`, `routers/realtime.rs`
+> registers `/v1/realtime`, and `backup.rs` carries `rollups`/`responses` in
+> `BULK_SECTIONS`). Item 1 — test depth — remains open, but its highest-risk
+> slice is now covered: `wiwi-ir` has a **cross-language conformance gate**
+> (`tests/fixtures/ir_conformance.json`, 947 golden vectors generated from the
+> Python implementation by `scripts/gen_ir_conformance.py` and asserted by both
+> `tests/test_ir_conformance.py` and `crates/wiwi-ir/tests/conformance.rs`),
+> plus a proptest totality suite (`crates/wiwi-ir/tests/prop_totality.rs`).
+> That gate immediately found one latent panic (AUDIT #814). The remaining
+> depth gap is the per-round behaviour of the wire codecs and adapters, not the
+> IR vocabulary.
 
 | # | Gap | Impact | Size |
 |---|---|---|---|
