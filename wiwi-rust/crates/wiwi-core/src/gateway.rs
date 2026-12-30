@@ -1491,9 +1491,15 @@ impl Gateway {
         };
         let ping_s = self.router.settings.stream_ping_interval_s;
         // The gateway is dialect-agnostic; only the Anthropic wire defines a
-        // named `ping` event.
-        let ping_frame: Option<Vec<u8>> = if ctx.surface == Surface::Messages && ping_s > 0.0 {
-            Some(b"event: ping\ndata: {\"type\": \"ping\"}\n\n".to_vec())
+        // named `ping` event. The other three surfaces get the SSE-comment
+        // form the replay tail already sends in the same idle window, so an
+        // idle connection is kept alive there too (round 242).
+        let ping_frame: Option<Vec<u8>> = if ping_s > 0.0 {
+            Some(if ctx.surface == Surface::Messages {
+                b"event: ping\ndata: {\"type\": \"ping\"}\n\n".to_vec()
+            } else {
+                b": keep-alive\n\n".to_vec()
+            })
         } else {
             None
         };
@@ -3803,6 +3809,86 @@ mod tests {
         assert!(ctx.cost > 0.0);
         assert!(ctx.first_token_at.is_some());
         assert_eq!(ctx.attempts.len(), 1);
+    }
+
+    /// Round 242 — the live keep-alive covers every surface, not just
+    /// Messages. The ping frame used to be gated on `Surface::Messages`, so a
+    /// silent OpenAI-surface upstream left the client with no bytes at all and
+    /// an idle proxy could reap the connection. The other surfaces now get the
+    /// same SSE comment the replay tail already sends.
+    #[tokio::test]
+    async fn keep_alive_comment_fires_on_non_anthropic_surfaces() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            // Hold the body back for several ping intervals.
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let body = sse_body();
+            sock.write_all(format!("{:x}\r\n", body.len()).as_bytes())
+                .await
+                .unwrap();
+            sock.write_all(&body).await.unwrap();
+            sock.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        let base = format!("http://{addr}");
+
+        let providers = vec![wiwi_config::models::ProviderDef {
+            name: "p0".to_string(),
+            provider: wiwi_config::models::ProviderType::Openai,
+            base_url: Some(base),
+            timeout_s: Some(5.0),
+            extra_headers: Default::default(),
+            round_robin: true,
+            enabled: true,
+            keys: vec![key_def("k0")],
+            alias_id: None,
+        }];
+        let params: wiwi_config::models::DeploymentParams =
+            serde_json::from_value(json!({"provider": "p0", "model": "gpt-test"})).unwrap();
+        let model_list = vec![wiwi_config::models::ModelEntry {
+            model_name: "g".to_string(),
+            wiwi_params: params,
+        }];
+        let rs = wiwi_config::models::RouterSettings {
+            stream_ping_interval_s: 0.1,
+            ..Default::default()
+        };
+        let cfg = wiwi_config::models::WiwiConfig {
+            providers,
+            model_list,
+            router_settings: rs,
+            general_settings: GeneralSettings::default(),
+            wiwi_settings: WiwiSettings::default(),
+            cache_settings: CacheSettings::default(),
+            healer: HealerSettings::default(),
+            telemetry: TelemetrySettings::default(),
+            realtime: RealtimeSettings::default(),
+        };
+        let router = Arc::new(Router::new(&cfg).unwrap());
+        let gw = Gateway::new(router, cost_engine(), true);
+        let mut out = gw.stream(ctx(true));
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        while let Some(item) = out.rx.recv().await {
+            if let StreamItem::Frame(f) = item {
+                frames.push(f);
+            }
+        }
+        let _ = out.handle.await.unwrap();
+        assert!(
+            frames.iter().any(|f| f == b": keep-alive\n\n"),
+            "the keep-alive comment did not fire on the chat surface: {frames:?}"
+        );
     }
 
     #[tokio::test]

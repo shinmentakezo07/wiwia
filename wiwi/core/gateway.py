@@ -1375,8 +1375,20 @@ class Gateway:
         # The gateway is dialect-agnostic; only the Anthropic wire defines a
         # named ``ping`` event, so gate on the inbound surface rather than
         # leaking an encoder concept into the pump.
-        ping_frame = (b'event: ping\ndata: {"type": "ping"}\n\n'
-                      if ctx.surface == "messages" and ping_s > 0 else None)
+        #
+        # The other three surfaces used to get NOTHING in the same idle window
+        # (the frame was gated on the surface for the ping spelling only): a
+        # client waiting for a cold first token received no bytes at all and an
+        # idle proxy/ALB could still reap the connection. Every conforming SSE
+        # parser ignores a comment line, so those surfaces now get the same
+        # ``: keep-alive`` comment the replay tail already sends in this window
+        # (round 242).
+        if ping_s > 0:
+            ping_frame = (b'event: ping\ndata: {"type": "ping"}\n\n'
+                          if ctx.surface == "messages"
+                          else b": keep-alive\n\n")
+        else:
+            ping_frame = None
         # ``execute_with_retries`` returns once the pump reports ``ready``, which
         # the pump now holds until the upstream has produced its FIRST BODY BYTE
         # rather than its response headers (AUDIT #356). That is what lets a

@@ -50,6 +50,24 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — live-stream keep-alive covered only the Anthropic surface (2026-12-30)
+
+**Section status:** fixed — #818 (silent-idle connection on three of the four inbound surfaces; both backends).
+
+### 818. `ping_frame` was built only for `surface == "messages"`, so Chat / Responses / Completions streams emitted no bytes while waiting for a first token
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-30 (comment keep-alive on every surface)
+**Files:** `wiwi/core/gateway.py:1372-1386` (`ping_frame`), `wiwi-rust/crates/wiwi-core/src/gateway.rs:1492-1503`.
+**Trigger:** the keep-alive frame was gated on the inbound surface because only Anthropic's wire has a named `ping` event:
+```python
+ping_frame = (b'event: ping\ndata: {"type": "ping"}\n\n'
+              if ctx.surface == "messages" and ping_s > 0 else None)
+```
+On OpenAI Chat, OpenAI Responses and legacy Completions that left `_wait_timeout()` / `wait_timeout()` returning None, so a client waiting on a cold first token received no bytes at all — an idle proxy/ALB can reap the connection in exactly that window (the same failure the keep-alive exists to prevent for Messages). The replay tail already sends `: keep-alive\n\n` SSE comments to all four surfaces (`app.py:2663`, `app.rs:1221`); the live path did not.
+**Fix:** for a non-Anthropic surface, build the keep-alive as the SSE **comment** form (`: keep-alive\n\n`) on the same `stream_ping_interval_s` cadence; the Anthropic surface keeps its named `ping` event unchanged. Comments are ignored by every conforming SSE parser, so no client sees a change while the connection is kept alive. Regressions: `tests/test_fix_round242.py::test_keep_alive_comment_fires_on_the_openai_chat_surface` and `wiwi-rust/crates/wiwi-core/src/gateway.rs::gateway::tests::keep_alive_comment_fires_on_non_anthropic_surfaces` (both fail pre-fix, pass post-fix).
+
+---
+
 ## ✅ Fixed — oversized `Result` Err variant tripped clippy `result_large_err` in the Hermes OAuth bootstrap (2026-12-30)
 
 **Section status:** fixed — #817 (lint-level, no runtime defect; introduced by the #814 fix in commit 9705f20, the boxed Err changes nothing callers observe).
