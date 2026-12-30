@@ -229,6 +229,7 @@ def make_router(state, *, json_body, _err,
         if "weight" in body:
             try:
                 new_weight = max(1, integer(body["weight"], "weight",
+                                            maximum=MAX_INT64,
                                             allow_string=True))
             except ValueError as exc:
                 return _err(400, "invalid_request_error", str(exc), request)
@@ -246,19 +247,40 @@ def make_router(state, *, json_body, _err,
             new_secret = raw_secret
         diff: dict[str, Any] = {}
         if new_enabled is not None:
-            key.enabled = new_enabled
             diff["enabled"] = new_enabled
         if new_weight is not None:
-            key.weight = new_weight
             diff["weight"] = new_weight
         if new_secret is not None:
-            key.secret = new_secret
             diff["secret_updated"] = True
+            diff["reset_status"] = True
+        if body.get("reset_status") is True:
+            diff["reset_status"] = True
+        # Persist before touching the live key: a failed DB write must leave
+        # the pool exactly as it was (AUDIT #808).
+        if state.config_store:
+            try:
+                await state.config_store.update_key(
+                    name, label,
+                    weight=diff.get("weight"),
+                    enabled=diff.get("enabled"),
+                    # AUDIT #319: a YAML-defined key has no row, and the
+                    # fallback insert needs the live credential so the DB
+                    # override does not blank it at startup.
+                    secret=new_secret or key.secret)
+            except ConfigStoreNotFound:
+                _provider_log.warning(
+                    "provider_key_update_not_persisted", provider=name, label=label,
+                    reason="no DB row and no credential to seed one with")
+        if new_enabled is not None:
+            key.enabled = new_enabled
+        if new_weight is not None:
+            key.weight = new_weight
+        if new_secret is not None:
+            key.secret = new_secret
             # A fresh credential is not the one that failed, so it must not
             # inherit the retirement the old secret earned. Same reasoning as
             # ``reset_status``; the operator can still disable it explicitly.
             key.recover(force=True)
-            diff["reset_status"] = True
         if body.get("reset_status") is True:
             # The operator's explicit "this key is fine now". Clearing only
             # ``status``/``cooldown_until`` left ``err_count`` at its
@@ -269,21 +291,6 @@ def make_router(state, *, json_body, _err,
             # revives a terminal ``invalid`` too and clears the fail streak and
             # the WRR deficit, which is what "reset" has to mean here.
             key.recover(force=True)
-            diff["reset_status"] = True
-        if state.config_store:
-            try:
-                await state.config_store.update_key(
-                    name, label,
-                    weight=diff.get("weight"),
-                    enabled=diff.get("enabled"),
-                    # AUDIT #319: a YAML-defined key has no row, and the
-                    # fallback insert needs the live credential so the DB
-                    # override does not blank it at startup.
-                    secret=key.secret)
-            except ConfigStoreNotFound:
-                _provider_log.warning(
-                    "provider_key_update_not_persisted", provider=name, label=label,
-                    reason="no DB row and no credential to seed one with")
         await audit_admin(state, actor=actor.username, action="provider_key.update",
                           target=f"{name}/{label}", diff=diff,
                           provider=name, label=label, changed=len(diff))
@@ -315,13 +322,15 @@ def make_router(state, *, json_body, _err,
             return _err(409, "invalid_request_error",
                         f"key label '{label}' already exists", request)
         try:
-            weight = max(1, int(body.get("weight") or 1))
-        except (TypeError, ValueError):
+            weight = max(1, integer(body.get("weight") or 1, "weight",
+                                    maximum=MAX_INT64, allow_string=True))
+        except ValueError:
             return _err(400, "invalid_request_error", "weight must be an integer",
                         request)
-        acct.keys.append(ProviderKey(label=label, secret=secret, weight=weight))
+        # Persist before mutating the live pool (AUDIT #808).
         if state.config_store:
             await state.config_store.add_key(name, label, secret, weight)
+        acct.keys.append(ProviderKey(label=label, secret=secret, weight=weight))
         await audit_admin(state, actor=actor.username, action="provider_key.create",
                           target=f"{name}/{label}",
                           diff={"weight": weight},
@@ -339,12 +348,12 @@ def make_router(state, *, json_body, _err,
         if key is None:
             return _err(404, "not_found_error",
                         f"unknown key '{label}' on provider '{name}'", request)
-        acct.keys = [k for k in acct.keys if k.label != label]
         if state.config_store:
             # A key that exists only in ``wiwi.yaml`` has no row to delete, so
             # the store writes a ``detached`` tombstone that startup applies
             # (AUDIT #319) instead of the delete coming back on the next start.
             await state.config_store.delete_key(name, label)
+        acct.keys = [k for k in acct.keys if k.label != label]
         await audit_admin(state, actor=actor.username, action="provider_key.delete",
                           target=f"{name}/{label}",
                           provider=name, label=label)

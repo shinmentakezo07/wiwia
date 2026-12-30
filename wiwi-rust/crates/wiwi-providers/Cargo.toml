@@ -30,4 +30,8 @@ license.workspace = true
   # they need the wire codecs. Test-only: wiwi-wire does not depend on
   # wiwi-providers, so there is no cycle.
   wiwi-wire = { workspace = true }
+  wiwi-context = { workspace = true }
+  wiwi-cost = { workspace = true }
+  wiwi-router = { workspace = true }
+  wiwi-core = { workspace = true }
   proptest = { workspace = true }

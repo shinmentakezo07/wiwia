@@ -23,6 +23,7 @@ from wiwi.config import alias_value_eq, alias_value_to_json
 from wiwi.router.router import Deployment
 from wiwi.server.dependencies import AdminUser, CurrentUser, ORJSONResponse
 from wiwi.server.observability import audit_admin
+from wiwi.server.validation import MAX_INT64, integer
 
 
 def _dep_view(dep: Deployment, mono: float) -> dict[str, Any]:
@@ -122,8 +123,9 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
         if acct is None:
             return _err(404, "not_found_error", f"unknown provider '{pname}'", request)
         try:
-            weight = max(1, int(body.get("weight") or 1))
-        except (TypeError, ValueError):
+            weight = max(1, integer(body.get("weight") or 1, "weight",
+                                    maximum=MAX_INT64, allow_string=True))
+        except ValueError:
             return _err(400, "invalid_request_error", "weight must be an integer",
                         request)
         dep = Deployment(group=gname, provider=acct, model_id=model_id, weight=weight)
@@ -133,11 +135,14 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
                         f"deployment {acct.name}/{model_id} is already attached"
                         f" to group '{gname}'",
                         request)
+        # Persist before mutating live routing: a failed DB write must leave
+        # the router untouched so a corrected retry is not blocked by a 409
+        # (AUDIT #808).
+        if state.config_store:
+            await state.config_store.add_deployment(gname, pname, model_id, weight)
         state.router.groups.setdefault(gname, []).append(dep)
         # adding to an existing group may promote it to a cross-provider pool
         state.router.rebuild_cross_provider_pools()
-        if state.config_store:
-            await state.config_store.add_deployment(gname, pname, model_id, weight)
         await audit_admin(state, actor=actor.username, action="deployment.create",
                           target=f"{gname}/{pname}/{model_id}",
                           diff={"weight": weight},
@@ -171,6 +176,9 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
                         f"no deployment {pname}/{model_id} on group '{gname}'",
                         request)
         remaining = [d for d in deps if d is not match]
+        group_emptied = not remaining
+        if state.config_store:
+            await state.config_store.delete_deployment(gname, pname, model_id)
         if remaining:
             state.router.groups[gname] = remaining
         else:
@@ -178,16 +186,14 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
             # otherwise linger as a routable-but-failing target.
             state.router.groups.pop(gname, None)
         state.router.rebuild_cross_provider_pools()
-        if state.config_store:
-            await state.config_store.delete_deployment(gname, pname, model_id)
         await audit_admin(state, actor=actor.username, action="deployment.delete",
                           target=f"{gname}/{pname}/{model_id}",
-                          diff={"group_emptied": not remaining},
+                          diff={"group_emptied": group_emptied},
                           group=gname, provider=pname, model_id=model_id,
-                          group_emptied=not remaining)
+                          group_emptied=group_emptied)
         return ORJSONResponse({"deleted": True, "group": gname,
                                "provider": pname, "model_id": model_id,
-                               "group_emptied": not remaining})
+                               "group_emptied": group_emptied})
 
     # -- admin: models & routing -------------------------------------------------
     @api.get("/models")
@@ -241,7 +247,9 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
             parsed: dict[str, int] = {}
             for ident, w in weights.items():
                 try:
-                    parsed[ident] = max(1, int(w))
+                    parsed[ident] = max(1, integer(w, "weight",
+                                                   maximum=MAX_INT64,
+                                                   allow_string=True))
                 except (TypeError, ValueError):
                     return _err(400, "invalid_request_error",
                                 f"weight for '{ident}' must be an integer", request)
@@ -291,9 +299,6 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
         )
         if err:
             return _err(400, "invalid_request_error", err, request)
-        # Mutate live state. resolve_group reads this dict per request, so no
-        # router rebuild is needed for changes to take effect.
-        state.router.settings.model_group_alias = new_live
         # Recompute overlay = diff(live vs alias_yaml_base); null = tombstone
         # removing a YAML-defined alias so the unset survives a restart.
         # Coerce each side to its JSON form so str vs ModelAliasEntry compare
@@ -311,6 +316,10 @@ def make_router(state, *, json_body, _err, _validate_alias_batch):
                 overlay[k] = alias_value_to_json(v)
         if state.config_store is not None:
             await state.config_store.set_setting("model_group_alias", overlay)
+        # Mutate live state only after the DB write succeeds (AUDIT #808).
+        # resolve_group reads this dict per request, so no router rebuild is
+        # needed for changes to take effect.
+        state.router.settings.model_group_alias = new_live
         await audit_admin(state, actor=actor.username, action="aliases.update",
                           target="model_group_alias",
                           diff={"set": dict(set_map),

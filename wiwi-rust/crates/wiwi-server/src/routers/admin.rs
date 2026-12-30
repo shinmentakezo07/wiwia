@@ -26,6 +26,7 @@ use wiwi_router::{Deployment, ProviderAccount, ProviderKey};
 use crate::app::{json_body, json_response, require_admin, require_user, SharedState};
 use crate::errors::APIError;
 use crate::state::ConfigStore;
+use crate::validation::{integer, MAX_INT64};
 
 fn surface() -> Surface {
     Surface::Chat
@@ -788,7 +789,7 @@ async fn patch_provider_key(
     };
     let new_weight = if body.contains_key("weight") {
         match body.get("weight") {
-            Some(v) => match integer(v, "weight", None, None, true) {
+            Some(v) => match integer(v, "weight", None, Some(MAX_INT64), true) {
                 Ok(w) => Some(w.max(1)),
                 Err(msg) => return err(400, "invalid_request_error", msg),
             },
@@ -813,31 +814,26 @@ async fn patch_provider_key(
     };
     let reset_requested = body.get("reset_status").and_then(Value::as_bool) == Some(true);
     let mut diff = Map::new();
-    acct.update_key(&label, |k| {
-        if let Some(v) = new_enabled {
-            k.enabled = v;
-            diff.insert("enabled".into(), json!(v));
-        }
-        if let Some(w) = new_weight {
-            k.weight = w;
-            diff.insert("weight".into(), json!(w));
-        }
-        if let Some(s) = &new_secret {
-            k.secret = s.clone();
-            diff.insert("secret_updated".into(), json!(true));
-            k.recover(true);
-            diff.insert("reset_status".into(), json!(true));
-        }
-        if reset_requested {
-            k.recover(true);
-            diff.insert("reset_status".into(), json!(true));
-        }
-    });
-    let updated_key = acct.get_key(&label);
+    if let Some(v) = new_enabled {
+        diff.insert("enabled".into(), json!(v));
+    }
+    if let Some(w) = new_weight {
+        diff.insert("weight".into(), json!(w));
+    }
+    if let Some(_s) = &new_secret {
+        diff.insert("secret_updated".into(), json!(true));
+        diff.insert("reset_status".into(), json!(true));
+    }
+    if reset_requested {
+        diff.insert("reset_status".into(), json!(true));
+    }
+    // Persist before touching the live pool: a failed DB write must leave
+    // the key exactly as it was (AUDIT #808).
     if let Some(store) = store_of(&state).await {
         let weight = diff.get("weight").and_then(Value::as_i64);
         let enabled = diff.get("enabled").and_then(Value::as_bool);
-        let secret = updated_key.as_ref().map(|k| k.secret.as_str());
+        let live_secret = acct.get_key(&label).map(|k| k.secret.clone());
+        let secret = new_secret.as_deref().or(live_secret.as_deref());
         if let Err(e) = store
             .update_key(&name, &label, secret, weight, enabled)
             .await
@@ -845,6 +841,22 @@ async fn patch_provider_key(
             return map_db_err(e);
         }
     }
+    acct.update_key(&label, |k| {
+        if let Some(v) = new_enabled {
+            k.enabled = v;
+        }
+        if let Some(w) = new_weight {
+            k.weight = w;
+        }
+        if let Some(s) = &new_secret {
+            k.secret = s.clone();
+            k.recover(true);
+        }
+        if reset_requested {
+            k.recover(true);
+        }
+    });
+    let updated_key = acct.get_key(&label);
     let changed = diff.len();
     audit_extra(
         &state,
@@ -2811,35 +2823,15 @@ fn is_py_falsy(v: &Value) -> bool {
     }
 }
 
-/// Port of `max(1, int(raw or 1))` — Python `int()` coercion (accepts integer
-/// strings with whitespace/sign and truncates floats), `max(1, ...)` clamp.
+/// Port of `max(1, integer(raw or 1, "weight", maximum=MAX_INT64, allow_string=True))`.
 fn py_weight_int(raw: Option<&Value>) -> Result<i64, ()> {
     let v = raw.filter(|v| !is_py_falsy(v)).unwrap_or(&Value::Null);
-    match v {
-        Value::Null => Ok(1),
-        Value::Bool(_) => Ok(1),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(i.max(1))
-            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
-                Ok((f.trunc() as i64).max(1))
-            } else {
-                Err(())
-            }
-        }
-        Value::String(s) => {
-            let t = s.trim();
-            let digits = t
-                .strip_prefix('+')
-                .or_else(|| t.strip_prefix('-'))
-                .unwrap_or(t);
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(());
-            }
-            t.parse::<i64>().map(|i| i.max(1)).map_err(|_| ())
-        }
-        _ => Err(()),
+    if v.is_null() {
+        return Ok(1);
     }
+    integer(v, "weight", None, Some(MAX_INT64), true)
+        .map(|i| i.max(1))
+        .map_err(|_| ())
 }
 
 fn py_str_list(items: &std::collections::BTreeSet<String>) -> String {

@@ -658,4 +658,24 @@ mod tests {
         assert_eq!(snap["degraded"], true);
         assert_eq!(snap["backend"], "redis");
     }
+    #[tokio::test]
+    async fn every_op_type_counts_as_a_separate_error_during_an_outage() {
+        // Round 175 parity: `errors` counts every failed operation, not
+        // just the first one per outage -- the warn-once latch (`degraded`,
+        // flipped in `failed()`) must not suppress the error tally itself.
+        let c = RedisResponseCache::new("redis://127.0.0.1:1", 30.0, None, 0.0, 1024);
+        assert_eq!(c.errors(), 0);
+        let _ = c.get_for_freshness("k", Some(0.0)).await;
+        assert_eq!(c.errors(), 1);
+        c.set("k", sample_entry()).await;
+        assert_eq!(c.errors(), 2);
+        c.delete("k").await;
+        assert_eq!(c.errors(), 3, "every failed operation must be counted");
+        // The latch itself stays set across repeated failures (it only
+        // flips on the healthy<->broken edge, not per call).
+        assert_eq!(c.stats_snapshot()["degraded"], true);
+        let _ = c.delete_by_tag("t").await;
+        let _ = c.clear().await;
+        assert_eq!(c.errors(), 5);
+    }
 }
