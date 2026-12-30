@@ -204,7 +204,12 @@ fn validate_hermes_device(device: &Map<String, Value>) -> Result<ValidatedDevice
 /// provider row back and answers 500, so no ghost account is left in memory
 /// to silently vanish on the next restart. Port of the bootstrap in
 /// `wiwi/server/routers/hermes_oauth.py`.
-async fn bootstrap_hermes_provider(state: &SharedState, provider: &str) -> Result<(), Response> {
+// `Response` is ~128 bytes on the Err arm — box it so the Result stays
+// cheap to move (clippy::result_large_err).
+async fn bootstrap_hermes_provider(
+    state: &SharedState,
+    provider: &str,
+) -> Result<(), Box<Response>> {
     let base_url = wiwi_router::default_base_url("hermes");
     if let Some(store) = state.config_store().await {
         if let Err(e) = store
@@ -220,7 +225,7 @@ async fn bootstrap_hermes_provider(state: &SharedState, provider: &str) -> Resul
             )
             .await
         {
-            return Err(err(500, "api_error", e.to_string()));
+            return Err(Box::new(err(500, "api_error", e.to_string())));
         }
         if let Err(e) = store
             .add_key(
@@ -234,7 +239,7 @@ async fn bootstrap_hermes_provider(state: &SharedState, provider: &str) -> Resul
         {
             // Do not leave a keyless provider row behind either.
             let _ = store.delete_provider(provider).await;
-            return Err(err(500, "api_error", e.to_string()));
+            return Err(Box::new(err(500, "api_error", e.to_string())));
         }
     }
     let acct = Arc::new(ProviderAccount::new(
@@ -316,7 +321,7 @@ pub async fn hermes_device_code(
     };
     if existing.is_none() {
         if let Err(resp) = bootstrap_hermes_provider(&state, &provider).await {
-            return resp;
+            return *resp;
         }
     }
     // Evict every expired pending session, whichever flow owns it.

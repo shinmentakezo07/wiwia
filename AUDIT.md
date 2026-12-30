@@ -50,6 +50,19 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — oversized `Result` Err variant tripped clippy `result_large_err` in the Hermes OAuth bootstrap (2026-12-30)
+
+**Section status:** fixed — #817 (lint-level, no runtime defect; introduced by the #814 fix in commit 9705f20, the boxed Err changes nothing callers observe).
+
+### 817. `bootstrap_hermes_provider` returned `Result<(), Response>` whose `Err` arm was ≥128 bytes, failing `cargo clippy --workspace --all-targets -- -D warnings`
+
+**Severity:** ⚪ Low · **Status:** fixed — 2026-12-30 (boxed the `Err` variant)
+**Files:** `wiwi-rust/crates/wiwi-server/src/routers/oauth.rs:207` (signature), `:228`, `:242` (Err construction sites), `:324` (caller unpack).
+**Trigger:** introduced by commit 9705f20 (the #814 fix): `async fn bootstrap_hermes_provider(...) -> Result<(), Response>` put axum's `Response` (~128 bytes) in the `Err` position, so clippy 1.100's `result_large_err` failed the workspace gate — including CI's `rust` job, which pins no toolchain and runs the same clippy.
+**Fix:** boxed the variant to `Result<(), Box<Response>>` (`Err(Box::new(err(...)))` at both DB-failure sites; the caller dereferences with `return *resp`). Tests keep `.expect_err(...).status()` unchanged — method calls auto-deref through `Box`. Full Rust gate re-verified green after the change.
+
+---
+
 ## ✅ Fixed — dead `suppressed_builtin` flag only silenced a dead-code lint in the Chat stream encoder (2026-12-30)
 
 **Section status:** fixed — #816 (dead code, no runtime defect; both backends carried an unread flag, and the Rust copy needed `#[allow(dead_code)]` to stay clippy-clean).
