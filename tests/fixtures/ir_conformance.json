@@ -1,0 +1,5996 @@
+{
+  "_comment": "Golden IR vectors. Python is the source of truth; regenerate with scripts/gen_ir_conformance.py. Asserted by tests/test_ir_conformance.py and wiwi-rust/crates/wiwi-ir/tests/conformance.rs.",
+  "cases": [
+    {
+      "expect": [
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": 0
+        },
+        {
+          "ok": 1
+        },
+        {
+          "ok": -1
+        },
+        {
+          "ok": 2
+        },
+        {
+          "ok": 1
+        },
+        {
+          "ok": 0
+        },
+        {
+          "ok": 0
+        },
+        {
+          "ok": 5
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": 1024
+        },
+        {
+          "ok": 2048
+        },
+        {
+          "ok": 2049
+        },
+        {
+          "ok": 8000
+        },
+        {
+          "ok": 16000
+        },
+        {
+          "ok": 16001
+        },
+        {
+          "ok": 32000
+        },
+        {
+          "ok": 48000
+        },
+        {
+          "ok": 48001
+        },
+        {
+          "ok": 64000
+        },
+        {
+          "ok": 2147483647
+        },
+        {
+          "ok": 2147483648
+        },
+        {
+          "ok": -2147483648
+        },
+        {
+          "ok": 9007199254740992
+        },
+        {
+          "ok": 4611686018427387904
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "coerce_int"
+    },
+    {
+      "expect": [
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": 0.0
+        },
+        {
+          "ok": 1.0
+        },
+        {
+          "ok": -1.0
+        },
+        {
+          "ok": 2.0
+        },
+        {
+          "ok": 1.0
+        },
+        {
+          "ok": 0.0
+        },
+        {
+          "ok": -0.0
+        },
+        {
+          "ok": 5.0
+        },
+        {
+          "ok": 5.5
+        },
+        {
+          "ok": -5.5
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": 1024.0
+        },
+        {
+          "ok": 2048.0
+        },
+        {
+          "ok": 2049.0
+        },
+        {
+          "ok": 8000.0
+        },
+        {
+          "ok": 16000.0
+        },
+        {
+          "ok": 16001.0
+        },
+        {
+          "ok": 32000.0
+        },
+        {
+          "ok": 48000.0
+        },
+        {
+          "ok": 48001.0
+        },
+        {
+          "ok": 64000.0
+        },
+        {
+          "ok": 2147483647.0
+        },
+        {
+          "ok": 2147483648.0
+        },
+        {
+          "ok": -2147483648.0
+        },
+        {
+          "ok": 9007199254740992.0
+        },
+        {
+          "ok": 4.611686018427388e+18
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "coerce_float"
+    },
+    {
+      "expect": [
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_bool"
+    },
+    {
+      "expect": [
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_bool_opt"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_int"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_number"
+    },
+    {
+      "expect": [
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_bool_ok"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_str"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_str_map"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_number_map"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_str_list"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_object"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_array"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_str_or_object"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        true,
+        false,
+        0,
+        1,
+        -1,
+        2,
+        1.0,
+        0.0,
+        -0.0,
+        5.0,
+        5.5,
+        -5.5,
+        "5",
+        "0",
+        "true",
+        "",
+        "  ",
+        null,
+        [],
+        [
+          1
+        ],
+        {},
+        {
+          "a": 1
+        },
+        1024,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        2147483647,
+        2147483648,
+        -2147483648,
+        9007199254740992,
+        4611686018427387904
+      ],
+      "name": "wire_array_or_str"
+    },
+    {
+      "expect": [
+        {
+          "ok": null
+        },
+        {
+          "ok": 1024
+        },
+        {
+          "ok": 1024
+        },
+        {
+          "ok": 8000
+        },
+        {
+          "ok": 32000
+        },
+        {
+          "ok": 64000
+        },
+        {
+          "ok": 64000
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        }
+      ],
+      "inputs": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "hight",
+        "NONE",
+        "",
+        "Low",
+        "none "
+      ],
+      "name": "effort_to_thinking_budget"
+    },
+    {
+      "expect": [
+        {
+          "ok": "none"
+        },
+        {
+          "ok": "none"
+        },
+        {
+          "ok": "low"
+        },
+        {
+          "ok": "low"
+        },
+        {
+          "ok": "low"
+        },
+        {
+          "ok": "low"
+        },
+        {
+          "ok": "low"
+        },
+        {
+          "ok": "medium"
+        },
+        {
+          "ok": "medium"
+        },
+        {
+          "ok": "medium"
+        },
+        {
+          "ok": "high"
+        },
+        {
+          "ok": "high"
+        },
+        {
+          "ok": "high"
+        },
+        {
+          "ok": "xhigh"
+        },
+        {
+          "ok": "xhigh"
+        },
+        {
+          "ok": "xhigh"
+        }
+      ],
+      "inputs": [
+        0,
+        -5,
+        1,
+        1023,
+        1024,
+        1025,
+        2048,
+        2049,
+        8000,
+        16000,
+        16001,
+        32000,
+        48000,
+        48001,
+        64000,
+        1000000
+      ],
+      "name": "thinking_budget_to_effort"
+    },
+    {
+      "expect": [
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "length"
+        },
+        {
+          "ok": "tool_call"
+        },
+        {
+          "ok": "tool_call"
+        },
+        {
+          "ok": "tool_call"
+        },
+        {
+          "ok": "length"
+        },
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "stop_sequence"
+        },
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "content_filter"
+        },
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "stop"
+        }
+      ],
+      "inputs": [
+        "stop",
+        "length",
+        "tool_calls",
+        "function_call",
+        "tool_use",
+        "max_tokens",
+        "end_turn",
+        "stop_sequence",
+        "error",
+        "content_filter",
+        "junk",
+        ""
+      ],
+      "name": "normalize_finish_reason"
+    },
+    {
+      "expect": [
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "length"
+        },
+        {
+          "ok": "tool_calls"
+        },
+        {
+          "ok": "content_filter"
+        },
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "length"
+        },
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "stop"
+        }
+      ],
+      "inputs": [
+        "stop",
+        "length",
+        "tool_call",
+        "content_filter",
+        "pause_turn",
+        "stop_sequence",
+        "context_window_exceeded",
+        "compaction",
+        "junk",
+        ""
+      ],
+      "name": "ir_to_openai_finish"
+    },
+    {
+      "expect": [
+        {
+          "ok": null
+        },
+        {
+          "raise": [
+            "ValueError",
+            "'max_tokens' must not be negative (got -1)"
+          ]
+        },
+        {
+          "ok": 0
+        },
+        {
+          "ok": 1
+        },
+        {
+          "ok": 1024
+        },
+        {
+          "ok": 2147483646
+        },
+        {
+          "ok": 2147483647
+        },
+        {
+          "raise": [
+            "ValueError",
+            "'max_tokens' must be no greater than 2147483647 (got 2147483648)"
+          ]
+        }
+      ],
+      "inputs": [
+        null,
+        -1,
+        0,
+        1,
+        1024,
+        2147483646,
+        2147483647,
+        2147483648
+      ],
+      "name": "check_output_cap"
+    },
+    {
+      "expect": [
+        {
+          "ok": null
+        },
+        {
+          "raise": [
+            "ValueError",
+            "'max_tokens' must not be negative (got -1)"
+          ]
+        },
+        {
+          "ok": 0
+        },
+        {
+          "ok": 1
+        },
+        {
+          "ok": 1024
+        },
+        {
+          "ok": 2147483646
+        },
+        {
+          "ok": 2147483647
+        },
+        {
+          "raise": [
+            "ValueError",
+            "'max_tokens' must be no greater than 2147483647 (got 2147483648)"
+          ]
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        }
+      ],
+      "inputs": [
+        null,
+        -1,
+        0,
+        1,
+        1024,
+        2147483646,
+        2147483647,
+        2147483648,
+        "5",
+        true,
+        [],
+        {}
+      ],
+      "name": "wire_output_cap"
+    },
+    {
+      "expect": [
+        {
+          "exclusive": {
+            "ok": 0
+          },
+          "inclusive": {
+            "ok": 0
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 0
+          },
+          "inclusive": {
+            "ok": 0
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 0
+          },
+          "inclusive": {
+            "ok": 0
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 0
+          },
+          "inclusive": {
+            "ok": 0
+          }
+        },
+        {
+          "exclusive": {
+            "ok": -40
+          },
+          "inclusive": {
+            "ok": 0
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 0
+          },
+          "inclusive": {
+            "ok": 40
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 100
+          },
+          "inclusive": {
+            "ok": 100
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 100
+          },
+          "inclusive": {
+            "ok": 100
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 100
+          },
+          "inclusive": {
+            "ok": 100
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 100
+          },
+          "inclusive": {
+            "ok": 100
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 60
+          },
+          "inclusive": {
+            "ok": 100
+          }
+        },
+        {
+          "exclusive": {
+            "ok": 100
+          },
+          "inclusive": {
+            "ok": 140
+          }
+        },
+        {
+          "exclusive": {
+            "ok": -5
+          },
+          "inclusive": {
+            "ok": -5
+          }
+        },
+        {
+          "exclusive": {
+            "ok": -5
+          },
+          "inclusive": {
+            "ok": -5
+          }
+        },
+        {
+          "exclusive": {
+            "ok": -5
+          },
+          "inclusive": {
+            "ok": -5
+          }
+        },
+        {
+          "exclusive": {
+            "ok": -5
+          },
+          "inclusive": {
+            "ok": -5
+          }
+        },
+        {
+          "exclusive": {
+            "ok": -45
+          },
+          "inclusive": {
+            "ok": -5
+          }
+        },
+        {
+          "exclusive": {
+            "ok": -5
+          },
+          "inclusive": {
+            "ok": 35
+          }
+        }
+      ],
+      "inputs": [
+        [
+          0,
+          0,
+          null
+        ],
+        [
+          0,
+          0,
+          true
+        ],
+        [
+          0,
+          0,
+          false
+        ],
+        [
+          0,
+          40,
+          null
+        ],
+        [
+          0,
+          40,
+          true
+        ],
+        [
+          0,
+          40,
+          false
+        ],
+        [
+          100,
+          0,
+          null
+        ],
+        [
+          100,
+          0,
+          true
+        ],
+        [
+          100,
+          0,
+          false
+        ],
+        [
+          100,
+          40,
+          null
+        ],
+        [
+          100,
+          40,
+          true
+        ],
+        [
+          100,
+          40,
+          false
+        ],
+        [
+          -5,
+          0,
+          null
+        ],
+        [
+          -5,
+          0,
+          true
+        ],
+        [
+          -5,
+          0,
+          false
+        ],
+        [
+          -5,
+          40,
+          null
+        ],
+        [
+          -5,
+          40,
+          true
+        ],
+        [
+          -5,
+          40,
+          false
+        ]
+      ],
+      "name": "prompt_rebase"
+    },
+    {
+      "expect": [
+        {
+          "ok": false
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        }
+      ],
+      "inputs": [
+        [
+          "tool_call",
+          0,
+          0
+        ],
+        [
+          "tool_call",
+          0,
+          1
+        ],
+        [
+          "tool_call",
+          0,
+          2
+        ],
+        [
+          "tool_call",
+          1,
+          0
+        ],
+        [
+          "tool_call",
+          1,
+          1
+        ],
+        [
+          "tool_call",
+          1,
+          2
+        ],
+        [
+          "tool_call",
+          2,
+          0
+        ],
+        [
+          "tool_call",
+          2,
+          1
+        ],
+        [
+          "tool_call",
+          2,
+          2
+        ],
+        [
+          "stop",
+          0,
+          0
+        ],
+        [
+          "stop",
+          0,
+          1
+        ],
+        [
+          "stop",
+          0,
+          2
+        ],
+        [
+          "stop",
+          1,
+          0
+        ],
+        [
+          "stop",
+          1,
+          1
+        ],
+        [
+          "stop",
+          1,
+          2
+        ],
+        [
+          "stop",
+          2,
+          0
+        ],
+        [
+          "stop",
+          2,
+          1
+        ],
+        [
+          "stop",
+          2,
+          2
+        ],
+        [
+          "length",
+          0,
+          0
+        ],
+        [
+          "length",
+          0,
+          1
+        ],
+        [
+          "length",
+          0,
+          2
+        ],
+        [
+          "length",
+          1,
+          0
+        ],
+        [
+          "length",
+          1,
+          1
+        ],
+        [
+          "length",
+          1,
+          2
+        ],
+        [
+          "length",
+          2,
+          0
+        ],
+        [
+          "length",
+          2,
+          1
+        ],
+        [
+          "length",
+          2,
+          2
+        ],
+        [
+          "content_filter",
+          0,
+          0
+        ],
+        [
+          "content_filter",
+          0,
+          1
+        ],
+        [
+          "content_filter",
+          0,
+          2
+        ],
+        [
+          "content_filter",
+          1,
+          0
+        ],
+        [
+          "content_filter",
+          1,
+          1
+        ],
+        [
+          "content_filter",
+          1,
+          2
+        ],
+        [
+          "content_filter",
+          2,
+          0
+        ],
+        [
+          "content_filter",
+          2,
+          1
+        ],
+        [
+          "content_filter",
+          2,
+          2
+        ]
+      ],
+      "name": "tool_call_finish_is_valid"
+    },
+    {
+      "expect": [
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": null
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 1024
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 8000
+          },
+          "effort": {
+            "ok": "medium"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 1024
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": null
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 1024
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "hight"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": null
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 1024
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 8000
+          },
+          "effort": {
+            "ok": "medium"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 1024
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": null
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "high"
+          }
+        },
+        {
+          "budget": {
+            "ok": 1024
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 0
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": 32000
+          },
+          "effort": {
+            "ok": "low"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        },
+        {
+          "budget": {
+            "ok": null
+          },
+          "effort": {
+            "ok": "none"
+          }
+        }
+      ],
+      "inputs": [
+        [
+          null,
+          null,
+          null,
+          null
+        ],
+        [
+          null,
+          null,
+          null,
+          0
+        ],
+        [
+          null,
+          null,
+          null,
+          32000
+        ],
+        [
+          null,
+          null,
+          "low",
+          null
+        ],
+        [
+          null,
+          null,
+          "low",
+          0
+        ],
+        [
+          null,
+          null,
+          "low",
+          32000
+        ],
+        [
+          null,
+          "enabled",
+          null,
+          null
+        ],
+        [
+          null,
+          "enabled",
+          null,
+          0
+        ],
+        [
+          null,
+          "enabled",
+          null,
+          32000
+        ],
+        [
+          null,
+          "enabled",
+          "low",
+          null
+        ],
+        [
+          null,
+          "enabled",
+          "low",
+          0
+        ],
+        [
+          null,
+          "enabled",
+          "low",
+          32000
+        ],
+        [
+          null,
+          "adaptive",
+          null,
+          null
+        ],
+        [
+          null,
+          "adaptive",
+          null,
+          0
+        ],
+        [
+          null,
+          "adaptive",
+          null,
+          32000
+        ],
+        [
+          null,
+          "adaptive",
+          "low",
+          null
+        ],
+        [
+          null,
+          "adaptive",
+          "low",
+          0
+        ],
+        [
+          null,
+          "adaptive",
+          "low",
+          32000
+        ],
+        [
+          null,
+          "disabled",
+          null,
+          null
+        ],
+        [
+          null,
+          "disabled",
+          null,
+          0
+        ],
+        [
+          null,
+          "disabled",
+          null,
+          32000
+        ],
+        [
+          null,
+          "disabled",
+          "low",
+          null
+        ],
+        [
+          null,
+          "disabled",
+          "low",
+          0
+        ],
+        [
+          null,
+          "disabled",
+          "low",
+          32000
+        ],
+        [
+          "high",
+          null,
+          null,
+          null
+        ],
+        [
+          "high",
+          null,
+          null,
+          0
+        ],
+        [
+          "high",
+          null,
+          null,
+          32000
+        ],
+        [
+          "high",
+          null,
+          "low",
+          null
+        ],
+        [
+          "high",
+          null,
+          "low",
+          0
+        ],
+        [
+          "high",
+          null,
+          "low",
+          32000
+        ],
+        [
+          "high",
+          "enabled",
+          null,
+          null
+        ],
+        [
+          "high",
+          "enabled",
+          null,
+          0
+        ],
+        [
+          "high",
+          "enabled",
+          null,
+          32000
+        ],
+        [
+          "high",
+          "enabled",
+          "low",
+          null
+        ],
+        [
+          "high",
+          "enabled",
+          "low",
+          0
+        ],
+        [
+          "high",
+          "enabled",
+          "low",
+          32000
+        ],
+        [
+          "high",
+          "adaptive",
+          null,
+          null
+        ],
+        [
+          "high",
+          "adaptive",
+          null,
+          0
+        ],
+        [
+          "high",
+          "adaptive",
+          null,
+          32000
+        ],
+        [
+          "high",
+          "adaptive",
+          "low",
+          null
+        ],
+        [
+          "high",
+          "adaptive",
+          "low",
+          0
+        ],
+        [
+          "high",
+          "adaptive",
+          "low",
+          32000
+        ],
+        [
+          "high",
+          "disabled",
+          null,
+          null
+        ],
+        [
+          "high",
+          "disabled",
+          null,
+          0
+        ],
+        [
+          "high",
+          "disabled",
+          null,
+          32000
+        ],
+        [
+          "high",
+          "disabled",
+          "low",
+          null
+        ],
+        [
+          "high",
+          "disabled",
+          "low",
+          0
+        ],
+        [
+          "high",
+          "disabled",
+          "low",
+          32000
+        ],
+        [
+          "none",
+          null,
+          null,
+          null
+        ],
+        [
+          "none",
+          null,
+          null,
+          0
+        ],
+        [
+          "none",
+          null,
+          null,
+          32000
+        ],
+        [
+          "none",
+          null,
+          "low",
+          null
+        ],
+        [
+          "none",
+          null,
+          "low",
+          0
+        ],
+        [
+          "none",
+          null,
+          "low",
+          32000
+        ],
+        [
+          "none",
+          "enabled",
+          null,
+          null
+        ],
+        [
+          "none",
+          "enabled",
+          null,
+          0
+        ],
+        [
+          "none",
+          "enabled",
+          null,
+          32000
+        ],
+        [
+          "none",
+          "enabled",
+          "low",
+          null
+        ],
+        [
+          "none",
+          "enabled",
+          "low",
+          0
+        ],
+        [
+          "none",
+          "enabled",
+          "low",
+          32000
+        ],
+        [
+          "none",
+          "adaptive",
+          null,
+          null
+        ],
+        [
+          "none",
+          "adaptive",
+          null,
+          0
+        ],
+        [
+          "none",
+          "adaptive",
+          null,
+          32000
+        ],
+        [
+          "none",
+          "adaptive",
+          "low",
+          null
+        ],
+        [
+          "none",
+          "adaptive",
+          "low",
+          0
+        ],
+        [
+          "none",
+          "adaptive",
+          "low",
+          32000
+        ],
+        [
+          "none",
+          "disabled",
+          null,
+          null
+        ],
+        [
+          "none",
+          "disabled",
+          null,
+          0
+        ],
+        [
+          "none",
+          "disabled",
+          null,
+          32000
+        ],
+        [
+          "none",
+          "disabled",
+          "low",
+          null
+        ],
+        [
+          "none",
+          "disabled",
+          "low",
+          0
+        ],
+        [
+          "none",
+          "disabled",
+          "low",
+          32000
+        ],
+        [
+          "hight",
+          null,
+          null,
+          null
+        ],
+        [
+          "hight",
+          null,
+          null,
+          0
+        ],
+        [
+          "hight",
+          null,
+          null,
+          32000
+        ],
+        [
+          "hight",
+          null,
+          "low",
+          null
+        ],
+        [
+          "hight",
+          null,
+          "low",
+          0
+        ],
+        [
+          "hight",
+          null,
+          "low",
+          32000
+        ],
+        [
+          "hight",
+          "enabled",
+          null,
+          null
+        ],
+        [
+          "hight",
+          "enabled",
+          null,
+          0
+        ],
+        [
+          "hight",
+          "enabled",
+          null,
+          32000
+        ],
+        [
+          "hight",
+          "enabled",
+          "low",
+          null
+        ],
+        [
+          "hight",
+          "enabled",
+          "low",
+          0
+        ],
+        [
+          "hight",
+          "enabled",
+          "low",
+          32000
+        ],
+        [
+          "hight",
+          "adaptive",
+          null,
+          null
+        ],
+        [
+          "hight",
+          "adaptive",
+          null,
+          0
+        ],
+        [
+          "hight",
+          "adaptive",
+          null,
+          32000
+        ],
+        [
+          "hight",
+          "adaptive",
+          "low",
+          null
+        ],
+        [
+          "hight",
+          "adaptive",
+          "low",
+          0
+        ],
+        [
+          "hight",
+          "adaptive",
+          "low",
+          32000
+        ],
+        [
+          "hight",
+          "disabled",
+          null,
+          null
+        ],
+        [
+          "hight",
+          "disabled",
+          null,
+          0
+        ],
+        [
+          "hight",
+          "disabled",
+          null,
+          32000
+        ],
+        [
+          "hight",
+          "disabled",
+          "low",
+          null
+        ],
+        [
+          "hight",
+          "disabled",
+          "low",
+          0
+        ],
+        [
+          "hight",
+          "disabled",
+          "low",
+          32000
+        ],
+        [
+          "",
+          null,
+          null,
+          null
+        ],
+        [
+          "",
+          null,
+          null,
+          0
+        ],
+        [
+          "",
+          null,
+          null,
+          32000
+        ],
+        [
+          "",
+          null,
+          "low",
+          null
+        ],
+        [
+          "",
+          null,
+          "low",
+          0
+        ],
+        [
+          "",
+          null,
+          "low",
+          32000
+        ],
+        [
+          "",
+          "enabled",
+          null,
+          null
+        ],
+        [
+          "",
+          "enabled",
+          null,
+          0
+        ],
+        [
+          "",
+          "enabled",
+          null,
+          32000
+        ],
+        [
+          "",
+          "enabled",
+          "low",
+          null
+        ],
+        [
+          "",
+          "enabled",
+          "low",
+          0
+        ],
+        [
+          "",
+          "enabled",
+          "low",
+          32000
+        ],
+        [
+          "",
+          "adaptive",
+          null,
+          null
+        ],
+        [
+          "",
+          "adaptive",
+          null,
+          0
+        ],
+        [
+          "",
+          "adaptive",
+          null,
+          32000
+        ],
+        [
+          "",
+          "adaptive",
+          "low",
+          null
+        ],
+        [
+          "",
+          "adaptive",
+          "low",
+          0
+        ],
+        [
+          "",
+          "adaptive",
+          "low",
+          32000
+        ],
+        [
+          "",
+          "disabled",
+          null,
+          null
+        ],
+        [
+          "",
+          "disabled",
+          null,
+          0
+        ],
+        [
+          "",
+          "disabled",
+          null,
+          32000
+        ],
+        [
+          "",
+          "disabled",
+          "low",
+          null
+        ],
+        [
+          "",
+          "disabled",
+          "low",
+          0
+        ],
+        [
+          "",
+          "disabled",
+          "low",
+          32000
+        ]
+      ],
+      "name": "effective_reasoning"
+    },
+    {
+      "expect": [
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": "tool_search_bm25"
+        },
+        {
+          "ok": "tool_search_bm25"
+        },
+        {
+          "ok": "tool_search_regex"
+        },
+        {
+          "ok": "tool_search_regex"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": "tool_search_bm25"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        }
+      ],
+      "inputs": [
+        [
+          "anthropic",
+          "web_search_20250305"
+        ],
+        [
+          "anthropic",
+          "web_search"
+        ],
+        [
+          "anthropic",
+          "web_search_20991231"
+        ],
+        [
+          "anthropic",
+          "web_search_preview"
+        ],
+        [
+          "anthropic",
+          "web_search_2025_08_26"
+        ],
+        [
+          "anthropic",
+          "tool_search"
+        ],
+        [
+          "anthropic",
+          "tool_search_tool_bm25"
+        ],
+        [
+          "anthropic",
+          "tool_search_tool_bm25_20251119"
+        ],
+        [
+          "anthropic",
+          "tool_search_tool_regex"
+        ],
+        [
+          "anthropic",
+          "tool_search_tool_regex_20251119"
+        ],
+        [
+          "anthropic",
+          "google_search"
+        ],
+        [
+          "anthropic",
+          "openrouter:web_search"
+        ],
+        [
+          "anthropic",
+          "code_execution_20250522"
+        ],
+        [
+          "anthropic",
+          ""
+        ],
+        [
+          "openai_responses",
+          "web_search_20250305"
+        ],
+        [
+          "openai_responses",
+          "web_search"
+        ],
+        [
+          "openai_responses",
+          "web_search_20991231"
+        ],
+        [
+          "openai_responses",
+          "web_search_preview"
+        ],
+        [
+          "openai_responses",
+          "web_search_2025_08_26"
+        ],
+        [
+          "openai_responses",
+          "tool_search"
+        ],
+        [
+          "openai_responses",
+          "tool_search_tool_bm25"
+        ],
+        [
+          "openai_responses",
+          "tool_search_tool_bm25_20251119"
+        ],
+        [
+          "openai_responses",
+          "tool_search_tool_regex"
+        ],
+        [
+          "openai_responses",
+          "tool_search_tool_regex_20251119"
+        ],
+        [
+          "openai_responses",
+          "google_search"
+        ],
+        [
+          "openai_responses",
+          "openrouter:web_search"
+        ],
+        [
+          "openai_responses",
+          "code_execution_20250522"
+        ],
+        [
+          "openai_responses",
+          ""
+        ],
+        [
+          "openai_chat",
+          "web_search_20250305"
+        ],
+        [
+          "openai_chat",
+          "web_search"
+        ],
+        [
+          "openai_chat",
+          "web_search_20991231"
+        ],
+        [
+          "openai_chat",
+          "web_search_preview"
+        ],
+        [
+          "openai_chat",
+          "web_search_2025_08_26"
+        ],
+        [
+          "openai_chat",
+          "tool_search"
+        ],
+        [
+          "openai_chat",
+          "tool_search_tool_bm25"
+        ],
+        [
+          "openai_chat",
+          "tool_search_tool_bm25_20251119"
+        ],
+        [
+          "openai_chat",
+          "tool_search_tool_regex"
+        ],
+        [
+          "openai_chat",
+          "tool_search_tool_regex_20251119"
+        ],
+        [
+          "openai_chat",
+          "google_search"
+        ],
+        [
+          "openai_chat",
+          "openrouter:web_search"
+        ],
+        [
+          "openai_chat",
+          "code_execution_20250522"
+        ],
+        [
+          "openai_chat",
+          ""
+        ],
+        [
+          "openrouter",
+          "web_search_20250305"
+        ],
+        [
+          "openrouter",
+          "web_search"
+        ],
+        [
+          "openrouter",
+          "web_search_20991231"
+        ],
+        [
+          "openrouter",
+          "web_search_preview"
+        ],
+        [
+          "openrouter",
+          "web_search_2025_08_26"
+        ],
+        [
+          "openrouter",
+          "tool_search"
+        ],
+        [
+          "openrouter",
+          "tool_search_tool_bm25"
+        ],
+        [
+          "openrouter",
+          "tool_search_tool_bm25_20251119"
+        ],
+        [
+          "openrouter",
+          "tool_search_tool_regex"
+        ],
+        [
+          "openrouter",
+          "tool_search_tool_regex_20251119"
+        ],
+        [
+          "openrouter",
+          "google_search"
+        ],
+        [
+          "openrouter",
+          "openrouter:web_search"
+        ],
+        [
+          "openrouter",
+          "code_execution_20250522"
+        ],
+        [
+          "openrouter",
+          ""
+        ],
+        [
+          "gemini",
+          "web_search_20250305"
+        ],
+        [
+          "gemini",
+          "web_search"
+        ],
+        [
+          "gemini",
+          "web_search_20991231"
+        ],
+        [
+          "gemini",
+          "web_search_preview"
+        ],
+        [
+          "gemini",
+          "web_search_2025_08_26"
+        ],
+        [
+          "gemini",
+          "tool_search"
+        ],
+        [
+          "gemini",
+          "tool_search_tool_bm25"
+        ],
+        [
+          "gemini",
+          "tool_search_tool_bm25_20251119"
+        ],
+        [
+          "gemini",
+          "tool_search_tool_regex"
+        ],
+        [
+          "gemini",
+          "tool_search_tool_regex_20251119"
+        ],
+        [
+          "gemini",
+          "google_search"
+        ],
+        [
+          "gemini",
+          "openrouter:web_search"
+        ],
+        [
+          "gemini",
+          "code_execution_20250522"
+        ],
+        [
+          "gemini",
+          ""
+        ],
+        [
+          "nope",
+          "web_search_20250305"
+        ],
+        [
+          "nope",
+          "web_search"
+        ],
+        [
+          "nope",
+          "web_search_20991231"
+        ],
+        [
+          "nope",
+          "web_search_preview"
+        ],
+        [
+          "nope",
+          "web_search_2025_08_26"
+        ],
+        [
+          "nope",
+          "tool_search"
+        ],
+        [
+          "nope",
+          "tool_search_tool_bm25"
+        ],
+        [
+          "nope",
+          "tool_search_tool_bm25_20251119"
+        ],
+        [
+          "nope",
+          "tool_search_tool_regex"
+        ],
+        [
+          "nope",
+          "tool_search_tool_regex_20251119"
+        ],
+        [
+          "nope",
+          "google_search"
+        ],
+        [
+          "nope",
+          "openrouter:web_search"
+        ],
+        [
+          "nope",
+          "code_execution_20250522"
+        ],
+        [
+          "nope",
+          ""
+        ],
+        [
+          "",
+          "web_search_20250305"
+        ],
+        [
+          "",
+          "web_search"
+        ],
+        [
+          "",
+          "web_search_20991231"
+        ],
+        [
+          "",
+          "web_search_preview"
+        ],
+        [
+          "",
+          "web_search_2025_08_26"
+        ],
+        [
+          "",
+          "tool_search"
+        ],
+        [
+          "",
+          "tool_search_tool_bm25"
+        ],
+        [
+          "",
+          "tool_search_tool_bm25_20251119"
+        ],
+        [
+          "",
+          "tool_search_tool_regex"
+        ],
+        [
+          "",
+          "tool_search_tool_regex_20251119"
+        ],
+        [
+          "",
+          "google_search"
+        ],
+        [
+          "",
+          "openrouter:web_search"
+        ],
+        [
+          "",
+          "code_execution_20250522"
+        ],
+        [
+          "",
+          ""
+        ]
+      ],
+      "name": "canonical_for"
+    },
+    {
+      "expect": [
+        {
+          "ok": "web_search_20250305"
+        },
+        {
+          "ok": "tool_search_tool_bm25_20251119"
+        },
+        {
+          "ok": "tool_search_tool_regex_20251119"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": "web_search"
+        },
+        {
+          "ok": "tool_search"
+        },
+        {
+          "ok": "tool_search"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": "openrouter:web_search"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": "google_search"
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        },
+        {
+          "ok": null
+        }
+      ],
+      "inputs": [
+        [
+          "anthropic",
+          "web_search"
+        ],
+        [
+          "anthropic",
+          "tool_search_bm25"
+        ],
+        [
+          "anthropic",
+          "tool_search_regex"
+        ],
+        [
+          "anthropic",
+          "nope"
+        ],
+        [
+          "anthropic",
+          ""
+        ],
+        [
+          "openai_responses",
+          "web_search"
+        ],
+        [
+          "openai_responses",
+          "tool_search_bm25"
+        ],
+        [
+          "openai_responses",
+          "tool_search_regex"
+        ],
+        [
+          "openai_responses",
+          "nope"
+        ],
+        [
+          "openai_responses",
+          ""
+        ],
+        [
+          "openai_chat",
+          "web_search"
+        ],
+        [
+          "openai_chat",
+          "tool_search_bm25"
+        ],
+        [
+          "openai_chat",
+          "tool_search_regex"
+        ],
+        [
+          "openai_chat",
+          "nope"
+        ],
+        [
+          "openai_chat",
+          ""
+        ],
+        [
+          "openrouter",
+          "web_search"
+        ],
+        [
+          "openrouter",
+          "tool_search_bm25"
+        ],
+        [
+          "openrouter",
+          "tool_search_regex"
+        ],
+        [
+          "openrouter",
+          "nope"
+        ],
+        [
+          "openrouter",
+          ""
+        ],
+        [
+          "gemini",
+          "web_search"
+        ],
+        [
+          "gemini",
+          "tool_search_bm25"
+        ],
+        [
+          "gemini",
+          "tool_search_regex"
+        ],
+        [
+          "gemini",
+          "nope"
+        ],
+        [
+          "gemini",
+          ""
+        ],
+        [
+          "nope",
+          "web_search"
+        ],
+        [
+          "nope",
+          "tool_search_bm25"
+        ],
+        [
+          "nope",
+          "tool_search_regex"
+        ],
+        [
+          "nope",
+          "nope"
+        ],
+        [
+          "nope",
+          ""
+        ],
+        [
+          "",
+          "web_search"
+        ],
+        [
+          "",
+          "tool_search_bm25"
+        ],
+        [
+          "",
+          "tool_search_regex"
+        ],
+        [
+          "",
+          "nope"
+        ],
+        [
+          "",
+          ""
+        ]
+      ],
+      "name": "wire_type_for"
+    },
+    {
+      "expect": [
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        },
+        {
+          "ok": false
+        }
+      ],
+      "inputs": [
+        [
+          "web_search"
+        ],
+        [
+          "tool_search_bm25"
+        ],
+        [
+          "tool_search_regex"
+        ],
+        [
+          "nope"
+        ],
+        [
+          ""
+        ],
+        [
+          "Web_Search"
+        ],
+        [
+          " tool_search_bm25"
+        ]
+      ],
+      "name": "is_builtin_name"
+    },
+    {
+      "expect": [
+        {
+          "ok": "stop"
+        },
+        {
+          "ok": "length"
+        },
+        {
+          "ok": "tool_call"
+        },
+        {
+          "ok": "content_filter"
+        },
+        {
+          "ok": "pause_turn"
+        },
+        {
+          "ok": "stop_sequence"
+        },
+        {
+          "ok": "context_window_exceeded"
+        },
+        {
+          "ok": "compaction"
+        }
+      ],
+      "inputs": [
+        [
+          "stop"
+        ],
+        [
+          "length"
+        ],
+        [
+          "tool_call"
+        ],
+        [
+          "content_filter"
+        ],
+        [
+          "pause_turn"
+        ],
+        [
+          "stop_sequence"
+        ],
+        [
+          "context_window_exceeded"
+        ],
+        [
+          "compaction"
+        ]
+      ],
+      "name": "stop_reason_parse"
+    }
+  ]
+}

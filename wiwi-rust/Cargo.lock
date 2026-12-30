@@ -3406,6 +3406,7 @@ version = "0.1.0"
 dependencies = [
  "indexmap",
  "parking_lot",
+ "proptest",
  "serde",
  "serde_json",
  "tracing",

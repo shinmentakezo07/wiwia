@@ -9,4 +9,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 indexmap = { workspace = true }
-  parking_lot = { workspace = true }
+ parking_lot = { workspace = true }
+
+[dev-dependencies]
+# Property-based totality tests (the proptest twin of the Python hypothesis
+# suite). Every wiwi-ir helper is "total by construction" -- the guards behind
+# AUDIT #351/#388/#562/#563/#564/#591/#593/#681/#682/#683 exist so hostile
+# input degrades instead of panicking -- and proptest is what exercises that
+# on shapes nobody hand-picked.
+proptest = { workspace = true }
