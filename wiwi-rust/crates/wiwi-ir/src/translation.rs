@@ -593,4 +593,34 @@ mod tests {
         assert_eq!(exclusive_prompt(80, 20, Some(false)), 80);
         assert_eq!(exclusive_prompt(80, 20, None), 80);
     }
+    #[test]
+    fn wire_output_cap_round233_junk_sweep() {
+        // Round 233 / AUDIT #681 parity: every JSON-representable malformed
+        // shape None-drops rather than raising or silently uncapping.
+        for junk in [
+            json!(null),
+            json!([1]),
+            json!({"a": 1}),
+            json!(true),
+            json!(false),
+            json!(1.5),
+            json!("50"),
+            json!("junk"),
+        ] {
+            assert_eq!(
+                wire_output_cap(&junk, "max_output_tokens"),
+                Ok(None),
+                "{junk:?}"
+            );
+        }
+        // An integral float widens exactly like Python's `wire_int` rule.
+        assert_eq!(
+            wire_output_cap(&json!(16.0), "max_output_tokens"),
+            Ok(Some(16))
+        );
+        assert_eq!(
+            wire_output_cap(&json!(0.0), "max_output_tokens"),
+            Ok(Some(0))
+        );
+    }
 }

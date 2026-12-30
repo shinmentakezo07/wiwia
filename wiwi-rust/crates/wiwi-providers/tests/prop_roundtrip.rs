@@ -239,7 +239,7 @@ proptest! {
             let Some(m) = msg.as_object() else { continue };
             let content_null = m.get("content").is_none_or(Value::is_null);
             prop_assert!(
-                !(content_null && !m.contains_key("tool_calls")),
+                !content_null || m.contains_key("tool_calls"),
                 "null content without tool_calls: {m:?}"
             );
         }

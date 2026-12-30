@@ -5697,4 +5697,71 @@ mod gateway_gap_tests {
         let pending = StdMutex::new(vec![snap]);
         assert_eq!(prior_attempt_count(&c, &pending), 5);
     }
+    #[test]
+    fn delta_has_content_excludes_empty_and_signature_only_deltas() {
+        // Round 234 parity: an empty TextDelta, or a signature-only
+        // ThinkingDelta (no text/data/encrypted_content), must not count
+        // as content -- it must not cut the generous pre-content idle
+        // budget down to the tight between-content budget before any
+        // real token has arrived.
+        assert!(!delta_has_content(&dl::IRStreamDelta::TextDelta(
+            dl::TextDelta {
+                text: String::new(),
+            }
+        )));
+        assert!(delta_has_content(&dl::IRStreamDelta::TextDelta(
+            dl::TextDelta {
+                text: "x".to_string(),
+            }
+        )));
+        assert!(!delta_has_content(&dl::IRStreamDelta::ThinkingDelta(
+            dl::ThinkingDelta {
+                text: String::new(),
+                signature: Some("sig-1".to_string()),
+                block_type: None,
+                data: None,
+                ..Default::default()
+            },
+        )));
+        assert!(delta_has_content(&dl::IRStreamDelta::ThinkingDelta(
+            dl::ThinkingDelta {
+                text: "thinking...".to_string(),
+                ..Default::default()
+            },
+        )));
+    }
+
+    #[tokio::test]
+    async fn stream_text_decodes_as_utf8_regardless_of_charset_header() {
+        // Round 234 parity: upstream SSE bytes are always decoded as UTF-8
+        // (`String::from_utf8_lossy`), never via a charset the Content-Type
+        // header names. A `charset=utf-16` (or any non-UTF-8 charset) header
+        // on an actually-UTF-8 body must not crash or mojibake the text --
+        // Python had to stop trusting `resp.encoding` for this; the Rust
+        // port never reads that header for decoding at all.
+        let text = "héllo 世界";
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        );
+        let base = serve_many(vec![http_response(
+            200,
+            &[("content-type", "text/event-stream; charset=utf-16")],
+            body.as_bytes(),
+        )])
+        .await;
+        let router = router_with(ProviderType::Openai, &base, "gpt-test", |_| {});
+        let gw = Gateway::new(router, cost_for("openai", "gpt-test"), true);
+        let out = gw.stream(req_ctx(true));
+        let mut rx = out.rx;
+        let mut collected = String::new();
+        while let Some(item) = rx.recv().await {
+            if let StreamItem::Delta(dl::IRStreamDelta::TextDelta(t)) = item {
+                collected.push_str(&t.text);
+            }
+        }
+        let _ctx = out.handle.await.unwrap();
+        assert_eq!(collected, text);
+    }
 }

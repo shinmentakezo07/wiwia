@@ -50,6 +50,19 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — clippy version skew reddened the local Rust gate in the ported property test (2026-12-30)
+
+**Section status:** fixed — #812 (tooling hygiene, no runtime defect in either backend; the committed expression fails clippy 1.93's nonminimal_bool while CI's newer clippy accepts it, so the gate is red only on the 1.93-class toolchain).
+
+### 812. prop_roundtrip's null-content property trips clippy 1.93 nonminimal_bool, reddening the local Rust gate
+
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-30
+**Files:** `wiwi-rust/crates/wiwi-providers/tests/prop_roundtrip.rs:242` (introduced whole by commit 847aea5, "Port the Rust wire-codec logging and property tests").
+**Trigger:** `cargo clippy --workspace --all-targets -- -D warnings` fails on the committed `!(content_null && !m.contains_key("tool_calls"))` with `clippy::nonminimal_bool` on the 1.93.1 toolchain this Studio mount pins (the rustup shim cannot run — read-only `RUSTUP_HOME` — so the gate runs through `.rustup/toolchains/1.93.1-…/bin` directly). CI's `rust` job runs on `ubuntu-latest`'s newer clippy (1.100-class, AUDIT #810's toolchain), which accepts the expression — verified both ways with a minimal probe crate reproducing the exact expression: clippy 1.93.1 → exit 101 `nonminimal_bool`; clippy 1.100.0 → exit 0, clean. So #810's "clippy … clean including the new proptest suites" note was true on 1.100 only; the version skew is the finding, and any 1.93-class toolchain (or a local gate on this mount) is red at the lint step before a single test executes.
+**Fix:** rewritten to clippy's own suggested de Morgan form — `!content_null || m.contains_key("tool_calls")` (boolean-equivalent, test-only). Verified clean on both toolchains via the same probe. Full workspace gate re-verified on 1.93.1 after the fix: `cargo fmt --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace --no-fail-fast` green (48 suites, 0 failed).
+
+---
+
 ## ✅ Fixed — pushed CI red: Rust gate drift in 39a914a, and Python tests that pass only on a dev machine (2026-12-29)
 
 **Section status:** fixed — #810–#811 (test/tooling hygiene, no runtime defect in either backend — but the last four pushes to `main` all ran red CI because of them: the python job every time, the rust job starting with 39a914a).

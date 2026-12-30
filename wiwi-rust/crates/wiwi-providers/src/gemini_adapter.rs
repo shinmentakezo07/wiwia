@@ -1100,4 +1100,24 @@ mod tests {
             .iter()
             .any(|d| matches!(d, dl::IRStreamDelta::UsageFinal(_))));
     }
+    #[test]
+    fn token_count_round233_junk_degrades_to_zero() {
+        // Round 233 / AUDIT #194 parity: a missing or typed-wrong usage
+        // counter is 0, never a panic. `ir::coerce_int` rejects non-integral
+        // and non-numeric values (including `bool`, which is not a token
+        // count); `unwrap_or(0)` covers both a missing key and a rejected
+        // value. Ported from Python's `_token_count` totality sweep.
+        assert_eq!(token_count(None), 0);
+        assert_eq!(token_count(Some(&json!(null))), 0);
+        assert_eq!(token_count(Some(&json!(true))), 0);
+        assert_eq!(token_count(Some(&json!(false))), 0);
+        assert_eq!(token_count(Some(&json!("50"))), 0);
+        assert_eq!(token_count(Some(&json!([1, 2]))), 0);
+        assert_eq!(token_count(Some(&json!({"a": 1}))), 0);
+        assert_eq!(token_count(Some(&json!(1.5))), 0);
+        // Real counts, including the integral-float widening coerce_int allows.
+        assert_eq!(token_count(Some(&json!(120))), 120);
+        assert_eq!(token_count(Some(&json!(0))), 0);
+        assert_eq!(token_count(Some(&json!(16.0))), 16);
+    }
 }
