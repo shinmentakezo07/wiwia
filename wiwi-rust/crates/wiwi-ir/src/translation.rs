@@ -376,7 +376,16 @@ pub fn inclusive_prompt(prompt: i64, cached: i64, cached_in_prompt: Option<bool>
     match cached_in_prompt {
         None => prompt,
         Some(true) => prompt,
-        Some(false) => prompt + cached,
+        // Saturating, not `+`: Python's ints are arbitrary-precision so the
+        // twin cannot overflow, but `i64` does — and a debug build PANICS
+        // ("attempt to add with overflow") instead of returning. That
+        // contradicts the totality contract AUDIT #682 established for this
+        // helper ("junk degrades ... rather than raising mid-encode"), so the
+        // arithmetic is made total here. Saturation is unreachable with real
+        // token counts (they are bounded by a context window) and only
+        // triggers on a synthetic `i64::MIN/MAX` pair, where clamping is a
+        // strictly better outcome than aborting the request.
+        Some(false) => prompt.saturating_add(cached),
     }
 }
 
@@ -387,7 +396,8 @@ pub fn inclusive_prompt(prompt: i64, cached: i64, cached_in_prompt: Option<bool>
 pub fn exclusive_prompt(prompt: i64, cached: i64, cached_in_prompt: Option<bool>) -> i64 {
     match cached_in_prompt {
         None => prompt,
-        Some(true) => prompt - cached,
+        // Saturating for the same reason as `inclusive_prompt` above.
+        Some(true) => prompt.saturating_sub(cached),
         Some(false) => prompt,
     }
 }
