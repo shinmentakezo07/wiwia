@@ -936,9 +936,6 @@ pub struct ChatStreamEncoder {
     stop_seq: Option<String>,
     usage: Option<dl::UsageFinal>,
     stop: String,
-    /// A1 stop_reason guard: a builtin tool call was suppressed.
-    #[allow(dead_code)]
-    suppressed_builtin: bool,
     /// Any real (non-builtin) tool_calls frame emitted?
     saw_tool_calls: bool,
     /// Tool indices that emitted a real Open (so an ArgsDelta can be routed).
@@ -971,7 +968,6 @@ impl ChatStreamEncoder {
             stop_seq: None,
             usage: None,
             stop: "stop".to_string(),
-            suppressed_builtin: false,
             saw_tool_calls: false,
             tool_indices: HashSet::new(),
             suppressed_indices: HashSet::new(),
@@ -1102,7 +1098,6 @@ impl ChatStreamEncoder {
                 // a phantom function. Record the index EXPLICITLY rather than
                 // relying on its absence from `tool_indices` (AUDIT #156).
                 if t.builtin.is_some() {
-                    self.suppressed_builtin = true;
                     self.suppressed_indices.insert(t.index);
                     return None;
                 }

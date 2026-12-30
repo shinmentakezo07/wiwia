@@ -8,6 +8,22 @@
 
 Each entry below records the before→after state, the exact files and lines changed, and the tests that cover it. When extending or modifying any of those areas, check this file for existing invariants before writing new code. When a new fix lands in one of these areas, add an entry to this file so a later agent does not rediscover and re-fix the same thing.
 
+## Round 239 — dead Chat-encoder flag removed in both backends (AUDIT #816) (2026-12-30)
+
+- **`suppressed_builtin` was write-only (AUDIT #816).** `ChatStreamEncoder`
+  set `suppressed_builtin`/`_suppressed_builtin` when a provider-hosted builtin
+  `ToolCallOpen` was suppressed, but nothing ever read it — the A1 finish guard
+  consults `saw_tool_calls`. On the Rust side it existed only to justify an
+  `#[allow(dead_code)]`. The flag sat beside `suppressed_indices` (which *is*
+  read) under an "A1 stop_reason guard" comment, so it looked like the field
+  driving the builtin A→stop downgrade. Removed the field, its initializer and
+  its write site from `wiwi-rust/crates/wiwi-wire/src/openai_chat.rs` and
+  `wiwi/wire/openai_chat.py`; `suppressed_indices` and the behaviour it
+  produces are unchanged. No new test — the existing
+  `tests/test_fix_round94.py::test_chat_stream_suppressed_builtin_still_downgrades`
+  and `::test_chat_encoder_drops_a_suppressed_builtins_args` pin the observable
+  behaviour and still pass.
+
 ## Round 235 — IR totality, tool-search builtin mapping, and Hermes single-poll (AUDIT #691, #692, #707, #716) (2026-12-24)
 
 - **Anthropic builtin stems and Responses `tool_search_call` (AUDIT #691).**

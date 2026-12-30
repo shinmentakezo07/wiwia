@@ -50,6 +50,19 @@ is not fixed in the same change.
 
 ---
 
+## ✅ Fixed — dead `suppressed_builtin` flag only silenced a dead-code lint in the Chat stream encoder (2026-12-30)
+
+**Section status:** fixed — #816 (dead code, no runtime defect; both backends carried an unread flag, and the Rust copy needed `#[allow(dead_code)]` to stay clippy-clean).
+
+### 816. `ChatStreamEncoder.suppressed_builtin` is written but never read — it exists only to silence a dead-code lint
+
+**Severity:** ⚪ Low · **Status:** fixed — 2026-12-30 (removed in both backends)
+**Files:** `wiwi-rust/crates/wiwi-wire/src/openai_chat.rs:939-941` (field + `#[allow(dead_code)]`), `:974` (init), `:1105` (write); `wiwi/wire/openai_chat.py:712-714` (init), `:829` (write).
+**Trigger:** the flag is set to `true` when a provider-hosted builtin `ToolCallOpen` is suppressed and is never consulted — the A1 finish guard reads `saw_tool_calls`, not this flag. Its only effect is the `#[allow(dead_code)]` on the Rust copy that keeps `cargo clippy --all-targets -- -D warnings` green. Sitting next to `suppressed_indices` with an "A1 stop_reason guard" comment, it read as the thing that drives the builtin A→stop downgrade, so a future reader could grow behaviour on a flag that has none.
+**Fix:** removed the field, its initializer, its write site and the `#[allow(dead_code)]` in both the Rust `wiwi-wire` codec and `wiwi/wire/openai_chat.py`. The `suppressed_indices` set (which *is* read) is untouched, so behaviour is identical; the regressions `tests/test_fix_round94.py::test_chat_stream_suppressed_builtin_still_downgrades` and `::test_chat_encoder_drops_a_suppressed_builtins_args` still pass, and `wiwi-wire` clippy stays clean without the allow.
+
+---
+
 ## ✅ Fixed — Rust IR arithmetic panicked on overflow (2026-12-30)
 
 **Section status:** fixed — #815 (latent panic in the Rust IR port; no Python twin defect, and no live request could reach it, but it contradicted the helpers' documented totality contract).

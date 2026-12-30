@@ -709,9 +709,6 @@ class ChatStreamEncoder:
         self._stop_seq: str | None = None
         self._usage: dl.UsageFinal | None = None
         self._stop: str = "stop"
-        # A1 stop_reason guard: a builtin tool call was suppressed (so the
-        # provider's tool_call finish may no longer have a call behind it).
-        self._suppressed_builtin = False
         # Any real (non-builtin) tool_calls frame emitted?
         self._saw_tool_calls = False
         # Tool indices that emitted a real Open, so an ArgsDelta can be
@@ -826,7 +823,6 @@ class ChatStreamEncoder:
             # a function tool_calls frame would invite the client to execute
             # a phantom function.
             if d.builtin is not None:
-                self._suppressed_builtin = True
                 # Record the index EXPLICITLY rather than relying on its
                 # absence from _tool_indices. The old code suppressed the
                 # paired ArgsDelta only because no Open had registered that
