@@ -1,2 +1,4 @@
 target/
 *.db
+# Runtime stream journals (tests / local runs) — generated state, never tracked.
+.wiwi/
