@@ -1355,12 +1355,14 @@ select.admin-input option {
    line that fades toward white/24, white pill actions, framed #050607
    terminals, standfirst section heads — the title leads, its deck runs on
    from it on a shared baseline — and hairline ledgers over real tables. It stays a reference manual — the one live
-   moment is the masthead's wire terminal, where the inbound rows light in
-   sequence and packets cross the arrows, so the thesis (dialect → IR →
-   provider) is the page's own motion. Every animation is transform/opacity/
-   background only and gated on both the OS reduced-motion preference and
-   the console's .reduce-motion class; nothing is hover-only, and the 44px
-   touch floors live in the base rules, not behind pointer-fine media.
+   moment is the masthead's wire terminal, where the five inbound rows are
+   operable dials: picking one traces its body field into the canonical
+   Request, ripples the adapter fan-out, and brings the reply back
+   re-encoded, while a slow unattended tour steps the rows until the reader
+   takes over. Every animation is transform/opacity/background only and gated
+   on both the OS reduced-motion preference and the console's .reduce-motion
+   class; nothing is hover-only, and the 44px touch floors live in the base
+   rules, not behind pointer-fine media.
 
    Class names belong to pages/Docs.tsx alone. The .tok-* palette near the
    bottom is shared with the detail-page code block and must stay
@@ -1601,7 +1603,7 @@ select.admin-input option {
 @media (min-width: 900px) {
   .docs-wire {
     grid-template-columns:
-      minmax(0, 1.7fr) auto minmax(0, 0.9fr) auto minmax(0, 1fr);
+      minmax(0, 1.5fr) auto minmax(0, 1fr) auto minmax(0, 1.1fr);
     align-items: start;
     gap: 1.25rem;
   }
@@ -1620,44 +1622,73 @@ select.admin-input option {
 .docs-wire-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin: 0.7rem 0 0;
+  gap: 3px;
+  margin: 0.55rem 0 0;
   padding: 0;
   list-style: none;
 }
-/* One route per row: method tag, path, and the body field that decides
-   whether a given client can talk to the gateway at all. */
+.docs-wire-list li {
+  margin: 0;
+  padding: 0;
+}
+/* One route per dialog: method tag, path, and the body field that decides
+   whether a given client can talk to the gateway at all. Each an operable
+   row, so the reader can drive the diagram; 44px is the touch floor. */
 .docs-wire-chip {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-  padding: 4px 8px;
+  gap: 4px 6px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 9px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 9px;
+  background: transparent;
   font-family: var(--docs-mono);
   font-size: 11px;
   line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
 }
 .docs-wire-method {
   flex: none;
   border: 1px solid var(--docs-hair);
   border-radius: 5px;
-  padding: 0 4px;
+  padding: 1px 4px;
   /* 9.5px is the smallest step that stays legible at this weight; the label is
      decorative (every chip is also a path) so it never carries meaning alone. */
   font-size: 9.5px;
   letter-spacing: 0.08em;
   color: var(--admin-text-dim);
+  transition: color 0.2s ease, border-color 0.2s ease;
 }
 .docs-wire-path {
   color: #dbeafe;
   word-break: break-all;
+  transition: color 0.2s ease;
 }
 .docs-wire-body {
+  margin-left: auto;
   font-size: 9.5px;
   color: var(--admin-text-dim);
+  white-space: nowrap;
+}
+.docs-wire-chip[data-active="true"] {
+  border-color: rgba(147, 197, 253, 0.28);
+  background: rgba(147, 197, 253, 0.075);
+  box-shadow: inset 2px 0 0 rgba(147, 197, 253, 0.75);
+}
+.docs-wire-chip[data-active="true"] .docs-wire-path {
+  color: #ffffff;
+}
+.docs-wire-chip[data-active="true"] .docs-wire-method {
+  color: var(--docs-sky);
+  border-color: rgba(147, 197, 253, 0.35);
+}
+.docs-wire-chip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.45);
 }
 .docs-wire-note {
   margin-top: 0.7rem;
@@ -1698,6 +1729,33 @@ select.admin-input option {
   letter-spacing: 0.04em;
   color: #ddd6fe;
 }
+/* The chosen dialect's request field mapping into the canonical Request —
+   the visible proof that selection changed the pipeline, not just a border. */
+.docs-wire-map {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  margin-top: 0.65rem;
+  padding: 7px 9px;
+  border: 1px solid var(--docs-hair);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  font-family: var(--docs-mono);
+  font-size: 10px;
+  line-height: 1.45;
+}
+.docs-wire-map-from {
+  color: #bfdbfe;
+  word-break: break-word;
+}
+.docs-wire-map-arrow {
+  color: var(--admin-text-dim);
+}
+.docs-wire-map-to {
+  color: #ddd6fe;
+  word-break: break-word;
+}
 .docs-wire-out {
   display: flex;
   align-items: center;
@@ -1724,6 +1782,42 @@ select.admin-input option {
   font-family: var(--docs-mono);
   font-size: 9.5px;
   color: var(--admin-text-dim);
+}
+/* The fan-out made tangible: one logo per adapter type, lighting in a short
+   wave whenever the reader switches dialects. Decorative; the count and note
+   carry the meaning. */
+.docs-wire-logos {
+  display: grid;
+  grid-template-columns: repeat(6, 16px);
+  gap: 7px 8px;
+  margin-top: 0.8rem;
+}
+.docs-wire-logo {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+  opacity: 0.55;
+  filter: saturate(0.75);
+  transition: opacity 0.25s ease, filter 0.25s ease;
+}
+.docs-wire-return {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 0.75rem;
+  font-family: var(--docs-mono);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--admin-text-muted);
+}
+.docs-wire-return code {
+  font-family: var(--docs-mono);
+  color: #bfdbfe;
+  word-break: break-word;
+}
+.docs-wire-return-arrow {
+  flex: none;
+  color: var(--docs-sky);
 }
 
 /* ── chip nav (narrow viewports) ──────────────────────────────────────────
@@ -2972,8 +3066,12 @@ select.admin-input option {
 }
 @media (hover: hover) {
   .docs-wire-chip:hover {
-    transform: translateX(2px);
     border-color: var(--docs-hair-2);
+    background: rgba(255, 255, 255, 0.03);
+  }
+  .docs-wire-chip[data-active="true"]:hover {
+    border-color: rgba(147, 197, 253, 0.4);
+    background: rgba(147, 197, 253, 0.09);
   }
   .docs-ep:hover {
     background: rgba(255, 255, 255, 0.018);
@@ -3035,9 +3133,14 @@ select.admin-input option {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
 }
-@keyframes docs-row-lit {
-  0%, 100% { background: transparent; border-color: transparent; }
-  35%, 65% { background: rgba(147, 197, 253, 0.07); border-color: rgba(147, 197, 253, 0.2); }
+@keyframes docs-logo-wave {
+  0% { opacity: 0.3; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-2px); }
+  100% { opacity: 0.55; transform: none; }
+}
+@keyframes docs-return {
+  from { opacity: 0; transform: translateX(8px); }
+  to { opacity: 1; transform: none; }
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -3053,16 +3156,6 @@ select.admin-input option {
   .docs-lead { animation-delay: 120ms; }
   .docs-hero-actions { animation-delay: 180ms; }
   .docs-wire-panel { animation-delay: 240ms; }
-
-  /* The five inbound rows light in the order traffic arrives, then settle. */
-  .docs-wire-chip {
-    animation: docs-row-lit 0.9s ease-out both;
-  }
-  .docs-wire-chip:nth-child(1) { animation-delay: 0.95s; }
-  .docs-wire-chip:nth-child(2) { animation-delay: 1.2s; }
-  .docs-wire-chip:nth-child(3) { animation-delay: 1.45s; }
-  .docs-wire-chip:nth-child(4) { animation-delay: 1.7s; }
-  .docs-wire-chip:nth-child(5) { animation-delay: 1.95s; }
 
   /* The arrows carry the thesis: traffic moves left → right. */
   .docs-wire-arrow {
@@ -3089,6 +3182,29 @@ select.admin-input option {
   .docs-wire-node-logo {
     animation: docs-node-ring 3.2s ease-in-out 1s infinite;
   }
+
+  /* Selection changes replay the pipeline: mapping fades in, the provider
+     logo fan-out ripples, and the reply line slides back in from outbound. */
+  .docs-wire-map {
+    animation: docs-fade 0.25s ease-out;
+  }
+  .docs-wire-return {
+    animation: docs-return 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .docs-wire-logo {
+    animation: docs-logo-wave 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .docs-wire-logo:nth-child(1) { animation-delay: 0ms; }
+  .docs-wire-logo:nth-child(2) { animation-delay: 35ms; }
+  .docs-wire-logo:nth-child(3) { animation-delay: 70ms; }
+  .docs-wire-logo:nth-child(4) { animation-delay: 105ms; }
+  .docs-wire-logo:nth-child(5) { animation-delay: 140ms; }
+  .docs-wire-logo:nth-child(6) { animation-delay: 175ms; }
+  .docs-wire-logo:nth-child(7) { animation-delay: 210ms; }
+  .docs-wire-logo:nth-child(8) { animation-delay: 245ms; }
+  .docs-wire-logo:nth-child(9) { animation-delay: 280ms; }
+  .docs-wire-logo:nth-child(10) { animation-delay: 315ms; }
+  .docs-wire-logo:nth-child(11) { animation-delay: 350ms; }
 
   /* Copy confirmation: a tiny pop so the state change is felt, not just read. */
   .docs-code-copy[aria-label$="copied"] svg,
@@ -3130,6 +3246,7 @@ select.admin-input option {
   .docs-backtop,
   .docs-btn,
   .docs-wire-chip,
+  .docs-wire-logo,
   .docs-ep,
   .docs-code,
   .docs-table-wrap,

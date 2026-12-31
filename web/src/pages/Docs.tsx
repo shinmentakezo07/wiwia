@@ -11,6 +11,10 @@
 // not a sequence, so nothing numbers them; numerals only appear where they
 // count something real (the quickstart steps, the request path).
 //
+// The wire terminal is the one interactive moment: picking an inbound row
+// shows its body field decoding into the canonical Request, the adapter
+// fan-out lighting up, and the reply coming back re-encoded in that dialect.
+//
 // Everything asserted here is read off the code — the endpoint list from
 // server/routers/, the retryable set from providers/base.py:RETRYABLE_STATUS, the
 // delta order from streaming/deltas.py, the provider types from
@@ -28,6 +32,7 @@ import {
 import { Link } from "react-router-dom";
 import { ArrowUp, Check, Copy, Search } from "lucide-react";
 import { ClosingCta } from "@/components/ClosingCta";
+import { useReducedMotion } from "@/components/animated";
 import { highlight, langFromLabel, LANG_DOT, type Lang } from "@/lib/code-highlight";
 
 // ── navigation ─────────────────────────────────────────────────────────────
@@ -253,20 +258,87 @@ function BackToTop() {
 
 // ── masthead ───────────────────────────────────────────────────────────────
 
+type InboundDialect = {
+  id: string;
+  path: string;
+  body: string;
+  from: string;
+  to: string;
+  reply: string;
+};
+
 // The five inbound surfaces in the order the code declares them, each with the
 // body shape the caller actually sends — that shape is what decides whether a
-// given client can talk to the gateway at all.
-const INBOUND = [
-  { path: "/v1/chat/completions", body: "messages" },
-  { path: "/v1/responses", body: "input" },
-  { path: "/v1/messages", body: "content blocks" },
-  { path: "/v1/completions", body: "prompt" },
-  { path: "/v1/playground/completions", body: "session cookie" },
+// given client can talk to the gateway at all — and what the codec does with
+// it on the way to the canonical Request.
+const INBOUND: InboundDialect[] = [
+  {
+    id: "chat",
+    path: "/v1/chat/completions",
+    body: "messages",
+    from: "messages[]",
+    to: "Message(role, parts)",
+    reply: "choices[].message",
+  },
+  {
+    id: "responses",
+    path: "/v1/responses",
+    body: "input",
+    from: "input + instructions",
+    to: "Message(role, parts)",
+    reply: "output[]",
+  },
+  {
+    id: "messages",
+    path: "/v1/messages",
+    body: "content blocks",
+    from: "system + content blocks",
+    to: "Message(role, parts)",
+    reply: "content[]",
+  },
+  {
+    id: "completions",
+    path: "/v1/completions",
+    body: "prompt",
+    from: "prompt",
+    to: "one user Message",
+    reply: "choices[].text",
+  },
+  {
+    id: "playground",
+    path: "/v1/playground/completions",
+    body: "session cookie",
+    from: "messages (cookie auth)",
+    to: "Message(role, parts)",
+    reply: "choices[].message",
+  },
 ];
 
 function WireStrip() {
+  const reduced = useReducedMotion();
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [manual, setManual] = useState(false);
+  const active = INBOUND[activeIdx] ?? INBOUND[0];
+
+  // Walk the five dialects once the masthead settles so the thesis (dialect →
+  // IR → reply) demonstrates itself. The first focus or click hands control to
+  // the reader and stops the tour; reduced motion starts and stays still.
+  useEffect(() => {
+    if (manual || reduced) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      setActiveIdx((i) => (i + 1) % INBOUND.length);
+    }, 4200);
+    return () => window.clearInterval(timer);
+  }, [manual, reduced]);
+
+  const select = (i: number) => {
+    setActiveIdx(i);
+    setManual(true);
+  };
+
   return (
-    <div className="docs-wire-panel">
+    <div className="docs-wire-panel" onFocusCapture={() => setManual(true)}>
       <div className="docs-wire-titlebar">
         <span className="docs-wire-dots" aria-hidden>
           <i /><i /><i />
@@ -278,13 +350,21 @@ function WireStrip() {
       </div>
       <div className="docs-wire">
         <div className="docs-wire-cell">
-          <p className="docs-wire-label">Inbound</p>
+          <p className="docs-wire-label">Inbound · pick one</p>
           <ul className="docs-wire-list">
-            {INBOUND.map((s) => (
-              <li key={s.path} className="docs-wire-chip">
-                <span className="docs-wire-method">POST</span>
-                <span className="docs-wire-path">{s.path}</span>
-                <span className="docs-wire-body">{s.body}</span>
+            {INBOUND.map((s, i) => (
+              <li key={s.path}>
+                <button
+                  type="button"
+                  className="docs-wire-chip"
+                  data-active={i === activeIdx}
+                  aria-pressed={i === activeIdx}
+                  onClick={() => select(i)}
+                >
+                  <span className="docs-wire-method">POST</span>
+                  <span className="docs-wire-path">{s.path}</span>
+                  <span className="docs-wire-body">{s.body}</span>
+                </button>
               </li>
             ))}
           </ul>
@@ -298,6 +378,11 @@ function WireStrip() {
           <div className="docs-wire-node">
             <img src="/wiwi-logo.png" alt="" className="docs-wire-node-logo" />
             <span className="docs-wire-node-text">wiwi IR</span>
+          </div>
+          <div className="docs-wire-map" key={active.id} aria-hidden>
+            <code className="docs-wire-map-from">{active.from}</code>
+            <span className="docs-wire-map-arrow">→</span>
+            <code className="docs-wire-map-to">{active.to}</code>
           </div>
           <p className="docs-wire-note">
             One request type. No dialect and no provider name reaches core.
@@ -315,9 +400,25 @@ function WireStrip() {
               <span className="docs-wire-out-sub">chat wire · native · SSE-only</span>
             </span>
           </div>
+          <div className="docs-wire-logos" key={active.id} aria-hidden>
+            {PROVIDERS.map((p) =>
+              p.src ? <img key={p.id} src={p.src} alt="" className="docs-wire-logo" /> : null,
+            )}
+          </div>
+          <p className="docs-wire-return" key={"reply-" + active.id}>
+            <span className="docs-wire-return-arrow" aria-hidden>↩</span>
+            <span>
+              <code>{active.reply}</code> re-encoded
+            </span>
+          </p>
           <p className="docs-wire-note">One adapter per type, behind one registry branch.</p>
         </div>
       </div>
+      {manual && (
+        <p className="docs-sr" aria-live="polite">
+          {active.path} decodes {active.from} into {active.to}; the reply is {active.reply}.
+        </p>
+      )}
     </div>
   );
 }
