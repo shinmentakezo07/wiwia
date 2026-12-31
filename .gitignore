@@ -86,3 +86,6 @@ kye
 
 # Local agent tooling (machine-specific paths)
 .perch/
+
+# respan-gateway local config (may hold live provider keys)
+gateway.toml
