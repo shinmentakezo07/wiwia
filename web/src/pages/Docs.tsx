@@ -26,11 +26,12 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import { Link } from "react-router-dom";
-import { ArrowUp, Check, Copy, Search } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, Check, Copy, Info, Search, TriangleAlert } from "lucide-react";
 import { ClosingCta } from "@/components/ClosingCta";
 import { useReducedMotion } from "@/components/animated";
 import { highlight, langFromLabel, LANG_DOT, type Lang } from "@/lib/code-highlight";
@@ -52,6 +53,16 @@ const SECTIONS: Section[] = [
 
 // Hoisted so the scroll listener does not rebuild its list on every render.
 const SECTION_IDS = SECTIONS.map((s) => s.id);
+
+// The short version of the reference, beside the masthead headline. Facts
+// only; every value is stated in full in the section that owns it.
+const HERO_SPEC: { k: string; v: string }[] = [
+  { k: "Canonical", v: "wiwi.ir.Request — one request type in the middle" },
+  { k: "Translators", v: "one codec per dialect · one adapter per provider" },
+  { k: "Streaming", v: "journaled SSE · resume from Last-Event-ID" },
+  { k: "Runtime", v: "one process · SQLite or Postgres" },
+  { k: "Licence", v: "MIT" },
+];
 
 // Honour the OS preference and the console's own reduce-motion toggle. The CSS
 // already disables the page's transitions for both; this covers the two places
@@ -139,7 +150,9 @@ function CopyControl(props: { text: string; label: string; compact?: boolean }) 
       aria-label={copied ? props.label + " copied" : "Copy " + props.label}
     >
       {copied ? <Check size={props.compact ? 11 : 12} aria-hidden /> : <Copy size={props.compact ? 11 : 12} aria-hidden />}
-      {props.compact ? null : <span>{copied ? "Copied" : "Copy"}</span>}
+      {props.compact ? null : (
+        <span key={copied ? "copied" : "copy"}>{copied ? "Copied" : "Copy"}</span>
+      )}
     </button>
   );
 }
@@ -148,6 +161,8 @@ function CopyControl(props: { text: string; label: string; compact?: boolean }) 
 
 // Line numbers only for multi-line snippets: on a one-liner the gutter is
 // furniture. The contract block opts out because it is a shape, not code.
+// Each line is its own row so the gutter stays glued to the code while the
+// block scrolls horizontally and a line can highlight under the pointer.
 function CodeBlock(props: { code: string; label: string; lang?: Lang; gutter?: boolean }) {
   const lang = props.lang ?? langFromLabel(props.label);
   const lines = props.code.split("\n");
@@ -162,18 +177,29 @@ function CodeBlock(props: { code: string; label: string; lang?: Lang; gutter?: b
           <span className={"docs-dot " + LANG_DOT[lang]} aria-hidden />
           {props.label}
         </span>
+        <span className="docs-code-meta" aria-hidden>
+          {lines.length} {lines.length === 1 ? "line" : "lines"}
+        </span>
         <CopyControl text={props.code} label={props.label} />
       </div>
-      <div className="docs-code-body">
-        {showGutter && (
-          <div className="docs-code-gutter" aria-hidden>
-            {lines.map((_, i) => <span key={i}>{i + 1}</span>)}
-          </div>
-        )}
-        <pre tabIndex={0} role="group" aria-label={props.label + " example"} className="docs-pre">
-          <code>{highlight(props.code, lang)}</code>
-        </pre>
-      </div>
+      <pre tabIndex={0} role="group" aria-label={props.label + " example"} className="docs-pre">
+        <span className="docs-code-lines">
+          {lines.map((line, i) => (
+            <span
+              key={i}
+              className="docs-code-line"
+              data-gutter={showGutter ? "true" : "false"}
+            >
+              {showGutter && (
+                <span className="docs-code-ln" aria-hidden>
+                  {i + 1}
+                </span>
+              )}
+              <code>{line.length ? highlight(line, lang) : "\u00a0"}</code>
+            </span>
+          ))}
+        </span>
+      </pre>
     </div>
   );
 }
@@ -229,7 +255,14 @@ function SectionHead(props: { id: string; title: string; lede: string }) {
 function Note(props: { label: string; tone?: "info" | "warn"; children: ReactNode }) {
   return (
     <div className="docs-note" data-tone={props.tone}>
-      <p className="docs-note-label">{props.label}</p>
+      <p className="docs-note-label">
+        {props.tone === "warn" ? (
+          <TriangleAlert size={12} aria-hidden />
+        ) : (
+          <Info size={12} aria-hidden />
+        )}
+        {props.label}
+      </p>
       <div className="docs-note-body">{props.children}</div>
     </div>
   );
@@ -314,11 +347,14 @@ const INBOUND: InboundDialect[] = [
   },
 ];
 
+const IR_FIELDS = ["model", "messages[]", "tools[]", "gen_params", "extras"];
+
 function WireStrip() {
   const reduced = useReducedMotion();
   const [activeIdx, setActiveIdx] = useState(0);
   const [manual, setManual] = useState(false);
   const active = INBOUND[activeIdx] ?? INBOUND[0];
+  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   // Walk the five dialects once the masthead settles so the thesis (dialect →
   // IR → reply) demonstrates itself. The first focus or click hands control to
@@ -337,6 +373,19 @@ function WireStrip() {
     setManual(true);
   };
 
+  // Roving tabindex: the list is one tab stop, arrows move between dialects.
+  const onRowKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, i: number) => {
+    let next: number;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (i + 1) % INBOUND.length;
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (i - 1 + INBOUND.length) % INBOUND.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = INBOUND.length - 1;
+    else return;
+    e.preventDefault();
+    select(next);
+    rowRefs.current[next]?.focus();
+  };
+
   return (
     <div className="docs-wire-panel" onFocusCapture={() => setManual(true)}>
       <div className="docs-wire-titlebar">
@@ -344,23 +393,36 @@ function WireStrip() {
           <i /><i /><i />
         </span>
         <span className="docs-wire-title">~/wire</span>
+        <span className="docs-wire-live" data-manual={manual} aria-hidden>
+          <i />
+          {manual ? "paused" : "tracing"}
+        </span>
         <span className="docs-wire-meta">
           {INBOUND.length} in · {PROVIDERS.length} out
         </span>
       </div>
       <div className="docs-wire">
-        <div className="docs-wire-cell">
-          <p className="docs-wire-label">Inbound · pick one</p>
+        <div className="docs-wire-cell docs-wire-inbound">
+          <p className="docs-wire-label">
+            <span className="docs-wire-step" aria-hidden>01</span>
+            Inbound · pick one
+          </p>
           <ul className="docs-wire-list">
             {INBOUND.map((s, i) => (
               <li key={s.path}>
                 <button
+                  ref={(el) => { rowRefs.current[i] = el; }}
                   type="button"
                   className="docs-wire-chip"
                   data-active={i === activeIdx}
                   aria-pressed={i === activeIdx}
+                  tabIndex={i === activeIdx ? 0 : -1}
                   onClick={() => select(i)}
+                  onKeyDown={(e) => onRowKeyDown(e, i)}
                 >
+                  <span className="docs-wire-index" aria-hidden>
+                    {String(i + 1).padStart(2, "0")}
+                  </span>
                   <span className="docs-wire-method">POST</span>
                   <span className="docs-wire-path">{s.path}</span>
                   <span className="docs-wire-body">{s.body}</span>
@@ -368,31 +430,56 @@ function WireStrip() {
               </li>
             ))}
           </ul>
+          <div className="docs-wire-segs" aria-hidden>
+            {INBOUND.map((s, i) => (
+              <i key={s.id} data-active={i === activeIdx} />
+            ))}
+          </div>
           <p className="docs-wire-note">Decoded by the wire codec for that dialect.</p>
         </div>
 
-        <span className="docs-wire-arrow" aria-hidden>→</span>
+        <div className="docs-wire-link" aria-hidden>
+          <span />
+          <i /><i />
+        </div>
 
-        <div className="docs-wire-cell">
-          <p className="docs-wire-label">Canonical</p>
+        <div className="docs-wire-cell docs-wire-ir">
+          <p className="docs-wire-label">
+            <span className="docs-wire-step" aria-hidden>02</span>
+            Canonical
+          </p>
           <div className="docs-wire-node">
             <img src="/wiwi-logo.png" alt="" className="docs-wire-node-logo" />
-            <span className="docs-wire-node-text">wiwi IR</span>
+            <span className="docs-wire-node-text">
+              wiwi IR
+              <span className="docs-wire-node-sub">canonical Request</span>
+            </span>
           </div>
           <div className="docs-wire-map" key={active.id} aria-hidden>
             <code className="docs-wire-map-from">{active.from}</code>
             <span className="docs-wire-map-arrow">→</span>
             <code className="docs-wire-map-to">{active.to}</code>
           </div>
+          <div className="docs-wire-fields" aria-hidden>
+            {IR_FIELDS.map((f) => (
+              <code key={f}>{f}</code>
+            ))}
+          </div>
           <p className="docs-wire-note">
             One request type. No dialect and no provider name reaches core.
           </p>
         </div>
 
-        <span className="docs-wire-arrow" aria-hidden>→</span>
+        <div className="docs-wire-link" aria-hidden>
+          <span />
+          <i /><i />
+        </div>
 
-        <div className="docs-wire-cell">
-          <p className="docs-wire-label">Outbound</p>
+        <div className="docs-wire-cell docs-wire-outbound">
+          <p className="docs-wire-label">
+            <span className="docs-wire-step" aria-hidden>03</span>
+            Outbound
+          </p>
           <div className="docs-wire-out">
             <span className="docs-wire-count">{PROVIDERS.length}</span>
             <span className="docs-wire-out-text">
@@ -413,6 +500,16 @@ function WireStrip() {
           </p>
           <p className="docs-wire-note">One adapter per type, behind one registry branch.</p>
         </div>
+      </div>
+      <div className="docs-wire-trace" key={"trace-" + active.id} aria-hidden>
+        <span className="docs-wire-trace-label">trace</span>
+        <code>POST {active.path}</code>
+        <span className="docs-wire-trace-arrow">→</span>
+        <code>{active.to}</code>
+        <span className="docs-wire-trace-arrow">→</span>
+        <code>{PROVIDERS.length} adapters</code>
+        <span className="docs-wire-trace-arrow">→</span>
+        <code>{active.reply}</code>
       </div>
       {manual && (
         <p className="docs-sr" aria-live="polite">
@@ -751,7 +848,7 @@ const TRANSLATED = [
 
 function ProviderTable() {
   return (
-    <div className="docs-table-wrap">
+    <div className="docs-table-wrap" tabIndex={0} role="region" aria-label="Provider types">
       <table className="docs-table">
         <caption className="docs-sr">
           Provider types, the wire each one speaks, and what its adapter handles
@@ -886,32 +983,62 @@ export function DocsPage() {
       {/* ── masthead ────────────────────────────────────────────────────── */}
       <header className="docs-masthead">
         <div className="docs-masthead-inner">
-          <p className="docs-kicker">
-            <span className="docs-kicker-dot" aria-hidden />
-            Wire reference
-            <span className="docs-kicker-sep" aria-hidden />
-            <span className="docs-kicker-mono">
-              {INBOUND.length} surfaces in · {PROVIDERS.length} provider types out
+          <div className="docs-hero-meta">
+            <span className="docs-hero-meta-label">Wire reference</span>
+            <span className="docs-hero-meta-mid">self-hosted gateway</span>
+            <span className="docs-hero-meta-rule" aria-hidden />
+            <span className="docs-hero-meta-count">
+              {INBOUND.length} in · 1 IR · {PROVIDERS.length} out
             </span>
-          </p>
+          </div>
 
-          <h1 className="docs-display">
-            Every dialect in.
-            <br />
-            <span className="docs-display-accent">Any provider out.</span>
-          </h1>
+          <div className="docs-hero-grid">
+            <div className="docs-hero-copy">
+              <h1 className="docs-display">
+                <span className="docs-display-line">
+                  <span>Every dialect in.</span>
+                  <span className="docs-display-note" aria-hidden>
+                    {INBOUND.length} surfaces
+                  </span>
+                </span>
+                <span className="docs-display-line">
+                  <span className="docs-display-arrow" aria-hidden>→</span>
+                  <span>Any provider out.</span>
+                  <span className="docs-display-note" aria-hidden>
+                    {PROVIDERS.length} types
+                  </span>
+                </span>
+              </h1>
 
-          <p className="docs-lead">
-            The inbound surfaces this gateway answers, the provider types it can route to, and the
-            contract between them. One canonical request in the middle, so a client never has to
-            know which model actually served it.
-          </p>
+              <p className="docs-lead">
+                The inbound surfaces this gateway answers, the provider types it can route to, and
+                the contract between them. One canonical request in the middle, so a client never
+                has to know which model actually served it.
+              </p>
 
-          <div className="docs-hero-actions">
-            <Link to="/playground" className="docs-btn docs-btn-primary">Open the playground</Link>
-            <button type="button" onClick={() => scrollToId("quickstart")} className="docs-btn docs-btn-ghost">
-              Jump to quickstart
-            </button>
+              <div className="docs-hero-actions">
+                <Link to="/playground" className="docs-btn docs-btn-primary">
+                  Open the playground
+                  <ArrowRight size={14} aria-hidden />
+                </Link>
+                <button type="button" onClick={() => scrollToId("quickstart")} className="docs-btn docs-btn-ghost">
+                  Jump to quickstart
+                  <ArrowDown size={14} aria-hidden />
+                </button>
+              </div>
+            </div>
+
+            <aside className="docs-hero-spec" aria-label="The reference at a glance">
+              <p className="docs-hero-spec-title">Spec</p>
+              <dl className="docs-hero-spec-list">
+                {HERO_SPEC.map((row) => (
+                  <div key={row.k} className="docs-hero-spec-row">
+                    <dt>{row.k}</dt>
+                    <dd>{row.v}</dd>
+                  </div>
+                ))}
+              </dl>
+            </aside>
           </div>
 
           <WireStrip />
@@ -1126,8 +1253,11 @@ print(resp.choices[0].message.content)`,
                 title="Authentication"
                 lede="Three credentials, three scopes. Every route in the next section names the one it accepts."
               />
-              <div className="docs-table-wrap">
+              <div className="docs-table-wrap" tabIndex={0} role="region" aria-label="Authentication credentials">
                 <table className="docs-table">
+                  <caption className="docs-sr">
+                    Credentials, the header each one is sent in, and what it can reach
+                  </caption>
                   <thead>
                     <tr>
                       <th scope="col">Credential</th>
@@ -1379,8 +1509,11 @@ router_settings:
                 <code>400</code>, never a <code>422</code>, because the SDKs in front of the
                 gateway do not agree on what 422 means.
               </p>
-              <div className="docs-table-wrap">
+              <div className="docs-table-wrap" tabIndex={0} role="region" aria-label="Error statuses">
                 <table className="docs-table docs-table-status">
+                  <caption className="docs-sr">
+                    Error statuses, the error type each returns, when it is returned, and whether the router retries it
+                  </caption>
                   <thead>
                     <tr>
                       <th scope="col">Status</th>
@@ -1392,7 +1525,7 @@ router_settings:
                   <tbody>
                     {STATUSES.map((s) => (
                       <tr key={s.code}>
-                        <td className="docs-status-code"><code>{s.code}</code></td>
+                        <td className="docs-status-code" data-band={s.code[0]}><code>{s.code}</code></td>
                         <td className="docs-status-type"><code>{s.type}</code></td>
                         <td className="docs-table-note">{s.when}</td>
                         <td>
