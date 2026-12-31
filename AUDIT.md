@@ -57,7 +57,7 @@ is not fixed in the same change.
 ### 820. Public pricing page and other marketing surfaces advertise 12–13 provider types; `PROVIDER_TYPES` has 11
 
 **Severity:** ⚪ Low · **Status: partial — pricing page fixed 2026-12-31; other copies still stale**
-**Files:** `web/src/pages/Pricing.tsx:66` (plan feature, was "All 12 provider types") and `:173` (hero stat, was "13") — fixed to 11. Still stale: `web/src/pages/Landing.tsx:85`, `web/src/components/landing/Navbar.tsx:47` ("twelve"); `docs/CONFIG.md:468`, `:490`, `:501`, `:618` ("12"/"13"); `docs/MVP.md:3` and `docs/DEVELOPMENT.md:123` ("13").
+**Files:** `web/src/pages/Pricing.tsx:66` (plan feature, was "All 12 provider types") and `:173` (hero stat, was "13") — fixed to 11. Still stale: `web/src/pages/Landing.tsx:85`, `web/src/components/landing/Navbar.tsx:47`, `web/src/pages/Compare.tsx:70`, `web/src/pages/OpenSource.tsx:233`, `web/src/data/blog.ts:34`, `web/src/data/competitors.ts:40` (all "twelve"/"12", found 2026-12-31); `docs/CONFIG.md:468`, `:490`, `:501`, `:618` ("12"/"13"); `docs/MVP.md:3` and `docs/DEVELOPMENT.md:123` ("13").
 **Trigger:** `PROVIDER_TYPES` in `wiwi/config.py` has eleven entries (`docs/PROVIDERS.md:3` agrees, as does the Landing FAQ's "Eleven outbound provider types"), while the pricing page's stat strip said 13 and its self-hosted feature list said 12. The same stale count survives in two other marketing surfaces and three docs pages. Fix sketch: derive the displayed number from a single source (or correct each copy to 11).
 
 ---
@@ -125,7 +125,7 @@ On OpenAI Chat, OpenAI Responses and legacy Completions that left `_wait_timeout
 ### 815. Rust `inclusive_prompt`/`exclusive_prompt` panic on i64 overflow, violating their documented totality contract
 
 **Severity:** 🟡 Medium · **Status:** fixed — 2026-12-30 (saturating arithmetic; regression in `wiwi-rust/crates/wiwi-ir/tests/prop_totality.rs::prompt_rebase_is_total`)
-**Files:** `wiwi-rust/crates/wiwi-ir/src/translation.rs:375-393` (`inclusive_prompt`, `exclusive_prompt`).
+**Files:** `wiwi-rust/crates/wiwi-ir/src/translation/usage.rs:44-85` (`inclusive_prompt`, `exclusive_prompt`).
 **Trigger:** both helpers are documented "total by construction (AUDIT #682) ... junk degrades to 0 rather than raising mid-encode", and the Python twin honours that because Python ints are arbitrary-precision. The Rust port used bare `prompt + cached` / `prompt - cached` on `i64`, so any pair whose sum/difference leaves the i64 range aborts the request in a debug build (`attempt to add with overflow`) instead of returning. Only a synthetic `i64::MIN`/`i64::MAX` pair reaches it — real token counts are bounded by a context window — so this was latent, but it is the one place in `wiwi-ir` where the arithmetic contract and the code disagreed. Found by the new `prop_totality` proptest suite on its first run.
 **Fix:** `saturating_add`/`saturating_sub`. Saturation clamps a result that is already meaningless, which is strictly better than aborting the encode; no real input changes behaviour. The Python twin needed no change (it cannot overflow), and the golden conformance fixture records the in-range vectors both sides agree on.
 
@@ -190,19 +190,19 @@ On OpenAI Chat, OpenAI Responses and legacy Completions that left `_wait_timeout
 
 ---
 
-## 🟡 Open — Python admin writes can leave live routing ahead of durable state (2026-12-29)
+## ✅ Fixed — Python admin writes can leave live routing ahead of durable state (2026-12-30)
 
-**Section status:** open — #808, #809 (reproduced through the real HTTP surfaces with simulated `ConfigStore` failures; no fix has landed yet).
+**Section status:** fixed — #808, #809 (fixed 2026-12-30, commit 8dfd170; regressions `tests/test_fix_round240.py` and the Rust twin `fix_round240.rs`).
 
 ### 808. Deployment, alias and provider-key mutations change live state before DB writes
 
-**Severity:** 🟡 Medium · **Status:** open
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-30, commit 8dfd170: persist-before-mutate on every cited path (deployment add/delete, alias batch, key add/patch/delete), pinned by `tests/test_fix_round240.py` and the Rust twin `wiwi-rust` fix_round240.rs
 **Files:** `wiwi/server/routers/admin_models.py:136-140,173-182,296-313`, `wiwi/server/routers/admin_providers.py:250-284,324-326,344-349`.
 **Trigger:** force `add_deployment`, `delete_deployment`, `set_setting("model_group_alias", ...)`, `update_key`, `add_key` or `delete_key` to raise after the request has been admitted. The corresponding handler returns 500 but has already attached/detached a deployment, replaced the live alias map, rotated/disabled/recovered a key, or added/removed a pool key. No audit row is written, a retry can return a misleading 409, and a restart restores the old database state. **Verification:** live ASGI repro returned 500 while `new-group` remained routable after failed add, disappeared after failed delete, the alias map contained `new-alias` instead of `old`, and key add/patch/delete all left their in-memory edits applied; restart reverted every case. Fix sketch: validate into locals, persist first, then mutate router/pool state (and only then audit), matching the provider PATCH path and the already-fixed #662 pattern.
 
 ### 809. Deployment and provider-key add endpoints accept unbounded integer weights
 
-**Severity:** 🟡 Medium · **Status:** open
+**Severity:** 🟡 Medium · **Status:** fixed — 2026-12-30, commit 8dfd170: weights bounded to MAX_INT64 before any live mutation, pinned by `tests/test_fix_round240.py` and the Rust twin fix_round240.rs
 **Files:** `wiwi/server/routers/admin_models.py:124-140`, `wiwi/server/routers/admin_providers.py:319-326`.
 **Trigger:** POST a deployment or provider key with `weight: 10**30`. `int()` accepts it, the live deployment/key is installed, then SQLite raises `OverflowError` binding the oversized SQL integer and the endpoint returns 500. The unpersisted deployment group remains live and blocks a corrected retry with 409; restart removes it. **Verification:** `POST /admin/model-groups/huge-group/deployments` with `weight: 10**30` returned 500 while `huge-group` remained in `router.groups` with weight `1000000000000000019884624838656`. Fix sketch: use the existing `integer(..., maximum=MAX_INT64)` validator before constructing or mutating the deployment/key, returning 400 and leaving no live side effect.
 
