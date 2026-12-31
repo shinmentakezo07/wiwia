@@ -1,14 +1,15 @@
 //! The streaming encoder for the legacy OpenAI Completions dialect.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use wiwi_ir as ir;
 use wiwi_ir::translation as tr;
 use wiwi_streaming::deltas as dl;
 use wiwi_streaming::machine::explain_encoder;
-use wiwi_streaming::sse::sse_frame;
 
-use super::encode::now_unix;
+use crate::common::{now_unix, sse_json};
+
+use super::encode::usage_json;
 
 /// Port of `CompletionStreamEncoder` — IR deltas → `text_completion` SSE.
 pub struct CompletionStreamEncoder {
@@ -42,7 +43,7 @@ impl CompletionStreamEncoder {
             "model": self.model,
             "choices": [{"index": 0, "text": text, "finish_reason": finish}],
         });
-        sse_frame("", &serde_json::to_vec(&chunk).unwrap_or_default(), None)
+        sse_json(&chunk)
     }
 
     /// Port of `feed`.
@@ -65,12 +66,8 @@ impl CompletionStreamEncoder {
             }
             dl::IRStreamDelta::StreamError(e) => {
                 let etype = dl::stream_error_type(e);
-                let err = json!({"error": {"message": e.message, "type": etype, "code": etype}});
-                Some(sse_frame(
-                    "",
-                    &serde_json::to_vec(&err).unwrap_or_default(),
-                    None,
-                ))
+                let err = Value::Object(crate::common::openai_error_body(&etype, &e.message));
+                Some(sse_json(&err))
             }
             _ => None,
         }
@@ -94,24 +91,16 @@ impl CompletionStreamEncoder {
         let finish = tr::ir_to_openai_finish_typed(stop);
         let mut out = self.shell("", Some(finish));
         if self.include_usage {
-            let prompt_incl = tr::inclusive_prompt(u.prompt, u.cached, u.cached_in_prompt);
+            let usage = usage_json(u.prompt, u.output, u.cached, u.cached_in_prompt);
             let chunk = json!({
                 "id": format!("cmpl-{}", self.req_id),
                 "object": "text_completion",
                 "created": self.created,
                 "model": self.model,
                 "choices": [],
-                "usage": {
-                    "prompt_tokens": prompt_incl,
-                    "completion_tokens": u.output,
-                    "total_tokens": prompt_incl + u.output,
-                },
+                "usage": usage,
             });
-            out.extend(sse_frame(
-                "",
-                &serde_json::to_vec(&chunk).unwrap_or_default(),
-                None,
-            ));
+            out.extend(sse_json(&chunk));
         }
         out
     }

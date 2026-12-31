@@ -6,9 +6,11 @@ use serde_json::{json, Map, Value};
 
 use wiwi_ir::translation as tr;
 use wiwi_streaming::deltas as dl;
-use wiwi_streaming::{explain_encoder, sse_frame};
+use wiwi_streaming::explain_encoder;
 
-use super::helpers::now_unix;
+use crate::common::{now_unix, sse_json};
+
+use super::helpers::usage_value;
 
 /// Cap on prose buffered while a tool call is open (AUDIT #594). Same bound
 /// and same overflow policy as the sibling encoders: a model that narrates
@@ -74,19 +76,20 @@ impl ChatStreamEncoder {
         }
     }
 
-    /// Render a chunk body with the given `choices` value.
-    fn render(&self, choices: Value) -> Vec<u8> {
+    /// Shared chunk skeleton (`id`/`object`/`created`/`model`/`choices`).
+    fn chunk(&self, choices: Value) -> Map<String, Value> {
         let mut chunk = Map::new();
         chunk.insert("id".to_string(), json!(format!("chatcmpl-{}", self.req_id)));
         chunk.insert("object".to_string(), json!("chat.completion.chunk"));
         chunk.insert("created".to_string(), json!(self.created));
         chunk.insert("model".to_string(), json!(self.model));
         chunk.insert("choices".to_string(), choices);
-        sse_frame(
-            "",
-            &serde_json::to_vec(&Value::Object(chunk)).unwrap_or_default(),
-            None,
-        )
+        chunk
+    }
+
+    /// Render a chunk body with the given `choices` value.
+    fn render(&self, choices: Value) -> Vec<u8> {
+        sse_json(&Value::Object(self.chunk(choices)))
     }
 
     fn render_choice(&self) -> Vec<u8> {
@@ -99,7 +102,7 @@ impl ChatStreamEncoder {
         self.choice.insert("delta".to_string(), delta);
         self.choice.insert(
             "finish_reason".to_string(),
-            finish.map(|f| json!(f)).unwrap_or(Value::Null),
+            finish.map_or(Value::Null, |f| json!(f)),
         );
         // The choice is reused across frames, so a logprobs key set by the
         // LogprobsDelta arm would ride along on every later frame.
@@ -113,16 +116,16 @@ impl ChatStreamEncoder {
         self.deferred
             .push_back((kind.to_string(), text.to_string()));
         let mut total = self.deferred_chars + text.chars().count();
-        while total > MAX_DEFERRED_CHARS && !self.deferred.is_empty() {
-            let (k, t) = self.deferred.pop_front().expect("checked non-empty");
-            total -= t.chars().count();
+        while total > MAX_DEFERRED_CHARS {
+            let Some((k, t)) = self.deferred.pop_front() else {
+                break;
+            };
+            let n = t.chars().count();
+            total -= n;
             if total < MAX_DEFERRED_CHARS {
                 let keep = MAX_DEFERRED_CHARS - total;
-                if keep > 0 && !t.is_empty() {
-                    let trimmed: String = t
-                        .chars()
-                        .skip(t.chars().count().saturating_sub(keep))
-                        .collect();
+                if keep > 0 && n > 0 {
+                    let trimmed: String = t.chars().skip(n.saturating_sub(keep)).collect();
                     self.deferred.push_front((k, trimmed));
                     total += keep;
                 }
@@ -137,9 +140,8 @@ impl ChatStreamEncoder {
         if self.deferred.is_empty() {
             return Vec::new();
         }
-        let entries: Vec<(String, String)> = self.deferred.drain(..).collect();
         let mut out = Vec::new();
-        for (kind, text) in entries {
+        while let Some((kind, text)) = self.deferred.pop_front() {
             let key = if kind == "thinking" {
                 "reasoning_content"
             } else {
@@ -262,14 +264,8 @@ impl ChatStreamEncoder {
                 // The type is NOT a constant — it keeps the classification the
                 // caller retries on (AUDIT #478).
                 let etype = dl::stream_error_type(e);
-                let err = json!({
-                    "error": {"message": e.message, "type": etype, "code": etype}
-                });
-                Some(sse_frame(
-                    "",
-                    &serde_json::to_vec(&err).unwrap_or_default(),
-                    None,
-                ))
+                let err = Value::Object(super::error_body(0, &etype, &e.message));
+                Some(sse_json(&err))
             }
         }
     }
@@ -318,15 +314,13 @@ impl ChatStreamEncoder {
                 .cloned()
                 .or_else(|| self.usage.clone())
                 .unwrap_or_default();
-            // Usage convention re-base (the sync twin's rule).
-            let prompt_incl = tr::inclusive_prompt(u.prompt, u.cached, u.cached_in_prompt);
-            let payload = json!({
-                "prompt_tokens": prompt_incl,
-                "completion_tokens": u.output,
-                "total_tokens": prompt_incl + u.output,
-                "prompt_tokens_details": {"cached_tokens": u.cached},
-                "completion_tokens_details": {"reasoning_tokens": u.reasoning},
-            });
+            let payload = usage_value(
+                u.prompt,
+                u.output,
+                u.cached,
+                u.cached_in_prompt,
+                u.reasoning,
+            );
             // OpenAI semantics: usage arrives in a final chunk carrying an
             // EMPTY choices array.
             out.extend(self.render_with_usage(payload));
@@ -336,17 +330,8 @@ impl ChatStreamEncoder {
 
     /// The usage-only chunk: same skeleton, `choices: []`, plus `usage`.
     fn render_with_usage(&self, usage: Value) -> Vec<u8> {
-        let mut chunk = Map::new();
-        chunk.insert("id".to_string(), json!(format!("chatcmpl-{}", self.req_id)));
-        chunk.insert("object".to_string(), json!("chat.completion.chunk"));
-        chunk.insert("created".to_string(), json!(self.created));
-        chunk.insert("model".to_string(), json!(self.model));
-        chunk.insert("choices".to_string(), Value::Array(Vec::new()));
+        let mut chunk = self.chunk(Value::Array(Vec::new()));
         chunk.insert("usage".to_string(), usage);
-        sse_frame(
-            "",
-            &serde_json::to_vec(&Value::Object(chunk)).unwrap_or_default(),
-            None,
-        )
+        sse_json(&Value::Object(chunk))
     }
 }

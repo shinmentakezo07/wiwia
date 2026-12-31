@@ -8,10 +8,12 @@ use serde_json::{json, Map, Value};
 use wiwi_ir as ir;
 use wiwi_ir::{builtin_tools as bt, translation as tr};
 
-use crate::common::{str_or_empty, DialectError};
+use crate::common::DialectError;
 
 use super::helpers::{
-    cache_control_of, canonical_anthropic, coerce_int_ladder, py_json_dumps, py_truthy,
+    cache_control_of, canonical_anthropic, coerce_int_ladder, media_type_or, nonempty_str_field,
+    object_field_or_empty, opt_str_field, py_json_dumps, py_truthy, schema_object_or_default,
+    str_field,
 };
 
 // ---------------------------------------------------------------------------
@@ -25,10 +27,7 @@ use super::helpers::{
 /// rejects outright (a missing model, a tool_use with no id, a tool_result
 /// with no tool_use_id, a non-list messages/tools) are hard errors.
 pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectError> {
-    let model = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|m| !m.is_empty())
+    let model = nonempty_str_field(body, "model")
         .ok_or_else(|| DialectError::new("'model' is required"))?;
 
     let mut messages: Vec<ir::Message> = Vec::new();
@@ -67,11 +66,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 }
                 parts.push(ir::Part::Text(ir::TextPart {
                     // An explicit null/junk text is "", not an error.
-                    text: b
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    text: str_field(b, "text"),
                     cache_control: cache_control_of(b.get("cache_control")),
                 }));
             }
@@ -206,33 +201,17 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         match ttype {
             None | Some("custom") | Some("function") => {
                 // Plain function tool (Anthropic function tools may omit "type").
-                let raw_schema = t.get("input_schema");
                 // A non-dict input_schema is otherwise stored verbatim and
                 // crashes validate_tool_args inside the stream pump, cooling
                 // a healthy deployment for a caller-controlled shape. Coerce
                 // to the same empty-object default the missing case gets.
-                let schema = match raw_schema {
-                    Some(Value::Object(o)) => o.clone(),
-                    _ => {
-                        let mut m = Map::new();
-                        m.insert("type".to_string(), json!("object"));
-                        m
-                    }
-                };
+                let schema = schema_object_or_default(t.get("input_schema"));
                 // An explicit JSON null is not a missing key: dict.get
                 // returned the null and it reached the upstream verbatim, so
                 // the model saw a nameless tool (AUDIT #186). Coerce like the
                 // text fields.
-                let name = t
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let description = t
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let name = str_field(t, "name");
+                let description = str_field(t, "description");
                 tools.push(ir::Tool {
                     name,
                     description,
@@ -271,7 +250,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                         }
                     }
                     let name = {
-                        let n = str_or_empty(t.get("name").unwrap_or(&Value::Null));
+                        let n = str_field(t, "name");
                         if n.is_empty() {
                             canonical.to_string()
                         } else {
@@ -297,7 +276,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                     config.insert(bt::WIRE_TYPE_KEY.to_string(), json!(ttype));
                     config.insert(bt::WIRE_SURFACE_KEY.to_string(), json!("anthropic"));
                     let name = {
-                        let n = str_or_empty(t.get("name").unwrap_or(&Value::Null));
+                        let n = str_field(t, "name");
                         if n.is_empty() {
                             ttype.to_string()
                         } else {
@@ -333,13 +312,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                 // Same explicit-null trap as the tool blocks: `.get(k, "")`
                 // defaults only a missing key, so `"name": null` reached
                 // the upstream as null (AUDIT #186).
-                tool_choice = Some(ir::ToolChoice::Named(
-                    tc_raw
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                ));
+                tool_choice = Some(ir::ToolChoice::Named(str_field(tc_raw, "name")));
             }
             Some("auto") => tool_choice = Some(ir::ToolChoice::Auto),
             Some("none") => tool_choice = Some(ir::ToolChoice::None),
@@ -383,20 +356,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // Coerce to the always-legal empty object, matching the
             // parameters_json_schema convention; the name is coerced like
             // every other text field.
-            let json_schema = match oc_fmt.get("schema") {
-                Some(Value::Object(o)) => o.clone(),
-                _ => {
-                    let mut m = Map::new();
-                    m.insert("type".to_string(), json!("object"));
-                    m
-                }
-            };
+            let json_schema = schema_object_or_default(oc_fmt.get("schema"));
             response_format = Some(ir::ResponseFormat::JsonSchema {
                 json_schema,
-                name: oc_fmt
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
+                name: opt_str_field(oc_fmt, "name"),
                 strict: tr::wire_bool_opt(oc_fmt.get("strict").unwrap_or(&Value::Null)),
             });
         }
@@ -406,11 +369,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     // `format` used to be read and `output_config` was not in
     // _PASSTHROUGH_KEYS, so every effort selection was silently discarded
     // and the model always ran at the API default (AUDIT #156).
-    let effort = oc
-        .get("effort")
-        .and_then(|v| v.as_str())
-        .filter(|e| !e.is_empty())
-        .map(String::from);
+    let effort = nonempty_str_field(oc, "effort").map(String::from);
 
     let budget_raw = if thinking_type.as_deref() == Some("enabled") {
         thinking.get("budget_tokens").filter(|v| !v.is_null())
@@ -517,11 +476,7 @@ fn decode_content_block(
     match btype {
         "text" => {
             parts.push(ir::Part::Text(ir::TextPart {
-                text: b
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                text: str_field(b, "text"),
                 cache_control: cache_control_of(b.get("cache_control")),
             }));
         }
@@ -531,30 +486,21 @@ fn decode_content_block(
             // logs unknown_source_type; a truthy non-dict source is
             // malformed_source (round 238).
             let empty = Map::new();
-            let src = match b.get("source") {
-                Some(v) if py_truthy(v) => match v.as_object() {
-                    Some(o) => o,
-                    None => {
-                        tracing::debug!(target: super::TRACE_TARGET,
-                            block_type = "image",
-                            reason = "malformed_source",
-                            "anthropic_unsupported_content_block"
-                        );
-                        return Ok(());
-                    }
-                },
-                _ => &empty,
+            let Some(src) = source_object(b, &empty) else {
+                tracing::debug!(target: super::TRACE_TARGET,
+                    block_type = "image",
+                    reason = "malformed_source",
+                    "anthropic_unsupported_content_block"
+                );
+                return Ok(());
             };
             decode_image_block(b, src, parts);
         }
         "document" => {
             let empty = Map::new();
-            let src = match b.get("source") {
-                Some(v) if py_truthy(v) => match v.as_object() {
-                    Some(o) => o,
-                    None => return Ok(()), // same non-dict source guard as the image arm
-                },
-                _ => &empty,
+            // A truthy non-dict source is skipped, same guard as the image arm.
+            let Some(src) = source_object(b, &empty) else {
+                return Ok(());
             };
             // `name`/`context` are typed `str | None` and the adapter copies
             // them straight onto the outbound block, so a client sending
@@ -562,15 +508,11 @@ fn decode_content_block(
             // later turn — an upstream 400 naming a field that looked fine to
             // the caller. The Responses codec guards the identical field
             // this way (AUDIT #184). Junk becomes absent rather than "".
-            let name = b.get("title").and_then(|v| v.as_str()).map(String::from);
-            let context = b.get("context").and_then(|v| v.as_str()).map(String::from);
+            let name = opt_str_field(b, "title");
+            let context = opt_str_field(b, "context");
             match src.get("type").and_then(|v| v.as_str()) {
                 Some("base64") => {
-                    let Some(raw_b64) = src
-                        .get("data")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    else {
+                    let Some(raw_b64) = nonempty_str_field(src, "data") else {
                         // Python twin (round 238): the drop must be visible.
                         tracing::debug!(target: super::TRACE_TARGET,
                             block_type = "document",
@@ -579,10 +521,7 @@ fn decode_content_block(
                         );
                         return Ok(()); // no payload: same junk as the image arm
                     };
-                    let mime = match src.get("media_type") {
-                        Some(Value::String(m)) => m.clone(),
-                        _ => "application/pdf".to_string(),
-                    };
+                    let mime = media_type_or(src, "application/pdf");
                     parts.push(ir::Part::Document(ir::DocumentPart {
                         b64: Some(raw_b64.to_string()),
                         url: None,
@@ -594,11 +533,7 @@ fn decode_content_block(
                     }));
                 }
                 Some("url") => {
-                    let Some(raw_url) = src
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    else {
+                    let Some(raw_url) = nonempty_str_field(src, "url") else {
                         // Python twin (round 238): the drop must be visible.
                         tracing::debug!(target: super::TRACE_TARGET,
                             block_type = "document",
@@ -626,11 +561,7 @@ fn decode_content_block(
                     // (`DocumentPart.file_id`) and the adapter's native
                     // re-emit already existed; only this decode was missing
                     // (round 198 did the same for the Responses surface).
-                    let Some(raw_fid) = src
-                        .get("file_id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    else {
+                    let Some(raw_fid) = nonempty_str_field(src, "file_id") else {
                         // No id means no source at all: the adapter would
                         // re-render it as a base64 document with
                         // `"data": null` — the same bogus block the image
@@ -659,37 +590,25 @@ fn decode_content_block(
             }
         }
         "tool_use" => {
-            let raw_id = b
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            let raw_id = match raw_id {
-                // Mirror the tool_result guard (AUDIT #331): an empty id can
-                // never be answered, and Anthropic rejects an unpaired
-                // tool_use on replay (AUDIT #368).
-                Some(id) => id.to_string(),
-                None => return Err(DialectError::new("tool_use is missing 'id'")),
-            };
+            // Mirror the tool_result guard (AUDIT #331): an empty id can
+            // never be answered, and Anthropic rejects an unpaired tool_use
+            // on replay (AUDIT #368).
+            let raw_id = nonempty_str_field(b, "id")
+                .ok_or_else(|| DialectError::new("tool_use is missing 'id'"))?
+                .to_string();
             parts.push(ir::Part::ToolUse(ir::ToolUsePart {
                 id: raw_id,
                 // `b.get("name", "")` defaults only a MISSING key: an
                 // explicit JSON null passed straight through and was
                 // re-emitted upstream as `"name": null` (AUDIT #186). Coerce
                 // like the text fields above.
-                name: b
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                name: str_field(b, "name"),
                 // Anthropic's `tool_use.input` is an OBJECT. `or {}` only
                 // caught falsy values, so every truthy non-dict ("raw
                 // string", [1, 2], 5) was forwarded verbatim and rejected
                 // upstream far from its origin. Guard like the sibling read
                 // in openai_chat.py.
-                args: match b.get("input") {
-                    Some(Value::Object(o)) => o.clone(),
-                    _ => Map::new(),
-                },
+                args: object_field_or_empty(b, "input"),
                 builtin: None,
                 block_type: ir::ToolUseBlockType::ToolUse,
                 cache_control: cache_control_of(b.get("cache_control")),
@@ -704,11 +623,7 @@ fn decode_content_block(
             // paired with an `mcp_tool_result` must go back as
             // `mcp_tool_use` or the result is unpaired and Anthropic rejects
             // the history (AUDIT #156).
-            let name = b
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let name = str_field(b, "name");
             // `b.get("id", "")` defaults only a MISSING key: an explicit
             // JSON null came back as `None` (and any non-string passed
             // through untouched), so the IR carried an id that is not a str
@@ -716,18 +631,11 @@ fn decode_content_block(
             // `*_tool_result` pair that names nothing — a 400 blamed on a
             // field the caller never wrote and could not see. Guard it like
             // `name` one line up (AUDIT #479).
-            let id = b
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let id = str_field(b, "id");
             parts.push(ir::Part::ToolUse(ir::ToolUsePart {
                 id,
                 name: name.clone(),
-                args: match b.get("input") {
-                    Some(Value::Object(o)) => o.clone(),
-                    _ => Map::new(),
-                },
+                args: object_field_or_empty(b, "input"),
                 // `name or "server_tool"`: an empty name still tags the call
                 // as hosted so the encoders suppress it.
                 builtin: Some(if name.is_empty() {
@@ -832,54 +740,34 @@ fn decode_content_block(
                     // (base64/url/file sources) so providers with native
                     // image support can re-emit them.
                     if blk.get("type").and_then(|v| v.as_str()) == Some("image") {
-                        let src = match blk.get("source") {
-                            Some(v) if py_truthy(v) => match v.as_object() {
-                                Some(o) => Some(o),
-                                None => {
-                                    // Python twin (round 238): a truthy
-                                    // non-dict source is malformed; the falsy
-                                    // path is the empty dict, which matches
-                                    // no source type and stays silent.
-                                    tracing::debug!(target: super::TRACE_TARGET,
-                                        block_type = "tool_result",
-                                        reason = "malformed_source",
-                                        "anthropic_unsupported_content_block"
-                                    );
-                                    continue;
-                                }
-                            },
-                            _ => None,
-                        };
-                        let Some(src) = src else {
-                            continue; // non-dict source: skip, don't 500
+                        let empty = Map::new();
+                        // Python twin (round 238): a truthy non-dict source is
+                        // malformed; the falsy path is the empty dict, which
+                        // matches no source type and stays silent.
+                        let Some(src) = source_object(blk, &empty) else {
+                            tracing::debug!(target: super::TRACE_TARGET,
+                                block_type = "tool_result",
+                                reason = "malformed_source",
+                                "anthropic_unsupported_content_block"
+                            );
+                            continue;
                         };
                         match src.get("type").and_then(|v| v.as_str()) {
                             Some("base64") => {
-                                let Some(raw_b64) = src
-                                    .get("data")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                else {
+                                let Some(raw_b64) = nonempty_str_field(src, "data") else {
                                     // No payload: the part re-encodes as
                                     // `"data": null` (AUDIT #168). Drop it.
                                     continue;
                                 };
                                 images.push(ir::ImagePart {
                                     b64: Some(raw_b64.to_string()),
-                                    mime: match src.get("media_type") {
-                                        Some(Value::String(m)) => m.clone(),
-                                        _ => "image/png".to_string(),
-                                    },
+                                    mime: media_type_or(src, "image/png"),
                                     cache_control: cache_control_of(blk.get("cache_control")),
                                     ..ir::ImagePart::new()
                                 });
                             }
                             Some("url") => {
-                                let Some(raw_url) = src
-                                    .get("url")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                else {
+                                let Some(raw_url) = nonempty_str_field(src, "url") else {
                                     // Python twin (round 238).
                                     tracing::debug!(target: super::TRACE_TARGET,
                                         block_type = "tool_result",
@@ -895,11 +783,7 @@ fn decode_content_block(
                                 });
                             }
                             Some("file") => {
-                                let Some(raw_fid) = src
-                                    .get("file_id")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                else {
+                                let Some(raw_fid) = nonempty_str_field(src, "file_id") else {
                                     // Python twin (round 238).
                                     tracing::debug!(target: super::TRACE_TARGET,
                                         block_type = "tool_result",
@@ -937,10 +821,7 @@ fn decode_content_block(
             // call it answers: upstream 400s, or worse, attaches the result
             // to the wrong call. Reject it here (AUDIT #331) rather than
             // substituting an empty/placeholder id.
-            let tool_use_id = b
-                .get("tool_use_id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+            let tool_use_id = nonempty_str_field(b, "tool_use_id")
                 .ok_or_else(|| DialectError::new("tool_result is missing 'tool_use_id'"))?;
             parts.push(ir::Part::ToolResult(ir::ToolResultPart {
                 tool_use_id: tool_use_id.to_string(),
@@ -959,15 +840,8 @@ fn decode_content_block(
             // None crash the adapters (TypeError) or leak "thinking": null
             // back upstream.
             parts.push(ir::Part::Thinking(ir::ThinkingPart {
-                text: b
-                    .get("thinking")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                signature: b
-                    .get("signature")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
+                text: str_field(b, "thinking"),
+                signature: opt_str_field(b, "signature"),
                 ..Default::default()
             }));
         }
@@ -980,12 +854,7 @@ fn decode_content_block(
             parts.push(ir::Part::Thinking(ir::ThinkingPart {
                 text: String::new(),
                 block_type: ir::ThinkingBlockType::RedactedThinking,
-                data: Some(
-                    b.get("data")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                ),
+                data: Some(str_field(b, "data")),
                 ..Default::default()
             }));
         }
@@ -999,16 +868,25 @@ fn decode_content_block(
     Ok(())
 }
 
+/// Python `src = b.get("source") or {}`: a missing/falsy source yields the
+/// empty map (matches no source type, logged as unknown_source_type), while a
+/// truthy non-dict source yields `None` (malformed_source, round 238).
+fn source_object<'a>(
+    b: &'a Map<String, Value>,
+    empty: &'a Map<String, Value>,
+) -> Option<&'a Map<String, Value>> {
+    match b.get("source") {
+        Some(v) if py_truthy(v) => v.as_object(),
+        _ => Some(empty),
+    }
+}
+
 /// The image arm of the block decoder — shared by message images (base64 /
 /// url / file sources). Split out of `decode_content_block` for length.
 fn decode_image_block(b: &Map<String, Value>, src: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
     match src.get("type").and_then(|v| v.as_str()) {
         Some("base64") => {
-            let Some(raw_b64) = src
-                .get("data")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(raw_b64) = nonempty_str_field(src, "data") else {
                 // A base64 source with no payload is junk, not an image: it
                 // used to be re-emitted upstream as `"data": null` — a 400
                 // that names no offending block (AUDIT #168). Drop it, like
@@ -1019,20 +897,13 @@ fn decode_image_block(b: &Map<String, Value>, src: &Map<String, Value>, parts: &
                 b64: Some(raw_b64.to_string()),
                 // An explicit `"media_type": null` passed the dict.get
                 // default and reached the upstream as null (AUDIT #187).
-                mime: match src.get("media_type") {
-                    Some(Value::String(m)) => m.clone(),
-                    _ => "image/png".to_string(),
-                },
+                mime: media_type_or(src, "image/png"),
                 cache_control: cache_control_of(b.get("cache_control")),
                 ..ir::ImagePart::new()
             }));
         }
         Some("url") => {
-            let Some(raw_url) = src
-                .get("url")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(raw_url) = nonempty_str_field(src, "url") else {
                 // Python twin (round 238): the drop must be visible.
                 tracing::debug!(target: super::TRACE_TARGET,
                     block_type = "image",
@@ -1048,11 +919,7 @@ fn decode_image_block(b: &Map<String, Value>, src: &Map<String, Value>, parts: &
             }));
         }
         Some("file") => {
-            let Some(raw_fid) = src
-                .get("file_id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(raw_fid) = nonempty_str_field(src, "file_id") else {
                 // With no file_id the part has no source at all and the
                 // adapters re-render it as a base64 image with
                 // `"data": null` — the same bogus media block (AUDIT #168).

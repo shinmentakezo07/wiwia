@@ -1,6 +1,6 @@
 //! Wire-semantics helpers shared by the Anthropic Messages submodules.
 
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 use wiwi_ir as ir;
 use wiwi_ir::builtin_tools as bt;
@@ -17,6 +17,69 @@ pub(super) fn py_truthy(v: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// A text field coerced the way every decode site here does: a missing key, an
+/// explicit null, or a non-string value all become `""` (AUDIT #186).
+pub(super) fn str_field(map: &Map<String, Value>, key: &str) -> String {
+    map.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Optional text field: junk degrades to absent rather than `""` (AUDIT #184).
+pub(super) fn opt_str_field(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key).and_then(Value::as_str).map(String::from)
+}
+
+/// A required-when-present id/url/payload read: missing, null, non-string, and
+/// the empty string are all absent.
+pub(super) fn nonempty_str_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// `d.get(key)` when it is an object, else an empty object (`or {}`-style
+/// guard for `input_schema` / `input` fields).
+pub(super) fn object_field_or_empty(map: &Map<String, Value>, key: &str) -> Map<String, Value> {
+    match map.get(key) {
+        Some(Value::Object(o)) => o.clone(),
+        _ => Map::new(),
+    }
+}
+
+/// Object-or-default schema: a non-dict `input_schema`/`schema` becomes the
+/// always-legal `{"type": "object"}` (AUDIT #359).
+pub(super) fn schema_object_or_default(raw: Option<&Value>) -> Map<String, Value> {
+    match raw {
+        Some(Value::Object(o)) => o.clone(),
+        _ => {
+            let mut m = Map::new();
+            m.insert("type".to_string(), json!("object"));
+            m
+        }
+    }
+}
+
+/// `media_type` with a dialect default when the value is missing or non-string
+/// (an explicit null must not reach the upstream — AUDIT #187).
+pub(super) fn media_type_or(src: &Map<String, Value>, default: &str) -> String {
+    match src.get("media_type") {
+        Some(Value::String(m)) => m.clone(),
+        _ => default.to_string(),
+    }
+}
+
+/// Python `{"thinking_tokens": n} if n else {}` — shared by the sync response
+/// and the streaming final frame so both omit a zero (AUDIT #398).
+pub(super) fn output_tokens_details(reasoning_tokens: i64) -> Value {
+    if reasoning_tokens != 0 {
+        json!({"thinking_tokens": reasoning_tokens})
+    } else {
+        json!({})
     }
 }
 

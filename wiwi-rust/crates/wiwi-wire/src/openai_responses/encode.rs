@@ -8,7 +8,7 @@ use wiwi_ir as ir;
 use wiwi_ir::builtin_tools as bt;
 use wiwi_ir::translation as tr;
 
-use super::helpers::{empty_arr, empty_obj, num, obj, s};
+use super::helpers::{empty_arr, num, obj, s};
 
 // ---------------------------------------------------------------------------
 // response-object builders (shared by encode_response and the stream encoder)
@@ -100,6 +100,33 @@ pub fn response_obj(
 
 // --- output item builders (shared by encode_response and the stream encoder) --
 
+/// Attach the optional fields the terminal response carries on both the sync
+/// and stream paths.
+pub(super) fn insert_terminal_extras(
+    resp: &mut Map<String, Value>,
+    stop_sequence: Option<&str>,
+    logprobs: Option<&Map<String, Value>>,
+) {
+    if let Some(seq) = stop_sequence {
+        if !seq.is_empty() {
+            resp.insert("stop_sequence".to_string(), s(seq));
+        }
+    }
+    if let Some(logprobs) = logprobs {
+        resp.insert("logprobs".to_string(), Value::Object(logprobs.clone()));
+    }
+}
+
+/// The `output_text` content part shape shared by message items and stream
+/// events.
+pub(super) fn output_text_part(text: &str) -> Value {
+    Value::Object(obj(vec![
+        ("type", s("output_text")),
+        ("text", s(text)),
+        ("annotations", empty_arr()),
+    ]))
+}
+
 /// Port of `_reasoning_item` — a reasoning output item; `n` disambiguates
 /// multiple thinking blocks. `encrypted_content` is the opaque blob the
 /// Responses API hands back and demands back on the next turn (AUDIT #355);
@@ -122,10 +149,8 @@ pub fn reasoning_item(
             ]))]),
         ),
     ]);
-    if let Some(ec) = encrypted_content {
-        if !ec.is_empty() {
-            item.insert("encrypted_content".to_string(), s(ec));
-        }
+    if let Some(ec) = encrypted_content.filter(|ec| !ec.is_empty()) {
+        item.insert("encrypted_content".to_string(), s(ec));
     }
     item
 }
@@ -151,14 +176,7 @@ pub fn message_item(text: &str, req_id: &str, n: Option<i64>) -> Map<String, Val
         ("id", s(item_id)),
         ("status", s("completed")),
         ("role", s("assistant")),
-        (
-            "content",
-            Value::Array(vec![Value::Object(obj(vec![
-                ("type", s("output_text")),
-                ("text", s(text)),
-                ("annotations", empty_arr()),
-            ]))]),
-        ),
+        ("content", Value::Array(vec![output_text_part(text)])),
     ])
 }
 
@@ -186,9 +204,8 @@ pub fn function_call_item(
 /// spelling, since `ToolCallOpen.builtin` carries whatever the provider named
 /// the block.
 pub fn builtin_is_tool_search(builtin: Option<&str>) -> bool {
-    let builtin = match builtin {
-        Some(b) if !b.is_empty() => b,
-        _ => return false,
+    let Some(builtin) = builtin.filter(|b| !b.is_empty()) else {
+        return false;
     };
     let canonical = canonical_anthropic(builtin).unwrap_or(builtin);
     bt::wire_type_for("openai_responses", canonical) == Some("tool_search")
@@ -265,15 +282,8 @@ pub fn builtin_query(arguments: &str) -> Value {
 /// tool-search `pattern` fallback (AUDIT #691, UPDATE.md Round 235). Returns
 /// a JSON string (`Value::String`).
 pub fn builtin_query_for(arguments: &str, tool_search: bool) -> Value {
-    let parsed: Value = if arguments.is_empty() {
-        empty_obj()
-    } else {
-        serde_json::from_str(arguments).unwrap_or_else(|_| empty_obj())
-    };
-    match parsed {
-        Value::Object(m) => Value::String(query_from_args(&m, tool_search)),
-        _ => Value::String(String::new()),
-    }
+    let parsed: Map<String, Value> = serde_json::from_str(arguments).unwrap_or_else(|_| Map::new());
+    Value::String(query_from_args(&parsed, tool_search))
 }
 
 /// Port of `_query_from_args` — read `query` from hosted-tool args, falling
@@ -320,25 +330,22 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
         // after them is noise the stream arm never emits, and on replay it
         // round-tripped into a placeholder text block (round 213).
         let mut item = message_item(&turn.text, req_id, None);
-        if let Some(refusal) = turn.refusal.as_deref() {
-            if !refusal.is_empty() {
-                // Responses spells a refusal as its own content part
-                // (AUDIT #618).
-                let base: Vec<Value> = if turn.text == refusal {
-                    Vec::new()
-                } else {
-                    item.get("content")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default()
-                };
-                let mut content = base;
-                content.push(Value::Object(obj(vec![
-                    ("type", s("refusal")),
-                    ("refusal", s(refusal)),
-                ])));
-                item.insert("content".to_string(), Value::Array(content));
-            }
+        if let Some(refusal) = turn.refusal.as_deref().filter(|r| !r.is_empty()) {
+            // Responses spells a refusal as its own content part
+            // (AUDIT #618).
+            let mut content = if turn.text == refusal {
+                Vec::new()
+            } else {
+                item.get("content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            content.push(Value::Object(obj(vec![
+                ("type", s("refusal")),
+                ("refusal", s(refusal)),
+            ])));
+            item.insert("content".to_string(), Value::Array(content));
         }
         output.push(item);
         out_id += 1;
@@ -359,8 +366,7 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
             ));
             output.push(builtin_call_item(&t.id, &query, t.builtin.as_deref()));
         } else {
-            let arguments =
-                serde_json::to_string(&Value::Object(t.args.clone())).unwrap_or_default();
+            let arguments = serde_json::to_string(&t.args).unwrap_or_default();
             output.push(function_call_item(
                 &format!("fc_{req_id}_{out_id}"),
                 &t.id,
@@ -397,16 +403,13 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     // The matched stop sequence (AUDIT #497): the Responses surface has no
     // `stop_sequence` field of its own, but the information was on the IR
     // and the caller had no way to learn it.
-    if let Some(seq) = turn.stop_sequence.as_deref() {
-        if !seq.is_empty() {
-            resp.insert("stop_sequence".to_string(), s(seq));
-        }
-    }
     // Per-token logprobs (AUDIT #326): the Responses API has no logprobs
     // field, but the caller asked for them and the upstream billed for them.
     // None means "no logprobs" and is distinct from an empty dict.
-    if let Some(logprobs) = &turn.logprobs {
-        resp.insert("logprobs".to_string(), Value::Object(logprobs.clone()));
-    }
+    insert_terminal_extras(
+        &mut resp,
+        turn.stop_sequence.as_deref(),
+        turn.logprobs.as_ref(),
+    );
     resp
 }

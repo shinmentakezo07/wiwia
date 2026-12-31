@@ -7,6 +7,21 @@ use serde_json::{json, Map, Value};
 use wiwi_ir as ir;
 use wiwi_ir::translation as tr;
 
+use super::helpers::output_tokens_details;
+
+/// Count content blocks whose `"type"` is one of `types` (tool-turn validity
+/// bookkeeping — `tool_use` vs the hosted `server_tool_use`/`mcp_tool_use`).
+fn count_blocks(content: &[Value], types: &[&str]) -> usize {
+    content
+        .iter()
+        .filter(|b| {
+            b.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| types.contains(&t))
+        })
+        .count()
+}
+
 // ---------------------------------------------------------------------------
 // stop-reason vocabulary
 // ---------------------------------------------------------------------------
@@ -140,19 +155,8 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     // it. Counting only `tool_use` blocks downgraded a complete hosted-tool
     // turn to end_turn here, exactly as the streaming encoder did before the
     // same fix.
-    let tool_blocks = content
-        .iter()
-        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
-        .count();
-    let server_blocks = content
-        .iter()
-        .filter(|b| {
-            matches!(
-                b.get("type").and_then(|v| v.as_str()),
-                Some("server_tool_use") | Some("mcp_tool_use")
-            )
-        })
-        .count();
+    let tool_blocks = count_blocks(&content, &["tool_use"]);
+    let server_blocks = count_blocks(&content, &["server_tool_use", "mcp_tool_use"]);
     if !tr::tool_call_finish_is_valid(turn.stop_reason.as_str(), tool_blocks, server_blocks) {
         sr = "end_turn";
     }
@@ -175,11 +179,7 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     );
     usage.insert(
         "output_tokens_details".to_string(),
-        if u.reasoning_tokens != 0 {
-            json!({"thinking_tokens": u.reasoning_tokens})
-        } else {
-            json!({})
-        },
+        output_tokens_details(u.reasoning_tokens),
     );
     let mut body = Map::new();
     body.insert("id".to_string(), json!(format!("msg_{req_id}")));

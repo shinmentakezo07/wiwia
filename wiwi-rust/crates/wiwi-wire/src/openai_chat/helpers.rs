@@ -1,16 +1,29 @@
 //! Shared wire-semantics helpers for the Chat dialect.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde_json::Value;
 
 use wiwi_ir as ir;
+use wiwi_ir::translation as tr;
 
-pub(super) fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+/// OpenAI-shaped usage object shared by the sync response and the SSE usage
+/// chunk. Usage convention re-base: OpenAI totals the prompt INCLUDING cached
+/// tokens, but an Anthropic-shaped upstream reports input_tokens EXCLUSIVE of
+/// cache reads (`cached_in_prompt=False`).
+pub(super) fn usage_value(
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    cached_tokens: i64,
+    cached_in_prompt: Option<bool>,
+    reasoning_tokens: i64,
+) -> Value {
+    let prompt_incl = tr::inclusive_prompt(prompt_tokens, cached_tokens, cached_in_prompt);
+    serde_json::json!({
+        "prompt_tokens": prompt_incl,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_incl + completion_tokens,
+        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+        "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+    })
 }
 
 /// Parse a `data:` URL into `(b64, mime)`. An absent media type falls back to

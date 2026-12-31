@@ -5,7 +5,9 @@ use serde_json::{json, Map, Value};
 use wiwi_ir as ir;
 use wiwi_ir::translation as tr;
 
-use super::helpers::now_unix;
+use crate::common::now_unix;
+
+use super::helpers::usage_value;
 
 // ---------------------------------------------------------------------------
 // encode_response
@@ -54,7 +56,7 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
                                 "name": t.name,
                                 // Never forward the original truncated
                                 // raw_args; `args` is the repaired IR.
-                                "arguments": serde_json::to_string(&Value::Object(t.args.clone()))
+                                "arguments": serde_json::to_string(&t.args)
                                     .unwrap_or_default(),
                             }
                         })
@@ -69,17 +71,13 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
     }
 
     let u = &turn.usage;
-    // Usage convention re-base: OpenAI totals the prompt INCLUDING cached
-    // tokens, but an Anthropic-shaped upstream reports input_tokens EXCLUSIVE
-    // of cache reads (cached_in_prompt=False).
-    let prompt_incl = tr::inclusive_prompt(u.prompt_tokens, u.cached_tokens, u.cached_in_prompt);
-    let usage = json!({
-        "prompt_tokens": prompt_incl,
-        "completion_tokens": u.completion_tokens,
-        "total_tokens": prompt_incl + u.completion_tokens,
-        "prompt_tokens_details": {"cached_tokens": u.cached_tokens},
-        "completion_tokens_details": {"reasoning_tokens": u.reasoning_tokens},
-    });
+    let usage = usage_value(
+        u.prompt_tokens,
+        u.completion_tokens,
+        u.cached_tokens,
+        u.cached_in_prompt,
+        u.reasoning_tokens,
+    );
 
     let mut fr = tr::ir_to_openai_finish(turn.stop_reason.as_str());
     // A1 downgrade guard: a tool_calls finish with every call suppressed is

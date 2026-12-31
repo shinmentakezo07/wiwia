@@ -10,7 +10,7 @@ use wiwi_streaming::{explain_encoder, sse_frame};
 
 use super::encode::stop_reason_out;
 use super::error::stream_error_type;
-use super::helpers::tail_chars;
+use super::helpers::{nonempty_str_field, output_tokens_details, tail_chars};
 
 /// Cap on text/thinking buffered while a tool_use block is open (see
 /// [`AnthropicStreamEncoder::deferred`]). Anthropic content blocks are
@@ -173,6 +173,51 @@ impl AnthropicStreamEncoder {
         )
     }
 
+    /// Emit a `content_block_stop` frame for block `idx`.
+    fn content_block_stop(&self, idx: i64) -> Vec<u8> {
+        self.evt(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": idx}),
+        )
+    }
+
+    /// Emit a `content_block_start` for a whole block at the next index and
+    /// advance the block counter, returning the frame and the block's index.
+    fn start_content_block(&mut self, content_block: Value) -> (Vec<u8>, i64) {
+        let idx = self.block_idx;
+        let frame = self.evt(
+            "content_block_start",
+            json!({
+                "type": "content_block_start", "index": idx,
+                "content_block": content_block
+            }),
+        );
+        self.block_idx += 1;
+        (frame, idx)
+    }
+
+    /// Emit a late `signature_delta` frame against block `idx`.
+    fn signature_delta(&self, idx: i64, sig: &str) -> Vec<u8> {
+        self.evt(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta", "index": idx,
+                "delta": {"type": "signature_delta", "signature": sig}
+            }),
+        )
+    }
+
+    /// Close every tool block still registered (parallel siblings are open at
+    /// the same time; `close_block` only closes the current one).
+    fn close_open_tools(&mut self) -> Vec<u8> {
+        let idxs: Vec<i64> = self.tool_blocks.keys().copied().collect();
+        let mut out = Vec::new();
+        for idx in idxs {
+            out.extend(self.close_tool_block(idx));
+        }
+        out
+    }
+
     /// Close the currently open block (the Python's no-argument
     /// `_close_block`).
     fn close_block(&mut self) -> Vec<u8> {
@@ -197,20 +242,11 @@ impl AnthropicStreamEncoder {
         if kind == "thinking" {
             self.last_think_idx = Some(idx);
             if let Some(sig) = self.pending_sig.take().filter(|s| !s.is_empty()) {
-                out.extend(self.evt(
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta", "index": idx,
-                        "delta": {"type": "signature_delta", "signature": sig}
-                    }),
-                ));
+                out.extend(self.signature_delta(idx, &sig));
             }
             self.signed_open_think = false;
         }
-        out.extend(self.evt(
-            "content_block_stop",
-            json!({"type": "content_block_stop", "index": idx}),
-        ));
+        out.extend(self.content_block_stop(idx));
         out
     }
 
@@ -234,10 +270,7 @@ impl AnthropicStreamEncoder {
             };
             self.open_tool = self.tool_order.iter().copied().next();
         }
-        self.evt(
-            "content_block_stop",
-            json!({"type": "content_block_stop", "index": idx}),
-        )
+        self.content_block_stop(idx)
     }
 
     /// Emit buffered interleaved text/thinking as their own blocks.
@@ -265,18 +298,10 @@ impl AnthropicStreamEncoder {
                 // never coalesced with a neighbour — it defers only to keep
                 // its arrival order behind the tool group that blocked it.
                 out.extend(self.close_block());
-                out.extend(self.evt(
-                    "content_block_start",
-                    json!({
-                        "type": "content_block_start", "index": self.block_idx,
-                        "content_block": {"type": "redacted_thinking", "data": e.text}
-                    }),
-                ));
-                out.extend(self.evt(
-                    "content_block_stop",
-                    json!({"type": "content_block_stop", "index": self.block_idx}),
-                ));
-                self.block_idx += 1;
+                let (start, idx) =
+                    self.start_content_block(json!({"type": "redacted_thinking", "data": e.text}));
+                out.extend(start);
+                out.extend(self.content_block_stop(idx));
                 continue;
             }
             let kind = e.kind.as_str();
@@ -289,16 +314,10 @@ impl AnthropicStreamEncoder {
                 } else {
                     json!({"type": "text", "text": ""})
                 };
-                out.extend(self.evt(
-                    "content_block_start",
-                    json!({
-                        "type": "content_block_start", "index": self.block_idx,
-                        "content_block": content_block
-                    }),
-                ));
+                let (start, _) = self.start_content_block(content_block);
+                out.extend(start);
                 self.open_block = Some(kind);
                 self.signed_open_think = false;
-                self.block_idx += 1;
             }
             if e.kind == DeferredKind::Thinking {
                 out.extend(self.evt(
@@ -333,10 +352,7 @@ impl AnthropicStreamEncoder {
     /// adapter never saw — an upstream that omitted the call's id still gets
     /// its result emitted rather than dropped.
     fn take_server_call(&mut self, block: &Map<String, Value>) -> Option<ServerCall> {
-        let tid = block
-            .get("tool_use_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+        let tid = nonempty_str_field(block, "tool_use_id");
         if let Some(tid) = tid {
             if let Some(k) = self
                 .server_calls
@@ -459,30 +475,21 @@ impl AnthropicStreamEncoder {
         // This call reached the client, so the turn is a tool turn even if no
         // client-dispatched tool_use ever opened: the Finish arm keys off this.
         self.saw_server_call = true;
-        out.extend(self.evt(
-            "content_block_start",
-            json!({
-                "type": "content_block_start", "index": self.block_idx,
-                "content_block": {
-                    "type": call.block_type, "id": call.id,
-                    "name": call.name, "input": {}
-                }
-            }),
-        ));
+        let (start, idx) = self.start_content_block(json!({
+            "type": call.block_type, "id": call.id,
+            "name": call.name, "input": {}
+        }));
+        out.extend(start);
         if !raw.is_empty() {
             out.extend(self.evt(
                 "content_block_delta",
                 json!({
-                    "type": "content_block_delta", "index": self.block_idx,
+                    "type": "content_block_delta", "index": idx,
                     "delta": {"type": "input_json_delta", "partial_json": raw}
                 }),
             ));
         }
-        out.extend(self.evt(
-            "content_block_stop",
-            json!({"type": "content_block_stop", "index": self.block_idx}),
-        ));
-        self.block_idx += 1;
+        out.extend(self.content_block_stop(idx));
         out
     }
 
@@ -499,13 +506,7 @@ impl AnthropicStreamEncoder {
         }
         let sig = self.pending_sig.take().expect("checked above");
         let idx = self.last_think_idx.expect("checked above");
-        self.evt(
-            "content_block_delta",
-            json!({
-                "type": "content_block_delta", "index": idx,
-                "delta": {"type": "signature_delta", "signature": sig}
-            }),
-        )
+        self.signature_delta(idx, &sig)
     }
 
     /// Port of `feed` — one IR delta in, the SSE frames it produced (None
@@ -566,15 +567,9 @@ impl AnthropicStreamEncoder {
                 let mut out = Vec::new();
                 if self.open_block != Some("text") {
                     out.extend(self.close_block());
-                    out.extend(self.evt(
-                        "content_block_start",
-                        json!({
-                            "type": "content_block_start", "index": self.block_idx,
-                            "content_block": {"type": "text", "text": ""}
-                        }),
-                    ));
+                    let (start, _) = self.start_content_block(json!({"type": "text", "text": ""}));
+                    out.extend(start);
                     self.open_block = Some("text");
-                    self.block_idx += 1;
                 }
                 out.extend(self.evt(
                     "content_block_delta",
@@ -610,18 +605,10 @@ impl AnthropicStreamEncoder {
                         out.extend(self.close_block());
                     }
                     let data = t.data.clone().unwrap_or_default();
-                    out.extend(self.evt(
-                        "content_block_start",
-                        json!({
-                            "type": "content_block_start", "index": self.block_idx,
-                            "content_block": {"type": "redacted_thinking", "data": data}
-                        }),
-                    ));
-                    self.block_idx += 1;
-                    out.extend(self.evt(
-                        "content_block_stop",
-                        json!({"type": "content_block_stop", "index": self.block_idx - 1}),
-                    ));
+                    let (start, idx) = self
+                        .start_content_block(json!({"type": "redacted_thinking", "data": data}));
+                    out.extend(start);
+                    out.extend(self.content_block_stop(idx));
                     return Some(out);
                 }
                 if t.text.is_empty() && t.signature.as_deref().unwrap_or("").is_empty() {
@@ -644,13 +631,7 @@ impl AnthropicStreamEncoder {
                 if t.text.is_empty() && t.signature.as_deref().is_some_and(|s| !s.is_empty()) {
                     let sig = t.signature.clone().expect("checked above");
                     if self.open_block == Some("thinking") {
-                        let frame = self.evt(
-                            "content_block_delta",
-                            json!({
-                                "type": "content_block_delta", "index": self.block_idx - 1,
-                                "delta": {"type": "signature_delta", "signature": sig}
-                            }),
-                        );
+                        let frame = self.signature_delta(self.block_idx - 1, &sig);
                         // Anthropic sends `signature_delta` at a block's END,
                         // so the signature closes this thinking block: any
                         // further thinking text belongs to a NEW block.
@@ -688,16 +669,11 @@ impl AnthropicStreamEncoder {
                     // A signature pending from a PREVIOUS thinking block
                     // belongs to that block, not this new one.
                     out.extend(self.flush_pending_sig());
-                    out.extend(self.evt(
-                        "content_block_start",
-                        json!({
-                            "type": "content_block_start", "index": self.block_idx,
-                            "content_block": {"type": "thinking", "thinking": ""}
-                        }),
-                    ));
+                    let (start, _) =
+                        self.start_content_block(json!({"type": "thinking", "thinking": ""}));
+                    out.extend(start);
                     self.open_block = Some("thinking");
                     self.signed_open_think = false;
-                    self.block_idx += 1;
                 }
                 out.extend(self.evt(
                     "content_block_delta",
@@ -761,22 +737,16 @@ impl AnthropicStreamEncoder {
                 // `id` must be a string (Claude Code rejects "string id"
                 // style errors when a provider hands back an integer tool
                 // id) — the IR type already guarantees it.
-                out.extend(self.evt(
-                    "content_block_start",
-                    json!({
-                        "type": "content_block_start", "index": self.block_idx,
-                        "content_block": {
-                            "type": "tool_use", "id": t.id, "name": t.name, "input": {}
-                        }
-                    }),
-                ));
+                let (start, idx) = self.start_content_block(json!({
+                    "type": "tool_use", "id": t.id, "name": t.name, "input": {}
+                }));
                 self.saw_tool_use = true;
-                self.tool_blocks.insert(t.index, self.block_idx);
+                self.tool_blocks.insert(t.index, idx);
                 self.tool_order.retain(|k| *k != t.index);
                 self.tool_order.push(t.index);
                 self.open_tool = Some(t.index);
                 self.open_block = Some("tool");
-                self.block_idx += 1;
+                out.extend(start);
                 Some(out)
             }
             dl::IRStreamDelta::ToolCallArgsDelta(t) => {
@@ -865,18 +835,9 @@ impl AnthropicStreamEncoder {
                     if block.get("tool_use_id") != Some(&Value::String(call_id.clone())) {
                         block.insert("tool_use_id".to_string(), Value::String(call_id));
                     }
-                    out.extend(self.evt(
-                        "content_block_start",
-                        json!({
-                            "type": "content_block_start", "index": self.block_idx,
-                            "content_block": block
-                        }),
-                    ));
-                    out.extend(self.evt(
-                        "content_block_stop",
-                        json!({"type": "content_block_stop", "index": self.block_idx}),
-                    ));
-                    self.block_idx += 1;
+                    let (start, idx) = self.start_content_block(Value::Object(block));
+                    out.extend(start);
+                    out.extend(self.content_block_stop(idx));
                 } else {
                     // No buffered call to pair this result with — either none
                     // was opened, or several are pending and the result's id
@@ -943,10 +904,7 @@ impl AnthropicStreamEncoder {
                 // any point, so this is the last chance to make the emitted
                 // stream well-formed.
                 let mut out = self.close_block();
-                let idxs: Vec<i64> = self.tool_blocks.keys().copied().collect();
-                for idx in idxs {
-                    out.extend(self.close_tool_block(idx));
-                }
+                out.extend(self.close_open_tools());
                 // The error frame is TERMINAL: nothing content-bearing may
                 // follow it. The caller still calls final_frame() on this path
                 // to end the stream well-formed (message_delta +
@@ -1001,10 +959,7 @@ impl AnthropicStreamEncoder {
         // *current* one, so every remaining registered index needs its own
         // stop or the client is left with a tool_use block that never
         // finishes (AUDIT #111).
-        let idxs: Vec<i64> = self.tool_blocks.keys().copied().collect();
-        for idx in idxs {
-            out.extend(self.close_tool_block(idx));
-        }
+        out.extend(self.close_open_tools());
         // Content buffered while a tool block was open is emitted as its own
         // block so it lands inside the message rather than being lost (AUDIT
         // #156) — but ONLY after the whole tool group above has closed. The
@@ -1041,11 +996,7 @@ impl AnthropicStreamEncoder {
                     // for the same request (AUDIT #398). Same
                     // `if u.reasoning else {}` shape as `encode_response`: a
                     // zero must not become a phantom `thinking_tokens: 0`.
-                    "output_tokens_details": if u.reasoning != 0 {
-                        json!({"thinking_tokens": u.reasoning})
-                    } else {
-                        json!({})
-                    }
+                    "output_tokens_details": output_tokens_details(u.reasoning)
                 }
             }),
         ));

@@ -5,7 +5,10 @@ use serde_json::{json, Map, Value};
 use wiwi_ir as ir;
 use wiwi_ir::translation as tr;
 
-use crate::common::{legacy_call_id, max_token_cap, stop_list, str_or_empty, DialectError};
+use crate::common::{
+    check_single_choice, legacy_call_id, max_token_cap, non_empty_str, required_model, stop_list,
+    str_or_empty, stream_include_usage, DialectError,
+};
 
 use super::helpers::{data_url, py_str, role_of};
 
@@ -64,6 +67,79 @@ pub const TYPED_PASSTHROUGH: tr::TypedPassthroughTable = &[
     ("web_search_options", tr::wire_object),
 ];
 
+/// Log a content block dropped before reaching the IR. Static block types log
+/// their name; an unknown/malformed entry logs the raw JSON `type`.
+fn log_block_dropped(block_type: &str, reason: &str) {
+    tracing::debug!(target: super::TRACE_TARGET,
+        block_type = block_type,
+        reason = reason,
+        "openai_chat_unsupported_content_block"
+    );
+}
+
+fn log_block_type_dropped(raw_type: Option<&Value>, reason: Option<&str>) {
+    match reason {
+        Some(reason) => tracing::debug!(target: super::TRACE_TARGET,
+            block_type = ?raw_type,
+            reason = reason,
+            "openai_chat_unsupported_content_block"
+        ),
+        None => tracing::debug!(target: super::TRACE_TARGET,
+            block_type = ?raw_type,
+            "openai_chat_unsupported_content_block"
+        ),
+    }
+}
+
+/// Empty JSON-schema object for the tool `parameters` and response_format
+/// inner-schema fallbacks.
+fn object_schema() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("type".to_string(), json!("object"));
+    m
+}
+
+/// Decode an `image_url` block through the ladder shared by the main content
+/// list and tool-message images. Python: `url = ia.get("url", "") if
+/// isinstance(ia, dict) else ""` — a non-dict image_url object reads as an
+/// empty url, not a malformed one; only a present-but-non-string url is
+/// malformed (round 238). Returns the IR image, or `None` after logging why it
+/// was dropped.
+fn decode_image_part(c: &Map<String, Value>) -> Option<ir::ImagePart> {
+    let url: &str = match c.get("image_url").and_then(Value::as_object) {
+        Some(o) => match o.get("url") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                log_block_dropped("image_url", "malformed");
+                return None;
+            }
+            None => "",
+        },
+        None => "",
+    };
+    if url.starts_with("data:") {
+        match data_url(url, "image/png") {
+            Some((b64, mime)) => Some(ir::ImagePart {
+                b64: Some(b64),
+                mime,
+                ..ir::ImagePart::new()
+            }),
+            None => {
+                log_block_dropped("image_url", "empty_data_url");
+                None
+            }
+        }
+    } else if !url.is_empty() {
+        Some(ir::ImagePart {
+            url: Some(url.to_string()),
+            ..ir::ImagePart::new()
+        })
+    } else {
+        log_block_dropped("image_url", "empty_url");
+        None
+    }
+}
+
 /// One `content` list entry → IR parts (the Chat surface's block shapes).
 fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
     match c.get("type").and_then(Value::as_str) {
@@ -74,69 +150,19 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
             }));
         }
         Some("image_url") => {
-            // Python: url = ia.get("url", "") if isinstance(ia, dict) else
-            // "" — a non-dict image_url object reads as an empty url, not a
-            // malformed one; only a present-but-non-string url is malformed
-            // (round 238).
-            let url: &str = match c.get("image_url").and_then(Value::as_object) {
-                Some(o) => match o.get("url") {
-                    Some(Value::String(s)) => s.as_str(),
-                    Some(_) => {
-                        tracing::debug!(target: super::TRACE_TARGET,
-                            block_type = "image_url",
-                            reason = "malformed",
-                            "openai_chat_unsupported_content_block"
-                        );
-                        return;
-                    }
-                    None => "",
-                },
-                None => "",
-            };
-            if url.starts_with("data:") {
-                match data_url(url, "image/png") {
-                    Some((b64, mime)) => parts.push(ir::Part::Image(ir::ImagePart {
-                        b64: Some(b64),
-                        mime,
-                        ..ir::ImagePart::new()
-                    })),
-                    None => tracing::debug!(target: super::TRACE_TARGET,
-                        block_type = "image_url",
-                        reason = "empty_data_url",
-                        "openai_chat_unsupported_content_block"
-                    ),
-                }
-            } else if !url.is_empty() {
-                parts.push(ir::Part::Image(ir::ImagePart {
-                    url: Some(url.to_string()),
-                    ..ir::ImagePart::new()
-                }));
-            } else {
-                tracing::debug!(target: super::TRACE_TARGET,
-                    block_type = "image_url",
-                    reason = "empty_url",
-                    "openai_chat_unsupported_content_block"
-                );
+            if let Some(img) = decode_image_part(c) {
+                parts.push(ir::Part::Image(img));
             }
         }
         Some("input_audio") => {
             let ia = c.get("input_audio").and_then(Value::as_object);
-            let data = ia.and_then(|a| a.get("data")).and_then(Value::as_str);
-            let Some(data) = data.filter(|d| !d.is_empty()) else {
+            let Some(data) = non_empty_str(ia.and_then(|a| a.get("data"))) else {
                 // Python: a non-dict input_audio object, or a payload that is
                 // not a non-empty string, is malformed (round 238).
-                tracing::debug!(target: super::TRACE_TARGET,
-                    block_type = "input_audio",
-                    reason = "malformed",
-                    "openai_chat_unsupported_content_block"
-                );
+                log_block_dropped("input_audio", "malformed");
                 return;
             };
-            let fmt = ia
-                .and_then(|a| a.get("format"))
-                .and_then(Value::as_str)
-                .filter(|f| !f.is_empty())
-                .unwrap_or("wav");
+            let fmt = non_empty_str(ia.and_then(|a| a.get("format"))).unwrap_or("wav");
             parts.push(ir::Part::Audio(ir::AudioPart {
                 b64: Some(data.to_string()),
                 mime: format!("audio/{fmt}"),
@@ -145,11 +171,7 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
         Some("refusal") => {
             // A content-filter refusal item: the text the model actually
             // returned. Dropping it emptied the turn on replay (round 213).
-            if let Some(t) = c
-                .get("refusal")
-                .and_then(Value::as_str)
-                .filter(|t| !t.is_empty())
-            {
+            if let Some(t) = non_empty_str(c.get("refusal")) {
                 parts.push(ir::Part::Text(ir::TextPart {
                     text: t.to_string(),
                     cache_control: None,
@@ -161,36 +183,20 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
             // a data URL, a remote URL, or (files API) a bare file_id.
             let Some(cf) = c.get("file").and_then(Value::as_object) else {
                 // Python: a non-dict file object is malformed (round 238).
-                tracing::debug!(target: super::TRACE_TARGET,
-                    block_type = "file",
-                    reason = "malformed",
-                    "openai_chat_unsupported_content_block"
-                );
+                log_block_dropped("file", "malformed");
                 return;
             };
-            if let Some(fid) = cf
-                .get("file_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(fid) = non_empty_str(cf.get("file_id")) {
                 parts.push(ir::Part::Document(ir::DocumentPart {
                     file_id: Some(fid.to_string()),
                     ..ir::DocumentPart::new()
                 }));
                 return;
             }
-            let Some(fraw) = cf
-                .get("file_data")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(fraw) = non_empty_str(cf.get("file_data")) else {
                 // Python: neither file_id nor a usable payload → no_payload
                 // (round 238).
-                tracing::debug!(target: super::TRACE_TARGET,
-                    block_type = "file",
-                    reason = "no_payload",
-                    "openai_chat_unsupported_content_block"
-                );
+                log_block_dropped("file", "no_payload");
                 return;
             };
             if fraw.starts_with("data:") {
@@ -200,11 +206,7 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
                         mime,
                         ..ir::DocumentPart::new()
                     })),
-                    None => tracing::debug!(target: super::TRACE_TARGET,
-                        block_type = "file",
-                        reason = "empty_data_url",
-                        "openai_chat_unsupported_content_block"
-                    ),
+                    None => log_block_dropped("file", "empty_data_url"),
                 }
             } else {
                 parts.push(ir::Part::Document(ir::DocumentPart {
@@ -218,10 +220,7 @@ fn decode_content_part(c: &Map<String, Value>, parts: &mut Vec<ir::Part>) {
             // Log it (debug, like the Responses codec's
             // ``responses_unsupported_content_block``) so a future wire
             // addition is visible instead of silently missing.
-            tracing::debug!(target: super::TRACE_TARGET,
-                block_type = ?c.get("type"),
-                "openai_chat_unsupported_content_block"
-            );
+            log_block_type_dropped(c.get("type"), None);
         }
     }
 }
@@ -242,10 +241,7 @@ fn decode_tool_calls(
         // rather than the spec's string; use it and keep the JSON spelling as
         // raw_args (AUDIT #124's sibling).
         let (args, raw_args) = match f.get("arguments") {
-            Some(Value::Object(o)) => (
-                o.clone(),
-                serde_json::to_string(&Value::Object(o.clone())).unwrap_or_default(),
-            ),
+            Some(Value::Object(o)) => (o.clone(), serde_json::to_string(o).unwrap_or_default()),
             Some(Value::String(s)) => (
                 Map::new(),
                 if s.is_empty() {
@@ -261,7 +257,7 @@ fn decode_tool_calls(
         };
         // Parse after the raw_args is resolved: a truncated JSON string gets
         // the shared repair pass, and a non-object parse becomes `{}`.
-        let args = if args.is_empty() && raw_args != "{}" || args.is_empty() {
+        let args = if args.is_empty() {
             match serde_json::from_str::<Value>(&raw_args) {
                 Ok(Value::Object(o)) => o,
                 Ok(_) => Map::new(),
@@ -272,10 +268,7 @@ fn decode_tool_calls(
         } else {
             args
         };
-        let call_id = tc
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+        let call_id = non_empty_str(tc.get("id"))
             .ok_or_else(|| DialectError::new("tool_call is missing 'id'"))?;
         parts.push(ir::Part::ToolUse(ir::ToolUsePart {
             id: call_id.to_string(),
@@ -290,23 +283,21 @@ fn decode_tool_calls(
     Ok(())
 }
 
+/// Map the simple string spellings shared by `tool_choice`.
+fn simple_tool_choice(s: &str) -> Option<ir::ToolChoice> {
+    match s {
+        "auto" => Some(ir::ToolChoice::Auto),
+        "none" => Some(ir::ToolChoice::None),
+        "required" => Some(ir::ToolChoice::Required),
+        _ => None,
+    }
+}
+
 /// Port of `decode_request` — a Chat Completions body into the IR.
 pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectError> {
-    let model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|m| !m.is_empty());
-    let Some(model) = model else {
-        return Err(DialectError::new("'model' is required"));
-    };
+    let model = required_model(body)?;
     // `n` may be absent (null) or 1; anything else is unsupported.
-    if let Some(n) = body.get("n") {
-        if !(n.is_null() || n.as_f64() == Some(1.0) || *n == Value::Bool(true)) {
-            return Err(DialectError::new(
-                "'n' must be 1 (multiple choices unsupported)",
-            ));
-        }
-    }
+    check_single_choice(body)?;
     let raw_messages = match body.get("messages") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr.clone(),
@@ -338,11 +329,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // `tool_calls` and carries no id. Synthesize the deterministic id
             // so the paired `role:"function"` reply answers this call.
             if let Some(fc) = m.get("function_call").and_then(Value::as_object) {
-                if let Some(name) = fc
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|n| !n.is_empty())
-                {
+                if let Some(name) = non_empty_str(fc.get("name")) {
                     let mut wrapper = Map::new();
                     wrapper.insert("id".to_string(), json!(legacy_call_id(name)));
                     wrapper.insert("function".to_string(), Value::Object(fc.clone()));
@@ -362,11 +349,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                         decode_content_part(co, &mut parts);
                     } else {
                         // Python twin (round 238): block_type=None.
-                        tracing::debug!(target: super::TRACE_TARGET,
-                            block_type = ?c.get("type"),
-                            reason = "malformed",
-                            "openai_chat_unsupported_content_block"
-                        );
+                        log_block_type_dropped(c.get("type"), Some("malformed"));
                     }
                 }
             }
@@ -378,11 +361,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // content-filter text (arrives with `content: null`). It is model
             // history: without it the replayed turn reached the upstream
             // empty. Assistant-only.
-            if let Some(r) = m
-                .get("refusal")
-                .and_then(Value::as_str)
-                .filter(|r| !r.is_empty())
-            {
+            if let Some(r) = non_empty_str(m.get("refusal")) {
                 parts.push(ir::Part::Text(ir::TextPart {
                     text: r.to_string(),
                     cache_control: None,
@@ -392,11 +371,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             // it into a ThinkingPart. It must be the FIRST part: Anthropic
             // extended-thinking requires the final assistant turn to begin
             // with a thinking block.
-            if let Some(rc) = m
-                .get("reasoning_content")
-                .and_then(Value::as_str)
-                .filter(|r| !r.is_empty())
-            {
+            if let Some(rc) = non_empty_str(m.get("reasoning_content")) {
                 parts.insert(
                     0,
                     ir::Part::Thinking(ir::ThinkingPart {
@@ -431,58 +406,14 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                     for b in items {
                         let Some(b) = b.as_object() else {
                             // Python twin (round 238): block_type=None.
-                            tracing::debug!(target: super::TRACE_TARGET,
-                                block_type = ?b.get("type"),
-                                reason = "malformed",
-                                "openai_chat_unsupported_content_block"
-                            );
+                            log_block_type_dropped(b.get("type"), Some("malformed"));
                             continue;
                         };
                         if b.get("type").and_then(Value::as_str) != Some("image_url") {
                             continue;
                         }
-                        // The same ladder as the main image_url arm (round
-                        // 238): a non-dict image_url reads as empty, a
-                        // present-but-non-string url is malformed.
-                        let url: &str = match b.get("image_url").and_then(Value::as_object) {
-                            Some(o) => match o.get("url") {
-                                Some(Value::String(s)) => s.as_str(),
-                                Some(_) => {
-                                    tracing::debug!(target: super::TRACE_TARGET,
-                                        block_type = "image_url",
-                                        reason = "malformed",
-                                        "openai_chat_unsupported_content_block"
-                                    );
-                                    continue;
-                                }
-                                None => "",
-                            },
-                            None => "",
-                        };
-                        if url.starts_with("data:") {
-                            match data_url(url, "image/png") {
-                                Some((b64, mime)) => tool_images.push(ir::ImagePart {
-                                    b64: Some(b64),
-                                    mime,
-                                    ..ir::ImagePart::new()
-                                }),
-                                None => tracing::debug!(target: super::TRACE_TARGET,
-                                    block_type = "image_url",
-                                    reason = "empty_data_url",
-                                    "openai_chat_unsupported_content_block"
-                                ),
-                            }
-                        } else if !url.is_empty() {
-                            tool_images.push(ir::ImagePart {
-                                url: Some(url.to_string()),
-                                ..ir::ImagePart::new()
-                            });
-                        } else {
-                            tracing::debug!(target: super::TRACE_TARGET,
-                                block_type = "image_url",
-                                reason = "empty_url",
-                                "openai_chat_unsupported_content_block"
-                            );
+                        if let Some(img) = decode_image_part(b) {
+                            tool_images.push(img);
                         }
                     }
                     if pieces.is_empty() {
@@ -495,20 +426,12 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
             };
             // A tool message with no tool_call_id cannot be correlated to the
             // call it answers (AUDIT #331).
-            let tool_call_id = m
-                .get("tool_call_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+            let tool_call_id = non_empty_str(m.get("tool_call_id"))
                 .map(String::from)
                 // Legacy `role:"function"` replies carry `name` instead of an
                 // id; `_legacy_call_id` is the same derivation the assistant
                 // side used, so the pair still matches.
-                .or_else(|| {
-                    m.get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(legacy_call_id)
-                })
+                .or_else(|| non_empty_str(m.get("name")).map(legacy_call_id))
                 .ok_or_else(|| DialectError::new("tool message is missing 'tool_call_id'"))?;
             parts = vec![ir::Part::ToolResult(ir::ToolResultPart {
                 tool_use_id: tool_call_id,
@@ -552,8 +475,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     );
 
     let mut tools: Vec<ir::Tool> = Vec::new();
-    for t in &tool_entries {
-        let Some(t) = t.as_object() else { continue };
+    for t in tool_entries.iter().filter_map(Value::as_object) {
         let ttype = match t.get("type") {
             // A typeless entry is a function definition (`tools` may carry the
             // function object inline).
@@ -587,11 +509,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         };
         let parameters = match fn_.get("parameters") {
             Some(Value::Object(o)) => o.clone(),
-            _ => {
-                let mut m = Map::new();
-                m.insert("type".to_string(), json!("object"));
-                m
-            }
+            _ => object_schema(),
         };
         tools.push(ir::Tool {
             // An explicit JSON null passes `fn.get("name", "")` in the Python
@@ -611,45 +529,33 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
     }
 
     // -- tool_choice ---------------------------------------------------------
-    let tc_raw = body.get("tool_choice");
-    let mut tool_choice: Option<ir::ToolChoice> = None;
-    match tc_raw {
-        Some(Value::String(s)) if s == "auto" => tool_choice = Some(ir::ToolChoice::Auto),
-        Some(Value::String(s)) if s == "none" => tool_choice = Some(ir::ToolChoice::None),
-        Some(Value::String(s)) if s == "required" => tool_choice = Some(ir::ToolChoice::Required),
+    let mut tool_choice = match body.get("tool_choice") {
+        Some(Value::String(s)) => simple_tool_choice(s),
         Some(Value::Object(o)) => {
             match o.get("type").and_then(Value::as_str) {
                 // The object spelling of a constraint ({"type": "none"}) —
                 // decoded so "no tools" cannot turn into "unconstrained"
                 // (round 194).
-                Some("auto") => tool_choice = Some(ir::ToolChoice::Auto),
-                Some("none") => tool_choice = Some(ir::ToolChoice::None),
-                Some("required") => tool_choice = Some(ir::ToolChoice::Required),
-                Some("function") => {
-                    if let Some(f) = o.get("function").and_then(Value::as_object) {
-                        tool_choice = Some(ir::ToolChoice::Named(
-                            f.get("name").map(str_or_empty).unwrap_or_default(),
-                        ));
-                    }
-                }
-                _ => {}
+                Some("function") => o.get("function").and_then(Value::as_object).map(|f| {
+                    ir::ToolChoice::Named(f.get("name").map(str_or_empty).unwrap_or_default())
+                }),
+                Some(t) => simple_tool_choice(t),
+                None => None,
             }
         }
-        _ => {}
-    }
+        _ => None,
+    };
     if tool_choice.is_none() {
         // Legacy `function_call` is `tool_choice` in the old protocol:
         // "auto" | "none" | {"name": ...}.
-        match body.get("function_call") {
-            Some(Value::String(s)) if s == "auto" => tool_choice = Some(ir::ToolChoice::Auto),
-            Some(Value::String(s)) if s == "none" => tool_choice = Some(ir::ToolChoice::None),
-            Some(Value::Object(o)) => {
-                tool_choice = Some(ir::ToolChoice::Named(
-                    o.get("name").map(str_or_empty).unwrap_or_default(),
-                ))
-            }
-            _ => {}
-        }
+        tool_choice = match body.get("function_call") {
+            Some(Value::String(s)) if s == "auto" => Some(ir::ToolChoice::Auto),
+            Some(Value::String(s)) if s == "none" => Some(ir::ToolChoice::None),
+            Some(Value::Object(o)) => Some(ir::ToolChoice::Named(
+                o.get("name").map(str_or_empty).unwrap_or_default(),
+            )),
+            _ => None,
+        };
     }
 
     // -- generation params ---------------------------------------------------
@@ -690,11 +596,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
                     .and_then(|j| j.get("schema"))
                     .and_then(Value::as_object)
                     .cloned()
-                    .unwrap_or_else(|| {
-                        let mut m = Map::new();
-                        m.insert("type".to_string(), json!("object"));
-                        m
-                    });
+                    .unwrap_or_else(object_schema);
                 g.response_format = Some(ir::ResponseFormat::JsonSchema {
                     json_schema: inner,
                     name: js
@@ -710,7 +612,6 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         }
     }
 
-    let stream_opts = body.get("stream_options").and_then(Value::as_object);
     Ok(ir::Request {
         model: model.to_string(),
         messages,
@@ -718,11 +619,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         tool_choice,
         gen_params: g,
         stream: tr::wire_bool(body.get("stream").unwrap_or(&Value::Null)),
-        stream_options_include_usage: tr::wire_bool(
-            stream_opts
-                .and_then(|o| o.get("include_usage"))
-                .unwrap_or(&Value::Null),
-        ),
+        stream_options_include_usage: stream_include_usage(body),
         extras: tr::drop_malformed(tr::carry_extras(body, KNOWN_KEYS), TYPED_PASSTHROUGH),
     })
 }

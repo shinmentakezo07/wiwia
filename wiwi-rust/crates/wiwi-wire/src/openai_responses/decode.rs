@@ -11,6 +11,42 @@ use crate::common::*;
 
 use super::helpers::{get, obj, s, truthy};
 
+/// Log a content block dropped by the message decoder (round 238).
+fn log_unsupported_block(block_type: &str) {
+    tracing::debug!(target: super::TRACE_TARGET,
+        block_type = block_type,
+        "responses_unsupported_content_block"
+    );
+}
+
+/// Log a content block dropped while extracting an image/document payload
+/// (round 238).
+fn log_unsupported_block_reason(block_type: &str, reason: &str) {
+    tracing::debug!(target: super::TRACE_TARGET,
+        block_type = block_type,
+        reason = reason,
+        "responses_unsupported_content_block"
+    );
+}
+
+/// Split a `data:` URL into `(b64_payload, mime)`. Returns `None` when `raw`
+/// is not a data URL; the caller checks the payload emptiness so it can log
+/// its own drop reason (AUDIT #168).
+fn data_url_payload(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.strip_prefix("data:")?;
+    let (header, b64) = rest.split_once(',').unwrap_or((rest, ""));
+    let mime = header.split(';').next().unwrap_or("");
+    Some((b64, mime))
+}
+
+/// The shared default for a non-dict JSON schema (AUDIT #184/#359).
+fn schema_or_default(value: Option<&Value>) -> Map<String, Value> {
+    match value {
+        Some(Value::Object(m)) => m.clone(),
+        _ => obj(vec![("type", s("object"))]),
+    }
+}
+
 /// Port of `_load_args` — parse tool-call arguments, repairing a truncated
 /// JSON string. A client replaying history may send arguments the upstream
 /// stream never closed; parse them rather than dropping the whole call. A JSON
@@ -41,43 +77,22 @@ pub(super) fn decode_image(url: &Value) -> Option<ir::ImagePart> {
         // Rust twins end at Null, so a missing url is an EMPTY reference,
         // not a malformed one. Every drop is logged (round 238) so the
         // loss is visible rather than silent.
-        Value::Null => {
-            tracing::debug!(target: super::TRACE_TARGET,
-                block_type = "image",
-                reason = "empty_url",
-                "responses_unsupported_content_block"
-            );
-            return None;
-        }
+        Value::Null => "",
         Value::String(s) => s.as_str(),
         _ => {
-            tracing::debug!(target: super::TRACE_TARGET,
-                block_type = "image",
-                reason = "malformed_url",
-                "responses_unsupported_content_block"
-            );
+            log_unsupported_block_reason("image", "malformed_url");
             return None;
         }
     };
     if url.is_empty() {
-        tracing::debug!(target: super::TRACE_TARGET,
-            block_type = "image",
-            reason = "empty_url",
-            "responses_unsupported_content_block"
-        );
+        log_unsupported_block_reason("image", "empty_url");
         return None; // AUDIT #168
     }
-    if let Some(rest) = url.strip_prefix("data:") {
-        let (header, b64) = rest.split_once(',').unwrap_or((rest, ""));
+    if let Some((b64, mime)) = data_url_payload(url) {
         if b64.is_empty() {
-            tracing::debug!(target: super::TRACE_TARGET,
-                block_type = "image",
-                reason = "empty_data_url",
-                "responses_unsupported_content_block"
-            );
+            log_unsupported_block_reason("image", "empty_data_url");
             return None; // empty data URL payload: not an image (AUDIT #168)
         }
-        let mime = header.split(';').next().unwrap_or("");
         let mut part = ir::ImagePart::new();
         part.b64 = Some(b64.to_string());
         if !mime.is_empty() {
@@ -103,53 +118,23 @@ pub(super) fn decode_document(c: &Map<String, Value>) -> Option<ir::DocumentPart
             return Some(doc);
         }
     }
+    // The Python or-ladder ends at "" — a missing payload is "no
+    // payload", same as a non-string or empty one (round 238).
     let raw = c
         .get("file_data")
         .filter(|v| truthy(v))
-        .or_else(|| c.get("file_url").filter(|v| truthy(v)));
-    let raw = match raw {
-        // The Python or-ladder ends at "" — a missing payload is "no
-        // payload", same as a non-string one (round 238).
-        None => {
-            tracing::debug!(target: super::TRACE_TARGET,
-                block_type = "input_file",
-                reason = "no_payload",
-                "responses_unsupported_content_block"
-            );
-            return None;
-        }
-        Some(v) => match v.as_str() {
-            Some(s) => s,
-            // non-string file ref: skip rather than 500
-            None => {
-                tracing::debug!(target: super::TRACE_TARGET,
-                    block_type = "input_file",
-                    reason = "no_payload",
-                    "responses_unsupported_content_block"
-                );
-                return None;
-            }
-        },
-    };
-    if raw.is_empty() {
-        tracing::debug!(target: super::TRACE_TARGET,
-            block_type = "input_file",
-            reason = "no_payload",
-            "responses_unsupported_content_block"
-        );
+        .or_else(|| c.get("file_url").filter(|v| truthy(v)))
+        .and_then(Value::as_str)
+        .filter(|raw| !raw.is_empty());
+    let Some(raw) = raw else {
+        log_unsupported_block_reason("input_file", "no_payload");
         return None;
-    }
-    if let Some(rest) = raw.strip_prefix("data:") {
-        let (header, b64) = rest.split_once(',').unwrap_or((rest, ""));
+    };
+    if let Some((b64, mime)) = data_url_payload(raw) {
         if b64.is_empty() {
-            tracing::debug!(target: super::TRACE_TARGET,
-                block_type = "input_file",
-                reason = "empty_data_url",
-                "responses_unsupported_content_block"
-            );
+            log_unsupported_block_reason("input_file", "empty_data_url");
             return None; // empty data URL payload: not a document
         }
-        let mime = header.split(';').next().unwrap_or("");
         let mut doc = ir::DocumentPart::new();
         doc.b64 = Some(b64.to_string());
         if !mime.is_empty() {
@@ -251,10 +236,7 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
         // the missing case). A non-string `name`/`description` reaches the
         // IR typed str and crashes the fallback estimator (AUDIT #184/#186)
         // — coerce both at the boundary.
-        let parameters_json_schema = match t.get("parameters") {
-            Some(Value::Object(m)) => m.clone(),
-            _ => obj(vec![("type", s("object"))]),
-        };
+        let parameters_json_schema = schema_or_default(t.get("parameters"));
         // Responses defers a function by the same field name the Anthropic
         // surface uses, so it round-trips unchanged. (The IR field is
         // `bool | None`; strict bools and 0/1 coerce like the Anthropic twin.)
@@ -268,7 +250,7 @@ fn decode_tool(t: &Map<String, Value>) -> ir::Tool {
         };
         return tool;
     }
-    if let Some(canonical) = bt::canonical_for("openai_responses", ttype.unwrap_or("")) {
+    if let Some(canonical) = ttype.and_then(|tt| bt::canonical_for("openai_responses", tt)) {
         // Hosted builtin (web_search family). OpenAI nests domain filters
         // under "filters"; normalize to the flat config subset.
         let mut config = Map::new();
@@ -368,10 +350,7 @@ fn decode_response_format(text_field: &Value) -> Option<ir::ResponseFormat> {
     let fmt = tf.get("format").and_then(Value::as_object)?;
     match fmt.get("type").and_then(Value::as_str) {
         Some("json_schema") => {
-            let json_schema = match fmt.get("schema") {
-                Some(Value::Object(m)) => m.clone(),
-                _ => obj(vec![("type", s("object"))]),
-            };
+            let json_schema = schema_or_default(fmt.get("schema"));
             Some(ir::ResponseFormat::JsonSchema {
                 json_schema,
                 name: fmt.get("name").and_then(Value::as_str).map(String::from),
@@ -444,11 +423,11 @@ pub fn decode_request(
     body: &Map<String, Value>,
     previous_output: Option<&[Value]>,
 ) -> Result<ir::Request, DialectError> {
-    let model = get(body, "model").as_str();
-    if model.is_none() || model == Some("") {
-        return Err(DialectError::new("'model' is required"));
-    }
-    let model = model.expect("checked non-empty above").to_string();
+    let model = get(body, "model")
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| DialectError::new("'model' is required"))?
+        .to_string();
     if truthy(get(body, "previous_response_id")) && previous_output.is_none() {
         // Reachable only when the caller bypasses the store (state disabled,
         // or a direct codec call). The surface loads and key-checks the row
@@ -604,24 +583,24 @@ pub fn decode_request(
     // adapters' explicit forward list — the decoder was discarding it before
     // it got there (AUDIT #369). Flatten it to the bare string the adapter
     // expects, mirroring the Chat surface's `verbosity` field.
-    if let Some(verbosity) = get(body, "text")
+    if let Some(v) = get(body, "text")
         .as_object()
         .and_then(|t| t.get("verbosity"))
+        .and_then(Value::as_str)
     {
-        if let Some(v) = verbosity.as_str() {
-            extras.insert("verbosity".to_string(), s(v));
-        }
+        extras.insert("verbosity".to_string(), s(v));
     }
     // `reasoning` is in KNOWN_KEYS so only `.effort` was read; a `summary`
     // selection ("detailed"/"none"/"auto") rode nothing at all — the same
     // class as text.verbosity (AUDIT #369). Hand the adapter the documented
     // bare-key form.
-    if let Some(r_summary) = raw_reasoning.as_object().and_then(|r| r.get("summary")) {
-        if let Some(v) = r_summary.as_str() {
-            if !v.is_empty() {
-                extras.insert("reasoning_summary".to_string(), s(v));
-            }
-        }
+    if let Some(v) = raw_reasoning
+        .as_object()
+        .and_then(|r| r.get("summary"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+    {
+        extras.insert("reasoning_summary".to_string(), s(v));
     }
 
     let mut req = ir::Request::new(model);
@@ -666,87 +645,11 @@ fn decode_message_item(item: &Map<String, Value>, messages: &mut Vec<ir::Message
                 Some(Value::String(v)) => Some(v.as_str()),
                 Some(_) => None,
             };
-            let ctype = match ctype {
-                Some(ct) => ct,
-                None => {
-                    tracing::debug!(target: super::TRACE_TARGET, block_type = ?co.get("type"), "responses_unsupported_content_block");
-                    continue;
-                }
+            let Some(ctype) = ctype else {
+                tracing::debug!(target: super::TRACE_TARGET, block_type = ?co.get("type"), "responses_unsupported_content_block");
+                continue;
             };
-            match ctype {
-                "input_text" | "output_text" | "text" => {
-                    // A non-string `text` reaches the IR typed str and later
-                    // crashes the fallback estimator — a 500 on the success
-                    // path, after the upstream was billed (AUDIT #184).
-                    parts.push(ir::Part::Text(ir::TextPart {
-                        text: str_or_empty(get(co, "text")),
-                        cache_control: None,
-                    }));
-                }
-                "input_image" | "image" => {
-                    // `file_id` is a spec-legal image reference the Files API
-                    // resolves server-side; ImagePart.file_id carries it so
-                    // an Anthropic upstream can re-emit it natively.
-                    let fid = co.get("file_id").and_then(Value::as_str);
-                    if let Some(fid) = fid {
-                        if !fid.is_empty() {
-                            let mut img = ir::ImagePart::new();
-                            img.file_id = Some(fid.to_string());
-                            parts.push(ir::Part::Image(img));
-                            continue;
-                        }
-                    }
-                    let url = co
-                        .get("image_url")
-                        .filter(|v| truthy(v))
-                        .unwrap_or(&Value::Null);
-                    if let Some(img) = decode_image(url) {
-                        parts.push(ir::Part::Image(img));
-                    }
-                }
-                "input_file" => {
-                    if let Some(doc) = decode_document(co) {
-                        parts.push(ir::Part::Document(doc));
-                    }
-                }
-                "input_audio" => {
-                    let ia = co.get("input_audio").filter(|v| truthy(v));
-                    let data = ia
-                        .and_then(Value::as_object)
-                        .and_then(|m| m.get("data"))
-                        .and_then(Value::as_str);
-                    match data {
-                        Some(data) if !data.is_empty() => {
-                            // A non-string format became `audio/5` on the IR
-                            // and rode upstream — mirror the Chat twin's
-                            // guard rather than forward junk (AUDIT #599).
-                            let fmt = ia
-                                .and_then(Value::as_object)
-                                .and_then(|m| m.get("format"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let mime = if !fmt.is_empty() {
-                                format!("audio/{fmt}")
-                            } else {
-                                "audio/wav".to_string()
-                            };
-                            parts.push(ir::Part::Audio(ir::AudioPart {
-                                b64: Some(data.to_string()),
-                                mime,
-                            }));
-                        }
-                        _ => {
-                            tracing::debug!(target: super::TRACE_TARGET,
-                                block_type = ctype,
-                                "responses_unsupported_content_block"
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    tracing::debug!(target: super::TRACE_TARGET, block_type = ctype, "responses_unsupported_content_block");
-                }
-            }
+            decode_message_content_block(co, ctype, &mut parts);
         }
     }
     let ir_role = if role == "system" || role == "developer" {
@@ -762,6 +665,78 @@ fn decode_message_item(item: &Map<String, Value>, messages: &mut Vec<ir::Message
     });
 }
 
+/// Decode one `message` content block into the IR parts list; unsupported
+/// blocks are logged and skipped (round 238).
+fn decode_message_content_block(co: &Map<String, Value>, ctype: &str, parts: &mut Vec<ir::Part>) {
+    match ctype {
+        "input_text" | "output_text" | "text" => {
+            // A non-string `text` reaches the IR typed str and later
+            // crashes the fallback estimator — a 500 on the success
+            // path, after the upstream was billed (AUDIT #184).
+            parts.push(ir::Part::Text(ir::TextPart {
+                text: str_or_empty(get(co, "text")),
+                cache_control: None,
+            }));
+        }
+        "input_image" | "image" => {
+            // `file_id` is a spec-legal image reference the Files API
+            // resolves server-side; ImagePart.file_id carries it so
+            // an Anthropic upstream can re-emit it natively.
+            if let Some(fid) = co
+                .get("file_id")
+                .and_then(Value::as_str)
+                .filter(|fid| !fid.is_empty())
+            {
+                let mut img = ir::ImagePart::new();
+                img.file_id = Some(fid.to_string());
+                parts.push(ir::Part::Image(img));
+                return;
+            }
+            let url = co
+                .get("image_url")
+                .filter(|v| truthy(v))
+                .unwrap_or(&Value::Null);
+            if let Some(img) = decode_image(url) {
+                parts.push(ir::Part::Image(img));
+            }
+        }
+        "input_file" => {
+            if let Some(doc) = decode_document(co) {
+                parts.push(ir::Part::Document(doc));
+            }
+        }
+        "input_audio" => {
+            let ia = co
+                .get("input_audio")
+                .filter(|v| truthy(v))
+                .and_then(Value::as_object);
+            let data = ia.and_then(|m| m.get("data")).and_then(Value::as_str);
+            match data {
+                Some(data) if !data.is_empty() => {
+                    // A non-string format became `audio/5` on the IR
+                    // and rode upstream — mirror the Chat twin's
+                    // guard rather than forward junk (AUDIT #599).
+                    let fmt = ia
+                        .and_then(|m| m.get("format"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mime = if !fmt.is_empty() {
+                        format!("audio/{fmt}")
+                    } else {
+                        "audio/wav".to_string()
+                    };
+                    parts.push(ir::Part::Audio(ir::AudioPart {
+                        b64: Some(data.to_string()),
+                        mime,
+                    }));
+                }
+                _ => log_unsupported_block(ctype),
+            }
+        }
+        _ => log_unsupported_block(ctype),
+    }
+}
+
 /// The `type: "function_call"` arm (AUDIT #368/#124/#184 guards included).
 fn decode_function_call_item(
     item: &Map<String, Value>,
@@ -769,21 +744,21 @@ fn decode_function_call_item(
 ) -> Result<(), DialectError> {
     let raw_args_val = get(item, "arguments");
     let raw_args: String = match raw_args_val {
-        Value::Object(m) => serde_json::to_string(&Value::Object(m.clone())).unwrap_or_default(),
+        Value::Object(_) => serde_json::to_string(raw_args_val).unwrap_or_default(),
         Value::String(text) if !text.is_empty() => text.clone(),
         // A truthy scalar (5, true, ["a"]) is not a JSON argument string and
         // `raw_args` is typed `str | None` — the fallback estimator would
         // raise (AUDIT #184). Same guard the chat codec applies (AUDIT #124).
         _ => "{}".to_string(),
     };
-    let call_id = get(item, "call_id").as_str();
-    if call_id.is_none() || call_id == Some("") {
-        // Mirror the function_call_output guard (AUDIT #331): a call with no
-        // id can never be paired with a result (AUDIT #368).
-        return Err(DialectError::new("function_call is missing 'call_id'"));
-    }
+    // Mirror the function_call_output guard (AUDIT #331): a call with no
+    // id can never be paired with a result (AUDIT #368).
+    let call_id = get(item, "call_id")
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| DialectError::new("function_call is missing 'call_id'"))?;
     let mut part = ir::ToolUsePart::new(
-        call_id.expect("checked above"),
+        call_id,
         str_or_empty(get(item, "name")),
         load_args(&Value::String(raw_args.clone())),
     );
@@ -803,13 +778,11 @@ fn decode_function_call_output_item(
     item: &Map<String, Value>,
     messages: &mut Vec<ir::Message>,
 ) -> Result<(), DialectError> {
-    let raw_call_id = get(item, "call_id").as_str();
-    if raw_call_id.is_none() || raw_call_id == Some("") {
-        return Err(DialectError::new(
-            "function_call_output is missing 'call_id'",
-        ));
-    }
-    let mut part = ir::ToolResultPart::new(raw_call_id.expect("checked above"), item_text(item));
+    let raw_call_id = get(item, "call_id")
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| DialectError::new("function_call_output is missing 'call_id'"))?;
+    let mut part = ir::ToolResultPart::new(raw_call_id, item_text(item));
     part.images = item_images(item);
     messages.push(ir::Message {
         role: ir::Role::Tool,
@@ -879,26 +852,25 @@ fn decode_hosted_search_item(
 /// breaks on turn 2 (AUDIT #355). The item is emitted even when the summary is
 /// empty, because the blob alone is what the API requires back.
 fn decode_reasoning_item(item: &Map<String, Value>, messages: &mut Vec<ir::Message>) {
-    let mut summary = get(item, "summary");
-    if !truthy(summary) {
-        summary = &Value::Null; // non-list/empty summary: nothing to flatten
-    }
-    let mut text = String::new();
-    if let Some(entries) = summary.as_array() {
-        let texts: Vec<&str> = entries
-            .iter()
+    let summary = get(item, "summary");
+    let text = if truthy(summary) {
+        let texts: Vec<&str> = summary
+            .as_array()
+            .into_iter()
+            .flatten()
             .filter_map(|e| {
                 let eo = e.as_object()?;
                 eo.get("text").and_then(Value::as_str)
             })
             .collect();
-        text = texts.join(" ");
-    }
-    let blob = get(item, "encrypted_content").as_str();
-    let blob = match blob {
-        Some(b) if !b.is_empty() => Some(b.to_string()),
-        _ => None,
+        texts.join(" ")
+    } else {
+        String::new() // non-list/empty summary: nothing to flatten
     };
+    let blob = get(item, "encrypted_content")
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .map(String::from);
     if !text.is_empty() || blob.is_some() {
         messages.push(ir::Message {
             role: ir::Role::Assistant,

@@ -13,7 +13,8 @@ use wiwi_streaming::sse;
 
 use super::encode::{
     builtin_call_item, builtin_is_tool_search, builtin_query_for, function_call_item,
-    incomplete_reason, message_item, message_item_id, reasoning_item, response_obj, usage_obj,
+    incomplete_reason, insert_terminal_extras, message_item, message_item_id, output_text_part,
+    reasoning_item, response_obj, usage_obj,
 };
 use super::helpers::{empty_arr, empty_obj, num, obj, s};
 
@@ -365,6 +366,67 @@ impl ResponsesStreamEncoder {
         out
     }
 
+    /// `response.output_item.added` + `response.content_part.added` for a new
+    /// streamed message item, shared by inline TextDelta and deferred flush.
+    fn message_item_start(&mut self, oi: i64, item_id: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.evt(
+            "response.output_item.added",
+            obj(vec![
+                ("output_index", num(oi)),
+                (
+                    "item",
+                    Value::Object(obj(vec![
+                        ("type", s("message")),
+                        ("id", s(item_id)),
+                        ("status", s("in_progress")),
+                        ("role", s("assistant")),
+                        ("content", empty_arr()),
+                    ])),
+                ),
+            ]),
+        ));
+        out.extend_from_slice(&self.evt(
+            "response.content_part.added",
+            obj(vec![
+                ("item_id", s(item_id)),
+                ("output_index", num(oi)),
+                ("content_index", num(0)),
+                ("part", output_text_part("")),
+            ]),
+        ));
+        out
+    }
+
+    /// `response.output_item.added` for a new reasoning item, shared by inline
+    /// ThinkingDelta and deferred flush.
+    fn reasoning_item_start(&mut self, oi: i64, item_id: &str) -> Vec<u8> {
+        self.evt(
+            "response.output_item.added",
+            obj(vec![
+                ("output_index", num(oi)),
+                (
+                    "item",
+                    Value::Object(obj(vec![
+                        ("type", s("reasoning")),
+                        ("id", s(item_id)),
+                        ("summary", empty_arr()),
+                    ])),
+                ),
+            ]),
+        )
+    }
+
+    /// Close the open item and every still-open parallel tool call, in the
+    /// same order the stream close paths use.
+    fn close_all_items(&mut self) -> Vec<u8> {
+        let mut out = self.close_item();
+        for idx in self.tools.keys().copied().collect::<Vec<i64>>() {
+            out.extend_from_slice(&self.close_tool(idx));
+        }
+        out
+    }
+
     /// Port of `_reasoning_item_events` — add → summary delta → summary done
     /// → item.done for a reasoning item. `encrypted_content` is the AUDIT
     /// #355 blob: when the reasoning was buffered behind an open tool item,
@@ -374,21 +436,7 @@ impl ResponsesStreamEncoder {
     fn reasoning_item_events(&mut self, text: &str, encrypted_content: Option<&str>) -> Vec<u8> {
         let oi = self.next_output_index();
         let item_id = format!("rs_{}_{oi}", self.req_id);
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.evt(
-            "response.output_item.added",
-            obj(vec![
-                ("output_index", num(oi)),
-                (
-                    "item",
-                    Value::Object(obj(vec![
-                        ("type", s("reasoning")),
-                        ("id", s(item_id.clone())),
-                        ("summary", empty_arr()),
-                    ])),
-                ),
-            ]),
-        ));
+        let mut out = self.reasoning_item_start(oi, &item_id);
         if !text.is_empty() {
             out.extend_from_slice(&self.evt(
                 "response.reasoning_summary_text.delta",
@@ -423,39 +471,7 @@ impl ResponsesStreamEncoder {
     fn message_item_events(&mut self, text: &str) -> Vec<u8> {
         let oi = self.next_output_index();
         let item_id = message_item_id(&self.req_id, oi);
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.evt(
-            "response.output_item.added",
-            obj(vec![
-                ("output_index", num(oi)),
-                (
-                    "item",
-                    Value::Object(obj(vec![
-                        ("type", s("message")),
-                        ("id", s(item_id.clone())),
-                        ("status", s("in_progress")),
-                        ("role", s("assistant")),
-                        ("content", empty_arr()),
-                    ])),
-                ),
-            ]),
-        ));
-        out.extend_from_slice(&self.evt(
-            "response.content_part.added",
-            obj(vec![
-                ("item_id", s(item_id.clone())),
-                ("output_index", num(oi)),
-                ("content_index", num(0)),
-                (
-                    "part",
-                    Value::Object(obj(vec![
-                        ("type", s("output_text")),
-                        ("text", s("")),
-                        ("annotations", empty_arr()),
-                    ])),
-                ),
-            ]),
-        ));
+        let mut out = self.message_item_start(oi, &item_id);
         out.extend_from_slice(&self.evt(
             "response.output_text.delta",
             obj(vec![
@@ -480,14 +496,7 @@ impl ResponsesStreamEncoder {
                 ("item_id", s(item_id.clone())),
                 ("output_index", num(oi)),
                 ("content_index", num(0)),
-                (
-                    "part",
-                    Value::Object(obj(vec![
-                        ("type", s("output_text")),
-                        ("text", s(text)),
-                        ("annotations", empty_arr()),
-                    ])),
-                ),
+                ("part", output_text_part(text)),
             ]),
         ));
         out.extend_from_slice(&self.item_done(oi, message_item(text, &self.req_id, Some(oi))));
@@ -522,14 +531,7 @@ impl ResponsesStreamEncoder {
                         ("item_id", s(item_id)),
                         ("output_index", num(idx)),
                         ("content_index", num(0)),
-                        (
-                            "part",
-                            Value::Object(obj(vec![
-                                ("type", s("output_text")),
-                                ("text", s(text.clone())),
-                                ("annotations", empty_arr()),
-                            ])),
-                        ),
+                        ("part", output_text_part(&text)),
                     ]),
                 ));
                 out.extend_from_slice(
@@ -615,38 +617,7 @@ impl ResponsesStreamEncoder {
                     out.extend_from_slice(&self.close_item());
                     let oi = self.next_output_index();
                     let item_id = message_item_id(&self.req_id, oi);
-                    out.extend_from_slice(&self.evt(
-                        "response.output_item.added",
-                        obj(vec![
-                            ("output_index", num(oi)),
-                            (
-                                "item",
-                                Value::Object(obj(vec![
-                                    ("type", s("message")),
-                                    ("id", s(item_id.clone())),
-                                    ("status", s("in_progress")),
-                                    ("role", s("assistant")),
-                                    ("content", empty_arr()),
-                                ])),
-                            ),
-                        ]),
-                    ));
-                    out.extend_from_slice(&self.evt(
-                        "response.content_part.added",
-                        obj(vec![
-                            ("item_id", s(item_id)),
-                            ("output_index", num(oi)),
-                            ("content_index", num(0)),
-                            (
-                                "part",
-                                Value::Object(obj(vec![
-                                    ("type", s("output_text")),
-                                    ("text", s("")),
-                                    ("annotations", empty_arr()),
-                                ])),
-                            ),
-                        ]),
-                    ));
+                    out.extend_from_slice(&self.message_item_start(oi, &item_id));
                     self.item_open = Some("message");
                     self.text_buf = Vec::new();
                 }
@@ -686,20 +657,7 @@ impl ResponsesStreamEncoder {
                     out.extend_from_slice(&self.close_item());
                     let oi = self.next_output_index();
                     let item_id = format!("rs_{}_{oi}", self.req_id);
-                    out.extend_from_slice(&self.evt(
-                        "response.output_item.added",
-                        obj(vec![
-                            ("output_index", num(oi)),
-                            (
-                                "item",
-                                Value::Object(obj(vec![
-                                    ("type", s("reasoning")),
-                                    ("id", s(item_id)),
-                                    ("summary", empty_arr()),
-                                ])),
-                            ),
-                        ]),
-                    ));
+                    out.extend_from_slice(&self.reasoning_item_start(oi, &item_id));
                     self.item_open = Some("thinking");
                     self.think_buf = Vec::new();
                     self.think_blob = None;
@@ -879,10 +837,7 @@ impl ResponsesStreamEncoder {
                 // the matching output_item.done and the item stays
                 // in_progress forever (the Anthropic encoder closes its blocks
                 // on the same path, AUDIT #212's sibling asymmetry).
-                let mut closing = self.close_item();
-                for idx in self.tools.keys().copied().collect::<Vec<i64>>() {
-                    closing.extend_from_slice(&self.close_tool(idx));
-                }
+                let mut closing = self.close_all_items();
                 let resp = obj(vec![
                     ("id", s(format!("resp_{}", self.req_id))),
                     ("status", s("failed")),
@@ -930,18 +885,10 @@ impl ResponsesStreamEncoder {
             None,
         );
         // The matched stop sequence (AUDIT #497): the terminal object is
-        // where a Responses client reads it.
-        if let Some(seq) = self.stop_seq.as_deref() {
-            if !seq.is_empty() {
-                resp.insert("stop_sequence".to_string(), s(seq));
-            }
-        }
-        // Streaming logprobs (AUDIT #326): no per-token event exists on this
-        // surface, so the collected tokens ride the terminal object — the same
-        // key the sync path emits.
-        if let Some(logprobs) = &self.logprobs {
-            resp.insert("logprobs".to_string(), Value::Object(logprobs.clone()));
-        }
+        // where a Responses client reads it. Streaming logprobs (AUDIT #326):
+        // no per-token event exists on this surface, so the collected tokens
+        // ride the terminal object — the same key the sync path emits.
+        insert_terminal_extras(&mut resp, self.stop_seq.as_deref(), self.logprobs.as_ref());
         resp
     }
 
@@ -960,10 +907,7 @@ impl ResponsesStreamEncoder {
             enc.feed(d);
         }
         // Close any item the delta sequence left open, mirroring completed().
-        enc.close_item();
-        for idx in enc.tools.keys().copied().collect::<Vec<i64>>() {
-            enc.close_tool(idx);
-        }
+        enc.close_all_items();
         enc.terminal_response()
     }
 
@@ -983,10 +927,7 @@ impl ResponsesStreamEncoder {
     /// response.completed wrapping a payload that said "status":
     /// "incomplete" for a content-filtered turn (AUDIT #477).
     pub fn completed(&mut self) -> Vec<u8> {
-        let mut closing = self.close_item();
-        for idx in self.tools.keys().copied().collect::<Vec<i64>>() {
-            closing.extend_from_slice(&self.close_tool(idx));
-        }
+        let mut closing = self.close_all_items();
         let incomplete = incomplete_reason(self.stop.as_str()).is_some();
         let etype = if incomplete {
             "response.incomplete"

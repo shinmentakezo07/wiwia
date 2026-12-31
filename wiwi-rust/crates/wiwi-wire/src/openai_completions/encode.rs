@@ -5,12 +5,24 @@ use serde_json::{json, Map, Value};
 use wiwi_ir as ir;
 use wiwi_ir::translation as tr;
 
-/// Unix seconds (`int(time.time())`).
-pub(super) fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+use crate::common::now_unix;
+
+/// Legacy-completions usage object shared by the sync response and the SSE
+/// usage tail. Usage convention re-base: OpenAI totals the prompt INCLUDING
+/// cached tokens, but an Anthropic-shaped upstream reports input_tokens
+/// EXCLUSIVE of cache reads (`cached_in_prompt=False`).
+pub(super) fn usage_json(
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    cached_tokens: i64,
+    cached_in_prompt: Option<bool>,
+) -> Value {
+    let prompt_incl = tr::inclusive_prompt(prompt_tokens, cached_tokens, cached_in_prompt);
+    json!({
+        "prompt_tokens": prompt_incl,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_incl + completion_tokens,
+    })
 }
 
 /// Port of `encode_response` — `choices[].text` plus usage.
@@ -23,7 +35,12 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
         finish = "stop";
     }
     let u = &turn.usage;
-    let prompt_incl = tr::inclusive_prompt(u.prompt_tokens, u.cached_tokens, u.cached_in_prompt);
+    let usage = usage_json(
+        u.prompt_tokens,
+        u.completion_tokens,
+        u.cached_tokens,
+        u.cached_in_prompt,
+    );
     let mut body = Map::new();
     body.insert("id".to_string(), json!(format!("cmpl-{req_id}")));
     body.insert("object".to_string(), json!("text_completion"));
@@ -33,13 +50,6 @@ pub fn encode_response(turn: &ir::AssistantTurn, model: &str, req_id: &str) -> M
         "choices".to_string(),
         json!([{"index": 0, "text": turn.text, "logprobs": null, "finish_reason": finish}]),
     );
-    body.insert(
-        "usage".to_string(),
-        json!({
-            "prompt_tokens": prompt_incl,
-            "completion_tokens": u.completion_tokens,
-            "total_tokens": prompt_incl + u.completion_tokens,
-        }),
-    );
+    body.insert("usage".to_string(), usage);
     body
 }

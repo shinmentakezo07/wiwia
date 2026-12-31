@@ -5,7 +5,10 @@ use serde_json::{Map, Value};
 use wiwi_ir as ir;
 use wiwi_ir::translation as tr;
 
-use crate::common::{max_token_cap, DialectError};
+use crate::common::{
+    check_single_choice, max_token_cap, non_empty_str, required_model, stop_list,
+    stream_include_usage, DialectError,
+};
 
 const KNOWN_KEYS: &[&str] = &[
     "model",
@@ -62,17 +65,8 @@ pub fn prompt_text(body: &Map<String, Value>) -> Result<String, DialectError> {
 
 /// Port of `decode_request`.
 pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectError> {
-    let model = match body.get("model") {
-        Some(Value::String(m)) if !m.is_empty() => m.clone(),
-        _ => return Err(DialectError("'model' is required".to_string())),
-    };
-    if let Some(n) = body.get("n") {
-        if !(n.is_null() || n.as_f64() == Some(1.0) || *n == Value::Bool(true)) {
-            return Err(DialectError(
-                "'n' must be 1 (multiple choices unsupported)".to_string(),
-            ));
-        }
-    }
+    let model = required_model(body)?.to_string();
+    check_single_choice(body)?;
     for key in ["logprobs", "echo"] {
         // `false` is the DEFAULT for both fields: only a truthy request is
         // genuinely unsupported.
@@ -97,11 +91,7 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         return Err(DialectError("'best_of' must be an integer".to_string()));
     }
     let text = prompt_text(body)?;
-    if body
-        .get("suffix")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
+    if non_empty_str(body.get("suffix")).is_some() {
         return Err(DialectError(
             "'suffix' is not supported on this surface".to_string(),
         ));
@@ -110,11 +100,10 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         temperature: tr::coerce_float(body.get("temperature").unwrap_or(&Value::Null)),
         top_p: tr::coerce_float(body.get("top_p").unwrap_or(&Value::Null)),
         max_tokens: max_token_cap(body)?,
-        stop: crate::common::stop_list(body.get("stop").unwrap_or(&Value::Null)),
+        stop: stop_list(body.get("stop").unwrap_or(&Value::Null)),
         seed: ir::coerce_int(body.get("seed").unwrap_or(&Value::Null)),
         ..Default::default()
     };
-    let stream_opts = body.get("stream_options").and_then(Value::as_object);
     Ok(ir::Request {
         model,
         messages: vec![ir::Message {
@@ -126,15 +115,8 @@ pub fn decode_request(body: &Map<String, Value>) -> Result<ir::Request, DialectE
         }],
         gen_params,
         stream: tr::wire_bool(body.get("stream").unwrap_or(&Value::Null)),
-        stream_options_include_usage: stream_options_include_usage(stream_opts),
+        stream_options_include_usage: stream_include_usage(body),
         extras: tr::drop_malformed(tr::carry_extras(body, KNOWN_KEYS), TYPED_PASSTHROUGH),
         ..Default::default()
     })
-}
-
-fn stream_options_include_usage(stream_opts: Option<&Map<String, Value>>) -> bool {
-    stream_opts
-        .and_then(|m| m.get("include_usage"))
-        .map(tr::wire_bool)
-        .unwrap_or(false)
 }

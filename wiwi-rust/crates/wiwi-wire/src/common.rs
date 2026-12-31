@@ -5,8 +5,69 @@
 //! the Python cross-imports (`from wiwi.wire.openai_chat import ...`) map to
 //! `use crate::common::*`.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use wiwi_ir::translation as tr;
+
+/// Unix seconds (`int(time.time())`), shared by the wire encoders.
+pub(crate) fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Frame one JSON value as an SSE `data:` event.
+pub(crate) fn sse_json(value: &Value) -> Vec<u8> {
+    wiwi_streaming::sse::sse_frame("", &serde_json::to_vec(value).unwrap_or_default(), None)
+}
+
+/// OpenAI-shaped error envelope shared by the Chat and Completions streams:
+/// `{"error": {"message", "type", "code"}}` (`code` mirrors the type).
+pub(crate) fn openai_error_body(etype: &str, message: &str) -> Map<String, Value> {
+    let mut error = Map::new();
+    error.insert("message".to_string(), Value::String(message.to_string()));
+    error.insert("type".to_string(), Value::String(etype.to_string()));
+    error.insert("code".to_string(), Value::String(etype.to_string()));
+    let mut body = Map::new();
+    body.insert("error".to_string(), Value::Object(error));
+    body
+}
+
+/// Non-empty string coercion shared by decode guards: junk/empty reads as
+/// absent (AUDIT #184's sibling).
+pub(crate) fn non_empty_str(raw: Option<&Value>) -> Option<&str> {
+    raw.and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Port of the shared `model` requirement: a non-empty string.
+pub(crate) fn required_model(body: &Map<String, Value>) -> Result<&str, DialectError> {
+    body.get("model")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| DialectError::new("'model' is required"))
+}
+
+/// Port of the shared `n` guard: absent (null) or 1 only.
+pub(crate) fn check_single_choice(body: &Map<String, Value>) -> Result<(), DialectError> {
+    if let Some(n) = body.get("n") {
+        if !(n.is_null() || n.as_f64() == Some(1.0) || *n == Value::Bool(true)) {
+            return Err(DialectError::new(
+                "'n' must be 1 (multiple choices unsupported)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Port of `stream_options.include_usage` — absent options/field reads false.
+pub(crate) fn stream_include_usage(body: &Map<String, Value>) -> bool {
+    tr::wire_bool(
+        body.get("stream_options")
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("include_usage"))
+            .unwrap_or(&Value::Null),
+    )
+}
 
 /// Port of `DialectError` — a decode failure caused by a malformed caller
 /// body (maps to HTTP 400, not a gateway 500).
@@ -43,7 +104,7 @@ pub fn legacy_call_id(name: &str) -> String {
 /// Resolve to an int first, and only consult the alias when that is genuinely
 /// `None`. An integer out of range is an error here (`check_output_cap`,
 /// AUDIT #629).
-pub fn max_token_cap(body: &serde_json::Map<String, Value>) -> Result<Option<i64>, DialectError> {
+pub fn max_token_cap(body: &Map<String, Value>) -> Result<Option<i64>, DialectError> {
     let primary = tr::wire_output_cap(body.get("max_tokens").unwrap_or(&Value::Null), "max_tokens")
         .map_err(DialectError::new)?;
     if primary.is_some() {
