@@ -16,6 +16,7 @@ use crate::app::{
     SYNTHETIC_MASTER_ID,
 };
 use crate::errors::APIError;
+use crate::py::{str_of as py_str, truthy};
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -54,26 +55,22 @@ fn clear_session_cookie(mut resp: Response) -> Response {
     resp
 }
 
-/// Python truthiness for a JSON `master_key` value.
-fn py_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
+fn user_payload(id: &str, username: &str, role: &str) -> Value {
+    json!({"user": {"id": id, "username": username, "role": role}})
 }
 
-/// Python `str(mk)` for comparing a non-string master key.
-fn py_str(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        other => other.to_string(),
+fn rate_limited(message: String, retry_after: i64) -> Response {
+    let mut resp = APIError::new(
+        429,
+        "rate_limit_error",
+        message,
+        wiwi_context::Surface::Chat,
+    )
+    .into_response();
+    if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
     }
+    resp
 }
 
 async fn signup(
@@ -121,18 +118,10 @@ async fn signup(
     let scope = client_ip(&headers, peer_addr, &trusted);
     let (allowed, retry_after) = state.signup_throttle.try_consume(&scope);
     if !allowed {
-        let mut resp = APIError::new(
-            429,
-            "rate_limit_error",
+        return rate_limited(
             format!("too many signups from this address, retry in {retry_after}s"),
-            wiwi_context::Surface::Chat,
-        )
-        .into_response();
-        resp.headers_mut().insert(
-            header::RETRY_AFTER,
-            HeaderValue::from_str(&retry_after.to_string()).unwrap(),
+            retry_after,
         );
-        return resp;
     }
     let user = match users.create_user(username, password).await {
         Ok(u) => u,
@@ -163,8 +152,7 @@ async fn signup(
         }
     };
     let anon = resolve_current_user(&state, &headers).await.is_none();
-    let body = json!({"user": {"id": user.id, "username": user.username, "role": user.role}});
-    let resp = json_response(201, body, &[]);
+    let resp = json_response(201, user_payload(&user.id, &user.username, &user.role), &[]);
     if anon {
         let secure = request_is_https(&headers, peer_addr, &trusted);
         let secret = users.session_secret().to_string();
@@ -219,7 +207,7 @@ async fn login(
         .clone();
     let ip = client_ip(&headers, peer_addr, &trusted);
     let mk_val = body.get("master_key");
-    let has_mk = py_truthy(mk_val);
+    let has_mk = mk_val.is_some_and(truthy);
     let scope = if has_mk {
         format!("{ip}:master")
     } else {
@@ -227,18 +215,10 @@ async fn login(
     };
     let (allowed, retry_after) = state.login_throttle.try_consume(&scope);
     if !allowed {
-        let mut resp = APIError::new(
-            429,
-            "rate_limit_error",
+        return rate_limited(
             format!("too many failed login attempts, retry in {retry_after}s"),
-            wiwi_context::Surface::Chat,
-        )
-        .into_response();
-        resp.headers_mut().insert(
-            header::RETRY_AFTER,
-            HeaderValue::from_str(&retry_after.to_string()).unwrap(),
+            retry_after,
         );
-        return resp;
     }
     if has_mk {
         let configured = state
@@ -254,7 +234,7 @@ async fn login(
             let secret = users.session_secret().to_string();
             let resp = json_response(
                 200,
-                json!({"user": {"id": SYNTHETIC_MASTER_ID, "username": SYNTHETIC_MASTER_ID, "role": "admin"}}),
+                user_payload(SYNTHETIC_MASTER_ID, SYNTHETIC_MASTER_ID, "admin"),
                 &[],
             );
             let secure = request_is_https(&headers, peer_addr, &trusted);
@@ -308,8 +288,7 @@ async fn login(
     };
     state.login_throttle.reset(&scope);
     let secret = users.session_secret().to_string();
-    let body = json!({"user": {"id": user.id, "username": user.username, "role": user.role}});
-    let resp = json_response(200, body, &[]);
+    let resp = json_response(200, user_payload(&user.id, &user.username, &user.role), &[]);
     let secure = request_is_https(&headers, peer_addr, &trusted);
     set_session_cookie(resp, &secret, &user.id, &user.role, secure)
 }
@@ -324,11 +303,7 @@ async fn logout(State(state): State<SharedState>, headers: HeaderMap) -> Respons
 async fn me(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     match resolve_current_user(&state, &headers).await {
         None => json_response(200, json!({"user": null}), &[]),
-        Some(u) => json_response(
-            200,
-            json!({"user": {"id": u.id, "username": u.username, "role": u.role}}),
-            &[],
-        ),
+        Some(u) => json_response(200, user_payload(&u.id, &u.username, &u.role), &[]),
     }
 }
 

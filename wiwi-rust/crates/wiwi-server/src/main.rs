@@ -15,6 +15,7 @@ use tracing_subscriber::EnvFilter;
 
 use wiwi_config::{load_config, load_config_from_string, load_env};
 use wiwi_server::app::create_app;
+use wiwi_server::py::int_literal;
 use wiwi_server::state::AppState;
 
 #[derive(Parser, Debug)]
@@ -40,32 +41,6 @@ struct Cli {
     supervised: bool,
 }
 
-/// Python `int(raw.strip())` semantics for `_platform_port`: optional sign,
-/// ASCII digits with single underscores between digits, range-checked by caller.
-fn parse_py_int_literal(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let (neg, digits) = match s.as_bytes()[0] {
-        b'+' => (false, &s[1..]),
-        b'-' => (true, &s[1..]),
-        _ => (false, s),
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    let b = digits.as_bytes();
-    if b[0] == b'_' || b[b.len() - 1] == b'_' || digits.contains("__") {
-        return None;
-    }
-    if !b.iter().all(|c| c.is_ascii_digit() || *c == b'_') {
-        return None;
-    }
-    let clean: String = digits.chars().filter(|c| *c != '_').collect();
-    clean.parse::<i64>().ok().map(|v| if neg { -v } else { v })
-}
-
 /// Port of `_platform_port()` (`wiwi/main.py`): `PORT` env honored when a valid
 /// TCP port in `0 < port < 65536`; None when unset, empty, or non-numeric.
 fn platform_port_from(raw: Option<&str>) -> Option<u16> {
@@ -73,7 +48,7 @@ fn platform_port_from(raw: Option<&str>) -> Option<u16> {
     if raw.is_empty() {
         return None;
     }
-    let port = parse_py_int_literal(raw)?;
+    let port = int_literal(raw)?;
     if port > 0 && port < 65536 {
         Some(port as u16)
     } else {

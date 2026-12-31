@@ -18,23 +18,19 @@ use serde_json::{json, Map, Value};
 
 use wiwi_auth::mask_key;
 use wiwi_config::models::alias_value_to_json;
-use wiwi_context::Surface;
 use wiwi_providers::base::ProviderKeyRef;
 use wiwi_providers::registry::fresh_adapter;
 use wiwi_router::{Deployment, ProviderAccount, ProviderKey};
 
 use crate::app::{json_body, json_response, require_admin, require_user, SharedState};
-use crate::errors::APIError;
+use crate::py::{
+    falsy as is_py_falsy, int_literal as parse_py_int_literal, lax_int as parse_py_int_str,
+    str_of as py_str_of, str_repr as py_str_repr, truthy_str as py_truthy_str,
+};
 use crate::state::ConfigStore;
 use crate::validation::{integer, MAX_INT64};
 
-fn surface() -> Surface {
-    Surface::Chat
-}
-
-fn err(status: u16, etype: &str, msg: impl Into<String>) -> Response {
-    APIError::new(status, etype, msg, surface()).into_response()
-}
+use super::common::{audit, audit_extra, err, extra_map};
 
 fn now() -> (f64, f64) {
     (wiwi_router::monotonic(), wiwi_recovery::wall_clock())
@@ -208,73 +204,6 @@ async fn store_of(state: &SharedState) -> Option<Arc<ConfigStore>> {
     state.config_store().await
 }
 
-async fn audit(state: &SharedState, actor: &str, action: &str, target: &str, diff: Value) {
-    crate::observability::audit_admin(state, actor, action, target, diff, Map::new()).await;
-}
-
-async fn audit_extra(
-    state: &SharedState,
-    actor: &str,
-    action: &str,
-    target: &str,
-    diff: Value,
-    extra: Map<String, Value>,
-) {
-    crate::observability::audit_admin(state, actor, action, target, diff, extra).await;
-}
-
-fn extra_map(v: Value) -> Map<String, Value> {
-    v.as_object().cloned().unwrap_or_default()
-}
-fn py_str_of(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Null => "None".to_string(),
-        Value::Bool(b) => (if *b { "True" } else { "False" }).to_string(),
-        Value::Number(n) => n.to_string(),
-        other => other.to_string(),
-    }
-}
-
-/// Python `str(v or "")` — falsy values become `""`, truthy ones `str()`.
-fn py_truthy_str(v: Option<&Value>) -> String {
-    match v {
-        None => String::new(),
-        Some(v) if is_py_falsy(v) => String::new(),
-        Some(v) => py_str_of(v),
-    }
-}
-
-/// Python `repr(str)` for the common cases (`'abc'`, or `"a'b"` when the
-/// string carries single but not double quotes).
-fn py_str_repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
-}
-
 /// `sorted(lanes) or 'none'` rendered like Python's list of `repr` strings.
 fn py_sorted_lanes_repr(mut names: Vec<String>) -> String {
     if names.is_empty() {
@@ -327,57 +256,6 @@ fn interp_field(v: Option<&Value>) -> Interp {
         }
         Some(_) => Interp::NonStr,
     }
-}
-
-/// Pydantic lax `int` parsing of a query string value (accepts surrounding
-/// whitespace, `_` separators between digits, integral `.0` decimals and
-/// saturating integers beyond i64).
-fn parse_py_int_str(s: &str) -> Option<i64> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
-    if unsigned.is_empty() {
-        return None;
-    }
-    let b = unsigned.as_bytes();
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'_'
-            && (i == 0
-                || i + 1 == b.len()
-                || !b[i - 1].is_ascii_digit()
-                || !b[i + 1].is_ascii_digit())
-        {
-            return None;
-        }
-    }
-    let clean: String = t.chars().filter(|c| *c != '_').collect();
-    if let Ok(v) = clean.parse::<i64>() {
-        return Some(v);
-    }
-    let core = clean.strip_prefix(['+', '-']).unwrap_or(&clean);
-    if !core.is_empty() && core.bytes().all(|c| c.is_ascii_digit()) {
-        return Some(if clean.starts_with('-') {
-            i64::MIN
-        } else {
-            i64::MAX
-        });
-    }
-    if core.contains('.') && !core.contains(['e', 'E']) {
-        if let Ok(f) = clean.parse::<f64>() {
-            if f.is_finite() && f.fract() == 0.0 {
-                if f >= 9_223_372_036_854_775_808.0 {
-                    return Some(i64::MAX);
-                }
-                if f <= -9_223_372_036_854_775_808.0 {
-                    return Some(i64::MIN);
-                }
-                return Some(f as i64);
-            }
-        }
-    }
-    None
 }
 
 /// FastAPI `int = default` query parameter parsing with wiwi's 400 body.
@@ -2812,17 +2690,6 @@ fn resolve_admin_group(state: &SharedState, name: &str) -> Result<String, String
     Err(format!("unknown model group '{name}'"))
 }
 
-fn is_py_falsy(v: &Value) -> bool {
-    match v {
-        Value::Null => true,
-        Value::Bool(b) => !*b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f == 0.0),
-        Value::String(s) => s.is_empty(),
-        Value::Array(a) => a.is_empty(),
-        Value::Object(o) => o.is_empty(),
-    }
-}
-
 /// Port of `max(1, integer(raw or 1, "weight", maximum=MAX_INT64, allow_string=True))`.
 fn py_weight_int(raw: Option<&Value>) -> Result<i64, ()> {
     let v = raw.filter(|v| !is_py_falsy(v)).unwrap_or(&Value::Null);
@@ -4516,41 +4383,6 @@ async fn patch_user(
 
 // -- backup ------------------------------------------------------------------
 
-fn parse_py_int_literal(s: &str) -> Option<i64> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let u = t.strip_prefix(['+', '-']).unwrap_or(t);
-    if u.is_empty() {
-        return None;
-    }
-    let b = u.as_bytes();
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'_'
-            && (i == 0
-                || i + 1 == b.len()
-                || !b[i - 1].is_ascii_digit()
-                || !b[i + 1].is_ascii_digit())
-        {
-            return None;
-        }
-    }
-    let clean: String = t.chars().filter(|c| *c != '_').collect();
-    if let Ok(v) = clean.parse::<i64>() {
-        return Some(v);
-    }
-    let core = clean.strip_prefix(['+', '-']).unwrap_or(&clean);
-    if !core.is_empty() && core.bytes().all(|c| c.is_ascii_digit()) {
-        return Some(if clean.starts_with('-') {
-            i64::MIN
-        } else {
-            i64::MAX
-        });
-    }
-    None
-}
-
 #[allow(clippy::result_large_err)]
 fn backup_int_param(
     q: &std::collections::HashMap<String, String>,
@@ -4585,25 +4417,6 @@ async fn export_backup(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    if let Some(raw) = q.get("sections").filter(|r| !r.trim().is_empty()) {
-        let mut unknown: Vec<&str> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !crate::backup::SECTIONS.contains(s))
-            .collect();
-        if !unknown.is_empty() {
-            unknown.sort();
-            return err(
-                400,
-                "invalid_request_error",
-                format!(
-                    "unknown backup section(s): {}; valid sections are {}",
-                    unknown.join(", "),
-                    crate::backup::SECTIONS.join(", ")
-                ),
-            );
-        }
-    }
     let sections = match crate::backup::parse_sections(
         q.get("sections").map(String::as_str),
         &crate::backup::default_sections(),

@@ -109,6 +109,43 @@ fn stored_input_items(body: &Map<String, Value>) -> Vec<Value> {
     }
 }
 
+/// Encode one completed turn into the shared result handed to singleflight
+/// waiters and the leader.
+fn encode_flight(
+    codec: Codec,
+    turn: ir::AssistantTurn,
+    resp_model: &str,
+    ctx: &RequestContext,
+) -> wiwi_cache::FlightResult {
+    let payload = (codec.encode)(&turn, resp_model, &ctx.request_id);
+    wiwi_cache::FlightResult {
+        payload: Value::Object(payload),
+        usage: ctx.usage.clone(),
+        cost: ctx.cost,
+        turn: Some(turn),
+    }
+}
+
+/// Build the exact-match cache entry for an encoded JSON payload.
+fn cache_entry(
+    payload: &Map<String, Value>,
+    request_id: &str,
+    model: &str,
+    tags: Vec<String>,
+) -> wiwi_cache::CacheEntry {
+    wiwi_cache::CacheEntry {
+        payload: serde_json::to_vec(payload).unwrap_or_default(),
+        media_headers: HashMap::from([(
+            "content-type".to_string(),
+            "application/json".to_string(),
+        )]),
+        stored_at: wiwi_cache::now_epoch_s(),
+        request_id: request_id.to_string(),
+        model: model.to_string(),
+        tags,
+    }
+}
+
 /// Render an `_err` body with `middleware_rid` and optional `x-wiwi-trace-id`.
 fn err_response_with_rid(e: &APIError, middleware_rid: &str, trace_id: Option<String>) -> Response {
     let mut headers = vec![("x-wiwi-request-id", middleware_rid.to_string())];
@@ -848,30 +885,14 @@ async fn run_chat_like_inner(
             let rm = rm.clone();
             async move {
                 let outcome = gw.complete(&mut ctx).await;
-                let result = outcome.map(|turn| {
-                    let payload = (codec.encode)(&turn, &rm, &ctx.request_id);
-                    wiwi_cache::FlightResult {
-                        payload: Value::Object(payload),
-                        usage: ctx.usage.clone(),
-                        cost: ctx.cost,
-                        turn: Some(turn),
-                    }
-                });
+                let result = outcome.map(|turn| encode_flight(codec, turn, &rm, &ctx));
                 (result, ctx)
             }
         })
         .await
     } else {
         let outcome = gateway.complete(&mut ctx).await;
-        let result = outcome.map(|turn| {
-            let payload = (codec.encode)(&turn, &resp_model, &ctx.request_id);
-            wiwi_cache::FlightResult {
-                payload: Value::Object(payload),
-                usage: ctx.usage.clone(),
-                cost: ctx.cost,
-                turn: Some(turn),
-            }
-        });
+        let result = outcome.map(|turn| encode_flight(codec, turn, &resp_model, &ctx));
         (result, false, ctx)
     };
 
@@ -938,21 +959,9 @@ async fn run_chat_like_inner(
             // zero spend recorded for the whole TTL.
             if let Some(c) = cache.as_ref() {
                 if !cache_key.is_empty() && ctx.status == 200 && ctx.error.is_none() {
-                    let bytes =
-                        serde_json::to_vec(&Value::Object(payload.clone())).unwrap_or_default();
                     c.set(
                         &cache_key,
-                        wiwi_cache::CacheEntry {
-                            payload: bytes,
-                            media_headers: HashMap::from([(
-                                "content-type".to_string(),
-                                "application/json".to_string(),
-                            )]),
-                            stored_at: wiwi_cache::now_epoch_s(),
-                            request_id: ctx.request_id.clone(),
-                            model: resp_model.clone(),
-                            tags: cache_tags,
-                        },
+                        cache_entry(&payload, &ctx.request_id, &resp_model, cache_tags),
                     )
                     .await;
                     c.record_fill(dispatch_t0.elapsed().as_secs_f64());
@@ -1094,21 +1103,10 @@ fn schedule_stale_refresh(
                     let _ = record_spend(&state, &info, &mut refresh_ctx).await;
                 }
                 record_tpm_usage(&state, &info, &refresh_ctx).await;
-                let bytes = serde_json::to_vec(&Value::Object(payload.clone())).unwrap_or_default();
                 cache
                     .set(
                         &cache_key,
-                        wiwi_cache::CacheEntry {
-                            payload: bytes,
-                            media_headers: HashMap::from([(
-                                "content-type".to_string(),
-                                "application/json".to_string(),
-                            )]),
-                            stored_at: wiwi_cache::now_epoch_s(),
-                            request_id: refresh_ctx.request_id.clone(),
-                            model: resp_model,
-                            tags: cache_tags,
-                        },
+                        cache_entry(&payload, &refresh_ctx.request_id, &resp_model, cache_tags),
                     )
                     .await;
                 cache.record_fill(t0.elapsed().as_secs_f64());

@@ -17,26 +17,8 @@ use wiwi_providers::hermes_oauth;
 use wiwi_router::{ProviderAccount, ProviderKey};
 
 use crate::app::{json_body, json_response, require_admin, SharedState};
-use crate::errors::APIError;
 
-fn err(status: u16, etype: &str, msg: impl Into<String>) -> Response {
-    APIError::new(status, etype, msg, wiwi_context::Surface::Chat).into_response()
-}
-
-async fn audit_extra(
-    state: &SharedState,
-    actor: &str,
-    action: &str,
-    target: &str,
-    diff: Value,
-    extra: Map<String, Value>,
-) {
-    crate::observability::audit_admin(state, actor, action, target, diff, extra).await;
-}
-
-fn extra_map(v: Value) -> Map<String, Value> {
-    v.as_object().cloned().unwrap_or_default()
-}
+use super::common::{audit_extra, err, extra_map};
 
 // -- Hermes ------------------------------------------------------------------
 

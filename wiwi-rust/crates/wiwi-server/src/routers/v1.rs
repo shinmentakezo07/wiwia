@@ -57,6 +57,27 @@ fn percent_decode_query(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Shared body-admission + pipeline wrapper for the thin chat-like surfaces.
+async fn run_surface(
+    state: &SharedState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    body: Bytes,
+    surface: Surface,
+    path: &str,
+) -> Response {
+    let len = body.len();
+    let qs = query_session(uri);
+    let body = match json_body(state, headers, path, body, None).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    match run_chat_like_with_query(state, surface, body, None, headers, len, qs).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
 pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
@@ -78,16 +99,15 @@ async fn chat_completions(
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    let len = body.len();
-    let qs = query_session(&uri);
-    let body = match json_body(&state, &headers, "/v1/chat/completions", body, None).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
-    match run_chat_like_with_query(&state, Surface::Chat, body, None, &headers, len, qs).await {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
-    }
+    run_surface(
+        &state,
+        &headers,
+        &uri,
+        body,
+        Surface::Chat,
+        "/v1/chat/completions",
+    )
+    .await
 }
 
 async fn playground_completions(
@@ -143,17 +163,15 @@ async fn responses_api(
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    let len = body.len();
-    let qs = query_session(&uri);
-    let body = match json_body(&state, &headers, "/v1/responses", body, None).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
-    match run_chat_like_with_query(&state, Surface::Responses, body, None, &headers, len, qs).await
-    {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
-    }
+    run_surface(
+        &state,
+        &headers,
+        &uri,
+        body,
+        Surface::Responses,
+        "/v1/responses",
+    )
+    .await
 }
 
 async fn responses_get(
@@ -228,18 +246,15 @@ async fn completions_api(
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    let len = body.len();
-    let qs = query_session(&uri);
-    let body = match json_body(&state, &headers, "/v1/completions", body, None).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
-    match run_chat_like_with_query(&state, Surface::Completions, body, None, &headers, len, qs)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
-    }
+    run_surface(
+        &state,
+        &headers,
+        &uri,
+        body,
+        Surface::Completions,
+        "/v1/completions",
+    )
+    .await
 }
 
 async fn messages_api(
@@ -248,16 +263,15 @@ async fn messages_api(
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    let len = body.len();
-    let qs = query_session(&uri);
-    let body = match json_body(&state, &headers, "/v1/messages", body, None).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
-    match run_chat_like_with_query(&state, Surface::Messages, body, None, &headers, len, qs).await {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
-    }
+    run_surface(
+        &state,
+        &headers,
+        &uri,
+        body,
+        Surface::Messages,
+        "/v1/messages",
+    )
+    .await
 }
 
 async fn count_tokens(

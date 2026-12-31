@@ -9,6 +9,8 @@
 
 use serde_json::Value;
 
+use crate::py::{float_str, int_exact};
+
 pub const MAX_INT64: i64 = i64::MAX;
 
 /// Python's `:g` formatting for simple limit values (`0.0` -> `"0"`,
@@ -37,7 +39,7 @@ pub fn finite_float(
         n
     } else if allow_string {
         if let Some(s) = value.as_str() {
-            parse_py_float_str(s).ok_or_else(not_num)?
+            float_str(s).ok_or_else(not_num)?
         } else {
             return Err(not_num());
         }
@@ -98,7 +100,7 @@ pub fn integer(
         f.trunc() as i128
     } else if allow_string {
         if let Some(s) = value.as_str() {
-            parse_py_int_str(s).ok_or_else(not_int)?
+            int_exact(s).ok_or_else(not_int)?
         } else {
             return Err(not_int());
         }
@@ -124,64 +126,6 @@ pub fn integer(
         return Err(not_int());
     }
     Ok(out128 as i64)
-}
-
-/// Python `float(str)` — trims whitespace and accepts `_` separators between
-/// ASCII digits (`"1_000.5"` -> `1000.5`).
-fn parse_py_float_str(s: &str) -> Option<f64> {
-    let t = s.trim();
-    if !t.contains('_') {
-        return t.parse::<f64>().ok();
-    }
-    let b = t.as_bytes();
-    let mut out = String::with_capacity(t.len());
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'_' {
-            let prev_ok = i > 0 && b[i - 1].is_ascii_digit();
-            let next_ok = i + 1 < b.len() && b[i + 1].is_ascii_digit();
-            if !prev_ok || !next_ok {
-                return None;
-            }
-            continue;
-        }
-        out.push(c as char);
-    }
-    out.parse::<f64>().ok()
-}
-
-/// Python `int(str)` (base 10) — trims whitespace, accepts `+`/`-` sign and
-/// `_` separators between ASCII digits, rejects decimal points/exponents.
-fn parse_py_int_str(s: &str) -> Option<i128> {
-    let t = s.trim();
-    let b = t.as_bytes();
-    if b.is_empty() {
-        return None;
-    }
-    let (sign, rest) = match b[0] {
-        b'+' => (1i128, &b[1..]),
-        b'-' => (-1i128, &b[1..]),
-        _ => (1i128, b),
-    };
-    if rest.is_empty() {
-        return None;
-    }
-    let mut digits = String::with_capacity(rest.len());
-    for (i, &c) in rest.iter().enumerate() {
-        if c == b'_' {
-            let prev_ok = i > 0 && rest[i - 1].is_ascii_digit();
-            let next_ok = i + 1 < rest.len() && rest[i + 1].is_ascii_digit();
-            if !prev_ok || !next_ok {
-                return None;
-            }
-            continue;
-        }
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        digits.push(c as char);
-    }
-    let mag = digits.parse::<i128>().ok()?;
-    sign.checked_mul(mag)
 }
 
 /// Port of `boolean(value, field)`.

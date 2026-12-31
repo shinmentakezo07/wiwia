@@ -15,6 +15,7 @@ pub mod healer;
 pub mod metrics;
 pub mod observability;
 pub mod playground;
+pub mod py;
 pub mod route_inventory;
 pub mod routers;
 pub mod spa_static;
