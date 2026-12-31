@@ -934,9 +934,10 @@ impl ProviderAdapter for AnthropicAdapter {
                     rendered.push(Value::Object(entry));
                     continue;
                 };
-                let wt = bt::wire_type_for("anthropic", builtin)
-                    .map(str::to_string)
-                    .or_else(|| bt::passthrough_wire_type("anthropic", t.builtin_config.as_ref()));
+                let wt = match bt::wire_type_for("anthropic", builtin) {
+                    Some(wire_type) => Some(wire_type),
+                    None => bt::passthrough_wire_type("anthropic", t.builtin_config.as_ref()),
+                };
                 let Some(wt) = wt else {
                     self.warn(format!(
                         "builtin tool '{}' has no Messages API equivalent and was dropped",

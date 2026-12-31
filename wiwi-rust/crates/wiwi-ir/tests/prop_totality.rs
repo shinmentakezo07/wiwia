@@ -151,10 +151,8 @@ proptest! {
             thinking_budget,
             ..GenParams::default()
         };
-        prop_assert_eq!(
-            params.effective_reasoning_effort(),
-            Some("none".to_string())
-        );
+        let effort = params.effective_reasoning_effort();
+        prop_assert_eq!(effort.as_deref(), Some("none"));
         prop_assert_eq!(params.effective_thinking_budget(), None);
     }
 
@@ -168,7 +166,8 @@ proptest! {
             thinking_type: Some("disabled".to_string()),
             ..GenParams::default()
         };
-        prop_assert_eq!(params.effective_reasoning_effort(), Some(level));
+        let effort = params.effective_reasoning_effort();
+        prop_assert_eq!(effort.as_deref(), Some(level.as_str()));
     }
 
     /// The finish-reason normalizers are total and closed: the IR value always

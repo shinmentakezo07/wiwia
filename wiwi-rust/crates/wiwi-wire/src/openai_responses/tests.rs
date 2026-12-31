@@ -932,7 +932,7 @@ fn unknown_hosted_tool_keeps_wire_type_and_surface() {
     // passthrough is surface-gated: only openai_responses re-emits it.
     assert_eq!(
         bt::passthrough_wire_type("openai_responses", Some(cfg)),
-        Some("file_search".to_string())
+        Some("file_search")
     );
     assert_eq!(bt::passthrough_wire_type("anthropic", Some(cfg)), None);
 }

@@ -539,9 +539,10 @@ impl ProviderAdapter for OpenAIAdapter {
             Some("openai-compatible" | "gmicloud" | "nvidia-nim" | "bai")
         );
         if let Some(effort) = g.effective_reasoning_effort() {
+            let effort: &str = &effort;
             const VALID_EFFORTS: &[&str] =
                 &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-            if is_native_openai && VALID_EFFORTS.contains(&effort.as_str()) {
+            if is_native_openai && VALID_EFFORTS.contains(&effort) {
                 body.insert("reasoning_effort".to_string(), json!(effort));
             }
         }

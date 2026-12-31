@@ -929,7 +929,7 @@ fn decode_unknown_server_tool_round_trips_on_its_own_surface() {
     assert_eq!(cfg.get(bt::WIRE_SURFACE_KEY), Some(&json!("anthropic")));
     assert_eq!(
         bt::passthrough_wire_type("anthropic", t.builtin_config.as_ref()),
-        Some("code_execution_20250522".to_string())
+        Some("code_execution_20250522")
     );
     assert_eq!(
         bt::passthrough_wire_type("gemini", t.builtin_config.as_ref()),
