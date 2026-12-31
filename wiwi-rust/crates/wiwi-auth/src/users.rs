@@ -11,8 +11,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::service::parse_py_float;
-use crate::{ct_eq, epoch_now, hex_decode, hex_encode, py_strip, AuthError, Db, SqlVal};
+use crate::service::{parse_py_float, secrets_hex};
+use crate::{ct_eq, epoch_now, hex_decode, hex_encode, py_strip, AuthError, Db, DbRow, SqlVal};
 
 pub const PBKDF2_ITERS: u32 = 200_000;
 pub const SESSION_TTL: f64 = 7.0 * 24.0 * 3600.0; // 7 days, seconds
@@ -107,9 +107,19 @@ impl Db {
 }
 
 fn user_id() -> String {
-    let mut b = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut b);
-    format!("u{}", hex_encode(&b))
+    format!("u{}", secrets_hex())
+}
+
+const USER_RECORD_COLUMNS: &str = "id, username, role, disabled, created_at";
+
+fn user_record_from_row(row: &DbRow) -> Result<UserRecord, AuthError> {
+    Ok(UserRecord {
+        id: row.text(0)?,
+        username: row.text(1)?,
+        role: row.text(2)?,
+        disabled: row.flag(3)?,
+        created_at: row.real(4)?,
+    })
 }
 
 // -- password hashing ---------------------------------------------------------
@@ -456,7 +466,7 @@ impl UserService {
             id: row.text(0)?,
             username: uname,
             role: row.text(2)?,
-            disabled: row.opt_int(3)?.unwrap_or(0) != 0,
+            disabled: row.flag(3)?,
         }))
     }
 
@@ -473,7 +483,7 @@ impl UserService {
             id: row.text(0)?,
             username: row.text(1)?,
             role: row.text(2)?,
-            disabled: row.opt_int(3)?.unwrap_or(0) != 0,
+            disabled: row.flag(3)?,
         }))
     }
 
@@ -481,21 +491,11 @@ impl UserService {
         let rows = self
             .db
             .fetch_all(
-                "SELECT id, username, role, disabled, created_at FROM users ORDER BY created_at DESC",
+                &format!("SELECT {USER_RECORD_COLUMNS} FROM users ORDER BY created_at DESC"),
                 &[],
             )
             .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            out.push(UserRecord {
-                id: r.text(0)?,
-                username: r.text(1)?,
-                role: r.text(2)?,
-                disabled: r.opt_int(3)?.unwrap_or(0) != 0,
-                created_at: r.real(4)?,
-            });
-        }
-        Ok(out)
+        rows.iter().map(user_record_from_row).collect()
     }
 
     /// Port of `patch` — absent = unchanged.
@@ -542,18 +542,11 @@ impl UserService {
         let row = self
             .db
             .fetch_optional(
-                "SELECT id, username, role, disabled, created_at FROM users WHERE id = :id",
+                &format!("SELECT {USER_RECORD_COLUMNS} FROM users WHERE id = :id"),
                 &[("id", SqlVal::text(uid))],
             )
             .await?;
-        let Some(row) = row else { return Ok(None) };
-        Ok(Some(UserRecord {
-            id: row.text(0)?,
-            username: row.text(1)?,
-            role: row.text(2)?,
-            disabled: row.opt_int(3)?.unwrap_or(0) != 0,
-            created_at: row.real(4)?,
-        }))
+        row.as_ref().map(user_record_from_row).transpose()
     }
 
     pub async fn count_admins(&self) -> Result<i64, AuthError> {

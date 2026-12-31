@@ -58,6 +58,12 @@ impl Pending {
             first_at: Instant::now(),
         }
     }
+
+    fn merge(&mut self, other: &Pending) {
+        self.cost += other.cost;
+        self.reserved += other.reserved;
+        self.requests += other.requests;
+    }
 }
 
 /// Port of `SpendBuffer` — aggregate virtual-key charges and flush them in
@@ -237,11 +243,7 @@ impl SpendBuffer {
                 // during the await must survive.
                 for (kid, p) in failed {
                     match pending.get_mut(&kid) {
-                        Some(cur) => {
-                            cur.cost += p.cost;
-                            cur.reserved += p.reserved;
-                            cur.requests += p.requests;
-                        }
+                        Some(cur) => cur.merge(&p),
                         None => {
                             pending.insert(kid, p);
                         }
@@ -258,7 +260,7 @@ impl SpendBuffer {
     /// Port of `maybe_flush_near_cap`.
     pub async fn maybe_flush_near_cap(&self, info: &AuthInfo, cost: f64) {
         if self.should_flush_now(info, cost) {
-            self.flush(Some(&info.key_id.clone())).await;
+            self.flush(Some(&info.key_id)).await;
         }
     }
 

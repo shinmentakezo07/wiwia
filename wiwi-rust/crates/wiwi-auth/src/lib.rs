@@ -173,6 +173,11 @@ impl DbRow {
         })
     }
 
+    /// Read an integer-boolean column (`0`/`1`, NULL = false).
+    pub fn flag(&self, i: usize) -> Result<bool, sqlx::Error> {
+        Ok(self.opt_int(i)?.unwrap_or(0) != 0)
+    }
+
     /// Read an integer column whatever width the server reports.
     ///
     /// Postgres has three integer widths and these schemas use the smaller

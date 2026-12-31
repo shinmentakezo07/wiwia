@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use crate::keys::{generate_virtual_key, hash_key};
 use crate::spend_buffer::SpendBuffer;
 use crate::users::USERS_DDL;
-use crate::{ct_eq, epoch_now, hex_encode, is_unique_violation, AuthError, Db, SqlVal};
+use crate::{ct_eq, epoch_now, hex_encode, is_unique_violation, AuthError, Db, DbRow, SqlVal};
 
 // Scalar key limits where 0 must be REJECTED rather than stored. Kept as one
 // named set so the rule cannot drift between the create and update paths, and
@@ -726,20 +726,20 @@ impl AuthService {
             )
             .await?;
         let Some(row) = row else { return Ok(None) };
-        // `float(row[7]) if row[7] else None` in the Python: a stored 0.0
-        // expiry is falsy.
-        let expires = row.opt_real(7)?.filter(|v| *v != 0.0);
+        let cols = KeyColumns::read(&row)?;
         Ok(Some(AuthInfo {
-            key_id: row.text(0)?,
+            key_id: cols.id,
             key_type: KeyType::Virtual,
-            alias: row.text(1)?,
-            models: parse_models(&row.text(2)?),
-            max_budget: row.opt_real(3)?,
-            spend_to_date: row.real(4)?,
-            rpm: row.opt_num(5)?.map(|f| f as i64),
-            tpm: row.opt_num(6)?.map(|f| f as i64),
-            expires_at: expires,
-            disabled: row.opt_int(8)?.unwrap_or(0) != 0,
+            alias: cols.alias,
+            models: cols.models,
+            max_budget: cols.max_budget,
+            spend_to_date: cols.spend_to_date,
+            rpm: cols.rpm,
+            tpm: cols.tpm,
+            // `float(row[7]) if row[7] else None` in the Python: a stored 0.0
+            // expiry is falsy.
+            expires_at: cols.expires_at.filter(|v| *v != 0.0),
+            disabled: cols.disabled,
             owner_id: row.opt_text(9)?,
             budget_reserved: row.opt_real(10)?.unwrap_or(0.0),
             priority: row.opt_text(11)?,
@@ -779,6 +779,18 @@ impl AuthService {
         self.cache
             .lock()
             .retain(|_, (info, _, _)| !matches!(info, Some(i) if i.key_id == key_id));
+    }
+
+    /// Apply a mutation to every cached `AuthInfo` for *key_id*.
+    fn mutate_cached_key(&self, key_id: &str, mut f: impl FnMut(&mut AuthInfo)) {
+        let mut cache = self.cache.lock();
+        for (info, _, _) in cache.values_mut() {
+            if let Some(i) = info {
+                if i.key_id == key_id {
+                    f(i);
+                }
+            }
+        }
     }
 
     // -- CRUD ------------------------------------------------------------------
@@ -1155,14 +1167,7 @@ impl AuthService {
         // keep cached budget state fresh so budget limits are enforced
         // promptly; adjust the cached AuthInfo in place instead of a full
         // re-lookup
-        let mut cache = self.cache.lock();
-        for (info, _, _) in cache.values_mut() {
-            if let Some(i) = info {
-                if i.key_id == key_id {
-                    i.spend_to_date += add_cost;
-                }
-            }
-        }
+        self.mutate_cached_key(key_id, |i| i.spend_to_date += add_cost);
         Ok(true)
     }
 
@@ -1212,14 +1217,7 @@ impl AuthService {
             self.evict_cached_key(key_id);
             return Ok(false);
         }
-        let mut cache = self.cache.lock();
-        for (info, _, _) in cache.values_mut() {
-            if let Some(i) = info {
-                if i.key_id == key_id {
-                    i.budget_reserved += amount;
-                }
-            }
-        }
+        self.mutate_cached_key(key_id, |i| i.budget_reserved += amount);
         Ok(true)
     }
 
@@ -1252,14 +1250,9 @@ impl AuthService {
                 ],
             )
             .await?;
-        let mut cache = self.cache.lock();
-        for (info, _, _) in cache.values_mut() {
-            if let Some(i) = info {
-                if i.key_id == key_id {
-                    i.budget_reserved = (i.budget_reserved - amount).max(0.0);
-                }
-            }
-        }
+        self.mutate_cached_key(key_id, |i| {
+            i.budget_reserved = (i.budget_reserved - amount).max(0.0);
+        });
         Ok(())
     }
 
@@ -1332,14 +1325,7 @@ impl AuthService {
                 ],
             )
             .await?;
-        let mut cache = self.cache.lock();
-        for (info, _, _) in cache.values_mut() {
-            if let Some(i) = info {
-                if i.key_id == key_id {
-                    i.spend_to_date += add_cost;
-                }
-            }
-        }
+        self.mutate_cached_key(key_id, |i| i.spend_to_date += add_cost);
         Ok(())
     }
 
@@ -1357,20 +1343,12 @@ impl AuthService {
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            out.push(KeyRecord {
-                id: r.text(0)?,
-                alias: r.text(1)?,
-                models: parse_models(&r.text(2)?),
-                max_budget: r.opt_real(3)?,
-                spend_to_date: r.real(4)?,
-                rpm: r.opt_num(5)?.map(|f| f as i64),
-                tpm: r.opt_num(6)?.map(|f| f as i64),
-                expires_at: r.opt_real(7)?,
-                disabled: r.opt_int(8)?.unwrap_or(0) != 0,
-                owner_id: r.opt_text(9)?,
-                budget_reserved: r.opt_real(10)?.unwrap_or(0.0),
-                priority: r.opt_text(11)?,
-            });
+            let cols = KeyColumns::read(&r)?;
+            out.push(cols.into_key_record(
+                r.opt_text(9)?,
+                r.opt_real(10)?.unwrap_or(0.0),
+                r.opt_text(11)?,
+            ));
         }
         Ok(out)
     }
@@ -1392,19 +1370,8 @@ impl AuthService {
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            out.push(OwnerKeyRecord {
-                id: r.text(0)?,
-                alias: r.text(1)?,
-                models: parse_models(&r.text(2)?),
-                max_budget: r.opt_real(3)?,
-                spend_to_date: r.real(4)?,
-                rpm: r.opt_num(5)?.map(|f| f as i64),
-                tpm: r.opt_num(6)?.map(|f| f as i64),
-                expires_at: r.opt_real(7)?,
-                disabled: r.opt_int(8)?.unwrap_or(0) != 0,
-                budget_reserved: r.opt_real(9)?.unwrap_or(0.0),
-                priority: r.opt_text(10)?,
-            });
+            let cols = KeyColumns::read(&r)?;
+            out.push(cols.into_owner_key_record(r.opt_real(9)?.unwrap_or(0.0), r.opt_text(10)?));
         }
         Ok(out)
     }
@@ -1568,6 +1535,78 @@ fn upsert_set(sets: &mut Vec<(&'static str, SqlVal)>, col: &'static str, v: SqlV
         e.1 = v;
     } else {
         sets.push((col, v));
+    }
+}
+
+/// Shared projection of the first nine key columns (`vkeys` admin/auth
+/// queries all select them in this order).
+struct KeyColumns {
+    id: String,
+    alias: String,
+    models: Vec<String>,
+    max_budget: Option<f64>,
+    spend_to_date: f64,
+    rpm: Option<i64>,
+    tpm: Option<i64>,
+    expires_at: Option<f64>,
+    disabled: bool,
+}
+
+impl KeyColumns {
+    fn read(row: &DbRow) -> Result<Self, AuthError> {
+        Ok(KeyColumns {
+            id: row.text(0)?,
+            alias: row.text(1)?,
+            models: parse_models(&row.text(2)?),
+            max_budget: row.opt_real(3)?,
+            spend_to_date: row.real(4)?,
+            rpm: row.opt_num(5)?.map(|f| f as i64),
+            tpm: row.opt_num(6)?.map(|f| f as i64),
+            expires_at: row.opt_real(7)?,
+            disabled: row.flag(8)?,
+        })
+    }
+
+    fn into_key_record(
+        self,
+        owner_id: Option<String>,
+        budget_reserved: f64,
+        priority: Option<String>,
+    ) -> KeyRecord {
+        KeyRecord {
+            id: self.id,
+            alias: self.alias,
+            models: self.models,
+            max_budget: self.max_budget,
+            spend_to_date: self.spend_to_date,
+            rpm: self.rpm,
+            tpm: self.tpm,
+            expires_at: self.expires_at,
+            disabled: self.disabled,
+            owner_id,
+            budget_reserved,
+            priority,
+        }
+    }
+
+    fn into_owner_key_record(
+        self,
+        budget_reserved: f64,
+        priority: Option<String>,
+    ) -> OwnerKeyRecord {
+        OwnerKeyRecord {
+            id: self.id,
+            alias: self.alias,
+            models: self.models,
+            max_budget: self.max_budget,
+            spend_to_date: self.spend_to_date,
+            rpm: self.rpm,
+            tpm: self.tpm,
+            expires_at: self.expires_at,
+            disabled: self.disabled,
+            budget_reserved,
+            priority,
+        }
     }
 }
 
