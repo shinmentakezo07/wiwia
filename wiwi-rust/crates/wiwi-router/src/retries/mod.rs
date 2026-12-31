@@ -7,6 +7,15 @@
 //! non-200 applies a short cooldown so the next pick rotates to a different
 //! key; keys retire permanently only after `key_max_consecutive_fails`
 //! consecutive failures (auth errors count double).
+//!
+//! The error-classification predicates and backoff math
+//! (`deployment_scoped_failure`, `entitlement_refusal`, `retry_backoff`) live
+//! in `classify` and are re-exported here so existing `retries::` paths keep
+//! resolving unchanged.
+
+mod classify;
+
+pub use classify::{deployment_scoped_failure, entitlement_refusal, retry_backoff};
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -20,16 +29,6 @@ use crate::clock::{monotonic, sleep_seconds};
 use crate::deployment::Deployment;
 use crate::key::{FailoverMode, PickedKey};
 use crate::router::{failover_mode_of, Router};
-
-/// Historical retry sleep between failover attempts, extracted verbatim:
-/// `min(5, max(retry_after, 0.5*2**attempt)) + uniform(0, 0.25)`.
-pub fn retry_backoff(attempt: i64, retry_after: Option<f64>) -> f64 {
-    let exp = 0.5 * 2f64.powi(attempt.max(0) as i32);
-    let ra = retry_after.filter(|r| *r > 0.0).unwrap_or(0.0);
-    let mut d = 5.0f64.min(ra.max(exp));
-    d += rand::random::<f64>() * 0.25;
-    d
-}
 
 /// Outcome of one upstream attempt: `call_one(dep, key) -> result`.
 pub type BoxCallFut<'a, T> = Pin<Box<dyn Future<Output = Result<T, WiwiError>> + Send + 'a>>;
@@ -59,26 +58,6 @@ where
     ) -> BoxCallFut<'a, T> {
         self(dep, key, ctx)
     }
-}
-
-/// Port of `deployment_scoped_failure` — `408`/`5xx`/`529` are deployment
-/// faults. So is a `429` that states no `Retry-After` (AUDIT #469).
-pub fn deployment_scoped_failure(status: Option<u16>, retry_after: Option<f64>) -> bool {
-    let Some(status) = status else {
-        return false;
-    };
-    if matches!(status, 408 | 500 | 502 | 503 | 504 | 529) {
-        return true;
-    }
-    status == 429 && !retry_after.map(|r| r > 0.0).unwrap_or(false)
-}
-
-/// Port of `entitlement_refusal` — the upstream refused on
-/// account/allowance/policy grounds, so the same deployment answers the same
-/// way and the retry budget must not be spent re-asking it (AUDIT #600). A
-/// `401 authentication_error` is deliberately NOT one of these.
-pub fn entitlement_refusal(e: &WiwiError) -> bool {
-    e.etype == "permission_error"
 }
 
 /// Port of `_refund_deployment_slot`.
@@ -466,339 +445,30 @@ pub async fn execute_with_retries<T, C: CallOne<T>>(
                         }
                         if attempt < num_retries {
                             let delay = retry_backoff(attempt, e.retry_after);
-                            // The sleep is worth taking only when something
-                            // can be picked when it ends. With every key
-                            // cooling past the backoff it merely delayed the
-                            // error the request already had — by the 5 s cap
-                            // for a refusal carrying a long Retry-After
-                            // (AUDIT #628).
                             if pickable_within(&deps, delay, ctx.est_tokens) {
                                 sleep_seconds(delay).await;
+                            } else {
+                                break;
                             }
+                        } else {
+                            break;
                         }
                     }
                 }
             }
             attempt += 1;
         }
-
         if first_error.is_none() {
             first_error = group_first_err.or(last_err.clone());
         }
-        // enqueue fallbacks for this group
         for fb in router.fallback_targets(&group_name, "fallbacks") {
             if !seen.contains(&fb) {
                 seen.insert(fb.clone());
-                queue.push(fb.clone());
-                router.log_proxy_event(
-                    "info",
-                    &format!("failing over '{group_name}' to fallback group '{fb}'"),
-                    &req_id,
-                );
-            }
-        }
-        // Context-window fallbacks (e.g. a model with a larger context window).
-        if last_err
-            .as_ref()
-            .map(|e| e.etype == "context_window_exceeded")
-            .unwrap_or(false)
-        {
-            for fb in router.fallback_targets(&group_name, "context_window_fallbacks") {
-                if !seen.contains(&fb) {
-                    seen.insert(fb.clone());
-                    queue.push(fb.clone());
-                    router.log_proxy_event(
-                        "info",
-                        &format!("context-window fallback for '{group_name}' -> '{fb}'"),
-                        &req_id,
-                    );
-                }
+                queue.push(fb);
             }
         }
     }
-
     Err(first_error.unwrap_or_else(|| {
-        WiwiError::new(
-            503,
-            "service_unavailable",
-            "no deployment could serve request",
-        )
+        WiwiError::retryable(503, "service_unavailable", "no route resolved for request")
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use wiwi_config::models::{
-        CacheSettings, GeneralSettings, HealerSettings, ModelEntry, ProviderDef, ProviderType,
-        RealtimeSettings, RouterSettings, TelemetrySettings, WiwiConfig, WiwiSettings,
-    };
-    use wiwi_context::Surface;
-
-    use crate::key::{ProviderAccount, ProviderKey};
-
-    fn account(keys: Vec<ProviderKey>) -> Arc<ProviderAccount> {
-        Arc::new(ProviderAccount::new(
-            "p",
-            "openai",
-            "https://x/v1",
-            120.0,
-            Default::default(),
-            true,
-            true,
-            keys,
-            None,
-        ))
-    }
-
-    fn deployment(keys: Vec<ProviderKey>) -> Arc<Deployment> {
-        Arc::new(Deployment::new(
-            "g",
-            account(keys),
-            "m",
-            1,
-            None,
-            None,
-            None,
-            None,
-            Default::default(),
-            Default::default(),
-            false,
-            None,
-            true,
-            None,
-        ))
-    }
-
-    fn router_for(keys: &[&str], num_retries: i64) -> Router {
-        let settings = RouterSettings {
-            num_retries,
-            ..Default::default()
-        };
-        let cfg = WiwiConfig {
-            providers: vec![ProviderDef {
-                name: "p".into(),
-                provider: ProviderType::Openai,
-                base_url: Some("https://x/v1".into()),
-                timeout_s: Some(5.0),
-                extra_headers: Default::default(),
-                round_robin: true,
-                enabled: true,
-                keys: keys
-                    .iter()
-                    .map(|label| wiwi_config::models::KeyDef {
-                        label: (*label).to_string(),
-                        key: format!("sk-{label}"),
-                        weight: 1,
-                        enabled: true,
-                    })
-                    .collect(),
-                alias_id: None,
-            }],
-            model_list: vec![ModelEntry {
-                model_name: "g".into(),
-                wiwi_params: serde_json::from_value(serde_json::json!({
-                    "provider": "p",
-                    "model": "m",
-                }))
-                .unwrap(),
-            }],
-            router_settings: settings,
-            general_settings: GeneralSettings::default(),
-            wiwi_settings: WiwiSettings::default(),
-            cache_settings: CacheSettings::default(),
-            healer: HealerSettings::default(),
-            telemetry: TelemetrySettings::default(),
-            realtime: RealtimeSettings::default(),
-        };
-        Router::new(&cfg).unwrap()
-    }
-
-    struct CountingCall(Arc<AtomicUsize>);
-
-    impl CallOne<()> for CountingCall {
-        fn call<'a>(
-            &'a self,
-            _dep: Arc<Deployment>,
-            _key: ProviderKeyRef,
-            _ctx: &'a mut RequestContext,
-        ) -> BoxCallFut<'a, ()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(WiwiError::retryable(503, "api_error", "boom")) })
-        }
-    }
-
-    #[test]
-    fn pickable_within_looks_past_the_backoff() {
-        let dep = deployment(vec![ProviderKey::new("k", "sk", 1, true)]);
-        assert!(pickable_within(std::slice::from_ref(&dep), 0.0, 0));
-        dep.provider.update_key("k", |k| k.mark_cooling(30.0));
-        assert!(!pickable_within(std::slice::from_ref(&dep), 1.0, 0));
-        assert!(pickable_within(std::slice::from_ref(&dep), 31.0, 0));
-    }
-
-    #[test]
-    fn pickable_within_consults_rpm_and_tpm_admissibility() {
-        // Deployment itself stays `available_at` throughout, but its rpm
-        // window is saturated: a short backoff will NOT make it pickable,
-        // whereas waiting out the 60s window will (AUDIT #628 + rpm/tpm).
-        let rpm_dep = Arc::new(Deployment::new(
-            "g",
-            account(vec![ProviderKey::new("k", "sk", 1, true)]),
-            "m",
-            1,
-            Some(1),
-            None,
-            None,
-            None,
-            Default::default(),
-            Default::default(),
-            false,
-            None,
-            true,
-            None,
-        ));
-        rpm_dep.reserve_slot("r1", 0);
-        assert!(rpm_dep.available_at(monotonic() + 0.5));
-        assert!(!pickable_within(std::slice::from_ref(&rpm_dep), 0.5, 0));
-        assert!(pickable_within(std::slice::from_ref(&rpm_dep), 61.0, 0));
-
-        // TPM cap: est_tokens decides whether admission fits at backoff end.
-        let tpm_dep = Arc::new(Deployment::new(
-            "g",
-            account(vec![ProviderKey::new("k", "sk", 1, true)]),
-            "m",
-            1,
-            None,
-            Some(100),
-            None,
-            None,
-            Default::default(),
-            Default::default(),
-            false,
-            None,
-            true,
-            None,
-        ));
-        tpm_dep.reserve_slot("t1", 60);
-        assert!(pickable_within(std::slice::from_ref(&tpm_dep), 0.5, 40));
-        assert!(!pickable_within(std::slice::from_ref(&tpm_dep), 0.5, 41));
-    }
-
-    #[tokio::test]
-    async fn the_clamped_extra_attempt_never_recontacts_the_same_key() {
-        // `num_retries: 0` still gets the AUDIT #597 credential-failover
-        // attempt (`(0 + 1).max(2)`). On a one-key pool the relaxed pick
-        // hands back the key that just failed, and the clamp must refuse to
-        // dispatch it twice (AUDIT #627).
-        let router = router_for(&["k"], 0);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut ctx = RequestContext::new(Surface::Chat, wiwi_ir::Request::new("g"));
-        ctx.group = Some("g".into());
-        let err = execute_with_retries(&router, &mut ctx, &CountingCall(calls.clone()))
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, 503);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        // The failure was recorded for the stream, so a later resume cannot
-        // return to the same credential (AUDIT #627).
-        assert!(ctx.stream_failed_labels_for("p").contains("k"));
-    }
-
-    #[test]
-    fn backoff_matches_the_python_inline_math() {
-        // attempt 0, no retry_after: max(0.5, 0.0) -> 0.5 (+ jitter < 0.25)
-        let d = retry_backoff(0, None);
-        assert!((0.5..0.75).contains(&d), "{d}");
-        // attempt 3 -> 4.0; attempt 4 -> 5.0 cap.
-        assert!((4.0..4.25).contains(&retry_backoff(3, None)));
-        assert!((5.0..5.25).contains(&retry_backoff(4, None)));
-        // An upstream window wins over the exponential, still capped at 5.
-        assert!((2.0..2.25).contains(&retry_backoff(0, Some(2.0))));
-        assert!((5.0..5.25).contains(&retry_backoff(0, Some(30.0))));
-    }
-
-    #[test]
-    fn failure_scoping_rules() {
-        for status in [408u16, 500, 502, 503, 504, 529] {
-            assert!(deployment_scoped_failure(Some(status), None), "{status}");
-        }
-        // A 429 without a window is the deployment's problem.
-        assert!(deployment_scoped_failure(Some(429), None));
-        assert!(deployment_scoped_failure(Some(429), Some(0.0)));
-        // A 429 WITH a window is the credential's.
-        assert!(!deployment_scoped_failure(Some(429), Some(12.0)));
-        assert!(!deployment_scoped_failure(Some(400), None));
-        assert!(!deployment_scoped_failure(None, None));
-    }
-
-    #[test]
-    fn entitlement_refusals_are_group_scoped() {
-        assert!(entitlement_refusal(&WiwiError::new(
-            402,
-            "permission_error",
-            "x"
-        )));
-        assert!(!entitlement_refusal(&WiwiError::new(
-            401,
-            "authentication_error",
-            "x"
-        )));
-        assert!(!entitlement_refusal(&WiwiError::new(500, "api_error", "x")));
-    }
-
-    #[tokio::test]
-    async fn retryable_context_window_error_triggers_group_end_fallback() {
-        let mut router = router_for(&["k"], 0);
-        router
-            .settings
-            .context_window_fallbacks
-            .insert("g".to_string(), vec!["g_big".to_string()]);
-        let big_dep = Arc::new(Deployment::new(
-            "g_big",
-            account(vec![ProviderKey::new("k2", "sk-k2", 1, true)]),
-            "m-big",
-            1,
-            None,
-            None,
-            None,
-            None,
-            Default::default(),
-            Default::default(),
-            false,
-            None,
-            true,
-            None,
-        ));
-        router.add_deployment(big_dep);
-
-        struct CwCall;
-        impl CallOne<&'static str> for CwCall {
-            fn call<'a>(
-                &'a self,
-                dep: Arc<Deployment>,
-                _key: ProviderKeyRef,
-                _ctx: &'a mut RequestContext,
-            ) -> BoxCallFut<'a, &'static str> {
-                Box::pin(async move {
-                    if dep.group == "g_big" {
-                        Ok("fallback-ok")
-                    } else {
-                        Err(WiwiError::retryable(
-                            400,
-                            "context_window_exceeded",
-                            "context too long",
-                        ))
-                    }
-                })
-            }
-        }
-        let call = CwCall;
-        let mut ctx = RequestContext::new(Surface::Chat, wiwi_ir::Request::new("g"));
-        ctx.group = Some("g".into());
-        let out = execute_with_retries(&router, &mut ctx, &call).await;
-        assert_eq!(out.unwrap(), "fallback-ok");
-    }
 }

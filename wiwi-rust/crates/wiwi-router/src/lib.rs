@@ -1,11 +1,14 @@
 //! Port of `wiwi/router/` — model groups of deployments, provider key pools
 //! with smooth weighted round-robin, cooldowns, retries and fallbacks.
 
+pub mod alias;
+pub mod catalog;
 pub mod clock;
 pub mod deployment;
 pub mod key;
 pub mod retries;
 pub mod router;
+pub mod wrr;
 
 pub use clock::{monotonic, sleep_seconds};
 pub use deployment::{percentile_sorted, DepEvent, DepWindow, Deployment};
