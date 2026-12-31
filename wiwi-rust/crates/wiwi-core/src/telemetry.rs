@@ -46,7 +46,7 @@ impl TraceContext {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.trace_id.iter().any(|b| *b != 0) && self.span_id.iter().any(|b| *b != 0)
+        is_nonzero(&self.trace_id) && is_nonzero(&self.span_id)
     }
 
     pub fn is_remote(&self) -> bool {
@@ -91,6 +91,31 @@ struct SpanInner {
 }
 
 impl SpanInner {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        context: TraceContext,
+        parent_span_id: Option<[u8; 8]>,
+        name: &str,
+        kind: u8,
+        start_nanos: u64,
+        sampled: bool,
+        provider: Option<Weak<ProviderInner>>,
+    ) -> Self {
+        Self {
+            context,
+            parent_span_id,
+            name: name.to_string(),
+            kind,
+            start_nanos,
+            sampled,
+            recording: AtomicBool::new(sampled),
+            ended: AtomicBool::new(false),
+            attributes: Mutex::new(Vec::new()),
+            status: Mutex::new(None),
+            provider,
+        }
+    }
+
     fn set_attribute(&self, key: &str, value: Value) {
         if value.is_null() || !self.recording.load(Ordering::Acquire) {
             return;
@@ -157,19 +182,15 @@ impl Span {
 
     fn dummy() -> Self {
         Self {
-            inner: Arc::new(SpanInner {
-                context: TraceContext::invalid(),
-                parent_span_id: None,
-                name: String::new(),
-                kind: 1,
-                start_nanos: 0,
-                sampled: false,
-                recording: AtomicBool::new(false),
-                ended: AtomicBool::new(false),
-                attributes: Mutex::new(Vec::new()),
-                status: Mutex::new(None),
-                provider: None,
-            }),
+            inner: Arc::new(SpanInner::new(
+                TraceContext::invalid(),
+                None,
+                "",
+                1,
+                0,
+                false,
+                None,
+            )),
         }
     }
 
@@ -181,10 +202,13 @@ impl Span {
 pub fn context_of(
     span: &Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 ) -> Option<TraceContext> {
-    span.as_ref()
-        .and_then(span_from_any)
+    span_from_opt(span)
         .map(|s| s.context())
         .filter(TraceContext::is_valid)
+}
+
+fn span_from_opt(span: &Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>) -> Option<Span> {
+    span.as_ref().and_then(span_from_any)
 }
 
 pub fn span_to_any(span: &Span) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
@@ -424,13 +448,7 @@ impl Tracer {
     }
 
     pub fn configure(&self, settings: &TelemetrySettings) {
-        let previous = {
-            let mut st = self.state.write();
-            self.active.store(false, Ordering::Release);
-            st.active = false;
-            st.settings = settings.clone();
-            st.provider.take()
-        };
+        let previous = self.deactivate_and_take_provider(Some(settings));
         if let Some(prev) = previous {
             prev.shutdown.store(true, Ordering::Release);
             prev.shutdown_bounded(5.0);
@@ -525,19 +543,15 @@ impl Tracer {
             trace_state,
         };
         let span = Span {
-            inner: Arc::new(SpanInner {
+            inner: Arc::new(SpanInner::new(
                 context,
                 parent_span_id,
-                name: name.to_string(),
-                kind: map_kind(kind),
-                start_nanos: unix_nanos_now(),
+                name,
+                map_kind(kind),
+                unix_nanos_now(),
                 sampled,
-                recording: AtomicBool::new(sampled),
-                ended: AtomicBool::new(false),
-                attributes: Mutex::new(Vec::new()),
-                status: Mutex::new(None),
-                provider: Some(Arc::downgrade(&provider)),
-            }),
+                Some(Arc::downgrade(&provider)),
+            )),
         };
         for (key, value) in attrs {
             span.set_attribute(key, value.clone());
@@ -598,7 +612,7 @@ impl Tracer {
         if !self.is_active() {
             return Vec::new();
         }
-        match span.as_ref().and_then(span_from_any) {
+        match span_from_opt(span) {
             Some(s) => self.propagation_headers_for(&s),
             None => Vec::new(),
         }
@@ -634,7 +648,7 @@ impl Tracer {
         if !self.is_active() {
             return None;
         }
-        let s = span.as_ref().and_then(span_from_any)?;
+        let s = span_from_opt(span)?;
         self.trace_id_of_span(&s)
     }
 
@@ -669,15 +683,23 @@ impl Tracer {
     }
 
     pub fn shutdown(&self, timeout_s: f64) {
-        let previous = {
-            let mut st = self.state.write();
-            self.active.store(false, Ordering::Release);
-            st.active = false;
-            st.provider.take()
-        };
+        let previous = self.deactivate_and_take_provider(None);
         if let Some(prev) = previous {
             prev.shutdown_bounded(timeout_s);
         }
+    }
+
+    fn deactivate_and_take_provider(
+        &self,
+        settings: Option<&TelemetrySettings>,
+    ) -> Option<Arc<ProviderInner>> {
+        let mut st = self.state.write();
+        self.active.store(false, Ordering::Release);
+        st.active = false;
+        if let Some(settings) = settings {
+            st.settings = settings.clone();
+        }
+        st.provider.take()
     }
 }
 
@@ -738,7 +760,7 @@ fn parse_traceparent(raw: &str, trace_state: Option<String>) -> Option<TraceCont
     if parts.len() < 4 {
         return None;
     }
-    if parts[0].len() != 2 || !parts[0].bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_hex_field(parts[0], 2) {
         return None;
     }
     let version = u8::from_str_radix(parts[0], 16).ok()?;
@@ -748,13 +770,7 @@ fn parse_traceparent(raw: &str, trace_state: Option<String>) -> Option<TraceCont
     if version == 0x00 && parts.len() != 4 {
         return None;
     }
-    if parts[1].len() != 32 || !parts[1].bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    if parts[2].len() != 16 || !parts[2].bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    if parts[3].len() != 2 || !parts[3].bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_hex_field(parts[1], 32) || !is_hex_field(parts[2], 16) || !is_hex_field(parts[3], 2) {
         return None;
     }
 
@@ -776,6 +792,14 @@ fn parse_traceparent(raw: &str, trace_state: Option<String>) -> Option<TraceCont
     } else {
         None
     }
+}
+
+fn is_hex_field(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_nonzero(bytes: &[u8]) -> bool {
+    bytes.iter().any(|b| *b != 0)
 }
 
 fn decode_hex(s: &str, out: &mut [u8]) -> Option<()> {
@@ -813,7 +837,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn new_trace_id() -> [u8; 16] {
     loop {
         let b = *Uuid::new_v4().as_bytes();
-        if b.iter().any(|v| *v != 0) {
+        if is_nonzero(&b) {
             return b;
         }
     }
@@ -824,7 +848,7 @@ fn new_span_id() -> [u8; 8] {
         let bytes = *Uuid::new_v4().as_bytes();
         let mut out = [0u8; 8];
         out.copy_from_slice(&bytes[..8]);
-        if out.iter().any(|v| *v != 0) {
+        if is_nonzero(&out) {
             return out;
         }
     }

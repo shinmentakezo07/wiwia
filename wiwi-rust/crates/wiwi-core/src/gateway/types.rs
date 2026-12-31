@@ -176,6 +176,37 @@ impl Gateway {
         );
     }
 
+    /// Record an attempt in the context and emit its proxy event.
+    pub(crate) fn record_attempt(
+        &self,
+        ctx: &mut RequestContext,
+        dep: &Deployment,
+        key: &ProviderKeyRef,
+        status: &str,
+        latency_ms: i64,
+    ) {
+        Self::note_attempt(ctx, dep, key, status, latency_ms);
+        self.log_attempt(ctx, dep, key, status, latency_ms);
+    }
+
+    /// Run the on-demand 401 refresh hook once; returns the rotated key ref.
+    pub(crate) async fn refreshed_key(
+        &self,
+        dep: &Deployment,
+        key: &ProviderKeyRef,
+    ) -> Option<ProviderKeyRef> {
+        let hook = self.resolve_refresh_hook(dep)?;
+        if !hook(dep.provider.name.clone(), key.label.clone()).await {
+            return None;
+        }
+        let live = dep.provider.get_key(&key.label);
+        Some(
+            live.as_ref()
+                .map(|k| ProviderKeyRef::new(key.label.clone(), k.secret.clone()))
+                .unwrap_or_else(|| key.clone()),
+        )
+    }
+
     /// Port of `_log_attempt`.
     pub(crate) fn log_attempt(
         &self,

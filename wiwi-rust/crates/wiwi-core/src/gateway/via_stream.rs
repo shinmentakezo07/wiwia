@@ -150,16 +150,7 @@ impl ViaStreamTurnBuilder {
                 }
             }
             dl::IRStreamDelta::ToolCallClose(c) => {
-                let raw = self
-                    .arg_bufs
-                    .remove(&c.index)
-                    .map(|b| b.concat())
-                    .unwrap_or_default();
-                if let Some(tc) = self.open_calls.remove(&c.index) {
-                    let tc = close_tool_use_args(tc, &raw);
-                    gw.check_tool_args(ctx, &tc.name, &raw, tool_schemas.get(&tc.name));
-                    self.tool_calls.push(tc);
-                }
+                self.close_call(gw, ctx, tool_schemas, c.index);
             }
             dl::IRStreamDelta::ServerToolResultDelta(s) => {
                 self.server_blocks.push(Value::Object(s.block));
@@ -199,6 +190,25 @@ impl ViaStreamTurnBuilder {
         Ok(false)
     }
 
+    fn close_call(
+        &mut self,
+        gw: &Gateway,
+        ctx: &mut RequestContext,
+        tool_schemas: &HashMap<String, Map<String, Value>>,
+        index: i64,
+    ) {
+        let raw = self
+            .arg_bufs
+            .remove(&index)
+            .map(|b| b.concat())
+            .unwrap_or_default();
+        if let Some(tc) = self.open_calls.remove(&index) {
+            let tc = close_tool_use_args(tc, &raw);
+            gw.check_tool_args(ctx, &tc.name, &raw, tool_schemas.get(&tc.name));
+            self.tool_calls.push(tc);
+        }
+    }
+
     /// Flush still-open tool calls sorted by index, repairing `raw_args` and
     /// running advisory tool-args validation (AUDIT #534).
     pub(crate) fn flush_open_calls(
@@ -210,16 +220,7 @@ impl ViaStreamTurnBuilder {
         let mut indices: Vec<i64> = self.open_calls.keys().copied().collect();
         indices.sort_unstable();
         for idx in indices {
-            if let Some(tc) = self.open_calls.remove(&idx) {
-                let raw = self
-                    .arg_bufs
-                    .remove(&idx)
-                    .map(|b| b.concat())
-                    .unwrap_or_default();
-                let tc = close_tool_use_args(tc, &raw);
-                gw.check_tool_args(ctx, &tc.name, &raw, tool_schemas.get(&tc.name));
-                self.tool_calls.push(tc);
-            }
+            self.close_call(gw, ctx, tool_schemas, idx);
         }
     }
 

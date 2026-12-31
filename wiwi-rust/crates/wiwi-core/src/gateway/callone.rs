@@ -72,21 +72,7 @@ impl CallOne<PumpHandle> for StreamCallOne {
 
 pub(crate) fn mirror_advisory_metadata(live: &StdMutex<Map<String, Value>>, ctx: &RequestContext) {
     let mut guard = live.lock();
-    for key in ["translation_warnings", "tool_args_violations"] {
-        let Some(Value::Array(incoming)) = ctx.metadata.get(key) else {
-            continue;
-        };
-        let bucket = guard
-            .entry(key.to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(arr) = bucket.as_array_mut() {
-            for item in incoming {
-                if !arr.contains(item) {
-                    arr.push(item.clone());
-                }
-            }
-        }
-    }
+    merge_advisory_arrays(&mut guard, &ctx.metadata);
 }
 
 pub(crate) fn prior_attempt_count(

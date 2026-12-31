@@ -118,13 +118,8 @@ impl Gateway {
             Self::log_upstream_refusal(&err, &dep);
             // On-demand token refresh: a 401 from an OAuth-backed provider
             // usually means the access token was rotated upstream.
-            if let Some(hook) = self.resolve_refresh_hook(&dep) {
-                if status == 401 && hook(dep.provider.name.clone(), key.label.clone()).await {
-                    let live = dep.provider.get_key(&key.label);
-                    let retry_key = live
-                        .as_ref()
-                        .map(|k| ProviderKeyRef::new(key.label.clone(), k.secret.clone()))
-                        .unwrap_or_else(|| key.clone());
+            if status == 401 {
+                if let Some(retry_key) = self.refreshed_key(&dep, &key).await {
                     let retry_headers = self.headers(adapter.as_ref(), &retry_key, &dep, Some(ctx));
                     // Reuse the original encoded `body` (and outer `t0`) as
                     // Python does; only headers carry the rotated token.
@@ -358,75 +353,57 @@ impl Gateway {
                 err.retry_after = header_ra;
             }
             if status == 401 {
-                if let Some(hook) = self.resolve_refresh_hook(&dep) {
-                    if hook(dep.provider.name.clone(), key.label.clone()).await {
-                        let live = dep.provider.get_key(&key.label);
-                        let retry_key = live
-                            .as_ref()
-                            .map(|k| ProviderKeyRef::new(key.label.clone(), k.secret.clone()))
-                            .unwrap_or_else(|| key.clone());
-                        let retry_headers = self.headers(adapter, &retry_key, &dep, Some(ctx));
-                        let retry_resp = self
-                            .client
-                            .post(&url)
-                            .headers(to_header_map(&retry_headers))
-                            .json(&Value::Object(body.clone()))
-                            .send()
-                            .await;
-                        match retry_resp {
-                            Ok(r) => {
-                                if r.status().as_u16() == 200 {
-                                    resp = r;
-                                    success_status = "ok_after_refresh";
-                                } else {
-                                    let r_status = r.status().as_u16();
-                                    let r_ra = resp_retry_after(&r);
-                                    match r.bytes().await {
-                                        Ok(rb) => {
-                                            let r_raw = String::from_utf8_lossy(&rb).into_owned();
-                                            let r_lat = t0.elapsed().as_millis() as i64;
-                                            Self::note_attempt(
-                                                ctx,
-                                                &dep,
-                                                &key,
-                                                &format!("http_{r_status}"),
-                                                r_lat,
-                                            );
-                                            self.log_attempt(
-                                                ctx,
-                                                &dep,
-                                                &key,
-                                                &format!("http_{r_status}"),
-                                                r_lat,
-                                            );
-                                            return Err(retry_failure_error(
-                                                r_status, &r_raw, r_ra, &dep,
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            let r_lat = t0.elapsed().as_millis() as i64;
-                                            let name = transport_exc_name(&e, true);
-                                            Self::note_attempt(ctx, &dep, &key, name, r_lat);
-                                            self.log_attempt(ctx, &dep, &key, name, r_lat);
-                                            return Err(transport_error(&e));
-                                        }
+                if let Some(retry_key) = self.refreshed_key(&dep, &key).await {
+                    let retry_headers = self.headers(adapter, &retry_key, &dep, Some(ctx));
+                    let retry_resp = self
+                        .client
+                        .post(&url)
+                        .headers(to_header_map(&retry_headers))
+                        .json(&Value::Object(body.clone()))
+                        .send()
+                        .await;
+                    match retry_resp {
+                        Ok(r) => {
+                            if r.status().as_u16() == 200 {
+                                resp = r;
+                                success_status = "ok_after_refresh";
+                            } else {
+                                let r_status = r.status().as_u16();
+                                let r_ra = resp_retry_after(&r);
+                                match r.bytes().await {
+                                    Ok(rb) => {
+                                        let r_raw = String::from_utf8_lossy(&rb).into_owned();
+                                        let r_lat = t0.elapsed().as_millis() as i64;
+                                        self.record_attempt(
+                                            ctx,
+                                            &dep,
+                                            &key,
+                                            &format!("http_{r_status}"),
+                                            r_lat,
+                                        );
+                                        return Err(retry_failure_error(
+                                            r_status, &r_raw, r_ra, &dep,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let r_lat = t0.elapsed().as_millis() as i64;
+                                        let name = transport_exc_name(&e, true);
+                                        self.record_attempt(ctx, &dep, &key, name, r_lat);
+                                        return Err(transport_error(&e));
                                     }
                                 }
                             }
-                            Err(e) => {
-                                let r_lat = t0.elapsed().as_millis() as i64;
-                                let name = transport_exc_name(&e, false);
-                                Self::note_attempt(ctx, &dep, &key, name, r_lat);
-                                self.log_attempt(ctx, &dep, &key, name, r_lat);
-                                return Err(WiwiError::retryable(
-                                    502,
-                                    "api_connection_error",
-                                    transport_message(&e),
-                                ));
-                            }
                         }
-                    } else {
-                        return Err(err);
+                        Err(e) => {
+                            let r_lat = t0.elapsed().as_millis() as i64;
+                            let name = transport_exc_name(&e, false);
+                            self.record_attempt(ctx, &dep, &key, name, r_lat);
+                            return Err(WiwiError::retryable(
+                                502,
+                                "api_connection_error",
+                                transport_message(&e),
+                            ));
+                        }
                     }
                 } else {
                     return Err(err);

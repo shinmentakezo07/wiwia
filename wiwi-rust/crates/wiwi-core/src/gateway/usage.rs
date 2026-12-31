@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// Add one attempt's token totals into a merged total; any estimated token
+/// makes the merged total an estimate (AUDIT #131).
+fn add_usage_tokens(dst: &mut ir::Usage, src: &ir::Usage) {
+    dst.prompt_tokens += src.prompt_tokens;
+    dst.completion_tokens += src.completion_tokens;
+    dst.cached_tokens += src.cached_tokens;
+    dst.reasoning_tokens += src.reasoning_tokens;
+    dst.cache_creation_tokens += src.cache_creation_tokens;
+    // A merged total that includes ANY estimated tokens is itself an estimate
+    // (AUDIT #131).
+    dst.estimated = dst.estimated || src.estimated;
+}
+
+fn add_usage_final(a: &dl::UsageFinal, b: &dl::UsageFinal) -> dl::UsageFinal {
+    dl::UsageFinal {
+        prompt: a.prompt + b.prompt,
+        cached: a.cached + b.cached,
+        reasoning: a.reasoning + b.reasoning,
+        output: a.output + b.output,
+        cache_creation: a.cache_creation + b.cache_creation,
+        estimated: a.estimated || b.estimated,
+        cost: a.cost + b.cost,
+        cached_in_prompt: a.cached_in_prompt.or(b.cached_in_prompt),
+    }
+}
+
 /// Merge a (pump / resumed) context back into the originating request.
 /// Port of `merge_resume_context`.
 pub fn merge_resume_context(origin: &mut RequestContext, resumed: Option<&RequestContext>) {
@@ -10,16 +36,7 @@ pub fn merge_resume_context(origin: &mut RequestContext, resumed: Option<&Reques
     if let Some(ru) = resumed.usage.as_ref() {
         match origin.usage.as_mut() {
             None => origin.usage = Some(ru.clone()),
-            Some(ou) => {
-                ou.prompt_tokens += ru.prompt_tokens;
-                ou.completion_tokens += ru.completion_tokens;
-                ou.cached_tokens += ru.cached_tokens;
-                ou.reasoning_tokens += ru.reasoning_tokens;
-                ou.cache_creation_tokens += ru.cache_creation_tokens;
-                // A merged total that includes ANY estimated tokens is itself
-                // an estimate (AUDIT #131).
-                ou.estimated = ou.estimated || ru.estimated;
-            }
+            Some(ou) => add_usage_tokens(ou, ru),
         }
     }
     origin.cost += resumed.cost;
@@ -27,39 +44,12 @@ pub fn merge_resume_context(origin: &mut RequestContext, resumed: Option<&Reques
     if let Some(su) = resumed.stream_usage.as_ref() {
         origin.stream_usage = Some(match origin.stream_usage.take() {
             None => su.clone(),
-            Some(ou_su) => dl::UsageFinal {
-                prompt: ou_su.prompt + su.prompt,
-                cached: ou_su.cached + su.cached,
-                reasoning: ou_su.reasoning + su.reasoning,
-                output: ou_su.output + su.output,
-                cache_creation: ou_su.cache_creation + su.cache_creation,
-                estimated: ou_su.estimated || su.estimated,
-                cost: ou_su.cost + su.cost,
-                cached_in_prompt: ou_su.cached_in_prompt.or(su.cached_in_prompt),
-            },
+            Some(ou_su) => add_usage_final(&ou_su, su),
         });
     }
     // Advisory channels are per-REQUEST, not per-attempt; deduped because both
     // attempts usually translate the same request (AUDIT #535).
-    for key in ["translation_warnings", "tool_args_violations"] {
-        let Some(Value::Array(extra)) = resumed.metadata.get(key) else {
-            continue;
-        };
-        if extra.is_empty() {
-            continue;
-        }
-        let bucket = origin
-            .metadata
-            .entry(key.to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(list) = bucket.as_array_mut() {
-            for msg in extra {
-                if !list.contains(msg) {
-                    list.push(msg.clone());
-                }
-            }
-        }
-    }
+    merge_advisory_arrays(&mut origin.metadata, &resumed.metadata);
     // Dollars saved by prompt caching are a per-attempt figure; the log reports
     // one total, so they add (AUDIT #536).
     if let Some(savings) = resumed
@@ -100,27 +90,13 @@ pub fn accumulated_stream_usage(
         let Some(u) = source.usage.as_ref() else {
             continue;
         };
+        let item = dl::UsageFinal {
+            cost: source.cost,
+            ..usage_final_of(u)
+        };
         total = Some(match total {
-            None => dl::UsageFinal {
-                prompt: u.prompt_tokens,
-                cached: u.cached_tokens,
-                reasoning: u.reasoning_tokens,
-                output: u.completion_tokens,
-                cache_creation: u.cache_creation_tokens,
-                estimated: u.estimated,
-                cost: source.cost,
-                cached_in_prompt: u.cached_in_prompt,
-            },
-            Some(t) => dl::UsageFinal {
-                prompt: t.prompt + u.prompt_tokens,
-                cached: t.cached + u.cached_tokens,
-                reasoning: t.reasoning + u.reasoning_tokens,
-                output: t.output + u.completion_tokens,
-                cache_creation: t.cache_creation + u.cache_creation_tokens,
-                estimated: t.estimated || u.estimated,
-                cost: t.cost + source.cost,
-                cached_in_prompt: t.cached_in_prompt.or(u.cached_in_prompt),
-            },
+            None => item,
+            Some(t) => add_usage_final(&t, &item),
         });
     }
     total

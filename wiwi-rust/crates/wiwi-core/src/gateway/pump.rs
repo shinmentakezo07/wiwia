@@ -159,80 +159,72 @@ impl Gateway {
             // on 401 and re-issues the connect with rebuilt headers.
             let mut retry_ok: Option<reqwest::Response> = None;
             if status == 401 {
-                if let Some(hook) = self.resolve_refresh_hook(&dep) {
-                    if hook(dep.provider.name.clone(), key.label.clone()).await {
-                        let live = dep.provider.get_key(&key.label);
-                        let retry_key = live
-                            .as_ref()
-                            .map(|k| ProviderKeyRef::new(key.label.clone(), k.secret.clone()))
-                            .unwrap_or_else(|| key.clone());
-                        let retry_headers =
-                            self.headers(adapter.as_ref(), &retry_key, &dep, Some(ctx));
-                        match self
-                            .client
-                            .post(&url)
-                            .headers(to_header_map(&retry_headers))
-                            .json(&Value::Object(body))
-                            .send()
-                            .await
-                        {
-                            Ok(retry) => {
-                                if retry.status().as_u16() == 200 {
-                                    retry_ok = Some(retry);
-                                    success_status = "ok_after_refresh";
-                                } else {
-                                    let r_status = retry.status().as_u16();
-                                    let r_ra = resp_retry_after(&retry);
-                                    let r_raw = match retry.text().await {
-                                        Ok(t) => t,
-                                        Err(e) => {
-                                            let latency = t0.elapsed().as_millis() as i64;
-                                            let name =
-                                                format!("error:{}", transport_exc_name(&e, true));
-                                            Self::note_attempt(ctx, &dep, &key, &name, latency);
-                                            self.log_attempt(ctx, &dep, &key, &name, latency);
-                                            ready.send(Some(transport_error(&e)));
-                                            return;
-                                        }
-                                    };
-                                    let r_latency = t0.elapsed().as_millis() as i64;
-                                    Self::note_attempt(
-                                        ctx,
-                                        &dep,
-                                        &key,
-                                        &format!("http_{r_status}"),
-                                        r_latency,
-                                    );
-                                    self.log_attempt(
-                                        ctx,
-                                        &dep,
-                                        &key,
-                                        &format!("http_{r_status}"),
-                                        r_latency,
-                                    );
-                                    err = error_from_provider_status(
-                                        r_status,
-                                        &r_raw,
-                                        &dep.provider.name,
-                                    );
-                                    Self::log_upstream_refusal(&err, &dep);
-                                    if r_ra.is_some() {
-                                        err.retry_after = r_ra;
+                if let Some(retry_key) = self.refreshed_key(&dep, &key).await {
+                    let retry_headers = self.headers(adapter.as_ref(), &retry_key, &dep, Some(ctx));
+                    match self
+                        .client
+                        .post(&url)
+                        .headers(to_header_map(&retry_headers))
+                        .json(&Value::Object(body))
+                        .send()
+                        .await
+                    {
+                        Ok(retry) => {
+                            if retry.status().as_u16() == 200 {
+                                retry_ok = Some(retry);
+                                success_status = "ok_after_refresh";
+                            } else {
+                                let r_status = retry.status().as_u16();
+                                let r_ra = resp_retry_after(&retry);
+                                let r_raw = match retry.text().await {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        let latency = t0.elapsed().as_millis() as i64;
+                                        let name =
+                                            format!("error:{}", transport_exc_name(&e, true));
+                                        Self::note_attempt(ctx, &dep, &key, &name, latency);
+                                        self.log_attempt(ctx, &dep, &key, &name, latency);
+                                        ready.send(Some(transport_error(&e)));
+                                        return;
                                     }
+                                };
+                                let r_latency = t0.elapsed().as_millis() as i64;
+                                Self::note_attempt(
+                                    ctx,
+                                    &dep,
+                                    &key,
+                                    &format!("http_{r_status}"),
+                                    r_latency,
+                                );
+                                self.log_attempt(
+                                    ctx,
+                                    &dep,
+                                    &key,
+                                    &format!("http_{r_status}"),
+                                    r_latency,
+                                );
+                                err = error_from_provider_status(
+                                    r_status,
+                                    &r_raw,
+                                    &dep.provider.name,
+                                );
+                                Self::log_upstream_refusal(&err, &dep);
+                                if r_ra.is_some() {
+                                    err.retry_after = r_ra;
                                 }
                             }
-                            Err(e) => {
-                                let retry_latency = t0.elapsed().as_millis() as i64;
-                                let name = transport_exc_name(&e, false);
-                                Self::note_attempt(ctx, &dep, &key, name, retry_latency);
-                                self.log_attempt(ctx, &dep, &key, name, retry_latency);
-                                ready.send(Some(WiwiError::retryable(
-                                    502,
-                                    "api_connection_error",
-                                    transport_message(&e),
-                                )));
-                                return;
-                            }
+                        }
+                        Err(e) => {
+                            let retry_latency = t0.elapsed().as_millis() as i64;
+                            let name = transport_exc_name(&e, false);
+                            Self::note_attempt(ctx, &dep, &key, name, retry_latency);
+                            self.log_attempt(ctx, &dep, &key, name, retry_latency);
+                            ready.send(Some(WiwiError::retryable(
+                                502,
+                                "api_connection_error",
+                                transport_message(&e),
+                            )));
+                            return;
                         }
                     }
                 }

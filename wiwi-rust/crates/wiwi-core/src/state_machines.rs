@@ -79,14 +79,13 @@ impl StateMachine {
         self.initial
     }
 
+    fn current_state(&self, inner: &Inner, instance: &str) -> &'static str {
+        inner.states.get(instance).copied().unwrap_or(self.initial)
+    }
+
     pub fn state(&self, instance: &str) -> String {
         let inner = self.inner.lock();
-        inner
-            .states
-            .get(instance)
-            .copied()
-            .unwrap_or(self.initial)
-            .to_string()
+        self.current_state(&inner, instance).to_string()
     }
 
     pub fn fire(&self, event: &str, instance: &str) -> String {
@@ -96,7 +95,7 @@ impl StateMachine {
     pub fn fire_with(&self, event: &str, instance: &str, fields: &Map<String, Value>) -> String {
         let (current, next, illegal) = {
             let mut inner = self.inner.lock();
-            let current: &'static str = inner.states.get(instance).copied().unwrap_or(self.initial);
+            let current = self.current_state(&inner, instance);
             match self.by_event.get(&(current, event)).copied() {
                 None => {
                     inner.illegal += 1;
@@ -140,19 +139,19 @@ impl StateMachine {
             .get(instance)
             .map(|dq| {
                 dq.iter()
-                    .map(|(a, b, c)| json!({"from": a, "event": b, "to": c}))
+                    .map(|(a, b, c)| transition_json(a, b, c))
                     .collect()
             })
             .unwrap_or_default();
         let transitions: Vec<Value> = self
             .transitions
             .iter()
-            .map(|tr| json!({"from": tr.src, "event": tr.event, "to": tr.dst}))
+            .map(|tr| transition_json(tr.src, tr.event, tr.dst))
             .collect();
         json!({
             "machine": self.name,
             "instance": instance,
-            "state": inner.states.get(instance).copied().unwrap_or(self.initial),
+            "state": self.current_state(&inner, instance),
             "history": history,
             "states": states,
             "transitions": transitions,
@@ -176,8 +175,21 @@ impl StateMachine {
 
 // -- declarations -----------------------------------------------------------
 
+fn transition_json(src: &str, event: &str, dst: &str) -> Value {
+    json!({"from": src, "event": event, "to": dst})
+}
+
+fn declare(
+    name: &'static str,
+    states: &[&'static str],
+    initial: &'static str,
+    transitions: &[Transition],
+) -> StateMachine {
+    StateMachine::new(name, states, initial, transitions, 4096)
+}
+
 pub static DEPLOYMENT: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "deployment",
         &[
             "absent",
@@ -202,12 +214,11 @@ pub static DEPLOYMENT: LazyLock<StateMachine> = LazyLock::new(|| {
             t("cooling", "retire", "retired"),
             t("probation", "retire", "retired"),
         ],
-        4096,
     )
 });
 
 pub static KEY: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "key",
         &["active", "cooling", "invalid", "disabled", "probation"],
         "active",
@@ -222,12 +233,11 @@ pub static KEY: LazyLock<StateMachine> = LazyLock::new(|| {
             t("probation", "fail", "cooling"),
             t("disabled", "enable", "active"),
         ],
-        4096,
     )
 });
 
 pub static BUDGET: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "budget",
         &["idle", "reserved", "settled", "released", "refused"],
         "idle",
@@ -241,12 +251,11 @@ pub static BUDGET: LazyLock<StateMachine> = LazyLock::new(|| {
             t("released", "reserve", "reserved"),
             t("refused", "reserve", "reserved"),
         ],
-        4096,
     )
 });
 
 pub static OAUTH: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "oauth",
         &["idle", "pending", "connected", "error", "expired"],
         "idle",
@@ -259,12 +268,11 @@ pub static OAUTH: LazyLock<StateMachine> = LazyLock::new(|| {
             t("error", "start", "pending"),
             t("expired", "start", "pending"),
         ],
-        4096,
     )
 });
 
 pub static RESPONSE: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "response",
         &["absent", "stored", "expired", "deleted"],
         "absent",
@@ -277,12 +285,11 @@ pub static RESPONSE: LazyLock<StateMachine> = LazyLock::new(|| {
             t("expired", "delete", "deleted"),
             t("deleted", "put", "stored"),
         ],
-        4096,
     )
 });
 
 pub static JOURNAL: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "journal",
         &["absent", "recording", "complete", "abandoned"],
         "absent",
@@ -294,12 +301,11 @@ pub static JOURNAL: LazyLock<StateMachine> = LazyLock::new(|| {
             t("abandoned", "replay", "abandoned"),
             t("complete", "begin", "recording"),
         ],
-        4096,
     )
 });
 
 pub static HEALER: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "healer_probe",
         &["idle", "probing", "ready", "backing_off"],
         "idle",
@@ -310,12 +316,11 @@ pub static HEALER: LazyLock<StateMachine> = LazyLock::new(|| {
             t("backing_off", "tick", "probing"),
             t("ready", "fail", "backing_off"),
         ],
-        4096,
     )
 });
 
 pub static SESSION: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "session",
         &["anonymous", "authenticated", "expired"],
         "anonymous",
@@ -325,12 +330,11 @@ pub static SESSION: LazyLock<StateMachine> = LazyLock::new(|| {
             t("authenticated", "expire", "expired"),
             t("expired", "login", "authenticated"),
         ],
-        4096,
     )
 });
 
 pub static CONFIG_OVERLAY: LazyLock<StateMachine> = LazyLock::new(|| {
-    StateMachine::new(
+    declare(
         "config_overlay",
         &["absent", "loaded"],
         "absent",
@@ -339,7 +343,6 @@ pub static CONFIG_OVERLAY: LazyLock<StateMachine> = LazyLock::new(|| {
             t("loaded", "update", "loaded"),
             t("loaded", "clear", "absent"),
         ],
-        4096,
     )
 });
 

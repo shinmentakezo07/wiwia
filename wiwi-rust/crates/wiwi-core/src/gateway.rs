@@ -81,7 +81,7 @@ pub use usage::{
 pub(crate) use callone::{
     mirror_advisory_metadata, prior_attempt_count, snapshot_ctx, CompleteCallOne, StreamCallOne,
 };
-pub(crate) use helpers::{record_translation_warnings, truthy};
+pub(crate) use helpers::{merge_advisory_arrays, record_translation_warnings, truthy};
 pub(crate) use spans::{attempt_span, AttemptSpanGuard, PumpSpan, ReadyGuard};
 pub(crate) use transport::*;
 pub(crate) use types::PumpHandle;

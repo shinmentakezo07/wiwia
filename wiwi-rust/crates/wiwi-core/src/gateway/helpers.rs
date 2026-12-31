@@ -29,6 +29,28 @@ pub(crate) fn record_translation_warnings(
     }
 }
 
+/// Merge the per-request advisory string arrays, deduped.
+pub(crate) fn merge_advisory_arrays(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    for key in ["translation_warnings", "tool_args_violations"] {
+        let Some(Value::Array(extra)) = src.get(key) else {
+            continue;
+        };
+        if extra.is_empty() {
+            continue;
+        }
+        let bucket = dst
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = bucket.as_array_mut() {
+            for msg in extra {
+                if !list.contains(msg) {
+                    list.push(msg.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Port of `_error_message_for_log`.
 pub fn error_message_for_log(err: Option<&WiwiError>) -> String {
     match err {
