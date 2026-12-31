@@ -29,6 +29,15 @@
 > surfaced one more in `wiwi-server` (the SWR test's per-serve `stale_hits`
 > pin, which raced the refresh-store window) — fixed under AUDIT #806.
 > F4/F9 remain opportunistic as written.
+>
+> **Update 2026-12-31 — cross-language conformance gates.** The Python↔Rust
+> parity nets now cover more than the IR: `scripts/gen_wire_conformance.py`
+> writes `tests/fixtures/wire_conformance.json`, asserted by
+> `tests/test_wire_conformance.py`, `wiwi-wire/tests/conformance.rs`
+> (decode / encode_response / error_body / SSE stream across the four dialects)
+> and `wiwi-providers/tests/conformance.rs` (encode_request across all provider
+> types). F3/F4/F9 are still open as written; re-check them against the current
+> test and `cargo clippy -D warnings` state before acting on old line numbers.
 
 ## Method note: the tree changed during the review
 

@@ -114,6 +114,14 @@ touching the hot paths.
   stores new fill vectors under the exact cache key, clears its vector index on
   invalidate, reports in `/admin/cache/stats` and `/metrics`, and is skipped by
   the bypass header.
+* **Cross-language conformance fixtures** (`scripts/gen_ir_conformance.py`,
+  `scripts/gen_wire_conformance.py` → `tests/fixtures/*_conformance.json`): the
+  Python implementation is the source of truth; both suites assert against the
+  same golden vectors. The IR fixture pins `wiwi-ir` vs `wiwi/ir/`; the wire
+  fixture pins `wiwi-wire` vs `wiwi/wire/` (decode, encode_response, error_body,
+  SSE stream encoding across all four dialects) and `wiwi-providers` vs
+  `wiwi/providers/` (`encode_request` for every provider type). Regenerate and
+  run `--check` after changing either implementation.
 * **Prompt-prefix affinity** (`router_settings.prefix_affinity`) pins the
   cumulative longest-prefix chain (base system+tools, then each message) via
   `PrefixAffinityIndex`, looked up longest-prefix first after health/cap/lane
