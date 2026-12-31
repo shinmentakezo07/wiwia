@@ -51,15 +51,17 @@ pub fn rebase_cached_body(body: &mut Value, req_id: &str) {
     };
     if let Some(id) = map.get("id").and_then(|v| v.as_str()) {
         let new_id = rebased_id(id, req_id);
-        map.insert("id".to_string(), Value::String(new_id));
+        if new_id != id {
+            map.insert("id".to_string(), Value::String(new_id));
+        }
     }
     // Chat uses `created` (epoch seconds), Responses `created_at`; both
     // describe when the answered response was produced, which is now.
-    if map.contains_key("created") {
-        map.insert("created".to_string(), Value::from(now));
+    if let Some(created) = map.get_mut("created") {
+        *created = Value::from(now);
     }
-    if map.contains_key("created_at") {
-        map.insert("created_at".to_string(), Value::from(now));
+    if let Some(created_at) = map.get_mut("created_at") {
+        *created_at = Value::from(now);
     }
 }
 

@@ -83,6 +83,11 @@ pub(crate) fn canonicalize(v: &Value) -> Value {
     }
 }
 
+/// Deterministic JSON bytes for hashing: every object key sorted recursively.
+pub(crate) fn canonical_json_bytes(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(&canonicalize(v)).unwrap_or_default()
+}
+
 pub(crate) fn encode_part(p: &Part) -> Value {
     match p {
         Part::Text(x) => tagged("TextPart", to_value(x)),
@@ -223,17 +228,12 @@ fn response_payload(
         "gen_params".to_string(),
         tagged("GenParams", Value::Object(gp_val)),
     );
-    payload.insert(
-        "extras".to_string(),
-        canonicalize(&Value::Object(ir_req.extras.clone())),
-    );
+    // The outer canonicalisation sorts every level, so extras needs no
+    // separate pass here.
+    payload.insert("extras".to_string(), Value::Object(ir_req.extras.clone()));
     payload.insert(
         "anthropic_beta".to_string(),
-        Value::String(if anthropic_beta.is_empty() {
-            String::new()
-        } else {
-            anthropic_beta.to_string()
-        }),
+        Value::String(anthropic_beta.to_string()),
     );
     payload.insert("stream".to_string(), Value::Bool(false));
     Value::Object(payload)
@@ -246,14 +246,13 @@ pub fn response_cache_key(
     key_id: &str,
     anthropic_beta: &str,
 ) -> String {
-    let blob = serde_json::to_vec(&canonicalize(&response_payload(
+    let blob = canonical_json_bytes(&response_payload(
         ir_req,
         group,
         surface,
         key_id,
         anthropic_beta,
-    )))
-    .unwrap_or_default();
+    ));
     hex::encode(Sha256::digest(&blob))
 }
 

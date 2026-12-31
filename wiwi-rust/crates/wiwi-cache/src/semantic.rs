@@ -10,7 +10,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -18,13 +17,8 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use wiwi_ir::types::{Part, Request, Role};
 
-use crate::interface::CacheEntry;
+use crate::interface::{monotonic_s, CacheEntry};
 use crate::CacheBackend;
-
-fn monotonic() -> f64 {
-    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    START.elapsed().as_secs_f64()
-}
 
 fn unit_vector(vec: &[f64]) -> Vec<f64> {
     let norm = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -73,6 +67,16 @@ pub struct SemanticLookup {
     pub vector: Option<Vec<f64>>,
 }
 
+impl SemanticLookup {
+    fn miss(vector: Option<Vec<f64>>) -> Self {
+        SemanticLookup {
+            entry: None,
+            similarity: 0.0,
+            vector,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Embedder: Send + Sync {
     async fn embed(&self, text: &str) -> Result<Vec<f64>, String>;
@@ -88,9 +92,9 @@ struct IndexItem {
 pub struct SemanticCache {
     backend: Arc<dyn CacheBackend>,
     embedder: Arc<dyn Embedder>,
-    pub threshold: f64,
-    pub max_entries: usize,
-    pub ttl_s: f64,
+    threshold: f64,
+    max_entries: usize,
+    ttl_s: f64,
     index: Mutex<IndexMap<String, IndexItem>>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -130,7 +134,7 @@ impl SemanticCache {
                 namespace: namespace.to_string(),
                 key_id: key_id.to_string(),
                 vector: vector.to_vec(),
-                stored_mono: monotonic(),
+                stored_mono: monotonic_s(),
             },
         );
         while idx.len() > self.max_entries {
@@ -145,67 +149,46 @@ impl SemanticCache {
     pub async fn lookup(&self, text: &str, namespace: &str, key_id: &str) -> SemanticLookup {
         if text.is_empty() {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            return SemanticLookup {
-                entry: None,
-                similarity: 0.0,
-                vector: None,
-            };
+            return SemanticLookup::miss(None);
         }
         let raw_vec = match self.embedder.embed(text).await {
             Ok(v) => v,
             Err(e) => {
                 self.embed_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(detail = %e, "semantic_cache_embed_failed");
-                return SemanticLookup {
-                    entry: None,
-                    similarity: 0.0,
-                    vector: None,
-                };
+                return SemanticLookup::miss(None);
             }
         };
         let unit = unit_vector(&raw_vec);
         if unit.is_empty() {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            return SemanticLookup {
-                entry: None,
-                similarity: 0.0,
-                vector: None,
-            };
+            return SemanticLookup::miss(None);
         }
 
-        let now_mono = monotonic();
-        let mut candidates: Vec<(f64, String)> = Vec::new();
-        let mut expired_keys: Vec<String> = Vec::new();
+        let now_mono = monotonic_s();
+        let mut best: Option<(f64, String)> = None;
         {
-            let idx = self.index.lock();
-            for (ck, item) in idx.iter() {
+            let mut idx = self.index.lock();
+            idx.retain(|ck, item| {
                 if item.namespace != namespace || item.key_id != key_id {
-                    continue;
+                    return true;
                 }
                 if self.ttl_s > 0.0 && (now_mono - item.stored_mono) > self.ttl_s {
-                    expired_keys.push(ck.clone());
-                    continue;
+                    return false;
                 }
                 let sim = dot(&unit, &item.vector);
-                if sim >= self.threshold {
-                    candidates.push((sim, ck.clone()));
+                if sim >= self.threshold && best.as_ref().is_none_or(|(b, _)| sim > *b) {
+                    best = Some((sim, ck.clone()));
                 }
-            }
+                true
+            });
         }
-        if !expired_keys.is_empty() {
-            let mut idx = self.index.lock();
-            for ck in expired_keys {
-                idx.shift_remove(&ck);
-            }
-        }
-        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
         // Check only the best candidate (at most one backend read per lookup).
         // If its exact entry expired or was evicted, drop the stale vector and
         // fall back to a normal upstream dispatch.
-        if let Some((sim, ck)) = candidates.first().cloned() {
-            let entry = self.backend.get(&ck).await;
-            if let Some(entry) = entry {
+        if let Some((sim, ck)) = best {
+            if let Some(entry) = self.backend.get(&ck).await {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 let rounded = (sim * 1_000_000.0).round() / 1_000_000.0;
                 return SemanticLookup {
@@ -217,11 +200,7 @@ impl SemanticCache {
             self.index.lock().shift_remove(&ck);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        SemanticLookup {
-            entry: None,
-            similarity: 0.0,
-            vector: Some(unit),
-        }
+        SemanticLookup::miss(Some(unit))
     }
 
     pub fn record(&self, cache_key: &str, vector: Option<&[f64]>, namespace: &str, key_id: &str) {

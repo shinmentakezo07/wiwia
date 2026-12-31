@@ -32,6 +32,44 @@ struct Inner {
     bytes: usize,
 }
 
+impl Inner {
+    fn new() -> Self {
+        Inner {
+            entries: IndexMap::new(),
+            meta: HashMap::new(),
+            tag_index: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Python `_drop` — remove one key from every index; returns whether it
+    /// was present.
+    fn remove(&mut self, key: &str) -> bool {
+        let Some(entry) = self.entries.shift_remove(key) else {
+            self.meta.remove(key);
+            return false;
+        };
+        self.bytes -= entry.payload.len();
+        self.meta.remove(key);
+        for tag in &entry.tags {
+            if let Some(members) = self.tag_index.get_mut(tag) {
+                members.remove(key);
+                if members.is_empty() {
+                    self.tag_index.remove(tag);
+                }
+            }
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.meta.clear();
+        self.tag_index.clear();
+        self.bytes = 0;
+    }
+}
+
 pub struct MemoryResponseCache {
     ttl_s: f64,
     max_entries: usize,
@@ -40,38 +78,13 @@ pub struct MemoryResponseCache {
     stats: CacheStats,
 }
 
-/// Python `_drop` — remove one key from every index; returns whether it was
-/// present.
-fn drop_key(inner: &mut Inner, key: &str) -> bool {
-    let Some(entry) = inner.entries.shift_remove(key) else {
-        inner.meta.remove(key);
-        return false;
-    };
-    inner.bytes -= entry.payload.len();
-    inner.meta.remove(key);
-    for tag in &entry.tags {
-        if let Some(members) = inner.tag_index.get_mut(tag) {
-            members.remove(key);
-            if members.is_empty() {
-                inner.tag_index.remove(tag);
-            }
-        }
-    }
-    true
-}
-
 impl MemoryResponseCache {
     pub fn new(ttl_s: f64, max_entries: i64, max_bytes: i64) -> Self {
         MemoryResponseCache {
             ttl_s,
             max_entries: max_entries.max(1) as usize,
             max_bytes: max_bytes.max(0) as usize,
-            inner: Mutex::new(Inner {
-                entries: IndexMap::new(),
-                meta: HashMap::new(),
-                tag_index: HashMap::new(),
-                bytes: 0,
-            }),
+            inner: Mutex::new(Inner::new()),
             stats: CacheStats::new(),
         }
     }
@@ -110,7 +123,7 @@ impl CacheBackend for MemoryResponseCache {
         };
         let Some((insert_mono, age_at_insert)) = inner.meta.get(key).copied() else {
             // Defensive: entries without metadata are treated as expired.
-            drop_key(&mut inner, key);
+            inner.remove(key);
             self.stats.record_miss();
             return (None, "miss");
         };
@@ -118,7 +131,7 @@ impl CacheBackend for MemoryResponseCache {
         let age = age_at_insert + insert_mono.elapsed().as_secs_f64();
         let state = classify_entry_age(age, self.ttl_s, grace);
         if state == "miss" {
-            drop_key(&mut inner, key);
+            inner.remove(key);
             self.stats.record_miss();
             return (None, "miss");
         }
@@ -126,11 +139,7 @@ impl CacheBackend for MemoryResponseCache {
         if let Some(e) = inner.entries.shift_remove(key) {
             inner.entries.insert(key.to_string(), e);
         }
-        if state == "stale" {
-            self.stats.record_stale_hit();
-        } else {
-            self.stats.record_hit();
-        }
+        self.stats.record_lookup(state);
         (Some(entry), state)
     }
 
@@ -144,7 +153,7 @@ impl CacheBackend for MemoryResponseCache {
         };
         let tags = entry.tags.clone();
         let mut inner = self.inner.lock();
-        drop_key(&mut inner, key);
+        inner.remove(key);
         if self.max_bytes > 0 && payload_size > self.max_bytes {
             // Never let one oversized response consume the whole budget (and
             // evict every smaller entry on the way out).
@@ -169,7 +178,7 @@ impl CacheBackend for MemoryResponseCache {
             let Some(oldest) = inner.entries.keys().next().cloned() else {
                 break;
             };
-            drop_key(&mut inner, &oldest);
+            inner.remove(&oldest);
         }
         self.stats.record_store();
     }
@@ -179,7 +188,7 @@ impl CacheBackend for MemoryResponseCache {
         // it in place would re-pay the failure on every identical request
         // for the rest of the TTL.
         let mut inner = self.inner.lock();
-        if drop_key(&mut inner, key) {
+        if inner.remove(key) {
             self.stats.record_delete();
         }
     }
@@ -191,7 +200,7 @@ impl CacheBackend for MemoryResponseCache {
             .get(tag)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
-        let removed = keys.iter().filter(|k| drop_key(&mut inner, k)).count();
+        let removed = keys.iter().filter(|k| inner.remove(k)).count();
         inner.tag_index.remove(tag);
         self.stats.record_invalidations(removed as u64);
         removed
@@ -200,10 +209,7 @@ impl CacheBackend for MemoryResponseCache {
     async fn clear(&self) -> usize {
         let mut inner = self.inner.lock();
         let count = inner.entries.len();
-        inner.entries.clear();
-        inner.meta.clear();
-        inner.tag_index.clear();
-        inner.bytes = 0;
+        inner.clear();
         self.stats.record_invalidations(count as u64);
         count
     }
@@ -224,11 +230,7 @@ impl CacheBackend for MemoryResponseCache {
     }
 
     async fn aclose(&self) {
-        let mut inner = self.inner.lock();
-        inner.entries.clear();
-        inner.meta.clear();
-        inner.tag_index.clear();
-        inner.bytes = 0;
+        self.inner.lock().clear();
     }
 
     fn kind(&self) -> &'static str {

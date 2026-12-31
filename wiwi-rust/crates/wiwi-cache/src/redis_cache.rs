@@ -78,7 +78,7 @@ pub struct RedisResponseCache {
     known_tags: Mutex<HashSet<String>>,
     /// Time of the last failed connect attempt, for a short circuit-breaker
     /// that keeps the degraded path fast when Redis is down.
-    last_failure: std::sync::Mutex<Option<Instant>>,
+    last_failure: Mutex<Option<Instant>>,
 }
 
 impl RedisResponseCache {
@@ -101,7 +101,7 @@ impl RedisResponseCache {
             errors: AtomicU64::new(0),
             stats: CacheStats::new(),
             known_tags: Mutex::new(HashSet::new()),
-            last_failure: std::sync::Mutex::new(None),
+            last_failure: Mutex::new(None),
         }
     }
 
@@ -128,13 +128,15 @@ impl RedisResponseCache {
         if let Some(c) = guard.as_ref() {
             return Ok(c.clone());
         }
-        if let Ok(f) = self.last_failure.lock() {
-            if f.is_some_and(|t| t.elapsed() < FAILURE_COOLDOWN) {
-                return Err(redis::RedisError::from((
-                    redis::ErrorKind::IoError,
-                    "redis connect cooldown",
-                )));
-            }
+        if self
+            .last_failure
+            .lock()
+            .is_some_and(|t| t.elapsed() < FAILURE_COOLDOWN)
+        {
+            return Err(redis::RedisError::from((
+                redis::ErrorKind::IoError,
+                "redis connect cooldown",
+            )));
         }
         let client = redis::Client::open(self.url.as_str())?;
         let config = redis::aio::ConnectionManagerConfig::new()
@@ -145,17 +147,24 @@ impl RedisResponseCache {
             .set_max_delay(100);
         match client.get_connection_manager_with_config(config).await {
             Ok(mgr) => {
-                if let Ok(mut f) = self.last_failure.lock() {
-                    *f = None;
-                }
+                *self.last_failure.lock() = None;
                 *guard = Some(mgr.clone());
                 Ok(mgr)
             }
             Err(e) => {
-                if let Ok(mut f) = self.last_failure.lock() {
-                    *f = Some(Instant::now());
-                }
+                *self.last_failure.lock() = Some(Instant::now());
                 Err(e)
+            }
+        }
+    }
+
+    /// Get a connection, recording the failure for observability.
+    async fn connection(&self, op: &str) -> Option<redis::aio::ConnectionManager> {
+        match self.redis().await {
+            Ok(c) => Some(c),
+            Err(e) => {
+                self.failed(op, &e);
+                None
             }
         }
     }
@@ -195,18 +204,19 @@ impl RedisResponseCache {
     // the raw payload is stored and `comp` is absent).
 
     fn encode(entry: &CacheEntry, compress_min_bytes: usize) -> Vec<u8> {
-        let mut raw = entry.payload.clone();
+        let mut compressed = None;
         let mut comp = "";
-        if compress_min_bytes > 0 && raw.len() >= compress_min_bytes {
-            if let Some(c) = zlib_compress(&raw) {
-                raw = c;
+        if compress_min_bytes > 0 && entry.payload.len() >= compress_min_bytes {
+            if let Some(c) = zlib_compress(&entry.payload) {
+                compressed = Some(c);
                 comp = "zlib";
             }
         }
+        let raw = compressed.as_deref().unwrap_or(&entry.payload);
         let mut doc = serde_json::Map::new();
         doc.insert(
             "payload".into(),
-            Value::String(base64::engine::general_purpose::STANDARD.encode(&raw)),
+            Value::String(base64::engine::general_purpose::STANDARD.encode(raw)),
         );
         doc.insert("media_headers".into(), json!(entry.media_headers));
         doc.insert("stored_at".into(), json!(entry.stored_at));
@@ -219,6 +229,28 @@ impl RedisResponseCache {
             doc.insert("tags".into(), json!(entry.tags));
         }
         serde_json::to_vec(&Value::Object(doc)).unwrap_or_default()
+    }
+
+    /// Classify a loaded entry. Redis TTL is authoritative for legacy entries
+    /// without `stored_at`; when a stale-extended expiry is configured, a
+    /// fresh-only lookup must still reject an entry past its logical TTL.
+    fn classify_stored(
+        &self,
+        stored_at: f64,
+        stale_grace_s: Option<f64>,
+        now: f64,
+    ) -> &'static str {
+        if stored_at <= 0.0 {
+            return "fresh";
+        }
+        let grace = stale_grace_s.unwrap_or(self.stale_grace_s);
+        if grace > 0.0 {
+            classify_entry_age(now - stored_at, self.ttl_s, grace)
+        } else if self.stale_grace_s > 0.0 {
+            classify_entry_age(now - stored_at, self.ttl_s, 0.0)
+        } else {
+            "fresh"
+        }
     }
 
     fn decode(raw: &[u8]) -> Option<CacheEntry> {
@@ -272,15 +304,13 @@ impl CacheBackend for RedisResponseCache {
             self.stats.record_miss();
             return (None, "miss");
         }
-        let conn = match self.redis().await {
-            Ok(c) => c,
-            Err(e) => {
-                self.failed("get", &e);
+        let mut conn = match self.connection("get").await {
+            Some(c) => c,
+            None => {
                 self.stats.record_miss();
                 return (None, "miss");
             }
         };
-        let mut conn = conn;
         let raw: Option<Vec<u8>> = match redis::AsyncCommands::get(&mut conn, self.key(key)).await {
             Ok(v) => v,
             Err(e) => {
@@ -298,33 +328,12 @@ impl CacheBackend for RedisResponseCache {
             self.stats.record_miss();
             return (None, "miss");
         };
-        let grace = stale_grace_s.unwrap_or(self.stale_grace_s);
-        if grace <= 0.0 || entry.stored_at <= 0.0 {
-            // Fresh-only lookup: Redis SETEX TTL is authoritative (and a key
-            // stored under stale_grace_s>0 with age > ttl_s must not leak
-            // through plain get()). Verify logical TTL when stored_at exists
-            // and Redis keys were given a stale-extended expiry.
-            if grace <= 0.0
-                && self.stale_grace_s > 0.0
-                && entry.stored_at > 0.0
-                && classify_entry_age(now_epoch_s() - entry.stored_at, self.ttl_s, 0.0) != "fresh"
-            {
-                self.stats.record_miss();
-                return (None, "miss");
-            }
-            self.stats.record_hit();
-            return (Some(entry), "fresh");
-        }
-        let state = classify_entry_age(now_epoch_s() - entry.stored_at, self.ttl_s, grace);
+        let state = self.classify_stored(entry.stored_at, stale_grace_s, now_epoch_s());
         if state == "miss" {
-            self.stats.record_miss();
+            self.stats.record_lookup("miss");
             return (None, "miss");
         }
-        if state == "stale" {
-            self.stats.record_stale_hit();
-        } else {
-            self.stats.record_hit();
-        }
+        self.stats.record_lookup(state);
         (Some(entry), state)
     }
 
@@ -348,14 +357,9 @@ impl CacheBackend for RedisResponseCache {
         let entry = CacheEntry { stored_at, ..entry };
         let tags = entry.tags.clone();
         let payload = Self::encode(&entry, self.compress_min_bytes);
-        let conn = match self.redis().await {
-            Ok(c) => c,
-            Err(e) => {
-                self.failed("set", &e);
-                return;
-            }
+        let Some(mut conn) = self.connection("set").await else {
+            return;
         };
-        let mut conn = conn;
         let res: redis::RedisResult<()> =
             redis::AsyncCommands::set_ex(&mut conn, self.key(key), payload, ttl).await;
         match res {
@@ -391,14 +395,9 @@ impl CacheBackend for RedisResponseCache {
     }
 
     async fn delete(&self, key: &str) {
-        let conn = match self.redis().await {
-            Ok(c) => c,
-            Err(e) => {
-                self.failed("delete", &e);
-                return;
-            }
+        let Some(mut conn) = self.connection("delete").await else {
+            return;
         };
-        let mut conn = conn;
         let res: redis::RedisResult<i64> =
             redis::AsyncCommands::del(&mut conn, self.key(key)).await;
         match res {
@@ -411,14 +410,9 @@ impl CacheBackend for RedisResponseCache {
         if self.disabled {
             return 0;
         }
-        let conn = match self.redis().await {
-            Ok(c) => c,
-            Err(e) => {
-                self.failed("delete_by_tag", &e);
-                return 0;
-            }
+        let Some(mut conn) = self.connection("delete_by_tag").await else {
+            return 0;
         };
-        let mut conn = conn;
         let res: redis::RedisResult<Vec<String>> = redis::cmd("SMEMBERS")
             .arg(self.tag_key(tag))
             .query_async(&mut conn)
@@ -452,17 +446,13 @@ impl CacheBackend for RedisResponseCache {
         if self.disabled {
             return 0;
         }
-        let conn = match self.redis().await {
-            Ok(c) => c,
-            Err(e) => {
-                self.failed("clear", &e);
-                return 0;
-            }
+        let Some(mut conn) = self.connection("clear").await else {
+            return 0;
         };
-        let mut conn = conn;
         let mut removed = 0usize;
         let pattern = format!("{}:*", self.prefix);
         let mut cursor: u64 = 0;
+        let mut scan_failed = false;
         loop {
             let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
                 .arg(cursor)
@@ -476,7 +466,8 @@ impl CacheBackend for RedisResponseCache {
                 Ok(v) => v,
                 Err(e) => {
                     self.failed("clear", &e);
-                    return removed;
+                    scan_failed = true;
+                    break;
                 }
             };
             for k in keys {
@@ -485,16 +476,39 @@ impl CacheBackend for RedisResponseCache {
                     Ok(n) => removed += n.max(0) as usize,
                     Err(e) => {
                         self.failed("clear", &e);
-                        return removed;
+                        scan_failed = true;
+                        break;
                     }
                 }
+            }
+            if scan_failed {
+                break;
             }
             cursor = next;
             if cursor == 0 {
                 break;
             }
         }
-        self.known_tags.lock().clear();
+        // Fall back to the tags this process wrote when SCAN could not
+        // enumerate the prefix (the `prefix:*` pattern normally catches them).
+        let known: Vec<String> = self
+            .known_tags
+            .lock()
+            .drain()
+            .map(|tag| self.tag_key(&tag))
+            .collect();
+        if scan_failed {
+            for key in known {
+                let r: redis::RedisResult<i64> = redis::AsyncCommands::del(&mut conn, &key).await;
+                match r {
+                    Ok(n) => removed += n.max(0) as usize,
+                    Err(e) => {
+                        self.failed("clear", &e);
+                        break;
+                    }
+                }
+            }
+        }
         self.stats.record_invalidations(removed as u64);
         removed
     }
@@ -615,6 +629,30 @@ mod tests {
         let doc: Value = serde_json::from_slice(&raw).unwrap();
         assert!(doc.get("tags").is_none());
         assert!(RedisResponseCache::decode(&raw).unwrap().tags.is_empty());
+    }
+
+    #[test]
+    fn classify_stored_matches_fresh_stale_and_legacy_rules() {
+        let fresh_only = RedisResponseCache::new("redis://x", 100.0, None, 0.0, 1024);
+        let with_grace = RedisResponseCache::new("redis://x", 100.0, None, 30.0, 1024);
+        let now = 1_000.0;
+        // Fresh-only backend trusts Redis TTL for stored entries.
+        assert_eq!(
+            fresh_only.classify_stored(900.0, None, now),
+            "fresh",
+            "without grace the Redis expiry is authoritative"
+        );
+        // Stale-extended backend must still reject an entry past its logical
+        // TTL on a plain (fresh-only) lookup.
+        assert_eq!(with_grace.classify_stored(950.0, Some(0.0), now), "fresh");
+        assert_eq!(with_grace.classify_stored(880.0, Some(0.0), now), "miss");
+        // Freshness-aware lookups classify within the grace window.
+        assert_eq!(with_grace.classify_stored(950.0, Some(30.0), now), "fresh");
+        assert_eq!(with_grace.classify_stored(880.0, Some(30.0), now), "stale");
+        assert_eq!(with_grace.classify_stored(850.0, Some(30.0), now), "miss");
+        // Legacy entries without stored_at stay fresh under Redis TTL.
+        assert_eq!(with_grace.classify_stored(0.0, Some(30.0), now), "fresh");
+        assert_eq!(with_grace.classify_stored(0.0, Some(0.0), now), "fresh");
     }
 
     #[test]

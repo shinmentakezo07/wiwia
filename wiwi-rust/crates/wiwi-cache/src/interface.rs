@@ -72,3 +72,13 @@ pub fn now_epoch_s() -> f64 {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
+
+/// Seconds since a lazily initialised process-local monotonic clock.
+///
+/// Used for deadlines that must not move when the wall clock steps.
+pub(crate) fn monotonic_s() -> f64 {
+    use std::sync::LazyLock;
+    use std::time::Instant;
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_secs_f64()
+}

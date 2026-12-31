@@ -44,13 +44,13 @@ pub fn should_xfetch_recompute(
     if remaining_ttl_s <= 0.0 {
         return true;
     }
-    let mut u = match rand {
-        Some(r) => r.clamp(1e-12, 1.0 - 1e-12),
-        None => rand::random::<f64>().clamp(1e-12, 1.0 - 1e-12),
+    let sample = rand.unwrap_or_else(rand::random::<f64>);
+    // Keep ln finite when a caller supplies an out-of-range or NaN sample.
+    let u = if sample.is_finite() {
+        sample.clamp(1e-12, 1.0 - 1e-12)
+    } else {
+        0.5
     };
-    if u <= 0.0 || u >= 1.0 {
-        u = 0.5;
-    }
     let window = beta * avg_fill_s.max(0.0) * (-u.ln());
     remaining_ttl_s <= window
 }

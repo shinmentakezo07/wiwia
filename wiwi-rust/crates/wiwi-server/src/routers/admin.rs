@@ -3866,9 +3866,9 @@ async fn cache_stats(State(state): State<SharedState>, headers: HeaderMap) -> Re
     let singleflight = match state.singleflight.as_ref() {
         Some(sf) => json!({
             "enabled": true,
-            "leaders": sf.leaders.load(std::sync::atomic::Ordering::Relaxed),
-            "joined": sf.joined.load(std::sync::atomic::Ordering::Relaxed),
-            "bypassed": sf.bypassed.load(std::sync::atomic::Ordering::Relaxed),
+            "leaders": sf.leaders(),
+            "joined": sf.joined(),
+            "bypassed": sf.bypassed(),
             "active_flights": sf.active_flights(),
         }),
         None => json!({"enabled": false}),

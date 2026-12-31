@@ -19,31 +19,17 @@
 
 use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::LazyLock;
-use std::time::Instant;
 
 use indexmap::IndexMap;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use wiwi_ir::types::{Request, Role};
 
-use crate::keygen::{canonicalize, encode_part};
+use crate::interface::monotonic_s;
+use crate::keygen::{canonical_json_bytes, encode_part};
 
 const MAX_PER_PREFIX: usize = 4;
 const MAX_RECORDED_HASHES: usize = 32;
-
-fn monotonic() -> f64 {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_secs_f64()
-}
-
-fn hex_digest(d: &[u8]) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn sorted_json_bytes(v: &serde_json::Value) -> Vec<u8> {
-    serde_json::to_vec(&canonicalize(v)).unwrap_or_default()
-}
 
 /// Cumulative prefix hashes, ordered shortest (base) to longest.
 ///
@@ -76,10 +62,10 @@ pub fn prefix_hashes(req: &Request, max_chain: usize) -> Vec<String> {
             })
         })
         .collect();
-    let base = Sha256::digest(sorted_json_bytes(
+    let base = Sha256::digest(canonical_json_bytes(
         &json!({"model": req.model, "system": system, "tools": tools}),
     ));
-    let mut out = vec![hex_digest(&base)];
+    let mut out = vec![hex::encode(base)];
     let mut digest: Vec<u8> = base.to_vec();
     for m in body_msgs.into_iter().take(max_chain) {
         let proj = json!({
@@ -88,9 +74,9 @@ pub fn prefix_hashes(req: &Request, max_chain: usize) -> Vec<String> {
         });
         let mut h = Sha256::new();
         h.update(&digest);
-        h.update(sorted_json_bytes(&proj));
+        h.update(canonical_json_bytes(&proj));
         digest = h.finalize().to_vec();
-        out.push(hex_digest(&digest));
+        out.push(hex::encode(&digest));
     }
     out
 }
@@ -124,26 +110,21 @@ impl PrefixAffinityIndex {
     }
 
     pub fn record(&self, hashes: &[String], dep_id: u64, ttl_s: f64) {
-        let expiry = monotonic() + ttl_s.max(0.0);
+        let expiry = monotonic_s() + ttl_s.max(0.0);
         let mut pins = self.pins.lock();
         let skip = hashes.len().saturating_sub(MAX_RECORDED_HASHES);
         for h in &hashes[skip..] {
-            let mut lst: Vec<(u64, f64)> = pins
-                .get(h.as_str())
-                .map(|l| l.iter().copied().filter(|p| p.0 != dep_id).collect())
-                .unwrap_or_default();
-            lst.push((dep_id, expiry));
-            let keep_from = lst.len().saturating_sub(MAX_PER_PREFIX);
-            lst = lst.split_off(keep_from);
             // move_to_end: re-insert at the end of the IndexMap
-            pins.shift_remove(h.as_str());
+            let mut lst = pins.shift_remove(h.as_str()).unwrap_or_default();
+            lst.retain(|(id, _)| *id != dep_id);
+            lst.push((dep_id, expiry));
+            if lst.len() > MAX_PER_PREFIX {
+                lst.drain(..lst.len() - MAX_PER_PREFIX);
+            }
             pins.insert(h.clone(), lst);
         }
         while pins.len() > self.max_entries {
-            let oldest = pins.keys().next().cloned();
-            if let Some(k) = oldest {
-                pins.shift_remove(&k);
-            } else {
+            if pins.shift_remove_index(0).is_none() {
                 break;
             }
         }
@@ -152,24 +133,25 @@ impl PrefixAffinityIndex {
     /// Pinned deployment ids, longest prefix first (deduped), pruned of expired
     /// entries. Bounded at most `hashes.len()` lookups.
     pub fn iter_candidates(&self, hashes: &[String]) -> Vec<u64> {
-        let now = monotonic();
+        let now = monotonic_s();
         let mut seen: HashSet<u64> = HashSet::new();
         let mut out: Vec<u64> = Vec::new();
         let mut pins = self.pins.lock();
         for h in hashes.iter().rev() {
-            if let Some(entries) = pins.get_mut(h.as_str()) {
+            let empty = {
+                let Some(entries) = pins.get_mut(h.as_str()) else {
+                    continue;
+                };
                 entries.retain(|e| e.1 > now);
-                if entries.is_empty() {
-                    pins.shift_remove(h.as_str());
+                for (dep_id, _) in entries.iter().rev() {
+                    if seen.insert(*dep_id) {
+                        out.push(*dep_id);
+                    }
                 }
-            }
-            let Some(entries) = pins.get(h.as_str()) else {
-                continue;
+                entries.is_empty()
             };
-            for (dep_id, _) in entries.iter().rev() {
-                if seen.insert(*dep_id) {
-                    out.push(*dep_id);
-                }
+            if empty {
+                pins.shift_remove(h.as_str());
             }
         }
         out

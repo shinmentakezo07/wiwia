@@ -49,11 +49,11 @@ pub struct SingleFlight<E> {
     max_flights: usize,
     max_waiters: usize,
     flights: Mutex<HashMap<String, Flight<E>>>,
-    pub leaders: AtomicU64,
+    leaders: AtomicU64,
     /// Completed successful joins: bumped only when a waiter receives the
     /// leader's result (never on leader error/death or waiter drop).
-    pub joined: AtomicU64,
-    pub bypassed: AtomicU64,
+    joined: AtomicU64,
+    bypassed: AtomicU64,
 }
 
 impl<E> SingleFlight<E> {
@@ -71,15 +71,68 @@ impl<E> SingleFlight<E> {
     pub fn with_defaults() -> Self {
         Self::new(2048, 64)
     }
+
+    pub fn leaders(&self) -> u64 {
+        self.leaders.load(Ordering::Relaxed)
+    }
+
+    pub fn joined(&self) -> u64 {
+        self.joined.load(Ordering::Relaxed)
+    }
+
+    pub fn bypassed(&self) -> u64 {
+        self.bypassed.load(Ordering::Relaxed)
+    }
 }
 
-enum Slot<E> {
-    Wait(oneshot::Receiver<Result<FlightResult, E>>),
+/// One caller's role in a flight: a waiter registered before the leader
+/// finished, the leader that will publish, or a bypass of the dedupe map.
+enum Begin<'a, E> {
+    Waiter {
+        rx: oneshot::Receiver<Result<FlightResult, E>>,
+        guard: WaiterGuard<'a, E>,
+    },
+    Leader(LeaderGuard<'a, E>),
     Bypass,
-    NoFlight,
 }
 
 impl<E: Clone> SingleFlight<E> {
+    /// Register *key* atomically: join an existing flight, become its leader,
+    /// or bypass when the waiter or flight cap is reached.
+    fn begin<'a>(&'a self, key: &'a str) -> Begin<'a, E> {
+        let mut flights = self.flights.lock();
+        if let Some(f) = flights.get_mut(key) {
+            if f.waiters >= self.max_waiters {
+                // A hot key must not become a head-of-line queue: run the
+                // work independently instead of waiting behind it.
+                return Begin::Bypass;
+            }
+            f.waiters += 1;
+            let (tx, rx) = oneshot::channel();
+            f.senders.push(tx);
+            return Begin::Waiter {
+                rx,
+                guard: WaiterGuard { sf: self, key },
+            };
+        }
+        if flights.len() >= self.max_flights {
+            return Begin::Bypass;
+        }
+        flights.insert(
+            key.to_string(),
+            Flight {
+                waiters: 0,
+                senders: Vec::new(),
+            },
+        );
+        self.leaders.fetch_add(1, Ordering::Relaxed);
+        Begin::Leader(LeaderGuard {
+            sf: self,
+            key: key.to_string(),
+            armed: true,
+        })
+    }
+
     /// Return `(result, joined)`; `joined` means another caller led.
     pub async fn run<F, Fut>(&self, key: &str, mut factory: F) -> Result<(FlightResult, bool), E>
     where
@@ -87,85 +140,28 @@ impl<E: Clone> SingleFlight<E> {
         Fut: Future<Output = Result<FlightResult, E>>,
     {
         for _attempt in 0..2 {
-            // ---- waiter path
-            let slot = {
-                let mut flights = self.flights.lock();
-                match flights.get_mut(key) {
-                    Some(f) => {
-                        if f.waiters >= self.max_waiters {
-                            // A hot key must not become a head-of-line queue:
-                            // run the work independently instead of waiting
-                            // behind it.
-                            Slot::Bypass
-                        } else {
-                            f.waiters += 1;
-                            let (tx, rx) = oneshot::channel();
-                            f.senders.push(tx);
-                            Slot::Wait(rx)
+            match self.begin(key) {
+                Begin::Waiter { rx, guard: _guard } => match rx.await {
+                    Ok(result) => {
+                        if result.is_ok() {
+                            self.joined.fetch_add(1, Ordering::Relaxed);
                         }
+                        return result.map(|r| (r, true));
                     }
-                    None => Slot::NoFlight,
-                }
-            };
-            match slot {
-                Slot::Bypass => {
+                    // Both the leader's sender and the flight are gone: the
+                    // leader died. Retry — possibly as the leader.
+                    Err(_) => continue,
+                },
+                Begin::Bypass => {
                     self.bypassed.fetch_add(1, Ordering::Relaxed);
                     return Ok((factory().await?, false));
                 }
-                Slot::Wait(rx) => {
-                    // Decrement the waiter count on every exit, including a
-                    // drop (the Python's `finally`).
-                    let _guard = WaiterGuard { sf: self, key };
-                    match rx.await {
-                        Ok(result) => {
-                            if result.is_ok() {
-                                self.joined.fetch_add(1, Ordering::Relaxed);
-                            }
-                            return result.map(|r| (r, true));
-                        }
-                        // Both the leader's sender and the flight are gone:
-                        // the leader died. Retry — possibly as the leader.
-                        Err(_) => continue,
-                    }
+                Begin::Leader(mut guard) => {
+                    let outcome = factory().await;
+                    guard.publish(&outcome);
+                    return outcome.map(|r| (r, false));
                 }
-                Slot::NoFlight => {}
             }
-
-            // ---- leader path
-            let guard = {
-                let mut flights = self.flights.lock();
-                if flights.len() >= self.max_flights {
-                    None
-                } else if flights.contains_key(key) {
-                    // Raced with another leader between the two locks:
-                    // retry, and this time join it if it is still there.
-                    continue;
-                } else {
-                    flights.insert(
-                        key.to_string(),
-                        Flight {
-                            waiters: 0,
-                            senders: Vec::new(),
-                        },
-                    );
-                    Some(LeaderGuard {
-                        sf: self,
-                        key: key.to_string(),
-                        armed: true,
-                    })
-                }
-            };
-            let Some(mut guard) = guard else {
-                self.bypassed.fetch_add(1, Ordering::Relaxed);
-                return Ok((factory().await?, false));
-            };
-            self.leaders.fetch_add(1, Ordering::Relaxed);
-            let outcome = factory().await;
-            guard.publish(&outcome);
-            return match outcome {
-                Ok(r) => Ok((r, false)),
-                Err(e) => Err(e),
-            };
         }
 
         // Both attempts lost their leader; run independently rather than loop
@@ -194,82 +190,34 @@ impl<E: Clone> SingleFlight<E> {
     {
         let mut state = Some(state);
         for _attempt in 0..2 {
-            // ---- waiter path
-            let slot = {
-                let mut flights = self.flights.lock();
-                match flights.get_mut(key) {
-                    Some(f) => {
-                        if f.waiters >= self.max_waiters {
-                            Slot::Bypass
-                        } else {
-                            f.waiters += 1;
-                            let (tx, rx) = oneshot::channel();
-                            f.senders.push(tx);
-                            Slot::Wait(rx)
+            match self.begin(key) {
+                Begin::Waiter { rx, guard: _guard } => match rx.await {
+                    Ok(result) => {
+                        if result.is_ok() {
+                            self.joined.fetch_add(1, Ordering::Relaxed);
                         }
+                        return (
+                            result,
+                            true,
+                            state.take().expect("leader succeeded; state untouched"),
+                        );
                     }
-                    None => Slot::NoFlight,
-                }
-            };
-            match slot {
-                Slot::Bypass => {
+                    // The leader died; state is untouched — retry.
+                    Err(_) => continue,
+                },
+                Begin::Bypass => {
                     self.bypassed.fetch_add(1, Ordering::Relaxed);
                     let (result, st) =
                         factory(state.take().expect("state taken once per attempt")).await;
                     return (result, false, st);
                 }
-                Slot::Wait(rx) => {
-                    let _guard = WaiterGuard { sf: self, key };
-                    match rx.await {
-                        Ok(result) => {
-                            if result.is_ok() {
-                                self.joined.fetch_add(1, Ordering::Relaxed);
-                            }
-                            return (
-                                result,
-                                true,
-                                state.take().expect("leader succeeded; state untouched"),
-                            );
-                        }
-                        // The leader died; state is untouched — retry.
-                        Err(_) => continue,
-                    }
+                Begin::Leader(mut guard) => {
+                    let (outcome, st) =
+                        factory(state.take().expect("state taken once per attempt")).await;
+                    guard.publish(&outcome);
+                    return (outcome, false, st);
                 }
-                Slot::NoFlight => {}
             }
-
-            // ---- leader path
-            let guard = {
-                let mut flights = self.flights.lock();
-                if flights.len() >= self.max_flights {
-                    None
-                } else if flights.contains_key(key) {
-                    continue;
-                } else {
-                    flights.insert(
-                        key.to_string(),
-                        Flight {
-                            waiters: 0,
-                            senders: Vec::new(),
-                        },
-                    );
-                    Some(LeaderGuard {
-                        sf: self,
-                        key: key.to_string(),
-                        armed: true,
-                    })
-                }
-            };
-            let Some(mut guard) = guard else {
-                self.bypassed.fetch_add(1, Ordering::Relaxed);
-                let (result, st) =
-                    factory(state.take().expect("state taken once per attempt")).await;
-                return (result, false, st);
-            };
-            self.leaders.fetch_add(1, Ordering::Relaxed);
-            let (outcome, st) = factory(state.take().expect("state taken once per attempt")).await;
-            guard.publish(&outcome);
-            return (outcome, false, st);
         }
 
         self.bypassed.fetch_add(1, Ordering::Relaxed);
@@ -418,8 +366,8 @@ mod tests {
         );
         assert!(jj, "the waiter reports joined");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "factory ran exactly once");
-        assert_eq!(sf.leaders.load(Ordering::Relaxed), 1);
-        assert_eq!(sf.joined.load(Ordering::Relaxed), 1);
+        assert_eq!(sf.leaders(), 1);
+        assert_eq!(sf.joined(), 1);
     }
 
     #[tokio::test]
@@ -448,11 +396,7 @@ mod tests {
         gate.notify_one();
         assert_eq!(leader.await.unwrap().unwrap_err(), "boom");
         assert_eq!(joiner.await.unwrap().unwrap_err(), "boom");
-        assert_eq!(
-            sf.joined.load(Ordering::Relaxed),
-            0,
-            "shared error is not a completed join"
-        );
+        assert_eq!(sf.joined(), 0, "shared error is not a completed join");
     }
 
     #[tokio::test]
@@ -477,7 +421,7 @@ mod tests {
         let (res, joined) = joiner.await.unwrap().unwrap();
         assert_eq!(res.payload, fr(7).payload);
         assert!(!joined, "the retry became the leader");
-        assert_eq!(sf.leaders.load(Ordering::Relaxed), 2);
+        assert_eq!(sf.leaders(), 2);
     }
 
     #[tokio::test]
@@ -504,7 +448,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.payload, fr(2).payload);
         assert!(!joined);
-        assert_eq!(sf.bypassed.load(Ordering::Relaxed), 1);
+        assert_eq!(sf.bypassed(), 1);
 
         gate.notify_one();
         leader.await.unwrap().unwrap();
@@ -573,7 +517,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.payload, fr(5).payload);
         assert!(!joined);
-        assert_eq!(sf.bypassed.load(Ordering::Relaxed), 1);
+        assert_eq!(sf.bypassed(), 1);
 
         gate.notify_one();
         leader.await.unwrap().unwrap();

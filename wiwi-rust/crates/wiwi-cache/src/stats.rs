@@ -122,6 +122,16 @@ impl CacheStats {
         f64::from_bits(self.avg_fill_bits.load(Ordering::Relaxed))
     }
 
+    /// Account one lookup outcome (`"fresh"`, `"stale"` or `"miss"`) from
+    /// [`crate::policy::classify_entry_age`].
+    pub(crate) fn record_lookup(&self, state: &str) {
+        match state {
+            "stale" => self.record_stale_hit(),
+            "miss" => self.record_miss(),
+            _ => self.record_hit(),
+        }
+    }
+
     /// Python `CacheStats.snapshot()`. Backends overwrite `errors`, `degraded`,
     /// `entries` and `bytes` with their own values.
     pub fn snapshot(&self) -> Map<String, Value> {
