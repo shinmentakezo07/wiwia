@@ -6748,6 +6748,126 @@ mark.mc-hit {
   to { opacity: 1; transform: none; }
 }
 
+/* -- pricing: statement rail, calculator slider, fee bars -------------------- */
+
+/* The request path under the hero statement: a hairline whose packet is drawn
+   with a background image so the loop animates paint only (no layout). */
+.pricing-rail {
+  position: relative;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(96, 165, 250, 0.12), rgba(96, 165, 250, 0.45), rgba(96, 165, 250, 0.12));
+}
+.pricing-rail::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(circle, #93c5fd 38%, transparent 44%);
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  background-position: 0% 50%;
+  filter: drop-shadow(0 0 4px rgba(147, 197, 253, 0.85));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pricing-rail::after {
+    animation: pricing-rail-packet 3.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  .pricing-rail + span + .pricing-rail::after {
+    animation-delay: 1.7s;
+  }
+  .pricing-bar {
+    transition: width 520ms cubic-bezier(0.22, 0.8, 0.2, 1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pricing-rail::after { display: none; }
+  .pricing-bar { transition: none; }
+}
+@keyframes pricing-rail-packet {
+  0% { background-position: 0% 50%; opacity: 0; }
+  12%, 88% { opacity: 1; }
+  100% { background-position: 100% 50%; opacity: 0; }
+}
+
+/* Native range input with a filled track. The input keeps its 44 px hit area;
+   --fill (set from React) paints the filled portion in WebKit. Firefox uses
+   ::-moz-range-progress instead. */
+.pricing-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 44px;
+  background: transparent;
+  cursor: pointer;
+}
+.pricing-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    90deg,
+    #3b82f6 0%,
+    #60a5fa var(--fill, 0%),
+    rgba(255, 255, 255, 0.1) var(--fill, 0%),
+    rgba(255, 255, 255, 0.1) 100%
+  );
+}
+.pricing-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  margin-top: -7px;
+  border: 2px solid #3b82f6;
+  border-radius: 9999px;
+  background: #fff;
+  box-shadow:
+    0 0 0 4px rgba(59, 130, 246, 0.16),
+    0 4px 10px rgba(0, 0, 0, 0.55);
+  transition: box-shadow 160ms ease, transform 160ms ease;
+}
+.pricing-range:hover::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 6px rgba(59, 130, 246, 0.2),
+    0 4px 12px rgba(0, 0, 0, 0.6);
+}
+.pricing-range:active::-webkit-slider-thumb { transform: scale(0.94); }
+.pricing-range::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.1);
+}
+.pricing-range::-moz-range-progress {
+  height: 6px;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, #3b82f6, #60a5fa);
+}
+.pricing-range::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border: 2px solid #3b82f6;
+  border-radius: 9999px;
+  background: #fff;
+  box-shadow:
+    0 0 0 4px rgba(59, 130, 246, 0.16),
+    0 4px 10px rgba(0, 0, 0, 0.55);
+}
+.pricing-range:focus-visible {
+  outline: 2px solid rgba(96, 165, 250, 0.75);
+  outline-offset: 2px;
+  border-radius: 9999px;
+}
+
+/* The extra a percentage markup adds: solid blue with a fine hatch, so the
+   fee segment is distinguishable from the neutral provider usage even in a
+   grayscale or low-vision rendering. */
+.pricing-fee {
+  background-color: #3b82f6;
+  background-image: repeating-linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.18) 0 1px,
+    transparent 1px 6px
+  );
+}
+
 
 /* === login/signup: caps-lock + strength meter + card glow (visual enhancement) === */
 

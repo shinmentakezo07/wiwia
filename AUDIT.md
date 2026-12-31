@@ -50,6 +50,18 @@ is not fixed in the same change.
 
 ---
 
+## 🟢 Partial — marketing copy overstates the provider-type count (2026-12-31)
+
+**Section status:** partial — #820 (pricing page corrected; other copies remain stale).
+
+### 820. Public pricing page and other marketing surfaces advertise 12–13 provider types; `PROVIDER_TYPES` has 11
+
+**Severity:** ⚪ Low · **Status: partial — pricing page fixed 2026-12-31; other copies still stale**
+**Files:** `web/src/pages/Pricing.tsx:66` (plan feature, was "All 12 provider types") and `:173` (hero stat, was "13") — fixed to 11. Still stale: `web/src/pages/Landing.tsx:85`, `web/src/components/landing/Navbar.tsx:47` ("twelve"); `docs/CONFIG.md:468`, `:490`, `:501`, `:618` ("12"/"13"); `docs/MVP.md:3` and `docs/DEVELOPMENT.md:123` ("13").
+**Trigger:** `PROVIDER_TYPES` in `wiwi/config.py` has eleven entries (`docs/PROVIDERS.md:3` agrees, as does the Landing FAQ's "Eleven outbound provider types"), while the pricing page's stat strip said 13 and its self-hosted feature list said 12. The same stale count survives in two other marketing surfaces and three docs pages. Fix sketch: derive the displayed number from a single source (or correct each copy to 11).
+
+---
+
 ## 🟡 Open — wiwi-rust test flake: the OpenCode spoof-session tests share a process-global cache (2026-12-31)
 
 **Section status:** open — #819 (test-only flakiness in the Rust port; no runtime defect — the cache is product behaviour and the Python twin shares it).
