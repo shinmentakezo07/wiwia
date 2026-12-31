@@ -834,58 +834,6 @@ impl Router {
     }
 }
 
-/// Build a `ProviderAccount` from config (mirrors `Router._build`).
-pub fn provider_account_from_def(p: &ProviderDef, default_timeout: f64) -> ProviderAccount {
-    let base = p
-        .base_url
-        .clone()
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| default_base_url(p.provider.as_str()));
-    let keys = p
-        .keys
-        .iter()
-        .map(|k| ProviderKey::new(k.label.clone(), k.key.clone(), k.weight, k.enabled))
-        .collect();
-    ProviderAccount::new(
-        p.name.clone(),
-        p.provider.as_str(),
-        base,
-        p.timeout_s.unwrap_or(default_timeout),
-        p.extra_headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        p.round_robin,
-        p.enabled,
-        keys,
-        p.alias_id.clone(),
-    )
-}
-
-/// Build a `Deployment` from a config model entry.
-pub fn deployment_from_params(
-    group: &str,
-    provider: Arc<ProviderAccount>,
-    wp: &DeploymentParams,
-) -> Deployment {
-    Deployment::new(
-        group,
-        provider,
-        wp.model.clone(),
-        wp.weight,
-        wp.rpm,
-        wp.tpm,
-        wp.timeout,
-        wp.max_tokens,
-        wp.extra_headers.clone(),
-        wp.extra_body.clone(),
-        wp.prompt_cache,
-        wp.prompt_cache_min_tokens,
-        wp.opencode_free_tier_cloak,
-        wp.max_inflight,
-    )
-}
-
 /// Failover mode from router settings.
 pub fn failover_mode_of(settings: &RouterSettings) -> FailoverMode {
     match settings.failover_mode {
@@ -897,10 +845,11 @@ pub fn failover_mode_of(settings: &RouterSettings) -> FailoverMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key::ProviderKey;
     use serde_json::json;
     use wiwi_config::models::{
-        CacheSettings, GeneralSettings, HealerSettings, RealtimeSettings, TelemetrySettings,
-        WiwiSettings,
+        AliasValue, CacheSettings, DeploymentParams, GeneralSettings, HealerSettings, ProviderDef,
+        RealtimeSettings, TelemetrySettings, WiwiSettings,
     };
 
     fn key_def(label: &str, weight: i64) -> wiwi_config::models::KeyDef {

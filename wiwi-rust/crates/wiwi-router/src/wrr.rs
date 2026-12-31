@@ -128,7 +128,8 @@ impl CrossProviderWRR {
         *self.state.entry(best.clone()).or_insert(0.0) -= total as f64;
         // Second level: rotate within the chosen provider's own deployments
         // using the same smooth-WRR cursor, keyed by deployment id.
-        let mut cands: Vec<&Arc<Deployment>> = avail.iter().filter(|d| d.provider.name == best).collect();
+        let mut cands: Vec<&Arc<Deployment>> =
+            avail.iter().filter(|d| d.provider.name == best).collect();
         if cands.is_empty() {
             return None;
         }
@@ -136,7 +137,7 @@ impl CrossProviderWRR {
         for d in &cands {
             *self.dep_cursors.entry(d.id).or_insert(0.0) += d.weight as f64;
         }
-        cands.sort_by(|a, b| a.id.cmp(&b.id));
+        cands.sort_by_key(|a| a.id);
         let mut chosen = cands[0].clone();
         let mut chosen_state = f64::NEG_INFINITY;
         for d in &cands {
