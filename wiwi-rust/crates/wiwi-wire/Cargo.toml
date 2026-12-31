@@ -20,3 +20,9 @@ thiserror = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Property-based stream-legality tests (the hypothesis twin).
 proptest = { workspace = true }
+# Criterion twin of the chat-decode hot path (tests/bench/test_hot_paths.py).
+criterion = { workspace = true }
+
+[[bench]]
+name = "hot_paths"
+harness = false

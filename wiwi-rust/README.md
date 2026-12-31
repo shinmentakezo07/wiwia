@@ -66,6 +66,17 @@ cargo test --workspace --no-fail-fast
 These three gates run in CI (the `rust` job in `.github/workflows/ci.yml`); run them
 locally too before shipping — CI is a backstop, not a substitute.
 
+## Benchmarks
+
+```bash
+cargo bench -p wiwi-streaming -p wiwi-wire
+```
+
+Criterion twin of the Python hot-path suite (`tests/bench/test_hot_paths.py`):
+`parse_partial`, `sse_frame`, `split_sse_lines` in `wiwi-streaming`, plus the
+Chat `decode_request` in `wiwi-wire`. Not part of the gate — run it when
+touching the hot paths.
+
 ## Port status and known gaps versus the Python
 
 * **Wire-codec drop logging (UPDATE.md Round 238 twin, AUDIT #807)** —

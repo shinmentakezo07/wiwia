@@ -47,6 +47,11 @@ rand = "0.8"
 # Property-based tests — the proptest twin of the Python hypothesis suite
 # (tests/test_property_roundtrip.py).
 proptest = "1"
+# Micro-benchmarks — the criterion twin of the Python hot-path suite
+# (tests/bench/test_hot_paths.py); bench targets live in wiwi-streaming and
+# wiwi-wire. Lean feature set: cargo_bench_support is all `cargo bench` needs,
+# and skipping plotters/rayon keeps the dep tree small.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 regex = "1"
 futures = "0.3"
