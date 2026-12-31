@@ -50,6 +50,18 @@ is not fixed in the same change.
 
 ---
 
+## 🟡 Open — wiwi-rust test flake: the OpenCode spoof-session tests share a process-global cache (2026-12-31)
+
+**Section status:** open — #819 (test-only flakiness in the Rust port; no runtime defect — the cache is product behaviour and the Python twin shares it).
+
+### 819. `spoof_session_is_cached_per_adapter_until_reset` raced the process-global stable-session map against other tests
+
+**Severity:** 🟡 Medium · **Status:** open
+**Files:** `wiwi-rust/crates/wiwi-providers/src/opencode_adapter.rs:1636-1649` (the test), `:160-204` (`stable_sessions()`, `stable_session_id`, `reset_stable_sessions_for_tests`), reset callers at `:1601`, `:1612`, `:1768`.
+**Trigger:** a full `cargo test --workspace --no-fail-fast` run failed `opencode_adapter::tests::spoof_session_is_cached_per_adapter_until_reset` at `:1648` with two different random session ids for the same bucket (`left: "ses_d3392b138ffej3E9740lZI3iVF"`, `right: "ses_d3392b138ffe6a0MDNjEDfKLfn"` — the deterministic prefix matches; the random tails differ). `stable_session_id` mints a random `canonical_session_id` on a cache miss into a process-global map, and the test compares `after_reset` against a *second* fresh `stable_session_id(...)` call; a concurrent `reset_stable_sessions_for_tests()` from another test in the same binary between the two calls empties the map, so the second call mints a new id. The map's own lock covers each call, not the test's read-assert sequence. Isolated runs pass (the target 5/5, the providers lib 8/8), so it surfaces only under cargo's parallel harness — the #802–#803/#806 class. Fix sketch: serialize every test that touches the stable-session map behind a shared test-only mutex (acquired for the whole test body), so no parallel reset can interleave.
+
+---
+
 ## ✅ Fixed — live-stream keep-alive covered only the Anthropic surface (2026-12-30)
 
 **Section status:** fixed — #818 (silent-idle connection on three of the four inbound surfaces; both backends).
